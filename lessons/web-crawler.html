@@ -1,0 +1,1311 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Design a web crawler</title>
+<!-- Loaded into ../index.html. Adapted from https://coderraj07.github.io/system-design-notes/search/web-crawler.html by coderraj07, CC BY-SA 4.0 -->
+<main>
+
+
+<section class="chapter" id="web-crawler--ch1" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">01</div><div class="ch-label">The problem</div><h2>What a crawler does, and why the simple loop breaks</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What a web crawler is and who needs one</li><li>Why &ldquo;a queue and a set&rdquo; collapses at a billion pages a day</li><li>The one rule that shapes the whole design: one request per host at a time, globally</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/web-crawler/#intuition">Read · HLD 8.8 Intuition</a></div>
+
+  <p>A <b>web crawler</b> (also called a <b>spider</b> or <b>bot</b>) is a program that downloads web pages automatically. It starts from a list of <b>seed URLs</b>, downloads each page, finds the links inside, and adds the new links to its to-do list. Search engines (Googlebot), archives (the Internet Archive), open data sets (Common Crawl) and AI training pipelines all run crawlers. The output feeds an index such as the one in <a href="#search-engine">Design a web search engine</a>.</p>
+  <p>For 100 pages, this is ten lines of code:</p>
+  <div class="term">
+    <p class="does"><span class="tag">Naive</span>The crawler everyone writes first.</p>
+    <div class="code"><pre><code>queue, seen = deque(seeds), set(seeds)
+while queue:
+    url = queue.popleft()
+    html = http_get(url)
+    for link in extract_links(html):
+        if link not in seen:
+            seen.add(link)
+            queue.append(link)</code></pre><button class="copy" type="button">Copy</button></div>
+    <p class="result">At a billion pages a day this fails, and not because of bandwidth or CPU. It fails at <b>scheduling</b>.</p>
+  </div>
+  <p>What goes wrong:</p>
+  <ul>
+    <li><b>You attack small websites.</b> Pages link mostly within their own site. If the next 10,000 URLs in the queue are all on <code>example.com</code>, and you have a thousand workers, you send it a thousand requests at once. The site goes down; you get blocked; your IP range gets flagged. Since July 2025, all sites on Cloudflare block AI crawlers by default unless permission is granted.</li>
+    <li><b>The &ldquo;seen&rdquo; set does not fit.</b> 100 billion URLs at ~100 bytes each is 10 TB. No single machine&rsquo;s memory holds that.</li>
+    <li><b>The same page hides behind many URLs.</b> <code>http://A.com/</code>, <code>http://a.com</code>, <code>?utm_source=twitter</code>, session IDs&hellip; and the same article is republished on many sites.</li>
+    <li><b>Some sites never end.</b> A calendar with a &ldquo;next day&rdquo; link generates pages forever (a <b>crawler trap</b>).</li>
+  </ul>
+
+  <div class="story"><p>Imagine a team of a thousand survey-takers who must visit every shop in a huge city. If they all start at the first address on the list, a thousand people crowd into one corner shop and the owner calls the police. So the city is split up: every street is given to exactly one survey-taker, who may knock on any one shop at most once a minute. Each night, a coordinator decides which streets matter most. The survey-takers also keep a notebook of shops already visited, so nobody goes twice. That is a crawler: the streets are <b>hosts</b>, the rule is <b>politeness</b>, the street assignment is <b>host-hash sharding</b>, and the notebook is <b>dedup</b>.</p></div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 270" role="img" aria-label="Naive FIFO queue sends many requests to one host at once; per-host queues send one at a time to many hosts">
+      <defs><marker id="wc-a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="165" y="22" text-anchor="middle" class="d-th">NAIVE: ONE BIG FIFO</text>
+      <rect x="20" y="40" width="120" height="190" rx="10" class="d-box"/>
+      <text x="80" y="66" text-anchor="middle" class="d-tm">ex.com/1</text><text x="80" y="90" text-anchor="middle" class="d-tm">ex.com/2</text><text x="80" y="114" text-anchor="middle" class="d-tm">ex.com/3</text><text x="80" y="138" text-anchor="middle" class="d-tm">ex.com/4</text><text x="80" y="162" text-anchor="middle" class="d-tm">ex.com/5</text><text x="80" y="186" text-anchor="middle" class="d-tm">&hellip;</text><text x="80" y="214" text-anchor="middle" class="d-tm">news.org/1</text>
+      <line x1="140" y1="80" x2="226" y2="125" class="d-bad" marker-end="url(#wc-a1)"/>
+      <line x1="140" y1="110" x2="226" y2="132" class="d-bad" marker-end="url(#wc-a1)"/>
+      <line x1="140" y1="140" x2="226" y2="140" class="d-bad" marker-end="url(#wc-a1)"/>
+      <line x1="140" y1="170" x2="226" y2="148" class="d-bad" marker-end="url(#wc-a1)"/>
+      <rect x="230" y="110" width="90" height="50" rx="10" class="d-box"/><text x="275" y="132" text-anchor="middle" class="d-tb">ex.com</text><text x="275" y="150" text-anchor="middle" class="d-ts">overloaded</text>
+      <line x1="345" y1="30" x2="345" y2="250" class="d-line d-dash"/>
+      <text x="510" y="22" text-anchor="middle" class="d-th">FIX: ONE QUEUE PER HOST</text>
+      <rect x="370" y="45" width="120" height="40" rx="8" class="d-soft"/><text x="430" y="70" text-anchor="middle" class="d-tm">ex.com queue</text>
+      <rect x="370" y="115" width="120" height="40" rx="8" class="d-soft"/><text x="430" y="140" text-anchor="middle" class="d-tm">news.org queue</text>
+      <rect x="370" y="185" width="120" height="40" rx="8" class="d-soft"/><text x="430" y="210" text-anchor="middle" class="d-tm">blog.io queue</text>
+      <line x1="490" y1="65" x2="556" y2="65" class="d-good" marker-end="url(#wc-a1)"/>
+      <line x1="490" y1="135" x2="556" y2="135" class="d-good" marker-end="url(#wc-a1)"/>
+      <line x1="490" y1="205" x2="556" y2="205" class="d-good" marker-end="url(#wc-a1)"/>
+      <rect x="560" y="45" width="100" height="40" rx="8" class="d-box"/><text x="610" y="70" text-anchor="middle" class="d-t">ex.com</text>
+      <rect x="560" y="115" width="100" height="40" rx="8" class="d-box"/><text x="610" y="140" text-anchor="middle" class="d-t">news.org</text>
+      <rect x="560" y="185" width="100" height="40" rx="8" class="d-box"/><text x="610" y="210" text-anchor="middle" class="d-t">blog.io</text>
+      <text x="510" y="252" text-anchor="middle" class="d-ts">one request in flight per host; many hosts in parallel</text>
+    </svg>
+    <figcaption>Left: the naive queue hammers one site. Right: per-host queues spread the same work across many sites, one polite request each.</figcaption>
+  </figure>
+  <div class="note key"><span class="k">The one rule</span><p>A crawler is a <b>distributed rate limiter running on the client side</b>. Every decision flows from one invariant: <b>at most one in-flight request per hostname, globally, across every fetcher you own.</b> Frontier partitioning, DNS caching, even storage format follow from it.</p></div>
+  <div class="note interview"><span class="k">Interview angle</span><p>Start with: &ldquo;The hard part is not fetching, it is scheduling. I will design the frontier as a per-host scheduler, shard it by host so politeness is enforced locally, and use two dedup layers: Bloom filter plus exact store for URLs, SimHash for content.&rdquo;</p></div>
+</section>
+
+
+<section class="chapter" id="web-crawler--ch2" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">02</div><div class="ch-label">Vocabulary</div><h2>Words you need first</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The crawler-specific terms used in the rest of the lesson</li><li>Links to foundations lessons for each building block</li></ul></div>
+  <dl class="glossary">
+    <dt>Host / hostname</dt><dd>The server name in a URL, such as <code>www.nytimes.com</code>. Politeness is counted per host.</dd>
+    <dt>Seed URLs</dt><dd>The starting list of pages.</dd>
+    <dt>URL frontier</dt><dd>The crawler&rsquo;s to-do list of URLs, plus the rules for which one goes next. Really a scheduler, not a plain queue.</dd>
+    <dt>Politeness</dt><dd>Limiting how often you hit one host: here at most 1 request per second per host, one at a time.</dd>
+    <dt>robots.txt</dt><dd>A file at <code>/robots.txt</code> where a site says which paths bots may visit. Standardized as RFC 9309 in 2022.</dd>
+    <dt>Crawl-delay</dt><dd>A non-standard robots.txt line asking for a pause between requests; widely honoured as a convention.</dd>
+    <dt>Fetcher</dt><dd>A worker that downloads pages over HTTP.</dd>
+    <dt>Canonicalization</dt><dd>Rewriting a URL into one standard form so that variants compare equal.</dd>
+    <dt>Bloom filter</dt><dd>A compact bit array that answers &ldquo;definitely never seen&rdquo; or &ldquo;maybe seen&rdquo;.</dd>
+    <dt>False positive rate (FPR)</dt><dd>How often a Bloom filter says &ldquo;maybe seen&rdquo; for something new; we target 1%.</dd>
+    <dt>SimHash</dt><dd>A 64-bit fingerprint where similar pages get fingerprints that differ in only a few bits.</dd>
+    <dt>Hamming distance</dt><dd>How many bit positions differ between two fingerprints.</dd>
+    <dt>WARC</dt><dd>Web ARChive format (ISO 28500): the standard file format for storing crawled responses.</dd>
+    <dt>DNS</dt><dd>Turns a hostname into an IP address; a crawler does millions of these.</dd>
+    <dt>OPIC</dt><dd>Online Page Importance Computation: an on-the-fly approximation of PageRank used to prioritize URLs.</dd>
+    <dt>Sharding</dt><dd>Splitting data across machines; here by hash of hostname. See <a href="#blocks-data">Building blocks 2</a>.</dd>
+    <dt>Consistent hashing</dt><dd>A way to assign keys to machines so that adding or losing one machine moves only a small share of keys. See <a href="#blocks-data">Building blocks 2</a>.</dd>
+    <dt>Replication</dt><dd>Keeping copies on several machines. See <a href="#blocks-data">Building blocks 2</a>.</dd>
+    <dt>Queue / stream</dt><dd>A durable list of messages consumed by workers. See <a href="#blocks-async">Building blocks 3</a>.</dd>
+    <dt>Object storage (S3)</dt><dd>Cheap storage for huge files. See <a href="#blocks-async">Building blocks 3</a>.</dd>
+    <dt>Rate limiting</dt><dd>Capping request rate. See <a href="#blocks-async">Building blocks 3</a> and <a href="#rate-limiter">Design a rate limiter</a>.</dd>
+    <dt>Lease</dt><dd>Permission to work on something that expires automatically after a time if not renewed.</dd>
+    <dt>ZooKeeper</dt><dd>A small, strongly consistent coordination service: who owns what, who is leader.</dd>
+    <dt>Idempotency</dt><dd>Doing something twice has the same effect as once. See <a href="#blocks-async">Building blocks 3</a>.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="web-crawler--ch3" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">03</div><div class="ch-label">Requirements</div><h2>What we must build (and what we will not)</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Six clarifying questions and the answers we assume</li><li>Functional and non-functional requirements</li><li>The HLD Arena version: just the frontier and dedup service</li><li>Out of scope</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/web-crawler/#requirements">Read · HLD 8.8 Requirements</a></div>
+  <div class="tbl"><table>
+    <tr><th>Question</th><th>Assumed answer</th><th>Why it matters</th></tr>
+    <tr><td>Target scale?</td><td><b>1 billion pages/day</b>: ~11,500 pages/s average, 30K&ndash;50K peak. Comparable to Common Crawl&rsquo;s 2&ndash;3B pages a month</td><td>Sets fleet, storage and dedup sizes</td></tr>
+    <tr><td>Render JavaScript?</td><td>HTML only for the bulk; headless Chrome only for high-priority single-page apps (estimated 100&ndash;1,000&times; cost per page)</td><td>Rendering everything would need a vastly bigger fleet</td></tr>
+    <tr><td>Politeness?</td><td>At most <b>1 request/second per host</b>; obey robots.txt (RFC 9309); honour <code>Crawl-delay</code></td><td>Drives the frontier design</td></tr>
+    <tr><td>Storage?</td><td>WARC files in object storage (S3/GCS), compressed 3&ndash;5&times;</td><td>Interoperable archives</td></tr>
+    <tr><td>Frontier size?</td><td><b>100 billion</b> pending URLs &times; ~100 bytes = 10 TB</td><td>Frontier must be disk-backed and sharded</td></tr>
+    <tr><td>Multi-region?</td><td>One cluster; fetcher pods spread geographically; frontier centralized but sharded</td><td>Keeps politeness simple</td></tr>
+  </table></div>
+  <h3>Functional requirements</h3>
+  <ol>
+    <li><b>Discover</b> new pages by recursively following links from seeds.</li>
+    <li><b>Fetch</b> over HTTP/1.1 and HTTP/2, respecting robots.txt and Crawl-delay.</li>
+    <li><b>Deduplicate</b> URLs (canonicalization + Bloom filter) and content (SimHash).</li>
+    <li><b>Store</b> raw responses in WARC with metadata (timestamp, digest, status).</li>
+    <li><b>Prioritize</b> by importance (OPIC/PageRank) and freshness (change-rate scheduling).</li>
+    <li><b>Re-crawl</b>: pages that change often are revisited more often.</li>
+  </ol>
+  <h3>Non-functional requirements</h3>
+  <div class="tbl"><table>
+    <tr><th>Quality</th><th>Target</th></tr>
+    <tr><td>Throughput</td><td>1B pages/day sustained; 30K&ndash;50K pages/s peak</td></tr>
+    <tr><td>Politeness</td><td>&le; 1 req/s per host; 99%+ robots.txt compliance</td></tr>
+    <tr><td>Dedup accuracy</td><td>URL dedup at 1% FPR (Bloom); content dedup at Hamming distance &le; 3 (SimHash)</td></tr>
+    <tr><td>Storage</td><td>~500 TB/day raw (~100 TB compressed); 5-year retention</td></tr>
+    <tr><td>Availability</td><td>Frontier and dedup 99.9%; fetcher fleet tolerates node loss</td></tr>
+    <tr><td>Latency</td><td>Not user-facing: optimize throughput, not p99</td></tr>
+  </table></div>
+  <h3>The HLD Arena flavour</h3>
+  <p>HLD-209 zooms in on the hardest box: the <b>frontier and dedup service</b> that thousands of fetchers talk to. Fetchers post discovered links and lease the next polite batch for a host. Unlike the handbook, it <em>does</em> grade latency (p99 &le; 110 ms in Case 1) and asks the design to keep its throughput when the dedup store becomes 6&times; slower. We solve it in <a href="#web-crawler--ch16">chapter 16</a>.</p>
+  <h3>Out of scope</h3>
+  <ul><li>Building the search index and ranking (see <a href="#search-engine">web search engine</a>).</li><li>Extracting structured data from pages; logins and paywalls; crawling the dark web.</li></ul>
+</section>
+
+
+<section class="chapter" id="web-crawler--ch4" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">04</div><div class="ch-label">Estimates</div><h2>Back-of-the-envelope numbers, worked</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Fetch rate, bandwidth and storage from &ldquo;1B pages a day&rdquo;</li><li>Frontier, Bloom filter, SimHash and DNS cache sizes</li><li>How many fetchers you need, with Little&rsquo;s law</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/web-crawler/#capacity-estimation">Read · HLD 8.8 Capacity Estimation</a></div>
+  <p>Numbers marked <b>(source)</b> are from the handbook; <b>(ours)</b> are our own labelled assumptions. Method: <a href="#numbers-and-estimation">Numbers, latency and estimation</a>.</p>
+  <ol class="steps">
+    <li><b>Fetch rate.</b> 1B pages &divide; 86,400 s = <b>11,574 pages/s</b> average. Peak is 3&ndash;5&times;: about 35K&ndash;58K; the handbook rounds to <b>50K/s</b>.</li>
+    <li><b>Raw bytes per day.</b> 1B &times; 500 KB (HTML plus embedded resources, source) = 500 TB/day.</li>
+    <li><b>Compressed.</b> WARC compresses 4&ndash;5&times;: 500 &divide; 5 = 100 TB to 500 &divide; 4 = 125 TB/day.</li>
+    <li><b>Five years.</b> 100 TB &times; 365 &times; 5 = 182,500 TB &asymp; <b>180 PB</b>.</li>
+    <li><b>Bandwidth</b> (ours). 11,574 pages/s &times; 500 KB = 5.8 GB/s &asymp; 46 Gbit/s average; at 50K/s peak, 25 GB/s &asymp; 200 Gbit/s. This is why fetchers are spread across regions and networks.</li>
+    <li><b>Frontier state.</b> 100B pending URLs &times; 100 bytes = <b>10 TB</b>. Too big for RAM: disk-backed and sharded.</li>
+    <li><b>Bloom filter.</b> 1% FPR needs ~9.6 bits per URL (derived in <a href="#web-crawler--ch9">chapter 9</a>): 100B &times; 9.6 bits = 960 billion bits &divide; 8 = <b>120 GB</b> across the cluster.</li>
+    <li><b>SimHash index.</b> The handbook gives ~600 MB per billion pages (64 bits/doc + 4 permutation tables at ~150 MB each). Careful: 1B &times; 8 bytes = 8 GB for the raw fingerprints alone, so treat 600 MB as a compressed figure; budget ~8 GB per table per billion pages uncompressed (ours).</li>
+    <li><b>DNS cache.</b> One entry per active host: <b>~50M entries</b> (source). At ~100 bytes each (ours), 5 GB.</li>
+    <li><b>Fetchers</b> (ours). If one fetch takes ~1 s end to end (DNS, connect, download), <b>Little&rsquo;s law</b> (requests in flight = rate &times; time each takes) gives 50K/s &times; 1 s = 50,000 concurrent fetches at peak. At ~500 concurrent connections per async fetcher process, that is 100 processes. Politeness also needs at least 50K distinct hosts ready each second; with 43&ndash;46M hosts per crawl, that is easy.</li>
+  </ol>
+  <div class="tbl"><table>
+    <tr><th>Metric</th><th>Value</th><th>Derivation</th></tr>
+    <tr><td>Pages/day</td><td>1B</td><td>Target</td></tr>
+    <tr><td>Average page size</td><td>500 KB</td><td>HTML + embedded resources</td></tr>
+    <tr><td>Raw ingest/day</td><td>500 TB</td><td>1B &times; 500 KB</td></tr>
+    <tr><td>Compressed/day</td><td>100&ndash;125 TB</td><td>4&ndash;5&times; WARC compression</td></tr>
+    <tr><td>5-year storage</td><td>~180 PB</td><td>100 TB &times; 365 &times; 5</td></tr>
+    <tr><td>Peak fetch QPS</td><td>50K</td><td>3&ndash;5&times; of 11,574/s</td></tr>
+    <tr><td>Active frontier URLs</td><td>100B</td><td>Discovered minus crawled</td></tr>
+    <tr><td>Frontier state</td><td>10 TB</td><td>100B &times; 100 bytes</td></tr>
+    <tr><td>Bloom filter RAM (1% FPR)</td><td>120 GB</td><td>100B &times; 9.6 bits</td></tr>
+    <tr><td>SimHash index</td><td>~600 MB/billion pages</td><td>Handbook figure (see caveat above)</td></tr>
+    <tr><td>DNS cache entries</td><td>~50M</td><td>One per active host</td></tr>
+  </table></div>
+  <p><b>Key ratios</b> (source): the frontier&rsquo;s read:write is about <b>1 : 1</b> (every fetch produces new URLs to enqueue); <b>60&ndash;70%</b> of candidate URLs were seen before; an estimated <b>25&ndash;30%</b> of fetched pages are near-duplicates; Common Crawl sees <b>43&ndash;46 million hosts</b> per monthly crawl.</p>
+</section>
+
+
+<section class="chapter" id="web-crawler--ch5" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">05</div><div class="ch-label">API</div><h2>API design: the frontier and the dedup service</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The internal frontier API (modelled on the Crawler-Commons URL Frontier spec)</li><li>The dedup API</li><li>Request and response examples</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/web-crawler/#api-and-data-model">Read · HLD 8.8 API and Data Model</a></div>
+  <p>Nobody outside calls a crawler. Its APIs are internal, usually gRPC. The handbook follows the <b>Crawler-Commons URL Frontier</b> specification, which separates fetchers from the frontier so each scales on its own.</p>
+  <div class="term">
+    <p class="does"><span class="tag">Frontier</span>The six frontier operations.</p>
+    <div class="code"><pre><code>POST   /frontier/v1/urls               <span class="c"># inject seed or discovered URLs</span>
+GET    /frontier/v1/next               <span class="c"># pull next ready host + URL batch</span>
+PUT    /frontier/v1/urls/{id}          <span class="c"># update URL state: fetched, failed, blocked</span>
+PUT    /frontier/v1/hosts/{host}/rate  <span class="c"># set a per-host crawl rate</span>
+GET    /frontier/v1/hosts              <span class="c"># list active hosts with queue depth</span>
+GET    /frontier/v1/stats              <span class="c"># health: queue depth, throughput, FPR</span></code></pre><button class="copy" type="button">Copy</button></div>
+  </div>
+  <div class="term">
+    <p class="does"><span class="tag">Example</span>A fetcher asks for work and gets one host&rsquo;s batch.</p>
+    <div class="code"><pre><code>GET /frontier/v1/next?worker=fetch-17&amp;max=10
+200 OK
+{
+  "host": "nytimes.com",
+  "lease_id": "L-88213",
+  "lease_expires_in_ms": 60000,
+  "crawl_delay_ms": 1000,
+  "urls": [
+    {"id": "u-1", "url": "https://nytimes.com/article/1"},
+    {"id": "u-2", "url": "https://nytimes.com/article/2"}
+  ]
+}</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts"><dt>host</dt><dd>one host per batch: the worker becomes that host&rsquo;s only visitor for now</dd><dt>lease_id / expires</dt><dd>if the worker dies, the lease runs out and the URLs go back in the queue</dd><dt>crawl_delay_ms</dt><dd>how long to wait between the URLs in this batch</dd></dl>
+    <p class="result">When done, the worker calls <code>PUT /urls/{id}</code> for each result and the frontier &ldquo;snoozes&rdquo; the host for the crawl delay.</p>
+  </div>
+  <div class="term">
+    <p class="does"><span class="tag">Dedup</span>Two checks, one per dedup layer.</p>
+    <div class="code"><pre><code>POST /dedup/v1/url/check        <span class="c"># Bloom + exact-store URL lookup</span>
+{"urls": ["https://a.com/x", "https://a.com/y"]}
+-&gt; {"new": ["https://a.com/y"], "seen": ["https://a.com/x"]}
+
+POST /dedup/v1/content/check    <span class="c"># SimHash fingerprint comparison</span>
+{"url_id": "u-2", "simhash": "0x9f3a6c01d2e47b55"}
+-&gt; {"near_duplicate_of": null}</code></pre><button class="copy" type="button">Copy</button></div>
+  </div>
+</section>
+
+
+<section class="chapter" id="web-crawler--ch6" style="--hue:var(--c6)">
+  <div class="ch-head"><div class="ch-num">06</div><div class="ch-label">Data model</div><h2>Data model: frontier, fingerprints, archive index</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The three tables and their partition keys</li><li>Which store holds what, and why</li><li>What a WARC record is</li></ul></div>
+  <div class="term">
+    <p class="does"><span class="tag">Schema</span>The three tables from the handbook (HLD Handbook, CC BY-SA 4.0).</p>
+    <div class="code"><pre><code>-- URL frontier state (sharded by host_hash)
+frontier_urls (
+  host_hash      int,        -- partition key: consistent hash of the hostname
+  url_id         uuid,       -- clustering key
+  url            text,
+  priority       float,      -- OPIC score
+  state          enum,       -- queued, fetching, parsed, blocked, retired
+  last_fetch_at  timestamp,
+  retry_count    int,
+  crawl_delay_ms int         -- from robots.txt
+)
+
+-- Content fingerprints (SimHash dedup)
+content_fingerprints (
+  fingerprint_block bigint,  -- 16-bit block of the fingerprint (partition key)
+  fingerprint       bigint,  -- full 64-bit SimHash
+  url_id            uuid,
+  fetched_at        timestamp
+)
+
+-- WARC metadata index
+warc_records (
+  url_id         uuid,
+  warc_file      text,       -- S3 key
+  offset         bigint,     -- byte offset inside the WARC file
+  content_length int,
+  content_digest text,       -- SHA-256
+  fetch_status   int,
+  fetched_at     timestamp
+)</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>host_hash as partition key</dt><dd>every URL of one host lives on one shard: this is what makes politeness local (<a href="#web-crawler--ch11">chapter 11</a>)</dd>
+      <dt>state</dt><dd>a URL&rsquo;s life: queued &rarr; fetching &rarr; parsed (or blocked / retired)</dd>
+      <dt>fingerprint_block</dt><dd>lets us find candidate near-duplicates without scanning everything (<a href="#web-crawler--ch10">chapter 10</a>)</dd>
+      <dt>warc_file + offset</dt><dd>points to one response inside a big compressed archive file, so a single page can be read back with one ranged GET</dd>
+    </dl>
+  </div>
+  <div class="tbl"><table>
+    <tr><th>Data</th><th>Store</th><th>Why</th></tr>
+    <tr><td>Frontier queues</td><td>Disk-backed embedded store per shard (Berkeley DB in Heritrix; RocksDB) with hot parts in memory</td><td>10 TB, sequential appends and pops, local to the shard owner</td></tr>
+    <tr><td>Seen-URL exact store</td><td>Wide-column NoSQL (Cassandra / HBase)</td><td>Billions of keys, simple key lookups, horizontal scale (<a href="#blocks-data">NoSQL</a>)</td></tr>
+    <tr><td>Bloom filter</td><td>RAM on dedup nodes, snapshotted</td><td>Answers 99%+ of checks without disk</td></tr>
+    <tr><td>Fingerprints</td><td>Wide-column store keyed by block</td><td>Block lookups</td></tr>
+    <tr><td>Raw pages</td><td>WARC files in S3 / GCS</td><td>Cheap, durable, append-only (<a href="#blocks-async">object storage</a>)</td></tr>
+    <tr><td>Shard assignment, config</td><td>ZooKeeper</td><td>Small, strongly consistent</td></tr>
+    <tr><td>robots.txt rules</td><td>Cache, 24 h TTL</td><td>RFC 9309 says not to cache longer than a day</td></tr>
+  </table></div>
+  <div class="term">
+    <p class="does"><span class="tag">WARC</span>What one stored response looks like (shortened; format per the WARC 1.1 spec).</p>
+    <div class="code"><pre><code>WARC/1.1
+WARC-Type: response
+WARC-Target-URI: https://nytimes.com/article/1
+WARC-Date: 2026-12-05T10:15:02Z
+WARC-Record-ID: &lt;urn:uuid:7f6c...&gt;
+WARC-Payload-Digest: sha256:4be1...
+Content-Type: application/http;msgtype=response
+Content-Length: 45210
+
+HTTP/1.1 200 OK
+Content-Type: text/html
+...the page bytes...</code></pre><button class="copy" type="button">Copy</button></div>
+    <p class="result">Thousands of records are concatenated, each gzip-compressed separately, into files of about a gigabyte. Individually compressed records are why an offset can address one page.</p>
+  </div>
+</section>
+
+
+<section class="chapter" id="web-crawler--ch7" style="--hue:var(--c7)">
+  <div class="ch-head"><div class="ch-num">07</div><div class="ch-label">Architecture</div><h2>The big picture and the life of a fetch</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The Mercator-style pipeline every major crawler reuses</li><li>The write path and the priority feedback path, step by step</li><li>One fetch cycle as a sequence diagram</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/web-crawler/#high-level-architecture">Read · HLD 8.8 High-Level Architecture</a></div>
+  <p>The 1999 <b>Mercator</b> paper (Heydon and Najork) set out the components that crawlers since have reused: a frontier, fetchers, a parser, URL dedup, content dedup and storage. Here they are with modern pieces.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 300" role="img" aria-label="Crawler pipeline: seeds, frontier, fetchers, parser, URL dedup back to frontier; content dedup, WARC storage, indexing, OPIC scorer feeding priority back">
+      <defs><marker id="wc-a7" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="62" width="80" height="56" rx="10" class="d-box"/><text x="50" y="95" text-anchor="middle" class="d-tb">Seeds</text>
+      <rect x="110" y="56" width="140" height="68" rx="10" class="d-soft"/><text x="180" y="80" text-anchor="middle" class="d-tb">URL Frontier</text><text x="180" y="98" text-anchor="middle" class="d-ts">per-host queues</text><text x="180" y="114" text-anchor="middle" class="d-ts">sharded by host hash</text>
+      <rect x="280" y="62" width="130" height="56" rx="10" class="d-box"/><text x="345" y="84" text-anchor="middle" class="d-tb">Fetcher pool</text><text x="345" y="104" text-anchor="middle" class="d-ts">DNS cache, HTTP/2</text>
+      <rect x="440" y="62" width="110" height="56" rx="10" class="d-box"/><text x="495" y="84" text-anchor="middle" class="d-tb">Parser</text><text x="495" y="104" text-anchor="middle" class="d-ts">links, canonicalize</text>
+      <rect x="580" y="62" width="110" height="56" rx="10" class="d-box"/><text x="635" y="84" text-anchor="middle" class="d-tb">URL dedup</text><text x="635" y="104" text-anchor="middle" class="d-ts">Bloom + exact</text>
+      <line x1="90" y1="90" x2="106" y2="90" class="d-line" marker-end="url(#wc-a7)"/>
+      <line x1="250" y1="90" x2="276" y2="90" class="d-hue" marker-end="url(#wc-a7)"/>
+      <line x1="410" y1="90" x2="436" y2="90" class="d-hue" marker-end="url(#wc-a7)"/>
+      <line x1="550" y1="90" x2="576" y2="90" class="d-hue" marker-end="url(#wc-a7)"/>
+      <polyline points="635,62 635,32 180,32 180,52" class="d-hue" marker-end="url(#wc-a7)"/>
+      <text x="408" y="26" text-anchor="middle" class="d-ts">new URLs re-enter the frontier</text>
+      <text x="635" y="136" text-anchor="middle" class="d-ts">seen: drop</text>
+      <rect x="10" y="146" width="90" height="38" rx="8" class="d-box"/><text x="55" y="170" text-anchor="middle" class="d-t">ZooKeeper</text>
+      <line x1="100" y1="160" x2="136" y2="128" class="d-line d-dash" marker-end="url(#wc-a7)"/>
+      <rect x="285" y="146" width="125" height="38" rx="8" class="d-box"/><text x="347" y="170" text-anchor="middle" class="d-t">robots.txt cache</text>
+      <line x1="345" y1="146" x2="345" y2="122" class="d-line d-dash" marker-end="url(#wc-a7)"/>
+      <line x1="550" y1="110" x2="610" y2="201" class="d-line" marker-end="url(#wc-a7)"/>
+      <rect x="580" y="205" width="110" height="56" rx="10" class="d-box"/><text x="635" y="227" text-anchor="middle" class="d-tb">Content dedup</text><text x="635" y="247" text-anchor="middle" class="d-ts">SimHash 64-bit</text>
+      <rect x="425" y="205" width="130" height="56" rx="10" class="d-box"/><text x="490" y="227" text-anchor="middle" class="d-tb">WARC writer</text><text x="490" y="247" text-anchor="middle" class="d-ts">S3 / GCS</text>
+      <rect x="270" y="205" width="125" height="56" rx="10" class="d-box"/><text x="332" y="237" text-anchor="middle" class="d-tb">Indexing</text>
+      <rect x="110" y="205" width="130" height="56" rx="10" class="d-box"/><text x="175" y="227" text-anchor="middle" class="d-tb">OPIC scorer</text><text x="175" y="247" text-anchor="middle" class="d-ts">priority</text>
+      <line x1="580" y1="233" x2="559" y2="233" class="d-line" marker-end="url(#wc-a7)"/>
+      <line x1="425" y1="233" x2="399" y2="233" class="d-line" marker-end="url(#wc-a7)"/>
+      <line x1="270" y1="233" x2="244" y2="233" class="d-line" marker-end="url(#wc-a7)"/>
+      <line x1="175" y1="205" x2="175" y2="128" class="d-line d-dash" marker-end="url(#wc-a7)"/>
+      <text x="182" y="176" class="d-ts">feedback</text>
+      <text x="635" y="280" text-anchor="middle" class="d-ts">near-dup: drop</text>
+      <text x="568" y="196" text-anchor="end" class="d-ts">fresh pages</text>
+    </svg>
+    <figcaption>Redrawn from the handbook. The hue loop is the crawl cycle; dashed lines are control and feedback.</figcaption>
+  </figure>
+
+  <h3>Write path: one page</h3>
+  <ol class="steps">
+    <li>A fetcher asks the frontier for a <b>ready host</b> (one whose politeness timer has expired) and gets a small batch of that host&rsquo;s URLs.</li>
+    <li>It resolves the hostname through a <b>DNS cache</b>.</li>
+    <li>It checks the <b>politeness gate</b>: last fetch time + Crawl-delay must have passed, and robots.txt (cached) must allow the path.</li>
+    <li>It downloads the page over HTTP/2, reusing an open connection.</li>
+    <li>The <b>parser</b> extracts links and <b>canonicalizes</b> them, then sends them to <b>URL dedup</b>. New URLs re-enter the frontier on their host&rsquo;s shard.</li>
+    <li>The page body goes through <b>SimHash content dedup</b>. If it is fresh, it is appended to a <b>WARC</b> file in object storage.</li>
+  </ol>
+  <h3>Feedback path</h3>
+  <p>The indexing pipeline computes <b>OPIC</b> scores (an online approximation of PageRank) and pushes priority updates into the frontier. Important pages are crawled and re-crawled sooner. <b>ZooKeeper</b> tracks which frontier node owns which host-hash range and runs leader election; when a frontier node fails, its range is reassigned with consistent hashing.</p>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 420" role="img" aria-label="Sequence of one fetch cycle between worker, frontier, DNS cache, politeness gate, host and WARC storage">
+      <defs><marker id="wc-a7b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="15" y="10" width="90" height="34" rx="8" class="d-soft"/><text x="60" y="32" text-anchor="middle" class="d-tb">Worker</text>
+      <rect x="125" y="10" width="90" height="34" rx="8" class="d-box"/><text x="170" y="32" text-anchor="middle" class="d-tb">Frontier</text>
+      <rect x="235" y="10" width="100" height="34" rx="8" class="d-box"/><text x="285" y="32" text-anchor="middle" class="d-tb">DNS cache</text>
+      <rect x="355" y="10" width="100" height="34" rx="8" class="d-box"/><text x="405" y="32" text-anchor="middle" class="d-tb">Politeness</text>
+      <rect x="475" y="10" width="90" height="34" rx="8" class="d-box"/><text x="520" y="32" text-anchor="middle" class="d-tb">Host</text>
+      <rect x="585" y="10" width="100" height="34" rx="8" class="d-box"/><text x="635" y="32" text-anchor="middle" class="d-tb">WARC store</text>
+      <line x1="60" y1="44" x2="60" y2="410" class="d-line d-dash"/><line x1="170" y1="44" x2="170" y2="410" class="d-line d-dash"/><line x1="285" y1="44" x2="285" y2="410" class="d-line d-dash"/><line x1="405" y1="44" x2="405" y2="410" class="d-line d-dash"/><line x1="520" y1="44" x2="520" y2="410" class="d-line d-dash"/><line x1="635" y1="44" x2="635" y2="410" class="d-line d-dash"/>
+      <line x1="60" y1="72" x2="166" y2="72" class="d-hue" marker-end="url(#wc-a7b)"/><text x="115" y="66" text-anchor="middle" class="d-tm">getNext()</text>
+      <line x1="170" y1="100" x2="64" y2="100" class="d-line d-dash" marker-end="url(#wc-a7b)"/><text x="115" y="94" text-anchor="middle" class="d-ts">nytimes.com, 2 URLs</text>
+      <line x1="60" y1="130" x2="281" y2="130" class="d-line" marker-end="url(#wc-a7b)"/><text x="172" y="124" text-anchor="middle" class="d-tm">resolve nytimes.com</text>
+      <line x1="285" y1="158" x2="64" y2="158" class="d-line d-dash" marker-end="url(#wc-a7b)"/><text x="172" y="152" text-anchor="middle" class="d-ts">151.101.1.164 (cached, TTL 1 h)</text>
+      <line x1="60" y1="188" x2="401" y2="188" class="d-line" marker-end="url(#wc-a7b)"/><text x="232" y="182" text-anchor="middle" class="d-tm">canFetch(nytimes.com)?</text>
+      <line x1="405" y1="216" x2="64" y2="216" class="d-line d-dash" marker-end="url(#wc-a7b)"/><text x="232" y="210" text-anchor="middle" class="d-ts">yes: last fetch 1.2 s ago, delay 1 s</text>
+      <line x1="60" y1="246" x2="516" y2="246" class="d-hue" marker-end="url(#wc-a7b)"/><text x="290" y="240" text-anchor="middle" class="d-tm">GET /article/1 (HTTP/2, reused conn)</text>
+      <line x1="520" y1="274" x2="64" y2="274" class="d-line d-dash" marker-end="url(#wc-a7b)"/><text x="290" y="268" text-anchor="middle" class="d-ts">200 OK, 45 KB HTML</text>
+      <line x1="60" y1="304" x2="631" y2="304" class="d-line" marker-end="url(#wc-a7b)"/><text x="345" y="298" text-anchor="middle" class="d-tm">write WARC record</text>
+      <line x1="60" y1="336" x2="166" y2="336" class="d-line" marker-end="url(#wc-a7b)"/><text x="115" y="330" text-anchor="middle" class="d-tm">enqueue links</text>
+      <line x1="60" y1="370" x2="166" y2="370" class="d-hue" marker-end="url(#wc-a7b)"/><text x="115" y="364" text-anchor="middle" class="d-tm">snooze 1000 ms</text>
+      <text x="180" y="398" class="d-ts">links go in only after URL dedup; the host is parked until its delay passes</text>
+    </svg>
+    <figcaption>One fetch cycle, redrawn from the handbook. Every request passes the per-host delay timer, so politeness holds however many workers you run.</figcaption>
+  </figure>
+</section>
+
+
+<section class="chapter" id="web-crawler--ch8" style="--hue:var(--c8)">
+  <div class="ch-head"><div class="ch-num">08</div><div class="ch-label">Deep dive 1</div><h2>The URL frontier and the politeness scheduler</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Three constraints the frontier must meet at once</li><li>Mercator&rsquo;s two-level design: front queues for priority, back queues per host</li><li>Heritrix&rsquo;s queue states, with a scheduler in code</li><li>OPIC priority, change-rate re-crawl, and why BFS fails</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/web-crawler/#deep-dives">Read · HLD 8.8 Deep dive 1</a></div>
+  <p>The frontier is the hardest component. It must satisfy three things at the same time:</p>
+  <ol>
+    <li><b>Per-host rate limiting across the whole fleet</b> (politeness).</li>
+    <li><b>Global priority</b>: important pages first.</li>
+    <li><b>Durability</b>: a crawl that runs for weeks must survive machine failures.</li>
+  </ol>
+  <div class="story"><p>Think of a doctor&rsquo;s surgery with many patients (URLs) belonging to families (hosts). The receptionist sorts patients into urgency piles (front queues). But each family has a rule: only one member may see a doctor at a time, and then the family must wait a minute. So every family also has its own waiting bench (back queue), and the receptionist keeps a list of &ldquo;which family is allowed in next, and when&rdquo;. A free doctor takes the family whose wait is over.</p></div>
+  <figure class="figure">
+    <svg viewBox="0 0 700 300" role="img" aria-label="Mercator frontier: prioritizer into front queues, router into per-host back queues, ready heap selects the host, worker fetches and snoozes the host">
+      <defs><marker id="wc-a8" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="118" width="95" height="54" rx="10" class="d-box"/><text x="57" y="141" text-anchor="middle" class="d-tb">Prioritizer</text><text x="57" y="159" text-anchor="middle" class="d-ts">OPIC score</text>
+      <text x="200" y="28" text-anchor="middle" class="d-th">FRONT QUEUES</text>
+      <rect x="140" y="45" width="120" height="36" rx="8" class="d-box"/><text x="200" y="68" text-anchor="middle" class="d-t">F1 high</text>
+      <rect x="140" y="127" width="120" height="36" rx="8" class="d-box"/><text x="200" y="150" text-anchor="middle" class="d-t">F2 medium</text>
+      <rect x="140" y="209" width="120" height="36" rx="8" class="d-box"/><text x="200" y="232" text-anchor="middle" class="d-t">F3 low</text>
+      <line x1="105" y1="135" x2="136" y2="66" class="d-line" marker-end="url(#wc-a8)"/>
+      <line x1="105" y1="145" x2="136" y2="145" class="d-line" marker-end="url(#wc-a8)"/>
+      <line x1="105" y1="155" x2="136" y2="224" class="d-line" marker-end="url(#wc-a8)"/>
+      <rect x="290" y="118" width="95" height="54" rx="10" class="d-soft"/><text x="337" y="141" text-anchor="middle" class="d-tb">Router</text><text x="337" y="159" text-anchor="middle" class="d-ts">by hostname</text>
+      <line x1="260" y1="66" x2="286" y2="132" class="d-line" marker-end="url(#wc-a8)"/>
+      <line x1="260" y1="145" x2="286" y2="145" class="d-line" marker-end="url(#wc-a8)"/>
+      <line x1="260" y1="224" x2="286" y2="158" class="d-line" marker-end="url(#wc-a8)"/>
+      <text x="475" y="28" text-anchor="middle" class="d-th">BACK QUEUES (1 PER HOST)</text>
+      <rect x="415" y="45" width="120" height="36" rx="8" class="d-box"/><text x="475" y="68" text-anchor="middle" class="d-tm">nytimes.com</text>
+      <rect x="415" y="127" width="120" height="36" rx="8" class="d-box"/><text x="475" y="150" text-anchor="middle" class="d-tm">wikipedia.org</text>
+      <rect x="415" y="209" width="120" height="36" rx="8" class="d-box"/><text x="475" y="232" text-anchor="middle" class="d-tm">blog.io</text>
+      <line x1="385" y1="135" x2="411" y2="66" class="d-line" marker-end="url(#wc-a8)"/>
+      <line x1="385" y1="145" x2="411" y2="145" class="d-line" marker-end="url(#wc-a8)"/>
+      <line x1="385" y1="155" x2="411" y2="224" class="d-line" marker-end="url(#wc-a8)"/>
+      <rect x="565" y="45" width="125" height="80" rx="10" class="d-soft"/><text x="627" y="70" text-anchor="middle" class="d-tb">Ready heap</text><text x="627" y="90" text-anchor="middle" class="d-ts">(next_allowed,</text><text x="627" y="106" text-anchor="middle" class="d-ts">host), min first</text>
+      <line x1="535" y1="63" x2="561" y2="70" class="d-line" marker-end="url(#wc-a8)"/>
+      <line x1="535" y1="145" x2="561" y2="100" class="d-line" marker-end="url(#wc-a8)"/>
+      <line x1="535" y1="227" x2="561" y2="115" class="d-line" marker-end="url(#wc-a8)"/>
+      <rect x="565" y="205" width="125" height="50" rx="10" class="d-box"/><text x="627" y="227" text-anchor="middle" class="d-tb">Worker</text><text x="627" y="245" text-anchor="middle" class="d-ts">fetch batch</text>
+      <line x1="610" y1="125" x2="610" y2="201" class="d-hue" marker-end="url(#wc-a8)"/>
+      <line x1="645" y1="205" x2="645" y2="129" class="d-line d-dash" marker-end="url(#wc-a8)"/>
+      <text x="560" y="285" text-anchor="middle" class="d-ts">pop ready host; push back with now + delay</text>
+    </svg>
+    <figcaption>Mercator&rsquo;s two-level frontier. Front queues decide <em>what matters</em>; back queues and the heap decide <em>who may be visited now</em>.</figcaption>
+  </figure>
+  <p>URLs are placed in a <b>back queue</b> by hostname. A worker takes the host at the top of a <b>ready heap</b> (a min-heap ordered by &ldquo;earliest time this host may be visited&rdquo;), pulls a small batch from that host&rsquo;s back queue, fetches it, and then <b>parks</b> (snoozes) the host: it goes back into the heap with <code>next_allowed = now + Crawl-delay</code>. Because the host is out of the heap while a worker holds it, two workers can never visit it at once.</p>
+  <div class="term">
+    <p class="does"><span class="tag">Scheduler</span>The core of a politeness scheduler for one frontier shard.</p>
+    <div class="code"><pre><code>import heapq, time
+
+class Shard:
+    def __init__(self):
+        self.back = {}      <span class="c"># host -&gt; deque of URLs (back queues)</span>
+        self.ready = []     <span class="c"># heap of (next_allowed_ts, host)</span>
+        self.leased = {}    <span class="c"># host -&gt; (worker, lease_expiry)</span>
+
+    def get_next(self, worker, max_urls=10, lease_s=60):
+        now = time.time()
+        if not self.ready or self.ready[0][0] &gt; now:
+            return None                         <span class="c"># nothing polite to hand out yet</span>
+        _, host = heapq.heappop(self.ready)     <span class="c"># host leaves the heap: exclusive</span>
+        q = self.back[host]
+        batch = [q.popleft() for _ in range(min(max_urls, len(q)))]
+        self.leased[host] = (worker, now + lease_s)
+        return host, batch
+
+    def done(self, host, crawl_delay_s, last_status):
+        del self.leased[host]
+        if last_status in (429, 503):           <span class="c"># adaptive back-off on overload</span>
+            crawl_delay_s *= 2
+        if self.back[host]:
+            heapq.heappush(self.ready, (time.time() + crawl_delay_s, host))
+
+    def reap_expired_leases(self):              <span class="c"># a worker died mid-batch</span>
+        now = time.time()
+        for host, (_, exp) in list(self.leased.items()):
+            if exp &lt; now:
+                del self.leased[host]
+                heapq.heappush(self.ready, (now, host))</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>heappop(ready)</dt><dd>gives the host whose wait ended earliest; removing it from the heap is the &ldquo;one visitor at a time&rdquo; guarantee</dd>
+      <dt>leased</dt><dd>remembers who holds each host; if the worker vanishes, the lease expires and the host returns</dd>
+      <dt>done(&hellip;)</dt><dd>re-inserts the host only after the crawl delay; doubles the delay on 429/503 (our simplification of adaptive back-off)</dd>
+    </dl>
+    <p class="result">In a real shard the back queues are disk-backed (only the head of each queue is in memory) and URLs in a URL&rsquo;s batch are fetched one Crawl-delay apart.</p>
+  </div>
+  <h3>Heritrix: the same idea in production</h3>
+  <p>The Internet Archive&rsquo;s <b>Heritrix</b> crawler implements this as <code>BdbFrontier</code>. Each host&rsquo;s work queue (its <code>classKey</code> is the hostname) moves between collections according to its state:</p>
+  <div class="tbl"><table>
+    <tr><th>Collection</th><th>Meaning</th></tr>
+    <tr><td><code>readyClassQueues</code></td><td>Hosts that may be visited now</td></tr>
+    <tr><td><code>inProcessQueues</code></td><td>Hosts a worker is fetching right now</td></tr>
+    <tr><td><code>snoozedClassQueues</code> (+ <code>snoozedOverflow</code> for extreme cases)</td><td>Hosts waiting out their politeness delay</td></tr>
+    <tr><td><code>inactiveQueuesByPrecedence</code></td><td>Hosts with work but not currently active, ordered by precedence (priority)</td></tr>
+    <tr><td><code>retiredQueues</code></td><td>Hosts that used up their budget or were blocked</td></tr>
+  </table></div>
+  <p>Berkeley DB JE gives disk-backed durability; a &ldquo;deferred-write&rdquo; mode lets short-lived URLs come and go without ever touching disk.</p>
+  <h3>Priority and re-crawl</h3>
+  <p><b>OPIC</b> (Abiteboul et al., 2003) gives every page some &ldquo;cash&rdquo;. When a page is crawled, its cash is split among its outlinks. Pages that receive a lot of cash from many places are important. The accumulated cash approximates PageRank without holding the whole link graph in memory. Combine it with <b>change rate</b>: if a page changed on its last N visits, shorten its re-crawl interval. News homepages get hourly visits; &ldquo;about us&rdquo; pages monthly. That is a two-dimensional priority: importance &times; freshness.</p>
+  <div class="term">
+    <p class="does"><span class="tag">OPIC</span>Distributing cash when a page is crawled.</p>
+    <div class="code"><pre><code>def on_crawled(page, outlinks):
+    share = cash[page] / max(1, len(outlinks))
+    for link in outlinks:
+        cash[link] += share          <span class="c"># importance flows along links</span>
+    history[page] += cash[page]      <span class="c"># total ever received ~ PageRank estimate</span>
+    cash[page] = 0
+<span class="c"># frontier priority = history (importance) combined with observed change rate</span></code></pre><button class="copy" type="button">Copy</button></div>
+  </div>
+  <div class="note careful"><span class="k">Why plain BFS fails at scale</span><p>Breadth-first search from seeds fans out evenly. Without per-host gating it causes <b>DNS stampedes</b> (millions of uncached lookups swamping resolvers) and accidental denial-of-service on small sites. BFS is fine for an intranet or one site under ~1M pages; at web scale, use Mercator&rsquo;s per-host queues.</p></div>
+</section>
+
+
+<section class="chapter" id="web-crawler--ch9" style="--hue:var(--c9)">
+  <div class="ch-head"><div class="ch-num">09</div><div class="ch-label">Deep dive 2</div><h2>URL dedup: canonicalization, Bloom filters and the exact store</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Canonicalizing URLs, in code</li><li>How a Bloom filter works, and the sizing formula worked with real numbers</li><li>The Bloom + exact-store pattern and why Bloom alone is not enough</li><li>The handbook exercise: sizing for 50B growing to 200B URLs</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/web-crawler/#deep-dives">Read · HLD 8.8 Deep dive 2</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/web-crawler/#exercise">Read · HLD 8.8 Exercise</a></div>
+  <h3>Step 1: canonicalize</h3>
+  <p>Many URLs mean the same page: <code>http://A.com/</code> vs <code>http://a.com</code>, trailing slashes, session IDs (<code>?PHPSESSID=abc</code>), tracking parameters (<code>?utm_source=twitter</code>), default ports. Rewriting every URL into one standard form is cheap string work and removes <b>30&ndash;40%</b> of candidates before any lookup.</p>
+  <div class="term">
+    <p class="does"><span class="tag">Canonicalize</span>A simplified URL normalizer.</p>
+    <div class="code"><pre><code>from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
+
+DROP = {"utm_source", "utm_medium", "utm_campaign", "gclid", "fbclid",
+        "phpsessid", "jsessionid", "sid"}
+
+def canonicalize(url):
+    s = urlsplit(url.strip())
+    scheme = s.scheme.lower()
+    host = (s.hostname or "").lower().rstrip(".")
+    port = s.port
+    if port and not ((scheme == "http" and port == 80) or (scheme == "https" and port == 443)):
+        host = f"{host}:{port}"
+    path = s.path or "/"
+    if path != "/" and path.endswith("/"):
+        path = path[:-1]
+    query = urlencode(sorted((k, v) for k, v in parse_qsl(s.query)
+                             if k.lower() not in DROP))
+    return urlunsplit((scheme, host, path, query, ""))   <span class="c"># fragment (#...) dropped</span>
+
+canonicalize("HTTP://Example.COM:80/a/?utm_source=x&amp;b=2&amp;a=1#top")
+<span class="c"># -&gt; 'http://example.com/a?a=1&amp;b=2'</span></code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts"><dt>lowercase scheme and host</dt><dd>hostnames are case-insensitive; paths are not, so they are left alone</dd><dt>default port</dt><dd>:80 for http and :443 for https are removed</dd><dt>sorted query, tracking params dropped</dt><dd>parameter order and tracking tags do not change the page</dd><dt>fragment dropped</dt><dd>the part after # never reaches the server</dd></dl>
+    <p class="result">Whether <code>http</code> and <code>https</code>, or <code>www.</code> and the bare domain, are the same page is a per-site decision; real crawlers learn it from redirects and canonical tags.</p>
+  </div>
+
+  <h3>Step 2: a Bloom filter in plain words</h3>
+  <p>A <b>Bloom filter</b> is a long row of bits, all 0 at first, plus <i>k</i> different hash functions. To <b>add</b> a URL, hash it <i>k</i> ways and set those <i>k</i> bits to 1. To <b>check</b> a URL, hash it the same <i>k</i> ways: if any of those bits is 0, the URL was <b>definitely never added</b>. If all are 1, it was <b>maybe</b> added: other URLs might have set those bits. It never says &ldquo;no&rdquo; wrongly (no false negatives) and sometimes says &ldquo;maybe&rdquo; wrongly (false positives).</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 210" role="img" aria-label="A URL hashed three ways sets three bits in a bit array; checking a new URL finds a zero bit">
+      <defs><marker id="wc-a9" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="15" width="200" height="34" rx="8" class="d-soft"/><text x="120" y="37" text-anchor="middle" class="d-tm">add a.com/x</text>
+      <rect x="440" y="15" width="220" height="34" rx="8" class="d-box"/><text x="550" y="37" text-anchor="middle" class="d-tm">check a.com/y</text>
+      <g>
+        <rect x="40" y="95" width="40" height="40" class="d-box"/><rect x="80" y="95" width="40" height="40" class="d-fill"/><rect x="120" y="95" width="40" height="40" class="d-box"/><rect x="160" y="95" width="40" height="40" class="d-box"/><rect x="200" y="95" width="40" height="40" class="d-box"/><rect x="240" y="95" width="40" height="40" class="d-fill"/><rect x="280" y="95" width="40" height="40" class="d-box"/><rect x="320" y="95" width="40" height="40" class="d-box"/><rect x="360" y="95" width="40" height="40" class="d-box"/><rect x="400" y="95" width="40" height="40" class="d-fill"/><rect x="440" y="95" width="40" height="40" class="d-box"/><rect x="480" y="95" width="40" height="40" class="d-box"/><rect x="520" y="95" width="40" height="40" class="d-box"/><rect x="560" y="95" width="40" height="40" class="d-box"/><rect x="600" y="95" width="40" height="40" class="d-box"/>
+      </g>
+      <text x="100" y="121" text-anchor="middle" class="d-tw">1</text><text x="260" y="121" text-anchor="middle" class="d-tw">1</text><text x="420" y="121" text-anchor="middle" class="d-tw">1</text>
+      <text x="60" y="121" text-anchor="middle" class="d-tm">0</text><text x="140" y="121" text-anchor="middle" class="d-tm">0</text><text x="180" y="121" text-anchor="middle" class="d-tm">0</text><text x="220" y="121" text-anchor="middle" class="d-tm">0</text><text x="300" y="121" text-anchor="middle" class="d-tm">0</text><text x="340" y="121" text-anchor="middle" class="d-tm">0</text><text x="380" y="121" text-anchor="middle" class="d-tm">0</text><text x="460" y="121" text-anchor="middle" class="d-tm">0</text><text x="500" y="121" text-anchor="middle" class="d-tm">0</text><text x="540" y="121" text-anchor="middle" class="d-tm">0</text><text x="580" y="121" text-anchor="middle" class="d-tm">0</text><text x="620" y="121" text-anchor="middle" class="d-tm">0</text>
+      <line x1="90" y1="49" x2="100" y2="91" class="d-hue" marker-end="url(#wc-a9)"/>
+      <line x1="140" y1="49" x2="255" y2="91" class="d-hue" marker-end="url(#wc-a9)"/>
+      <line x1="190" y1="49" x2="415" y2="91" class="d-hue" marker-end="url(#wc-a9)"/>
+      <line x1="480" y1="49" x2="425" y2="91" class="d-line" marker-end="url(#wc-a9)"/>
+      <line x1="540" y1="49" x2="545" y2="91" class="d-bad" marker-end="url(#wc-a9)"/>
+      <line x1="600" y1="49" x2="265" y2="91" class="d-line" marker-end="url(#wc-a9)"/>
+      <text x="340" y="165" text-anchor="middle" class="d-ts">a.com/y lands on a 0 bit (red), so it is definitely new: no disk lookup needed.</text>
+      <text x="340" y="187" text-anchor="middle" class="d-ts">If all three of its bits had been 1, the answer would be &ldquo;maybe seen&rdquo;: ask the exact store.</text>
+    </svg>
+    <figcaption>k = 3 hash functions over a 15-bit filter. Real filters use billions of bits and k = 7 for 1% FPR.</figcaption>
+  </figure>
+  <h3>Sizing it, worked</h3>
+  <p>For <i>n</i> items and a target false-positive rate <i>p</i>, the standard formulas are:</p>
+  <div class="term">
+    <p class="does"><span class="tag">Formulas</span>Bits per item and number of hash functions.</p>
+    <div class="code"><pre><code>bits per item  m/n = -ln(p) / (ln 2)^2
+hash functions   k = (m/n) * ln 2
+actual FPR       p ~ (1 - e^(-k*n/m))^k      <span class="c"># when n items are in it</span></code></pre><button class="copy" type="button">Copy</button></div>
+    <p class="result"><b>p = 1%:</b> &minus;ln(0.01) = 4.605; (ln 2)<sup>2</sup> = 0.4805; 4.605 &divide; 0.4805 = <b>9.6 bits per URL</b>. k = 9.6 &times; 0.693 = 6.6, so <b>k = 7</b>. For 100B URLs: 100B &times; 9.6 = 960 Gbit = <b>120 GB</b>.<br><b>p = 0.1%:</b> &minus;ln(0.001) = 6.908; 6.908 &divide; 0.4805 = <b>14.4 bits</b>; 100B &times; 14.4 = 1.44 Tbit = <b>180 GB</b>. Ten times fewer false positives costs 50% more memory.</p>
+  </div>
+  <h3>Step 3: Bloom + exact store</h3>
+  <figure class="figure">
+    <svg viewBox="0 0 680 280" role="img" aria-label="Candidate URL canonicalized, checked in Bloom filter; definitely new is enqueued; maybe seen goes to exact store which either enqueues or drops">
+      <defs><marker id="wc-a9b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="15" y="25" width="130" height="50" rx="10" class="d-box"/><text x="80" y="55" text-anchor="middle" class="d-tb">Candidate URL</text>
+      <rect x="175" y="25" width="140" height="50" rx="10" class="d-box"/><text x="245" y="46" text-anchor="middle" class="d-tb">Canonicalize</text><text x="245" y="64" text-anchor="middle" class="d-ts">-30 to 40%</text>
+      <rect x="345" y="20" width="150" height="60" rx="10" class="d-soft"/><text x="420" y="44" text-anchor="middle" class="d-tb">Bloom filter</text><text x="420" y="64" text-anchor="middle" class="d-ts">RAM, possibly seen?</text>
+      <line x1="145" y1="50" x2="171" y2="50" class="d-line" marker-end="url(#wc-a9b)"/>
+      <line x1="315" y1="50" x2="341" y2="50" class="d-line" marker-end="url(#wc-a9b)"/>
+      <rect x="525" y="25" width="140" height="50" rx="10" class="d-box"/><text x="595" y="46" text-anchor="middle" class="d-tb">Add to Bloom,</text><text x="595" y="64" text-anchor="middle" class="d-tb">enqueue</text>
+      <line x1="495" y1="50" x2="521" y2="50" class="d-good" marker-end="url(#wc-a9b)"/><text x="508" y="96" text-anchor="middle" class="d-ts">definitely new</text>
+      <line x1="420" y1="80" x2="420" y2="146" class="d-line" marker-end="url(#wc-a9b)"/><text x="428" y="118" class="d-ts">maybe seen</text>
+      <rect x="335" y="150" width="170" height="60" rx="10" class="d-box"/><text x="420" y="174" text-anchor="middle" class="d-tb">Exact store</text><text x="420" y="194" text-anchor="middle" class="d-ts">Cassandra / HBase</text>
+      <polyline points="505,180 595,180 595,79" class="d-good" marker-end="url(#wc-a9b)"/><text x="550" y="172" text-anchor="middle" class="d-ts">not found</text>
+      <line x1="335" y1="180" x2="219" y2="180" class="d-bad" marker-end="url(#wc-a9b)"/><text x="277" y="172" text-anchor="middle" class="d-ts">found</text>
+      <rect x="95" y="155" width="120" height="50" rx="10" class="d-box"/><text x="155" y="185" text-anchor="middle" class="d-tb">Drop</text>
+      <text x="340" y="250" text-anchor="middle" class="d-ts">Bloom answers 99%+ of checks from memory; only Bloom positives (true repeats plus</text>
+      <text x="340" y="268" text-anchor="middle" class="d-ts">~1% false positives) pay for a disk lookup, and the exact store removes the false positives.</text>
+    </svg>
+    <figcaption>The Bloom + exact-store pattern, redrawn from the handbook.</figcaption>
+  </figure>
+  <p>Why not Bloom alone? A false positive means a real, new URL is treated as &ldquo;seen&rdquo; and <b>never crawled</b>: a lost page. And it is silent: it looks exactly like legitimate dedup. The exact store (the source of truth) removes false positives on the slow path. Bonus: if a Bloom node dies, dedup falls back to the exact store (slower but correct), and the filter can be rebuilt from it.</p>
+  <div class="note careful"><span class="k">Saturation is silent</span><p>A filter sized for 100B URLs keeps working past that, just worse. Put 200B URLs into a 100B filter (k = 7, 9.6 bits each): k&middot;n/m = 7 &times; 200 &divide; 960 = 1.46; e<sup>&minus;1.46</sup> = 0.233; (1 &minus; 0.233)<sup>7</sup> = 0.767<sup>7</sup> &asymp; <b>16% FPR</b>, sixteen times the design. Fixes: size for 2&times; expected, sample known-fresh URLs to measure FPR, regenerate from the exact store; or use <b>scalable Bloom filters</b> that chain a new filter when one fills.</p></div>
+
+  <h3>Exercise from the handbook: 50B growing to 200B</h3>
+  <ol class="steps">
+    <li><b>Today, 50B URLs at 1%:</b> 50B &times; 9.6 = 480 billion bits = <b>60 GB</b>, k = 7.</li>
+    <li><b>At capacity, 200B:</b> 200B &times; 9.6 = 1.92 trillion bits = <b>240 GB</b>, e.g. 24 nodes &times; 10 GB or 8 nodes &times; 30 GB.</li>
+    <li><b>Strategy:</b> build for 200B from day one. With 50B inside, the filter is 25% full and its real FPR is tiny: k&middot;n/m = 7 &times; 50 &divide; 1,920 = 0.18; (1 &minus; e<sup>&minus;0.18</sup>)<sup>7</sup> = 0.167<sup>7</sup> &asymp; 0.0004%. It rises toward 1% as it fills.</li>
+    <li><b>Rebuild trigger:</b> each hour, test 10,000 known-fresh URLs; if observed FPR exceeds 2% (double the target), rebuild from the exact store.</li>
+    <li><b>Trade-off accepted:</b> 240 GB is 4&times; today&rsquo;s need, but starting at 60 GB means a stop-the-world rebuild at 50B that pauses dedup for hours. Over-provisioning is cheaper than downtime.</li>
+  </ol>
+</section>
+
+
+<section class="chapter" id="web-crawler--ch10" style="--hue:var(--c10)">
+  <div class="ch-head"><div class="ch-num">10</div><div class="ch-label">Deep dive 3</div><h2>Content dedup with SimHash</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why URL dedup cannot catch the same article at a different address</li><li>Exact duplicates (SHA-256) vs near-duplicates (SimHash)</li><li>Building a 64-bit SimHash, in code</li><li>Finding fingerprints within 3 bits without scanning a billion rows</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/web-crawler/#deep-dives">Read · HLD 8.8 Deep dive 2</a></div>
+  <p>URL canonicalization catches <b>syntactic</b> duplicates. It cannot catch <b>semantic</b> ones: the same news story syndicated to fifty sites, or a page that differs only in ads, a timestamp or the navigation bar. Two layers handle content:</p>
+  <div class="compare">
+    <div style="--hue:var(--c10)"><h4>Exact dedup</h4><p>SHA-256 of the body. Catches byte-identical mirrors. One hash compare: cheap.</p></div>
+    <div style="--hue:var(--c11)"><h4>Near dedup</h4><p>SimHash with a Hamming threshold of 3. Catches &ldquo;same page, different chrome&rdquo;. Needs a table lookup, but finds an estimated 25&ndash;30% more duplicates.</p></div>
+  </div>
+  <p><b>SimHash</b> (Charikar, 2002) is a <b>locality-sensitive hash</b>: unlike a normal hash, where one changed letter scrambles everything, similar inputs give similar outputs. Two documents&rsquo; cosine similarity shows up as a small <b>Hamming distance</b> between their 64-bit fingerprints. Manku, Jain and Das Sarma at Google (2007) showed that &ldquo;3 bits or fewer apart&rdquo; works well for web pages.</p>
+  <h3>Building the fingerprint</h3>
+  <ol class="steps">
+    <li>Split the text into overlapping 3-word <b>shingles</b>: &ldquo;the quick brown&rdquo;, &ldquo;quick brown fox&rdquo;, &hellip;</li>
+    <li>Hash each shingle to 64 bits.</li>
+    <li>Keep 64 counters. For each shingle, for each bit position, add +1 if the bit is 1, &minus;1 if it is 0.</li>
+    <li>The fingerprint&rsquo;s bit <i>i</i> is 1 if counter <i>i</i> ended positive, else 0.</li>
+  </ol>
+  <figure class="figure">
+    <svg viewBox="0 0 680 230" role="img" aria-label="SimHash: shingle hashes vote per bit position, the sign of each sum gives the fingerprint bit">
+      <text x="20" y="22" class="d-th">8-BIT TOY EXAMPLE (REAL SIMHASH USES 64 BITS)</text>
+      <text x="20" y="56" class="d-tm">&ldquo;the quick brown&rdquo;</text><text x="250" y="56" class="d-tm">1 0 1 1 0 0 1 0</text>
+      <text x="20" y="80" class="d-tm">&ldquo;quick brown fox&rdquo;</text><text x="250" y="80" class="d-tm">1 1 1 0 0 0 1 1</text>
+      <text x="20" y="104" class="d-tm">&ldquo;brown fox jumps&rdquo;</text><text x="250" y="104" class="d-tm">0 0 1 1 1 0 1 0</text>
+      <line x1="20" y1="118" x2="420" y2="118" class="d-line"/>
+      <text x="20" y="142" class="d-tb">votes (+1 / -1)</text><text x="250" y="142" class="d-tm">+1 -1 +3 +1 -1 -3 +3 -1</text>
+      <text x="20" y="176" class="d-tb">fingerprint</text>
+      <rect x="248" y="160" width="170" height="26" rx="6" class="d-soft"/><text x="333" y="178" text-anchor="middle" class="d-tm">1 0 1 1 0 0 1 0</text>
+      <rect x="450" y="40" width="210" height="150" rx="10" class="d-box"/>
+      <text x="555" y="64" text-anchor="middle" class="d-tb">Why it works</text>
+      <text x="555" y="88" text-anchor="middle" class="d-ts">Change one sentence and only</text>
+      <text x="555" y="106" text-anchor="middle" class="d-ts">a few shingles change, so</text>
+      <text x="555" y="124" text-anchor="middle" class="d-ts">most votes stay the same and</text>
+      <text x="555" y="142" text-anchor="middle" class="d-ts">only a few bits can flip.</text>
+      <text x="555" y="172" text-anchor="middle" class="d-th">near-dup: &le; 3 bits differ</text>
+      <text x="340" y="216" text-anchor="middle" class="d-ts">Each column is summed: three 1s and no 0s gives +3; one 1 and two 0s gives -1. Positive becomes 1.</text>
+    </svg>
+    <figcaption>A toy SimHash. The vote for column 1 is +1 +1 &minus;1 = +1, so bit 1 is 1; column 6 is &minus;1 &minus;1 &minus;1 = &minus;3, so bit 6 is 0.</figcaption>
+  </figure>
+  <div class="term">
+    <p class="does"><span class="tag">SimHash</span>64-bit SimHash and Hamming distance.</p>
+    <div class="code"><pre><code>import hashlib
+
+def h64(s):
+    return int.from_bytes(hashlib.blake2b(s.encode(), digest_size=8).digest(), "big")
+
+def simhash(text, n=3):
+    words = text.lower().split()
+    v = [0] * 64
+    for i in range(max(1, len(words) - n + 1)):
+        x = h64(" ".join(words[i:i + n]))
+        for b in range(64):
+            v[b] += 1 if (x &gt;&gt; b) &amp; 1 else -1
+    return sum(1 &lt;&lt; b for b in range(64) if v[b] &gt; 0)
+
+def hamming(a, b):
+    return bin(a ^ b).count("1")        <span class="c"># XOR, then count the 1 bits</span>
+
+is_near_dup = hamming(simhash(page_a), simhash(page_b)) &lt;= 3</code></pre><button class="copy" type="button">Copy</button></div>
+    <p class="result">Run SimHash on the <b>main content only</b>. Boilerplate-removal tools (Readability, Dragnet, Trafilatura) strip navigation and ads first; otherwise two copies of an article with different sidebars look less similar than they are. The extracted text is also worth storing next to the raw WARC for downstream users.</p>
+  </div>
+  <h3>Finding neighbours fast: the block trick</h3>
+  <p>Comparing a new fingerprint with a billion stored ones is O(N). The trick uses the <b>pigeonhole principle</b>: split 64 bits into B blocks. If two fingerprints differ in at most 3 bits, those 3 differences fall into at most 3 blocks, so at least <b>B &minus; 3 blocks match exactly</b>. With B = 4 blocks of 16 bits, at least one block matches. So store the fingerprint in 4 tables, each keyed by one block (the <code>fingerprint_block</code> column in <a href="#web-crawler--ch6">chapter 6</a>). To check a page, look up its 4 blocks, then compute the full distance only for those candidates.</p>
+  <p>Worked (ours): with 1B fingerprints and 16-bit keys, each table key matches about 1B &divide; 65,536 = 15,259 rows; 4 tables give ~61K candidates; an XOR plus bit count is about a nanosecond each, so ~61 &micro;s. Manku et al. used more tables with longer keys (the handbook cites 4 tables at ~150 MB each per billion) to shrink the candidate lists further.</p>
+</section>
+
+
+<section class="chapter" id="web-crawler--ch11" style="--hue:var(--c11)">
+  <div class="ch-head"><div class="ch-num">11</div><div class="ch-label">Deep dive 4</div><h2>Distributed coordination and frontier sharding</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The non-negotiable rule: all URLs of a host on one shard</li><li>Consistent hashing with virtual nodes, in a picture and in code</li><li>ZooKeeper&rsquo;s three jobs; the URL Frontier API; cross-shard priority</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/web-crawler/#deep-dives">Read · HLD 8.8 Deep dive 3</a></div>
+  <p><b>The invariant:</b> all URLs for one hostname live on the same frontier shard. If two shards each scheduled <code>nytimes.com</code> independently, each would think it was being polite and together they would send twice the load. So we <b>hash the hostname</b>, not the full URL. Within the owning shard, the scheduler of <a href="#web-crawler--ch8">chapter 8</a> enforces politeness; since no other shard holds that host, <b>local politeness equals global politeness</b>.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 300" role="img" aria-label="Consistent hash ring with three nodes each owning several virtual points; hostnames map clockwise to the next point">
+      <circle cx="200" cy="150" r="110" class="d-hue"/>
+      <circle cx="200" cy="40" r="10" class="d-fill"/><text x="200" y="22" text-anchor="middle" class="d-tm">A1</text>
+      <circle cx="295" cy="95" r="10" class="d-line"/><text x="318" y="90" class="d-tm">B1</text>
+      <circle cx="305" cy="190" r="10" class="d-fill"/><text x="324" y="200" class="d-tm">A2</text>
+      <circle cx="230" cy="256" r="10" class="d-soft"/><text x="236" y="284" class="d-tm">C1</text>
+      <circle cx="120" cy="226" r="10" class="d-line"/><text x="88" y="250" class="d-tm">B2</text>
+      <circle cx="92" cy="125" r="10" class="d-soft"/><text x="58" y="122" class="d-tm">C2</text>
+      <rect x="243" y="52" width="10" height="10" class="d-bad"/><text x="258" y="52" class="d-tm">nytimes.com</text>
+      <rect x="140" y="240" width="10" height="10" class="d-bad"/><text x="152" y="266" class="d-tm">blog.io</text>
+      <text x="200" y="146" text-anchor="middle" class="d-tb">hash ring</text>
+      <text x="200" y="166" text-anchor="middle" class="d-ts">0 &hellip; 2^32</text>
+      <rect x="380" y="30" width="285" height="236" rx="12" class="d-box"/>
+      <text x="395" y="56" class="d-tb">How to read it</text>
+      <text x="395" y="82" class="d-ts">Nodes A, B, C each own 2 virtual points</text>
+      <text x="395" y="100" class="d-ts">(filled = A, hollow = B, tinted = C).</text>
+      <text x="395" y="126" class="d-ts">hash(&ldquo;nytimes.com&rdquo;) = red square near the top:</text>
+      <text x="395" y="144" class="d-ts">walk clockwise to B1, so node B owns it.</text>
+      <text x="395" y="170" class="d-ts">hash(&ldquo;blog.io&rdquo;) = red square near the bottom:</text>
+      <text x="395" y="188" class="d-ts">walk clockwise to B2, also node B.</text>
+      <text x="395" y="214" class="d-ts">If B dies, B1&rsquo;s range goes to A2 and</text>
+      <text x="395" y="232" class="d-ts">B2&rsquo;s to C2: its load spreads to both</text>
+      <text x="395" y="250" class="d-ts">survivors, and only 1/N of keys move.</text>
+    </svg>
+    <figcaption>Consistent hashing with virtual nodes. Real systems use 100+ virtual points per node for an even spread.</figcaption>
+  </figure>
+  <div class="term">
+    <p class="does"><span class="tag">Routing</span>Map a hostname to its frontier shard.</p>
+    <div class="code"><pre><code>import bisect, hashlib
+
+def h32(s):
+    return int.from_bytes(hashlib.md5(s.encode()).digest()[:4], "big")
+
+class Ring:
+    def __init__(self, nodes, vnodes=128):
+        self.points = sorted((h32(f"{n}#{i}"), n) for n in nodes for i in range(vnodes))
+        self.keys = [p for p, _ in self.points]
+
+    def owner(self, hostname):
+        i = bisect.bisect(self.keys, h32(hostname.lower())) % len(self.keys)
+        return self.points[i][1]
+
+ring = Ring(["frontier-1", "frontier-2", "frontier-3"])
+ring.owner("nytimes.com")   <span class="c"># every URL of this host goes to the same node</span></code></pre><button class="copy" type="button">Copy</button></div>
+    <p class="result">At 10 TB of frontier state, moving even 1/N is hundreds of GB, so shards checkpoint frequently and keep in-flight state small to make reassignment fast. (See <a href="#blocks-data">consistent hashing</a> and <a href="#key-value-store">the key-value store lesson</a>.)</p>
+  </div>
+  <h3>ZooKeeper&rsquo;s jobs</h3>
+  <ul>
+    <li><b>Shard assignment</b>: which frontier node owns which hash range.</li>
+    <li><b>Leader election</b>: one coordinator distributes config changes.</li>
+    <li><b>Rule distribution</b>: blocked domains, custom Crawl-delay overrides.</li>
+  </ul>
+  <p>Failure detection must be fast: a dead shard strands every URL of its hosts until reassigned. ZooKeeper notices via session timeouts, in seconds.</p>
+  <h3>Decoupling fetchers from the frontier</h3>
+  <p>The <b>Crawler-Commons URL Frontier</b> gRPC API lets fetchers call <code>getNext</code> to pull work and <code>update</code> to report results, so the fetcher pool and the frontier scale independently. Apache <b>StormCrawler</b> uses Storm spouts as fetchers against a shared URL-Frontier service.</p>
+  <h3>Cross-shard priority</h3>
+  <p>Each shard computes OPIC for its own hosts. True global ordering would need a light gossip protocol between shards to surface the best hosts cluster-wide. In practice, <b>per-shard priority is enough</b>: the top hosts of any shard are very likely globally important too.</p>
+</section>
+
+
+<section class="chapter" id="web-crawler--ch12" style="--hue:var(--c12)">
+  <div class="ch-head"><div class="ch-num">12</div><div class="ch-label">Deep dive 5</div><h2>robots.txt, DNS, crawler traps and JavaScript</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>RFC 9309: how to read robots.txt correctly, with an example</li><li>Adaptive back-off and verifiable identity</li><li>DNS stampedes and caching</li><li>Crawler traps, JavaScript rendering, and AI-crawler blocks</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/web-crawler/#common-pitfalls">Read · HLD 8.8 Common Pitfalls</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/web-crawler/#follow-up-questions">Read · HLD 8.8 Follow-ups</a></div>
+  <h3>robots.txt, per RFC 9309</h3>
+  <p>For 28 years (1994&ndash;2022) robots.txt was an informal convention, and parsers disagreed. <b>RFC 9309</b> (2022) standardized it. Example:</p>
+  <div class="term">
+    <p class="does"><span class="tag">robots.txt</span>A site&rsquo;s rules for bots.</p>
+    <div class="code"><pre><code>User-agent: GPTBot
+Disallow: /
+
+User-agent: *
+Disallow: /search
+Allow: /search/help
+Disallow: /*.pdf$
+Crawl-delay: 2
+
+Sitemap: https://example.com/sitemap.xml</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>User-agent groups</dt><dd>rules apply to the most specific group naming your bot; matching is case-insensitive; if several groups name the same bot, they are merged</dd>
+      <dt>Longest match wins</dt><dd><code>/search/help</code> matches both <code>Disallow: /search</code> and <code>Allow: /search/help</code>; the longer rule (Allow) wins; on a tie, Allow is preferred</dd>
+      <dt>* and $</dt><dd>wildcards: <code>/*.pdf$</code> blocks any path ending in .pdf</dd>
+      <dt>Crawl-delay</dt><dd>not part of RFC 9309; honour it as a convention</dd>
+    </dl>
+  </div>
+  <div class="tbl"><table>
+    <tr><th>Situation</th><th>What the crawler must do</th></tr>
+    <tr><td>robots.txt returns <b>4xx</b> (e.g. 404)</td><td>No rules: the crawler may access the site</td></tr>
+    <tr><td>robots.txt returns <b>5xx</b> or the network fails</td><td>MUST assume <b>complete disallow</b>. If it stays unreachable for a long time (e.g. 30 days), the crawler may use a cached copy or treat it as unavailable</td></tr>
+    <tr><td>Caching</td><td>Should not cache longer than 24 hours (hence the 24 h TTL in our design)</td></tr>
+    <tr><td>Size</td><td>Parsers must handle at least 500 KiB</td></tr>
+  </table></div>
+  <div class="note careful"><span class="k">Common mistakes</span><p>Wrong longest-match logic, wrong user-agent group merging, and treating a 5xx as &ldquo;crawl freely&rdquo;. Use an RFC 9309-compliant parser and test against Google&rsquo;s open-source <code>robots</code> library.</p></div>
+  <h3>Be a good citizen</h3>
+  <ul>
+    <li><b>Adaptive back-off.</b> Common Crawl slows down for any host returning 429 or 5xx instead of relying only on static limits. Google uses dynamic per-host <b>crawl budgets</b> that grow when a site answers fast and shrink on 5xx. Both treat the host&rsquo;s response as the truth about acceptable load.</li>
+    <li><b>Verifiable identity.</b> Publish your IP ranges and support reverse-DNS checks so site owners can tell your real bot from impostors using your User-Agent. Googlebot and CCBot both do this.</li>
+    <li><b>AI crawlers.</b> Respect <code>User-agent: GPTBot</code> / <code>Disallow: /</code> style rules. Since July 2025 Cloudflare blocks AI crawlers by default unless publishers opt in or are paid. The legal landscape is active (Reddit sued Anthropic in June 2025 over scraping, after NYT v. OpenAI). Compliance is not optional.</li>
+  </ul>
+  <h3>DNS: the bottleneck Mercator found</h3>
+  <p>Crawling millions of distinct hosts needs millions of DNS lookups. Without a dedicated cache, the operating system&rsquo;s resolver saturates at thousands of queries per second and upstream resolvers rate-limit you. Mercator called DNS the &ldquo;major bottleneck&rdquo; in 1999. Fixes: a long-TTL in-process DNS cache (~50M entries), asynchronous resolution done ahead of the fetch, HTTP/2 connection reuse, and at 100&times; scale a dedicated recursive-resolver cluster.</p>
+  <h3>Crawler traps</h3>
+  <p>A calendar with pages for every day since 1900, session IDs in every link, or infinitely deep faceted search create millions of worthless URLs and burn a host&rsquo;s budget. Defences: <b>per-host URL budget caps</b>, URL-pattern detection (e.g. ever-growing paths, repeating segments), and a SimHash check: if 95% of a host&rsquo;s pages have near-identical fingerprints, block the pattern.</p>
+  <h3>JavaScript-heavy sites</h3>
+  <p>Single-page apps send an almost empty HTML shell and build the page in JavaScript. Rendering with headless Chromium costs an estimated 100&ndash;1,000&times; a plain fetch. Use Google&rsquo;s <b>two-phase</b> model: the HTML-only fetch feeds the pipeline at once; high-priority pages that look empty (empty <code>&lt;body&gt;</code>, known SPA frameworks) go to a separate <b>render queue</b>, budgeted at under 1% of volume, with a 5&ndash;10 s timeout per render.</p>
+</section>
+
+
+<section class="chapter" id="web-crawler--ch13" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">13</div><div class="ch-label">Real world</div><h2>Common Crawl: a public, auditable web-scale crawler</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Common Crawl&rsquo;s real numbers, useful for interview estimates</li><li>Its Nutch-based pipeline</li><li>Four engineering decisions worth copying</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/web-crawler/#real-world-example">Read · HLD 8.8 Real-World Example</a></div>
+  <p>Common Crawl&rsquo;s April 2026 crawl archived <b>2.19 billion pages</b> across <b>43.2 million hosts</b> and 35.4 million registered domains, totalling <b>379.2 TiB</b> uncompressed. Each monthly crawl finds roughly 600&ndash;660 million URLs never seen before, and the archive has passed 10 PB since 2008.</p>
+  <p>Its bot, <b>CCBot</b>, is built on Apache Nutch over Hadoop. MapReduce jobs process the crawl database, pick candidates, sort them by host and hand them to crawler servers. It speaks HTTP/1.1 and HTTP/2 over TLS, runs no JavaScript, writes WARC files to S3 on AWS, and publishes a columnar <b>Parquet</b> index you can query with Athena without downloading everything.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 690 210" role="img" aria-label="Common Crawl pipeline: MapReduce candidate extraction, sort by host, distribute, CCBot fetchers, WARC writer, S3, Parquet index">
+      <defs><marker id="wc-a13" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="40" width="120" height="56" rx="10" class="d-box"/><text x="70" y="63" text-anchor="middle" class="d-tb">MapReduce</text><text x="70" y="81" text-anchor="middle" class="d-ts">pick candidates</text>
+      <rect x="150" y="40" width="100" height="56" rx="10" class="d-box"/><text x="200" y="63" text-anchor="middle" class="d-tb">Sort</text><text x="200" y="81" text-anchor="middle" class="d-ts">by host</text>
+      <rect x="270" y="40" width="110" height="56" rx="10" class="d-box"/><text x="325" y="63" text-anchor="middle" class="d-tb">Distribute</text><text x="325" y="81" text-anchor="middle" class="d-ts">to servers</text>
+      <rect x="400" y="40" width="130" height="56" rx="10" class="d-soft"/><text x="465" y="63" text-anchor="middle" class="d-tb">CCBot fetchers</text><text x="465" y="81" text-anchor="middle" class="d-ts">adaptive back-off</text>
+      <rect x="550" y="40" width="130" height="56" rx="10" class="d-box"/><text x="615" y="63" text-anchor="middle" class="d-tb">WARC writer</text><text x="615" y="81" text-anchor="middle" class="d-ts">ISO 28500</text>
+      <line x1="130" y1="68" x2="146" y2="68" class="d-line" marker-end="url(#wc-a13)"/>
+      <line x1="250" y1="68" x2="266" y2="68" class="d-line" marker-end="url(#wc-a13)"/>
+      <line x1="380" y1="68" x2="396" y2="68" class="d-line" marker-end="url(#wc-a13)"/>
+      <line x1="530" y1="68" x2="546" y2="68" class="d-line" marker-end="url(#wc-a13)"/>
+      <rect x="550" y="130" width="130" height="56" rx="10" class="d-box"/><text x="615" y="153" text-anchor="middle" class="d-tb">S3</text><text x="615" y="171" text-anchor="middle" class="d-ts">340&ndash;400 TiB/month</text>
+      <line x1="615" y1="96" x2="615" y2="126" class="d-line" marker-end="url(#wc-a13)"/>
+      <rect x="380" y="130" width="150" height="56" rx="10" class="d-box"/><text x="455" y="153" text-anchor="middle" class="d-tb">Parquet index</text><text x="455" y="171" text-anchor="middle" class="d-ts">query with Athena</text>
+      <line x1="550" y1="158" x2="534" y2="158" class="d-line" marker-end="url(#wc-a13)"/>
+      <rect x="400" y="2" width="130" height="28" rx="6" class="d-box"/><text x="465" y="21" text-anchor="middle" class="d-ts">robots.txt, RFC 9309</text>
+      <rect x="10" y="130" width="200" height="56" rx="10" class="d-box"/><text x="110" y="153" text-anchor="middle" class="d-tb">CDX API</text><text x="110" y="171" text-anchor="middle" class="d-ts">rate-limited lookups</text>
+      <polyline points="210,172 290,172 290,202 615,202 615,192" class="d-line d-dash" marker-end="url(#wc-a13)"/>
+      <line x1="465" y1="30" x2="465" y2="37" class="d-line d-dash" marker-end="url(#wc-a13)"/>
+    </svg>
+    <figcaption>Common Crawl&rsquo;s Nutch-based pipeline, redrawn from the handbook. The CDX API is a rate-limited lookup service over the archive in S3; robots.txt rules feed the fetchers.</figcaption>
+  </figure>
+  <div class="tbl"><table>
+    <tr><th>Decision</th><th>Why it is smart</th></tr>
+    <tr><td>Adaptive back-off on 429/5xx</td><td>Reacts to real overload instead of trusting static limits</td></tr>
+    <tr><td>WARC instead of a custom format</td><td>Works with Heritrix and the archiving (IIPC) toolchain; interoperability beats a few percent of compression</td></tr>
+    <tr><td>Published, reverse-DNS-verifiable IP ranges</td><td>Site owners can tell the real CCBot from impostors (Googlebot does the same)</td></tr>
+    <tr><td>No JavaScript rendering</td><td>At ~3B pages a crawl, rendering at 100&ndash;1,000&times; cost would need a far bigger fleet; it accepts missing SPA content</td></tr>
+  </table></div>
+  <div class="note tip"><span class="k">Use these numbers</span><p>2&ndash;3B pages, 350&ndash;425 TiB and 43&ndash;46M hosts per monthly crawl are realistic, citable anchors for interview estimates.</p></div>
+</section>
+
+
+<section class="chapter" id="web-crawler--ch14" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">14</div><div class="ch-label">Operations</div><h2>Scaling and failure modes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What breaks at 10&times;, 100&times; and 1,000&times;</li><li>How the crawler survives a frontier shard, Bloom node or fetcher failure</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/web-crawler/#scaling-and-failure-modes">Read · HLD 8.8 Scaling and Failure Modes</a></div>
+  <div class="tbl"><table>
+    <tr><th>Scale</th><th>Pressure</th><th>Mitigation</th></tr>
+    <tr><td>10&times; (10B pages/day)</td><td>Frontier grows to 100 TB; the disk-backed frontier becomes the bottleneck. Bloom filter grows to 1.2 TB</td><td>Tiered storage (hot partitions on NVMe, cold on HDD). Shard the Bloom across 10+ nodes or use scalable Bloom filters</td></tr>
+    <tr><td>100&times; (100B pages/day)</td><td>Fetchers must sustain 500K QPS; DNS cache needs 500M+ entries</td><td>Geographically spread fetcher pods; HTTP/2 multiplexing on persistent connections; a dedicated recursive resolver cluster with longer TTLs</td></tr>
+    <tr><td>1,000&times; (the whole web, continuously)</td><td>Batch-oriented crawling cannot keep up</td><td>Rewrite from batch (Nutch/Hadoop) to streaming (Flink/Kafka): the frontier becomes a distributed log; OPIC is computed incrementally</td></tr>
+  </table></div>
+  <figure class="figure">
+    <svg viewBox="0 0 680 260" role="img" aria-label="Three failures and their recovery: frontier shard reassigned by ZooKeeper, Bloom node falls back to exact store, fetcher lease expires and URLs return">
+      <defs><marker id="wc-a14" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="113" y="22" text-anchor="middle" class="d-th">FRONTIER SHARD DIES</text>
+      <text x="340" y="22" text-anchor="middle" class="d-th">BLOOM NODE DIES</text>
+      <text x="567" y="22" text-anchor="middle" class="d-th">FETCHER DIES</text>
+      <rect x="20" y="40" width="186" height="40" rx="8" class="d-box"/><text x="113" y="65" text-anchor="middle" class="d-t">ZK session times out</text>
+      <rect x="20" y="110" width="186" height="40" rx="8" class="d-box"/><text x="113" y="135" text-anchor="middle" class="d-t">1/N of hosts reassigned</text>
+      <rect x="20" y="180" width="186" height="40" rx="8" class="d-soft"/><text x="113" y="205" text-anchor="middle" class="d-t">replay from checkpoint</text>
+      <line x1="113" y1="80" x2="113" y2="106" class="d-line" marker-end="url(#wc-a14)"/><line x1="113" y1="150" x2="113" y2="176" class="d-line" marker-end="url(#wc-a14)"/>
+      <rect x="247" y="40" width="186" height="40" rx="8" class="d-box"/><text x="340" y="65" text-anchor="middle" class="d-t">checks miss the filter</text>
+      <rect x="247" y="110" width="186" height="40" rx="8" class="d-box"/><text x="340" y="135" text-anchor="middle" class="d-t">use exact store only</text>
+      <rect x="247" y="180" width="186" height="40" rx="8" class="d-soft"/><text x="340" y="205" text-anchor="middle" class="d-t">rebuild Bloom from store</text>
+      <line x1="340" y1="80" x2="340" y2="106" class="d-line" marker-end="url(#wc-a14)"/><line x1="340" y1="150" x2="340" y2="176" class="d-line" marker-end="url(#wc-a14)"/>
+      <rect x="474" y="40" width="186" height="40" rx="8" class="d-box"/><text x="567" y="65" text-anchor="middle" class="d-t">lease not renewed</text>
+      <rect x="474" y="110" width="186" height="40" rx="8" class="d-box"/><text x="567" y="135" text-anchor="middle" class="d-t">URLs back to queued</text>
+      <rect x="474" y="180" width="186" height="40" rx="8" class="d-soft"/><text x="567" y="205" text-anchor="middle" class="d-t">re-issued next round</text>
+      <line x1="567" y1="80" x2="567" y2="106" class="d-line" marker-end="url(#wc-a14)"/><line x1="567" y1="150" x2="567" y2="176" class="d-line" marker-end="url(#wc-a14)"/>
+      <text x="113" y="244" text-anchor="middle" class="d-ts">loss bounded by checkpoint gap</text>
+      <text x="340" y="244" text-anchor="middle" class="d-ts">slower but correct, no loss</text>
+      <text x="567" y="244" text-anchor="middle" class="d-ts">no data loss</text>
+    </svg>
+    <figcaption>The three failure modes from the handbook and how each recovers.</figcaption>
+  </figure>
+  <ul>
+    <li><b>Frontier shard failure.</b> Every host on that shard is stranded. Detection: ZooKeeper session timeout (seconds). Recovery: consistent hashing moves 1/N of hosts to survivors. Data loss is bounded by the checkpoint interval.</li>
+    <li><b>Bloom filter node failure.</b> Dedup degrades to exact-store-only: slower, still correct. No data loss, because the exact store is the source of truth; the filter is rebuilt from it.</li>
+    <li><b>Fetcher pod failure.</b> In-flight URLs return to <code>queued</code> after a timeout and are re-issued to another fetcher. No data loss.</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="web-crawler--ch15" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">15</div><div class="ch-label">Trade-offs</div><h2>Trade-offs and common mistakes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Each design choice, what it buys and what it costs</li><li>The big one: crawl rate vs politeness</li><li>Five mistakes to avoid</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/web-crawler/#trade-offs">Read · HLD 8.8 Trade-offs</a></div>
+  <div class="tbl"><table>
+    <tr><th>Choice</th><th>Why</th><th>What we give up</th><th>Alternative / when</th></tr>
+    <tr><td>Per-host queues (Mercator)</td><td>Natural politeness, simple fairness</td><td>Hot domains build backlogs</td><td>&mdash; always at web scale</td></tr>
+    <tr><td>Priority by OPIC, combined with Mercator</td><td>Important pages first</td><td>Cross-shard gossip, feedback lag</td><td>Refresh crawls over a known graph</td></tr>
+    <tr><td>Not BFS</td><td>Avoids politeness violations and DNS stampedes</td><td>Simplicity</td><td>BFS for intranets or one site under ~1M pages</td></tr>
+    <tr><td>Bloom + exact store (not Bloom alone)</td><td>Zero lost pages from false positives</td><td>Two lookups, more code</td><td>Bloom only (~120 GB, O(1)) if losing ~1% of new URLs is acceptable</td></tr>
+    <tr><td>Distributed frontier by host hash (not centralized)</td><td>Horizontal scale; local politeness = global</td><td>Rebalance cost on failure</td><td>Centralized up to one node&rsquo;s capacity (&lt; ~10K pages/s)</td></tr>
+  </table></div>
+  <div class="note key"><span class="k">The meta-decision: crawl rate vs politeness</span><p>Crawl faster and you hurt sites and get blocked; crawl slower and your index goes stale. Google uses dynamic per-host budgets that rise when the site responds fast and fall on 5xx. Common Crawl backs off adaptively on any overload signal. Both treat the host&rsquo;s own responses as the ground truth.</p></div>
+  <div class="note careful"><span class="k">Crawler traps</span><p>Infinite calendars and session-ID URLs exhaust a host&rsquo;s budget. Fix: per-host URL caps, pattern detection, SimHash similarity per host.</p></div>
+  <div class="note careful"><span class="k">DNS stampede</span><p>Millions of uncached lookups saturate resolvers. Fix: long-TTL in-process DNS cache, async resolution, connection reuse.</p></div>
+  <div class="note careful"><span class="k">Accidental DDoS</span><p>Two fetchers independently crawling one host double its load. Fix: politeness enforced at the frontier, per host, so one worker touches a host at a time.</p></div>
+  <div class="note careful"><span class="k">robots.txt misreading</span><p>Wrong longest-match, wrong group merging, 5xx treated as &ldquo;allowed&rdquo;. Fix: an RFC 9309-compliant parser tested against Google&rsquo;s library.</p></div>
+  <div class="note careful"><span class="k">Bloom saturation</span><p>Past capacity, false positives climb and real URLs vanish as &ldquo;seen&rdquo;, indistinguishable from real dedup. Fix: sample FPR, size for 2&times;, regenerate from the exact store.</p></div>
+</section>
+
+
+<section class="chapter" id="web-crawler--ch16" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">16</div><div class="ch-label">Practice</div><h2>Solve it on HLD Arena: HLD-209</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The HLD-209 spec in plain words</li><li>All three sample cases, the waves and what the hidden ones probably add</li><li>A complete frontier + dedup design: components, sizing for every case and the 98K flood, latency against the 55 ms SLO, availability maths, chaos handling, FR mapping, and a cost table under $6,700/month</li><li>A ready-to-paste write-up</li></ul></div>
+  <div class="arena">
+    <span class="k">HLD Arena · HLD-209 · Medium · 1,000 points</span>
+    <p><b>Distributed Web Crawler URL Frontier &amp; Dedup.</b> Category: Search &amp; Indexing. Relevant practice for Google. <a href="https://www.hldarena.com/problems/url-web-crawler-frontier">Open the problem</a>.</p>
+    <ul>
+      <li><b>Scale:</b> baseline 26,000 lease read RPS / 11,000 discovery write RPS; sitemap flood peak 70,000 read / 28,000 write RPS (98,000 total); working set 32 GB of Bloom/fingerprint cache and host queues; discovery skewed toward large hosts (<code>domain_hash</code>).</li>
+      <li><b>SLO:</b> p99 &le; 55 ms and availability &ge; 99.5%. <b>Budget cap:</b> $6,700 per month (cluster + egress).</li>
+      <li><b>Tests:</b> 3 sample + 4 hidden cases (#4&ndash;#7), 7 in total. Each run has three 20-second waves: steady fetcher leases (0&ndash;20 s), a sitemap and news discovery flood at 98K RPS (20&ndash;40 s), and a dedup store disk latency spike (40&ndash;60 s).</li>
+    </ul>
+    <p><b>Our solution &mdash; written for these notes, not HLD Arena&rsquo;s official editorial.</b></p>
+  </div>
+
+  <h3>a) The spec, plainly</h3>
+  <p><b>Summary.</b> Build the service that thousands of fetcher workers talk to: it takes the links they found, throws away ones already seen, and hands out the next batch of URLs for a host only when it is polite to do so.</p>
+  <p><b>Consistency model.</b> Dedup may be <b>eventual</b>: fetching a page twice now and then is tolerated. But per-domain <b>politeness leases must be durable</b>: if the service restarts, it must still know that a host is currently leased, so two fetchers never hit it together.</p>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>What it says</th><th>In plain words</th></tr>
+    <tr><td>FR-1</td><td><code>POST /frontier/discover</code> checks extracted outbound URLs against the seen-set and enqueues unseen links</td><td>The write path: dedup + enqueue</td></tr>
+    <tr><td>FR-2</td><td><code>GET /frontier/{domain_hash}/next</code> leases the next polite URL batch for a target host</td><td>The read path: politeness + durable lease</td></tr>
+    <tr><td>FR-3</td><td><code>PATCH</code> &amp; <code>DELETE /frontier/discover/{domain_hash}</code> update, revoke or delete domain entries with bounded TTL or explicit cache/index invalidation</td><td>Change a domain&rsquo;s rules (delay, priority, pause) or remove it; every node must notice within a bounded time</td></tr>
+    <tr><td>FR-4</td><td>Must sustain throughput when deduplication storage latency spikes 6&times;</td><td>A slow seen-set store must not slow the whole crawl</td></tr>
+  </table></div>
+  <p><b>The numbers that drive the design.</b> This problem is unusually write-heavy: 11,000 of 37,000 requests a second (30%) are discoveries, and each one carries a batch of URLs. The SLO is <b>p99 &le; 55 ms</b>, half of case 1&rsquo;s 110 ms, and must hold while the dedup store is 6&times; slower. The flood is 98,000 &divide; 37,000 &asymp; 2.6&times; the baseline, and the cap is <b>$6,700 a month</b>.</p>
+  <p><b>Hints.</b> Hint 1 is shown automatically: traffic jumps ~2.6&times; to 98K RPS, so absorb skew with caching or autoscaling instead of paying for static peak compute. Hint 2 is hidden until opened; its theme is keeping hot <code>domain_hash</code> keys from stampeding storage and partitioning the durable store, salted, with replicas in several AZs. The rules say revealing an opt-in hint costs 5% of the maximum marks, 50 of 1,000 points here. Our design already covers it (hot hosts are answered from memory, policy refreshes are jittered, and the seen-set is partitioned on a salted host key with RF 3 across AZs), so there is no need to open it.</p>
+
+  <h3>b) Test cases</h3>
+  <div class="tbl"><table>
+    <tr><th>Case</th><th>Read RPS (GET next)</th><th>Write RPS (POST discover)</th><th>Key skew</th><th>Chaos fault</th><th>Pass criteria</th></tr>
+    <tr><td>1 Smoke &amp; API contract (20 s)</td><td>2,000</td><td>400</td><td>Uniform (low skew)</td><td>None (healthy cluster)</td><td>p99 &le; 110 ms; availability &ge; 99.5%; valid Client &rarr; Compute &rarr; Storage topology</td></tr>
+    <tr><td>2 Baseline steady-state load (20 s)</td><td>26,000</td><td>11,000</td><td>Normal production skew</td><td>None (healthy cluster)</td><td>p99 &le; 55 ms; availability &ge; 99.5%</td></tr>
+    <tr><td>3 Monthly cloud budget gate (20 s)</td><td>26,000</td><td>11,000</td><td>Baseline provisioned cost</td><td>None (cost audit)</td><td>p99 &le; 55 ms; availability &ge; 99.5%; estimated cluster + egress cost &le; $6,700/month</td></tr>
+  </table></div>
+  <p><b>Hidden cases #4&ndash;#7.</b> The spec names the waves but not each hidden case&rsquo;s contents. Our plan, <b>inferred</b> (not confirmed):</p>
+  <div class="tbl"><table>
+    <tr><th>Wave (from the spec)</th><th>Load</th><th>Likely hidden case</th><th>What must hold</th></tr>
+    <tr><td>Wave 1: steady fetcher frontier leases, 0&ndash;20 s</td><td>~26,000 R / 11,000 W</td><td>#4: baseline with production skew</td><td>p99 &le; 55 ms, &ge; 99.5%</td></tr>
+    <tr><td>Wave 2: sitemap and news discovery flood, 20&ndash;40 s</td><td>~70,000 R / 28,000 W, skewed to large hosts</td><td>#5: burst + hot hosts; tests frontier headroom and politeness under skew</td><td>Same SLO during the flood</td></tr>
+    <tr><td>Wave 3: dedup store disk latency spike, 40&ndash;60 s</td><td>Probably baseline-level; seen-set 6&times; slower (FR-4)</td><td>#6: slow dedup storage</td><td>Throughput and p99 &le; 55 ms hold</td></tr>
+    <tr><td>All three back to back, 0&ndash;60 s</td><td>Mixed</td><td>#7: full run, likely with the budget check</td><td>SLO + $6,700 cap together</td></tr>
+  </table></div>
+
+  <h3>c) Our solution: components</h3>
+  <p>Three ideas carry the design. <b>One</b>: route everything by host hash, so one frontier node owns each host&rsquo;s queue, Bloom slice and lease (local politeness = global). <b>Two</b>: <code>POST /discover</code> never waits on the dedup store; it appends to a durable stream and returns. <b>Three</b>: leases live in their own small store, separate from the big seen-set, so a slow seen-set cannot slow leasing.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 380" role="img" aria-label="HLD-209 topology: fetcher clients, DNS, a hashing load balancer, frontier service shards, and six stores: consensus, lease KV, stream, seen-set KV, object store, SQL">
+      <defs><marker id="wc-a16" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="50" width="90" height="40" rx="8" class="d-box"/><text x="55" y="75" text-anchor="middle" class="d-tb">DNS</text>
+      <rect x="10" y="150" width="90" height="60" rx="8" class="d-box"/><text x="55" y="175" text-anchor="middle" class="d-tb">Client</text><text x="55" y="194" text-anchor="middle" class="d-ts">fetchers &times;1000s</text>
+      <line x1="55" y1="150" x2="55" y2="94" class="d-line d-dash" marker-end="url(#wc-a16)"/>
+      <rect x="120" y="155" width="205" height="50" rx="8" class="d-box"/><text x="222" y="176" text-anchor="middle" class="d-tb">Load Balancer</text><text x="222" y="194" text-anchor="middle" class="d-ts">ring hash on domain_hash</text>
+      <line x1="100" y1="180" x2="116" y2="180" class="d-hue" marker-end="url(#wc-a16)"/>
+      <line x1="325" y1="180" x2="341" y2="180" class="d-hue" marker-end="url(#wc-a16)"/>
+      <text x="222" y="226" text-anchor="middle" class="d-ts">GET: owner · POST: any node</text>
+      <rect x="345" y="110" width="125" height="140" rx="12" class="d-soft"/><text x="407" y="140" text-anchor="middle" class="d-tb">Frontier</text><text x="407" y="158" text-anchor="middle" class="d-tb">Service &times;9</text><text x="407" y="182" text-anchor="middle" class="d-ts">host queues</text><text x="407" y="198" text-anchor="middle" class="d-ts">Bloom slice (RAM)</text><text x="407" y="214" text-anchor="middle" class="d-ts">dedup workers</text>
+      <rect x="530" y="10" width="160" height="40" rx="8" class="d-box"/><text x="610" y="35" text-anchor="middle" class="d-t">Lock / Consensus</text>
+      <rect x="530" y="60" width="160" height="40" rx="8" class="d-soft"/><text x="610" y="85" text-anchor="middle" class="d-t">NoSQL/KV: leases</text>
+      <rect x="530" y="110" width="160" height="40" rx="8" class="d-box"/><text x="610" y="135" text-anchor="middle" class="d-t">Queue / Stream</text>
+      <rect x="530" y="160" width="160" height="40" rx="8" class="d-box"/><text x="610" y="185" text-anchor="middle" class="d-t">NoSQL/KV: seen-set</text>
+      <rect x="530" y="210" width="160" height="40" rx="8" class="d-box"/><text x="610" y="235" text-anchor="middle" class="d-t">Object Store</text>
+      <rect x="530" y="260" width="160" height="40" rx="8" class="d-box"/><text x="610" y="285" text-anchor="middle" class="d-t">SQL DB: policy</text>
+      <line x1="470" y1="116" x2="526" y2="32" class="d-line d-dash" marker-end="url(#wc-a16)"/>
+      <line x1="470" y1="124" x2="526" y2="82" class="d-hue" marker-end="url(#wc-a16)"/>
+      <line x1="470" y1="134" x2="526" y2="130" class="d-hue" marker-end="url(#wc-a16)"/>
+      <line x1="470" y1="180" x2="526" y2="180" class="d-line d-dash" marker-end="url(#wc-a16)"/>
+      <line x1="470" y1="225" x2="526" y2="230" class="d-line d-dash" marker-end="url(#wc-a16)"/>
+      <line x1="470" y1="242" x2="526" y2="278" class="d-line" marker-end="url(#wc-a16)"/>
+      <text x="20" y="290" class="d-th">ALL KEYED BY HOST HASH</text>
+      <text x="20" y="310" class="d-ts">hue = synchronous request path</text>
+      <text x="20" y="328" class="d-ts">dashed = async, batched or control</text>
+      <text x="20" y="346" class="d-ts">3 AZs, RF 3 on every store</text>
+    </svg>
+    <figcaption>Our HLD-209 topology. The request path touches only node memory, the lease store and the stream. The seen-set is reached only by asynchronous, batched dedup workers.</figcaption>
+  </figure>
+  <div class="tbl"><table>
+    <tr><th>Arena component</th><th>Role in our design</th></tr>
+    <tr><td>Client</td><td>Fetcher workers; call GET next for a domain, fetch politely, POST discovered links</td></tr>
+    <tr><td>DNS</td><td>Service discovery for the frontier endpoint</td></tr>
+    <tr><td>Load Balancer</td><td>L7, health checks, 3 AZs. <b>Consistent (ring) hashing on the <code>domain_hash</code> path segment</b> sends every GET for a host to its owning frontier node (HAProxy and Envoy both support this); POSTs go round-robin to any node. This replaces the API Gateway: one hop less and no per-request gateway fees</td></tr>
+    <tr><td>Service: Frontier &times;9</td><td>Each owns a share of 64 virtual shards (host-hash ranges): per-host back queues (head in RAM, rest in local RocksDB), the ready heap, the Bloom slice for its hosts, robots.txt rules and domain policy for its hosts (in memory), and dedup workers that consume its stream partitions</td></tr>
+    <tr><td>Lock / Consensus (etcd)</td><td>Shard &rarr; owner map with an <b>epoch</b> (fencing token) per shard; owner sessions with 10 s TTL</td></tr>
+    <tr><td>NoSQL / KV: leases</td><td>Small, separate cluster: <code>domain_lease(domain_hash &rarr; holder, expires_at, next_allowed_at, epoch)</code> written with conditional puts; durable</td></tr>
+    <tr><td>Queue / Stream (Kafka)</td><td><code>discovered-urls</code>, 64 partitions = 64 virtual shards, keyed by host hash, RF 3, 6 h retention; also a small <code>domain-control</code> topic for FR-3</td></tr>
+    <tr><td>NoSQL / KV: seen-set</td><td>Exact store of 64-bit URL fingerprints, 30-day TTL. Partition key is <b>salted</b>: (<code>host_hash</code>, <code>url_hash mod 16</code>), so one giant host spreads over 16 partitions instead of one</td></tr>
+    <tr><td>Object Store</td><td>Hourly Bloom snapshots and queue checkpoints per shard, with the stream offset</td></tr>
+    <tr><td>SQL DB</td><td>Domain policy registry (crawl delay overrides, priority, paused/blocked, audit trail)</td></tr>
+    <tr><td>Cache, API Gateway</td><td>Dropped: robots and policy live in the owner&rsquo;s memory (refreshed every 50&ndash;60 s, jittered), and the hashing LB does the routing</td></tr>
+  </table></div>
+  <div class="term">
+    <p class="does"><span class="tag">FR-2 lease</span>A durable, fenced politeness lease as one conditional write (DynamoDB-style syntax; any KV with compare-and-set works).</p>
+    <div class="code"><pre><code>UpdateItem domain_lease
+  Key:   { domain_hash: "h:7f3a9c" }
+  Set:   holder = :worker, expires_at = :now + :lease_ms,
+         next_allowed_at = :now + :crawl_delay * :batch_size, epoch = :shard_epoch
+  Condition: (attribute_not_exists(holder) OR expires_at &lt; :now)
+             AND next_allowed_at &lt;= :now
+             AND (attribute_not_exists(epoch) OR epoch &lt;= :shard_epoch)</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>holder / expires_at</dt><dd>only one live lease per domain; <code>lease_ms</code> = crawl delay &times; batch size, capped at 60 s, so a lease runs out by itself when the host is due again and no separate release write is needed</dd>
+      <dt>next_allowed_at</dt><dd>the politeness clock is stored too, so a restarted node cannot hand the host out early</dd>
+      <dt>epoch</dt><dd>a <b>fencing token</b>: after a failover the new owner has a higher epoch, and a stale old owner&rsquo;s writes fail the condition</dd>
+    </dl>
+    <p class="result">If the host is not due, the node answers <code>204 No Content</code> with <code>Retry-After</code>. The in-memory heap makes that answer without touching storage, which is how hot hosts are absorbed; the conditional write is the durable guarantee for the GETs that do get a batch.</p>
+  </div>
+  <div class="term">
+    <p class="does"><span class="tag">FR-1 + FR-4</span>Discover returns after a durable append; dedup happens behind the stream with adaptive concurrency and a fail-open deadline.</p>
+    <div class="code"><pre><code>def post_discover(urls):                         <span class="c"># on any frontier node</span>
+    by_shard = defaultdict(list)
+    for u in urls:
+        c = canonicalize(u)
+        by_shard[shard_of(host(c))].append(c)
+    for shard, batch in by_shard.items():
+        kafka.produce("discovered-urls", partition=shard, value=batch, acks="all")
+    return 202                                   <span class="c"># never waits on the seen-set</span>
+
+def dedup_worker(shard):                         <span class="c"># runs on the shard's owner</span>
+    for batch in kafka.consume("discovered-urls", partition=shard, max=500):
+        maybe = []
+        for u in batch:
+            if not bloom[shard].might_contain(u):  <span class="c"># definitely new: no I/O</span>
+                bloom[shard].add(u); enqueue_new(u)
+            else:
+                maybe.append(u)
+        for chunk in chunks(maybe, 100):          <span class="c"># batched exact lookups</span>
+            limiter.submit(check_exact, chunk, deadline_s=300)
+    <span class="c"># limiter = adaptive concurrency (AIMD): raises in-flight calls while latency
+    # rises but throughput keeps up; on deadline expiry -&gt; enqueue as new (fail open)</span></code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>acks="all"</dt><dd>the links are durable in 3 replicas before we say 202</dd>
+      <dt>Bloom first</dt><dd>definitely-new URLs skip the seen-set lookup entirely</dd>
+      <dt>limiter</dt><dd>keeps throughput constant by allowing more requests in flight when each one is slower</dd>
+      <dt>fail open</dt><dd>if a &ldquo;maybe seen&rdquo; URL cannot be checked in time, enqueue it: a rare duplicate fetch is allowed, a lost URL is not</dd>
+    </dl>
+  </div>
+
+  <h3>d) Sizing per test case and the peak wave</h3>
+  <p>Assumptions (all ours, labelled <b>assumed</b> unless marked spec):</p>
+  <ul>
+    <li><b>A1:</b> each POST carries <b>10 URLs</b> (a fetcher batches the cross-host outlinks of a page); canonicalization removes <b>35%</b> (handbook: 30&ndash;40%); <b>65%</b> of the rest are Bloom positives (handbook: 60&ndash;70% seen before); the remaining 35% are new.</li>
+    <li><b>A2:</b> under production skew, <b>50%</b> of GETs are for hosts that are not due yet and get an in-memory 204; under the flood&rsquo;s skew toward large hosts, <b>70%</b>. Only due GETs write a lease.</li>
+    <li><b>A3:</b> a large frontier node (about 8 vCPU / 16 GB + local SSD) handles <b>15,000 mixed requests/s</b>; at 60% we plan 9,000 usable.</li>
+    <li><b>A4:</b> a small lease KV node handles 15,000 replica writes/s (tiny rows); a medium seen-set KV node (log-structured, NVMe) handles 40,000 batched replica writes/s and 30,000 point reads/s. At 60%: 9,000 and 24,000 usable.</li>
+    <li><b>A5 (spec):</b> working set 32 GB. We split it as a 24 GB Bloom filter (20 billion URLs at 1% false positives, 9.6 bits each) plus 8 GB of host-queue heads, spread over the frontier nodes.</li>
+  </ul>
+  <div class="tbl"><table>
+    <tr><th>Item</th><th>Case 1 (2,000 GET / 400 POST)</th><th>Cases 2&ndash;3, wave 1 (26,000 / 11,000)</th><th>Wave 2 flood (70,000 / 28,000)</th></tr>
+    <tr><td>Candidate URLs</td><td>400 &times; 10 = 4,000/s</td><td>110,000/s</td><td>280,000/s</td></tr>
+    <tr><td>After canonicalization (&times; 0.65)</td><td>2,600/s</td><td>71,500/s</td><td>182,000/s</td></tr>
+    <tr><td>Bloom positives &rarr; exact lookups (&times; 0.65)</td><td>1,690/s = 17 batched calls/s</td><td>46,475/s = 465 calls/s</td><td>118,300/s = 1,183 calls/s</td></tr>
+    <tr><td>New URLs (seen-set inserts)</td><td>910/s</td><td>25,025/s</td><td>63,700/s</td></tr>
+    <tr><td>Frontier nodes (9 run, 3 per AZ)</td><td>2,400 &divide; 9,000 &rarr; 1 needed</td><td>37,000 &divide; 9,000 = 4.1 &rarr; 5, +1 spare = 6 needed; 4,111 each (27% of max)</td><td>98,000 &divide; 9 = 10,889 each (73% of max) ✓</td></tr>
+    <tr><td>Lease writes (6 KV nodes, RF 3)</td><td>1,000 due &times; 3 = 3,000 replica writes/s</td><td>13,000 due &times; 3 = 39,000 &divide; 6 = 6,500 per node (72% of usable)</td><td>21,000 due &times; 3 = 63,000 &divide; 6 = 10,500 per node (70% of max)</td></tr>
+    <tr><td>Seen-set (6 KV nodes, RF 3)</td><td>2,730 replica writes/s</td><td>75,075 &divide; 6 = 12,513 writes + 7,746 reads per node (52% of usable writes, 43% of usable reads)</td><td>191,100 &divide; 6 = 31,850 writes per node (80% of max); any excess waits in Kafka</td></tr>
+    <tr><td>Kafka (3 brokers, 64 partitions)</td><td>0.4 MB/s</td><td>71,500 &times; 150 B &asymp; 10.7 MB/s</td><td>27 MB/s</td></tr>
+  </table></div>
+  <p><b>Why 9 frontier nodes when 6 carry the baseline?</b> A frontier node owns state (queues, Bloom slice). Adding one means moving shards and loading snapshots, which takes minutes, and the flood lasts 20 seconds. So the flood must fit in what is running: 9 nodes at 73% of their maximum. <b>Memory:</b> 32 GB &divide; 9 &asymp; 3.6 GB of Bloom and queue heads per node, comfortable on 16 GB.</p>
+  <p><b>Seen-set storage.</b> 25,025 new URLs/s &times; 86,400 &asymp; 2.16 billion a day. Keeping 30 days of 8-byte fingerprints: 65 billion &times; 8 B = 520 GB, &times; RF 3 = 1.56 TB, &divide; 6 nodes = 260 GB each (500 GB NVMe). The 24 GB Bloom covers about the last 9 days (20 billion &divide; 2.16 billion); an older URL that slips past it as &ldquo;new&rdquo; is simply re-crawled, which the consistency model allows and a recrawl policy wants anyway.</p>
+  <p>Note the frontier hands out more URLs than arrive as new: the difference drains the existing backlog (the handbook&rsquo;s 100B-URL frontier), which is normal for a crawler.</p>
+
+  <h3>e) Latency budget and availability</h3>
+  <div class="tbl"><table>
+    <tr><th>Hop</th><th>GET next, p99 (assumed)</th><th>POST discover, p99 (assumed)</th></tr>
+    <tr><td>Fetcher &rarr; LB (same region)</td><td>2 ms</td><td>2 ms</td></tr>
+    <tr><td>Load Balancer (ring hash)</td><td>1 ms</td><td>1 ms</td></tr>
+    <tr><td>Frontier work in memory</td><td>1 ms (heap pop, batch)</td><td>1 ms (canonicalize 10, split by shard)</td></tr>
+    <tr><td>Durable step</td><td>15 ms (lease conditional write; 0 ms for a not-due 204)</td><td>10 ms (Kafka acks=all)</td></tr>
+    <tr><td>Response + return</td><td>3 ms</td><td>2 ms</td></tr>
+    <tr><td><b>Total</b></td><td><b>22 ms</b> (204: 7 ms) &le; 55</td><td><b>16 ms</b> &le; 55</td></tr>
+    <tr><td><b>During 6&times; seen-set spike</b></td><td><b>22 ms</b> (lease store is separate)</td><td><b>16 ms</b> (seen-set is off the path)</td></tr>
+  </table></div>
+  <p>The slowest path is the leasing GET at 22 ms, well inside both case 1&rsquo;s 110 ms and the 55 ms SLO, healthy or spiked.</p>
+  <div class="note careful"><span class="k">Why the separate lease store matters</span><p>If leases shared the seen-set&rsquo;s cluster, the 6&times; disk spike would turn the 15 ms lease write into 90 ms and a leasing GET into ~97 ms. Those GETs are 13,000 of 37,000 requests a second (35%), so p99 would fail the 55 ms SLO (it would even fail case 1&rsquo;s 110 ms with little margin). Separation keeps the request path flat.</p></div>
+  <p><b>Availability</b> (assumed component figures). Chain: LB 99.99% &times; frontier owner 99.998% (two failovers a month &times; ~30 s each) &times; lease store (quorum, RF 3) 99.99% &times; Kafka (RF 3) 99.99% &asymp; <b>99.97%</b> &ge; 99.5%. Monthly, 99.5% allows 216 minutes of failure; we expect about 13. Per wave, it allows 0.5% &times; 37,000 &times; 20 = <b>3,700 failed requests</b>. A node crash fits: the LB retries connection failures on another node, and while a shard is moving its GETs get &ldquo;204, retry after&rdquo; (a valid answer, not an error), so only the few dozen requests in flight on the dead node fail.</p>
+
+  <h3>f) Chaos faults and FR coverage</h3>
+  <p><b>Wave 3: dedup store latency &times;6 (FR-4)</b>, step by step:</p>
+  <ol class="steps">
+    <li>Seen-set p99 for a 100-key batch goes from ~8 ms to ~48 ms (assumed).</li>
+    <li>POST discover is unaffected: it only appends to Kafka (16 ms).</li>
+    <li>Bloom-negative URLs (35% of candidates) skip the lookup entirely.</li>
+    <li>For Bloom positives, <b>Little&rsquo;s law</b> says in-flight calls = rate &times; latency. Normal: 465 calls/s &times; 0.008 s = 3.7 in flight. Spiked: 465 &times; 0.048 = 22 in flight, about 0.35 per shard across 64 shards. The adaptive limiter (cap 32 per shard) simply allows more parallel calls, so <b>throughput stays at 465 calls/s</b>. Inserts are the same story: 250 batch writes/s &times; 0.048 s = 12 in flight.</li>
+    <li>If the store slows even further, Kafka absorbs the backlog: 10.7 MB/s, about 39 GB per hour, inside the 6 h retention.</li>
+    <li>Any &ldquo;maybe seen&rdquo; URL older than its 5-minute deadline is enqueued as new (fail open). The cost is a few duplicate fetches, which the consistency model allows.</li>
+    <li>GET next keeps its 22 ms because leases live in their own store.</li>
+  </ol>
+  <ul>
+    <li><b>Wave 2: flood skewed to large hosts:</b> a host with millions of new URLs can still only be leased once per crawl delay. The extra GETs for it get an instant in-memory &ldquo;204, retry after&rdquo; (70% of GETs in the flood), so lease writes grow only from 13,000 to 21,000/s while GETs grow from 26,000 to 70,000/s. Its queue stays mostly on local disk; per-host URL caps stop traps; the salted seen-set key spreads its fingerprints over 16 partitions.</li>
+    <li><b>Frontier node lost:</b> its etcd session expires (10 s); its shards are reassigned with a higher epoch; new owners load the Bloom and queue snapshots from the Object Store and replay Kafka from the saved offset. Leases are in the KV store, so in-flight leases are respected: no host is visited twice. Old-owner writes fail the epoch check.</li>
+    <li><b>AZ lost:</b> 6 nodes in 2 AZs carry the baseline at 41% of max; every store has RF 3 across AZs.</li>
+    <li><b>Kafka broker lost:</b> RF 3, leaders move, producers retry; idempotent producers avoid duplicates (and duplicates are harmless anyway).</li>
+  </ul>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>How it is satisfied</th></tr>
+    <tr><td>FR-1 POST /frontier/discover</td><td>Any node canonicalizes, splits by host hash, appends durably to each shard&rsquo;s Kafka partition (202, p99 16 ms). Owner&rsquo;s dedup worker: Bloom slice, then batched exact check in the seen-set KV; unseen URLs inserted into the seen-set and the host&rsquo;s back queue</td></tr>
+    <tr><td>FR-2 GET /frontier/{domain_hash}/next</td><td>LB hashes to the owner; the ready heap says if the host is due; conditional, fenced lease write in the lease KV; returns up to 10 URLs with lease id, expiry and crawl delay (p99 22 ms); 204 + Retry-After if not due</td></tr>
+    <tr><td>FR-3 PATCH/DELETE /frontier/discover/{domain_hash}</td><td>PATCH updates the domain policy row in SQL (delay, priority, paused) and publishes on <code>domain-control</code>; the owner applies it at once; the jittered 50&ndash;60 s policy refresh bounds staleness if an event is missed. DELETE marks the domain revoked, purges its queue, deletes its lease with an epoch bump (in-flight results are then rejected), and tombstones it so rediscovered links are dropped</td></tr>
+    <tr><td>FR-4 dedup latency &times;6</td><td>Seen-set off the request path; Bloom skips it for new URLs; batching + adaptive concurrency keep throughput; Kafka buffers; fail-open deadline; leases on a separate store</td></tr>
+  </table></div>
+
+  <h3>g) Cost table: fitting under $6,700 a month</h3>
+  <p>HLD Arena publishes its cost model on its <a href="https://www.hldarena.com/rules">rules page</a>: <b>total = sum of component costs + network egress</b>. Each box has a small / medium / large unit price; databases multiply by shards &times; (1 + replicas); a queue by max(instances, partitions &divide; 8) &times; (1 + replicas, at most 2); multi-AZ with redundancy multiplies by 1.05; egress is $55 per 10K average goodput RPS (there is no Edge CDN here: fetchers are internal). Per-tier capacity is not published, so our <b>tier choices are assumptions</b> (small &asymp; 2 vCPU, medium &asymp; 4 vCPU, large &asymp; 8 vCPU), and so is the egress load: we use the 60-second run average, (37,000 + 98,000 + 37,000) &divide; 3 &asymp; 57,300 RPS.</p>
+  <div class="tbl"><table>
+    <tr><th>Box (tier, assumed)</th><th>Arena formula</th><th>Per month</th></tr>
+    <tr><td>DNS (small)</td><td>$25 flat</td><td>$25</td></tr>
+    <tr><td>Load Balancer (medium &times; 2)</td><td>$80 &times; 2</td><td>$160</td></tr>
+    <tr><td>Frontier Service (large &times; 9)</td><td>$195 &times; 9</td><td>$1,755</td></tr>
+    <tr><td>NoSQL / KV: leases (small, 2 shards, 2 replicas)</td><td>$95 &times; 2 &times; (1 + 2)</td><td>$570</td></tr>
+    <tr><td>NoSQL / KV: seen-set (medium, 2 shards, 2 replicas)</td><td>$210 &times; 2 &times; (1 + 2)</td><td>$1,260</td></tr>
+    <tr><td>Queue / Stream (small, 64 partitions, 2 replicas)</td><td>$60 &times; max(1, 64 &divide; 8 = 8) &times; (1 + 2)</td><td>$1,440</td></tr>
+    <tr><td>Lock / Consensus (small &times; 3)</td><td>$55 &times; 3</td><td>$165</td></tr>
+    <tr><td>SQL DB: policy (small, 1 shard, 1 replica)</td><td>$115 &times; 1 &times; (1 + 1)</td><td>$230</td></tr>
+    <tr><td>Object Store (small)</td><td>$35 &times; 1</td><td>$35</td></tr>
+    <tr><td><b>Components</b></td><td>sum &times; 1.05 (multi-AZ with redundancy)</td><td>$5,640 &times; 1.05 = <b>$5,922</b></td></tr>
+    <tr><td>Egress (no CDN)</td><td>57,300 &divide; 10,000 &times; $55</td><td>$315</td></tr>
+    <tr><td><b>Total</b></td><td></td><td><b>$6,237</b> &le; $6,700 ✓ ($463 spare)</td></tr>
+  </table></div>
+  <ul>
+    <li><b>Partitions cost money here.</b> Arena charges a queue for every 8 partitions, so our 64 partitions are 8 queue units ($1,440). Using 32 partitions (two virtual shards per partition) would save 4 &times; $180 &times; 1.05 = $756, at the price of coarser rebalancing when a node fails. That is the first lever if the budget gets tighter.</li>
+    <li><b>The 204 path is the hidden saving.</b> Answering not-due GETs from memory means lease writes grow 1.6&times; in the flood while GETs grow 2.7&times;. Without it, the lease store would need about 70,000 &times; 3 &divide; 15,000 = 14 nodes instead of 6 (8 more small nodes: +$800 before the multiplier).</li>
+    <li><b>Budget mode: skip the exact check.</b> Treating Bloom positives as duplicates removes all 46,475 seen-set reads/s, at the cost of losing ~1% of truly new URLs (1% &times; 25,025 &asymp; 250/s, ~21.6M a day). The spec tolerates duplicates, not losses, so we keep the exact check by default.</li>
+    <li><b>Dropped:</b> a Cache (robots and policy fit in owner memory) and the API Gateway (the hashing LB routes). A small API Gateway pair would add $100 plus a hop; a cache with a replica $130.</li>
+    <li>Keep Kafka retention short (6 h) since snapshots plus offsets cover recovery; it also keeps broker disks small.</li>
+    <li>The rules give 6% of the marks (60 of 1,000) to cost efficiency, so a leaner passing design scores a little better.</li>
+  </ul>
+
+  <h3>h) Ready-to-paste write-up</h3>
+  <pre><code>### Architecture
+Client (thousands of fetcher workers) -&gt; DNS -&gt; Load Balancer (3 AZs; ring hash on the
+domain_hash path segment sends GET next to the owning node; POST discover round-robin)
+-&gt; Frontier Service x9 (3 per AZ). Hosts are partitioned by host hash into 64 virtual
+shards; each shard's owner holds that shard's per-host back queues (head in RAM, rest in
+local RocksDB), its ready heap (next_allowed_at), its Bloom filter slice, robots/policy for
+its hosts, and its dedup workers. Lock/Consensus (etcd) holds shard -&gt; owner with an epoch
+(fencing token). Stores: NoSQL/KV leases (small, separate cluster, conditional writes),
+NoSQL/KV seen-set (64-bit fingerprints, 30-day TTL, salted key (host_hash, url_hash mod 16)),
+Queue/Stream (Kafka discovered-urls, 64 partitions = shards, RF3, 6 h; domain-control topic),
+Object Store (hourly Bloom + queue snapshots with stream offsets), SQL DB (domain policy).
+No Cache, no API Gateway.
+
+### FR-1 POST /frontier/discover
+Canonicalize (-30-40%), split by host hash, append to each shard's Kafka partition with
+acks=all, return 202 (p99 16 ms). Owner's dedup worker: Bloom slice -&gt; definitely new:
+insert + enqueue; maybe seen: batched (100) exact lookup in the seen-set; unseen -&gt; insert
++ enqueue.
+
+### FR-2 GET /frontier/{domain_hash}/next
+Owner checks its ready heap; not due -&gt; 204 + Retry-After from memory (7 ms). Due -&gt; one
+conditional write on domain_lease (no live lease, next_allowed_at &lt;= now, epoch &lt;= shard
+epoch) sets holder, expiry and next allowed time; returns up to 10 URLs + lease id + crawl
+delay (p99 22 ms). Leases are durable, so restarts and failovers never double-visit a host.
+
+### FR-3 PATCH / DELETE /frontier/discover/{domain_hash}
+PATCH: update domain policy in SQL + event on domain-control; owner applies immediately;
+jittered 50-60 s policy refresh bounds staleness. DELETE: revoke domain, purge queue,
+delete lease with epoch bump, tombstone so rediscovered links are dropped.
+
+### FR-4 Dedup storage latency x6
+Seen-set is never on the request path. Bloom-negative URLs skip the lookup. Batched lookups
+with adaptive concurrency keep throughput (Little's law: 465 calls/s x 48 ms = 22 in flight).
+Kafka buffers any backlog; URLs past a 5-min deadline are enqueued (duplicate fetch is
+tolerated). Leases use a separate store, so GET next stays 22 ms p99 (shared store: ~97 ms).
+
+### Sizing (assumed: 10 URLs per POST, 35% removed by canonicalization, 65% Bloom
+### positives, 50% / 70% of GETs not due, 9,000 usable req/s per frontier node)
+Case 1 (2,000 GET + 400 POST): 2,400 req/s; 1,690 exact lookups/s, 910 new URLs/s.
+Cases 2-3 / wave 1 (26,000 + 11,000): 37,000 req/s -&gt; 4,111/node; 465 lookup calls/s;
+  25,025 new URLs/s; lease writes 13,000/s (6,500 replica writes per lease node).
+Wave 2 flood (70,000 + 28,000): 98,000 req/s -&gt; 10,889/node (73%; stateful nodes cannot
+  be added inside 20 s); lease writes 21,000/s; seen-set 31,850 writes/node, Kafka buffers.
+Memory: 24 GB Bloom (20B URLs at 1%) + 8 GB queue heads = 32 GB over 9 nodes.
+p99: GET 22 ms, POST 16 ms (SLO 55; case 1 110). Availability ~99.97% (target 99.5%).
+
+### Cost (HLD Arena rules formula; tiers assumed) -- $6,237/mo &lt;= $6,700
+DNS $25; LB 2 x medium $160; Frontier 9 x large $1,755; lease KV small 2 shards x RF3 $570;
+seen-set KV medium 2 shards x RF3 $1,260; Kafka small, 64 partitions (8 units) x RF3 $1,440;
+etcd 3 x small $165; SQL small + 1 replica $230; Object Store small $35.
+Components $5,640 x 1.05 multi-AZ = $5,922. Egress (no CDN): 57,300 avg RPS / 10k x $55 = $315.</code></pre>
+</section>
+
+
+<section class="chapter" id="web-crawler--ch17" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">17</div><div class="ch-label">Interview</div><h2>Interview playbook</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>A 45-minute plan</li><li>What to draw first</li><li>Twelve likely follow-ups with model answers</li></ul></div>
+  <p>For the general method, see <a href="#how-to-approach">How to approach a design question</a>.</p>
+  <div class="tbl"><table>
+    <tr><th>Minutes</th><th>Do</th><th>Say</th></tr>
+    <tr><td>0&ndash;5</td><td>Clarify</td><td>Pages/day, JS rendering, politeness rules, storage format, frontier size, regions</td></tr>
+    <tr><td>5&ndash;10</td><td>Estimate</td><td>11.6K pages/s, 50K peak; 500 TB/day raw; 10 TB frontier; 120 GB Bloom</td></tr>
+    <tr><td>10&ndash;15</td><td>API + data</td><td>getNext / update; frontier_urls keyed by host_hash; WARC index</td></tr>
+    <tr><td>15&ndash;25</td><td>Architecture</td><td>Frontier &rarr; fetchers &rarr; parser &rarr; URL dedup &rarr; frontier; content dedup &rarr; WARC; OPIC feedback</td></tr>
+    <tr><td>25&ndash;38</td><td>Deep dives</td><td>Mercator two-level frontier; Bloom + exact store sizing; SimHash; host-hash sharding</td></tr>
+    <tr><td>38&ndash;45</td><td>Failures + trade-offs</td><td>Shard/Bloom/fetcher failures; traps; robots 5xx; crawl rate vs politeness</td></tr>
+  </table></div>
+  <div class="note tip"><span class="k">Draw first</span><p>Draw the loop: Frontier &rarr; Fetchers &rarr; Parser &rarr; URL dedup &rarr; back to Frontier. Write &ldquo;1 in-flight request per host, globally&rdquo; next to the frontier. Then hang content dedup and storage off the parser.</p></div>
+  <h3>Likely follow-ups</h3>
+  <details class="q"><summary>How do you handle JavaScript-heavy single-page apps?</summary><div><p>Two-phase indexing: HTML-only fetch feeds the pipeline immediately; high-priority pages that look empty go to a separate headless-Chromium render queue, budgeted at under 1% of volume (rendering costs an estimated 100&ndash;1,000&times; more), with 5&ndash;10 s timeouts.</p></div></details>
+  <details class="q"><summary>How do you deal with sites blocking AI crawlers?</summary><div><p>Respect robots.txt groups like <code>User-agent: GPTBot</code> per RFC 9309; publish verifiable IP ranges and a clear opt-out. Cloudflare blocks AI crawlers by default since July 2025, and lawsuits (Reddit v. Anthropic, NYT v. OpenAI) make compliance mandatory.</p></div></details>
+  <details class="q"><summary>How do you keep the index fresh?</summary><div><p>Track per-URL change rate (did the content hash change on the last N visits?). Re-crawl fast-changing pages hourly and stable ones weekly or monthly. Combine with OPIC importance for a two-dimensional priority.</p></div></details>
+  <details class="q"><summary>How do you partition the frontier across data centres?</summary><div><p>By hostname hash, never by full URL, so politeness needs no cross-shard coordination. Consistent hashing with virtual nodes for rebalancing. Split by geography only if fetcher-to-host latency is the bottleneck, which is rare since most hosts sit behind CDNs.</p></div></details>
+  <details class="q"><summary>Near-duplicate vs exact-duplicate detection?</summary><div><p>Exact: SHA-256 of the body, catches byte-identical mirrors, cheap. Near: SimHash with Hamming distance &le; 3, catches the same article with different ads or timestamps, needs block-table lookups, finds an estimated 25&ndash;30% more duplicates. Use both.</p></div></details>
+  <details class="q"><summary>Why strip boilerplate before fingerprinting?</summary><div><p>Navigation and ads vary between copies of the same article; fingerprinting only the main content (Readability, Dragnet, Trafilatura) reduces missed near-duplicates and lets you store clean text next to the raw WARC.</p></div></details>
+  <details class="q"><summary>A frontier node fails over. How do you avoid two fetchers hitting one host?</summary><div><p>Keep leases and the next-allowed time in durable storage, and fence them with a per-shard epoch from the consensus store. The new owner reads existing leases; the old owner&rsquo;s late writes fail the epoch check.</p></div></details>
+  <details class="q"><summary>Wikipedia has millions of pages. Is one request per second too slow?</summary><div><p>Politeness is a default, not a law of nature. Use adaptive per-host budgets: raise the rate for hosts that respond fast and allow it (as Google&rsquo;s crawl budget does), drop it on 429/5xx. Large sites also publish sitemaps and sometimes bulk dumps.</p></div></details>
+  <details class="q"><summary>robots.txt returns 503. What do you do?</summary><div><p>Per RFC 9309, assume complete disallow. If it stays unreachable for a long time (e.g. 30 days), you may use a cached copy or treat it as unavailable. Never treat 5xx as &ldquo;crawl freely&rdquo;.</p></div></details>
+  <details class="q"><summary>How do you size the Bloom filter for 100B URLs at 1%?</summary><div><p>&minus;ln(0.01) &divide; (ln 2)<sup>2</sup> = 9.6 bits per URL; 100B &times; 9.6 = 960 Gbit = 120 GB; k = 7. At 0.1%, 14.4 bits and 180 GB. Size for 2&times; growth and monitor FPR by sampling.</p></div></details>
+  <details class="q"><summary>How do you detect a crawler trap?</summary><div><p>Per-host URL budgets, URL-pattern heuristics (very deep or repeating path segments, endless query variations), and SimHash: if most of a host&rsquo;s recent pages are near-identical, block the pattern.</p></div></details>
+  <details class="q"><summary>Why does DNS matter so much?</summary><div><p>Millions of distinct hosts mean millions of lookups; OS resolvers saturate at thousands per second and upstreams rate-limit. Mercator called DNS the major bottleneck. Use a large in-process cache, async resolution and connection reuse.</p></div></details>
+</section>
+
+
+<section class="chapter" id="web-crawler--timeline" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">A</div><div class="ch-label">Appendix</div><h2>Sources, part by part</h2></div>
+  <p>Every source used for this page, section by section, with where each part is covered here.</p>
+  <div class="vtools"><span>1 reading · 1 practice problem</span></div>
+  <div class="vids">
+
+  <details class="vdet" style="--hue:var(--c3)">
+    <summary><span class="vnum">1</span><span class="vtitle"><b>8.8 Design a Web Crawler (Googlebot-style)</b><small>HLD Handbook · case study · CC BY-SA 4.0</small></span></summary>
+    <div class="vbody">
+      <p>A billion-page-a-day crawler: the Mercator two-level frontier with per-host politeness, Bloom filter plus exact store for URL dedup, SimHash for near-duplicate content, RFC 9309 robots.txt, host-hash sharding with ZooKeeper, WARC storage, OPIC priority, and Common Crawl as the real-world reference.</p>
+      <p class="vk">Key takeaways</p>
+      <ul><li>The frontier is a scheduler, not a queue (Mercator, 1999)</li><li>Politeness is the load-bearing constraint: one in-flight request per host, globally</li><li>Two dedup layers are mandatory: URL (canonicalization + Bloom) and content (SimHash)</li><li>Bloom + exact store, never Bloom alone</li><li>robots.txt is effectively binding: RFC 9309, Cloudflare default-block, lawsuits</li><li>Common Crawl&rsquo;s numbers are your estimation benchmark</li></ul>
+      <div class="tbl"><table><tr><th>Section</th><th>What it covers</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/web-crawler/">TL;DR, Learning Objectives</a></td><td>10 TB frontier, per-host politeness, Bloom 120 GB, SimHash Hamming-3; six objectives</td><td><a href="#web-crawler--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/web-crawler/#intuition">Intuition</a></td><td>Why a FIFO + set fails; the crawler as a client-side rate limiter</td><td><a href="#web-crawler--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/web-crawler/#requirements">Requirements</a></td><td>Six clarifying questions, six FRs, NFRs</td><td><a href="#web-crawler--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/web-crawler/#capacity-estimation">Capacity Estimation</a></td><td>Pages/s, storage, frontier, Bloom, SimHash, DNS; key ratios</td><td><a href="#web-crawler--ch4">Ch 4</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/web-crawler/#api-and-data-model">API and Data Model</a></td><td>Frontier and dedup APIs; frontier_urls, content_fingerprints, warc_records</td><td><a href="#web-crawler--ch5">Ch 5</a>, <a href="#web-crawler--ch6">Ch 6</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/web-crawler/#high-level-architecture">High-Level Architecture</a></td><td>Pipeline diagram; write path, feedback path, ZooKeeper</td><td><a href="#web-crawler--ch7">Ch 7</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/web-crawler/#deep-dives">Deep dive 1</a></td><td>Mercator two-level frontier, Heritrix BdbFrontier, OPIC, why BFS fails, fetch-cycle sequence</td><td><a href="#web-crawler--ch8">Ch 8</a>, <a href="#web-crawler--ch7">Ch 7</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/web-crawler/#deep-dives">Deep dive 2</a></td><td>Canonicalization, SimHash construction and permutation tables, Bloom + exact store</td><td><a href="#web-crawler--ch9">Ch 9</a>, <a href="#web-crawler--ch10">Ch 10</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/web-crawler/#deep-dives">Deep dive 3</a></td><td>Host-hash invariant, consistent hashing, URL Frontier API, ZooKeeper, cross-shard priority</td><td><a href="#web-crawler--ch11">Ch 11</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/web-crawler/#real-world-example">Real-World Example</a></td><td>Common Crawl numbers, Nutch pipeline, four decisions</td><td><a href="#web-crawler--ch13">Ch 13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/web-crawler/#trade-offs">Trade-offs</a></td><td>Seven approaches; crawl rate vs politeness</td><td><a href="#web-crawler--ch15">Ch 15</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/web-crawler/#scaling-and-failure-modes">Scaling and Failure Modes</a></td><td>10&times;/100&times;/1,000&times;; shard, Bloom and fetcher failures</td><td><a href="#web-crawler--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/web-crawler/#common-pitfalls">Common Pitfalls</a></td><td>Traps, DNS stampede, accidental DDoS, robots.txt misreading, Bloom saturation</td><td><a href="#web-crawler--ch15">Ch 15</a>, <a href="#web-crawler--ch12">Ch 12</a>, <a href="#web-crawler--ch9">Ch 9</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/web-crawler/#follow-up-questions">Follow-up Questions</a></td><td>JS rendering, AI-crawler blocks, re-crawl, partitioning, near vs exact dedup, boilerplate</td><td><a href="#web-crawler--ch17">Ch 17</a>, <a href="#web-crawler--ch12">Ch 12</a>, <a href="#web-crawler--ch10">Ch 10</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/web-crawler/#exercise">Exercise</a></td><td>Bloom sizing for 50B &rarr; 200B URLs</td><td><a href="#web-crawler--ch9">Ch 9</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/web-crawler/#key-takeaways">Key Takeaways, Further Reading</a></td><td>Six takeaways; eight readings</td><td>This appendix, <a href="#web-crawler--refs">D</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/web-crawler/#flashcards">Flashcards</a></td><td>Ten flashcards</td><td><a href="#web-crawler--quiz">C</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+
+  <details class="vdet" style="--hue:var(--c5)">
+    <summary><span class="vnum">2</span><span class="vtitle"><b>HLD-209 Distributed Web Crawler URL Frontier &amp; Dedup</b><small>HLD Arena · Medium · Search &amp; Indexing · 1,000 points · practice problem</small></span></summary>
+    <div class="vbody">
+      <p>A URL discovery, dedup and politeness-throttled crawl frontier coordinating thousands of fetchers. Solved in <a href="#web-crawler--ch16">chapter 16</a> with our own design; HLD Arena&rsquo;s paid editorial was not used.</p>
+      <p class="vk">Spec items</p>
+      <div class="tbl"><table><tr><th>Item</th><th>Value</th><th>Where on this page</th></tr>
+        <tr><td>Consistency</td><td>Eventual dedup (rare duplicate fetch tolerated); per-domain politeness leases durable</td><td><a href="#web-crawler--ch16">Ch 16 a</a></td></tr>
+        <tr><td>Companies</td><td>Google</td><td><a href="#web-crawler--ch16">Ch 16 a</a></td></tr>
+        <tr><td>FR-1 &hellip; FR-4</td><td>Discover POST, next-batch lease GET, domain PATCH/DELETE, survive 6&times; dedup latency</td><td><a href="#web-crawler--ch16">Ch 16 a, f</a></td></tr>
+        <tr><td>Scale specs</td><td>Baseline 26,000 r / 11,000 w rps; peak 70,000 / 28,000; 32 GB Bloom/fingerprint cache and host queues; skew toward large hosts</td><td><a href="#web-crawler--ch16">Ch 16 a, d</a></td></tr>
+        <tr><td>SLO, budget, hints</td><td>p99 &le; 55 ms, &ge; 99.5%; $6,700/month cap; 2 hints (1 auto-visible)</td><td><a href="#web-crawler--ch16">Ch 16 a, e, g</a></td></tr>
+        <tr><td>Case 1</td><td>2,000 r / 400 w rps, uniform, no chaos, p99 &le; 110 ms, &ge; 99.5%</td><td><a href="#web-crawler--ch16">Ch 16 b, d, e</a></td></tr>
+        <tr><td>Case 2</td><td>26,000 r / 11,000 w rps, production skew, no chaos, p99 &le; 55 ms, &ge; 99.5%</td><td><a href="#web-crawler--ch16">Ch 16 b, d, e</a></td></tr>
+        <tr><td>Case 3</td><td>Same load, cost audit, p99 &le; 55 ms, &ge; 99.5%, cost &le; $6,700/month</td><td><a href="#web-crawler--ch16">Ch 16 b, g</a></td></tr>
+        <tr><td>Waves and hidden cases</td><td>Steady leases, sitemap/news flood (98K rps), dedup store disk latency spike; 4 hidden (#4&ndash;#7), 7 in total; mapping inferred</td><td><a href="#web-crawler--ch16">Ch 16 b, f</a></td></tr>
+        <tr><td>Related problems</td><td>HLD-202 typeahead; HLD-224 top-K trending; HLD-417 cloud data warehouse</td><td><a href="#search-autocomplete">Search autocomplete</a>, <a href="#ad-click-aggregation">Ad-click &amp; top-K</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+  </div>
+</section>
+
+
+<section class="chapter" id="web-crawler--words" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">B</div><div class="ch-label">Appendix</div><h2>Word list</h2></div>
+  <dl class="glossary">
+    <dt>Back queue</dt><dd>One queue per host holding that host&rsquo;s pending URLs.</dd>
+    <dt>Bloom filter</dt><dd>Bit array + k hashes; &ldquo;definitely not seen&rdquo; or &ldquo;maybe seen&rdquo;.</dd>
+    <dt>Canonicalization</dt><dd>Rewriting a URL into one standard form.</dd>
+    <dt>Consistent hashing</dt><dd>Key-to-node mapping where node changes move only ~1/N of keys.</dd>
+    <dt>Crawl budget</dt><dd>How much a crawler is willing (and allowed) to fetch from one host.</dd>
+    <dt>Crawl-delay</dt><dd>Non-standard robots.txt pause between requests.</dd>
+    <dt>Crawler trap</dt><dd>A site section that generates endless worthless URLs.</dd>
+    <dt>Exact store</dt><dd>The authoritative seen-URL table behind the Bloom filter.</dd>
+    <dt>Fencing token / epoch</dt><dd>An increasing number that makes writes from an outdated owner fail.</dd>
+    <dt>Front queue</dt><dd>Priority queue deciding which URLs matter most.</dd>
+    <dt>Frontier</dt><dd>The crawler&rsquo;s scheduler of URLs to fetch.</dd>
+    <dt>Hamming distance</dt><dd>Number of differing bits between two fingerprints.</dd>
+    <dt>Lease</dt><dd>Time-limited exclusive permission to work on a host.</dd>
+    <dt>Little&rsquo;s law</dt><dd>Items in flight = arrival rate &times; time each spends.</dd>
+    <dt>Locality-sensitive hash</dt><dd>A hash where similar inputs produce similar outputs.</dd>
+    <dt>OPIC</dt><dd>Cash-passing approximation of PageRank computed while crawling.</dd>
+    <dt>Politeness</dt><dd>Limiting load on each host (here 1 request/s, one at a time).</dd>
+    <dt>RFC 9309</dt><dd>The 2022 standard for robots.txt.</dd>
+    <dt>Shingle</dt><dd>A run of n consecutive words used as a feature.</dd>
+    <dt>SimHash</dt><dd>64-bit fingerprint where near-duplicate pages differ in few bits.</dd>
+    <dt>Snooze</dt><dd>Parking a host until its politeness delay has passed.</dd>
+    <dt>WARC</dt><dd>Standard archive format for crawled responses (ISO 28500).</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="web-crawler--quiz" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">C</div><div class="ch-label">Appendix</div><h2>Check yourself</h2></div>
+  <details class="q"><summary>What is the memory cost of a Bloom filter for 100B URLs at 1% FPR? At 0.1%?</summary><div><p>~120 GB (9.6 bits per URL, k = 7). At 0.1%, ~180 GB (14.4 bits per URL).</p></div></details>
+  <details class="q"><summary>Why Bloom + exact store instead of Bloom alone?</summary><div><p>A false positive means a real new URL is never crawled, silently. The exact store removes false positives on the slow path, while the Bloom filter answers 99%+ of checks from memory.</p></div></details>
+  <details class="q"><summary>Describe Mercator&rsquo;s two-level frontier.</summary><div><p>Front queues order URLs by priority; per-host back queues hold each host&rsquo;s URLs; a ready heap picks the host whose politeness delay has passed. Only one worker holds a host at a time.</p></div></details>
+  <details class="q"><summary>What Hamming threshold does SimHash use for web pages?</summary><div><p>3 bits on a 64-bit fingerprint (Manku et al., 2007).</p></div></details>
+  <details class="q"><summary>What must a crawler do when robots.txt returns 5xx?</summary><div><p>Assume complete disallow. After a long outage (e.g. 30 days) it may use a cached copy or treat robots.txt as unavailable.</p></div></details>
+  <details class="q"><summary>Why is DNS a crawler bottleneck?</summary><div><p>Millions of distinct hosts mean millions of lookups; OS resolvers saturate and upstreams rate-limit. Mercator called it the major bottleneck in 1999.</p></div></details>
+  <details class="q"><summary>How does host-hash partitioning give global politeness?</summary><div><p>All URLs of a host live on one shard; that shard&rsquo;s scheduler rate-limits the host; no other shard holds it, so local politeness equals global politeness.</p></div></details>
+  <details class="q"><summary>Why both URL dedup and content dedup?</summary><div><p>Canonicalization catches the same page under URL variants; SimHash catches the same content at entirely different URLs. Neither alone is enough.</p></div></details>
+  <details class="q"><summary>How does Common Crawl handle 429 and 5xx responses?</summary><div><p>Adaptive back-off: it slows down for any host signalling overload instead of relying only on static limits.</p></div></details>
+  <details class="q"><summary>Why not render every page with headless Chrome?</summary><div><p>It costs an estimated 100&ndash;1,000&times; a plain fetch; at 1B pages/day the fleet would explode. Render only high-priority SPA pages in a separate queue.</p></div></details>
+  <details class="q"><summary>A filter built for 100B URLs now holds 200B. Roughly what is its FPR?</summary><div><p>k&middot;n/m = 7 &times; 200 &divide; 960 &asymp; 1.46; (1 &minus; e<sup>&minus;1.46</sup>)<sup>7</sup> &asymp; 0.767<sup>7</sup> &asymp; 16%, sixteen times the design target.</p></div></details>
+  <details class="q"><summary>Work out the fetch rate and 5-year storage for 1B pages/day.</summary><div><p>1B &divide; 86,400 &asymp; 11,574 pages/s (peak ~50K). 500 TB/day raw &divide; 5 &asymp; 100 TB/day compressed &times; 365 &times; 5 &asymp; 180 PB.</p></div></details>
+  <details class="q"><summary>In HLD-209, how does throughput survive a 6&times; slower dedup store?</summary><div><p>The store is off the request path; Bloom negatives skip it; lookups are batched and the concurrency limit rises (Little&rsquo;s law at baseline: 465 calls/s &times; 48 ms &asymp; 22 in flight); Kafka buffers; a deadline fails open to &ldquo;enqueue&rdquo;; leases sit in a separate store.</p></div></details>
+</section>
+
+
+<section class="chapter" id="web-crawler--refs" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">D</div><div class="ch-label">Appendix</div><h2>References</h2></div>
+  <ol class="refs">
+    <li><a href="https://hld.handbook.academy/curriculum/case-studies/web-crawler/">8.8 Design a Web Crawler (Googlebot-style)</a><small>HLD Handbook · case study · CC BY-SA 4.0 · main source</small></li>
+    <li><a href="https://github.com/handbook-academy/engineering-handbook">handbook-academy/engineering-handbook</a><small>GitHub · source text of the handbook (CC BY-SA 4.0)</small></li>
+    <li><a href="https://www.hldarena.com/problems/url-web-crawler-frontier">HLD-209 Distributed Web Crawler URL Frontier &amp; Dedup</a><small>HLD Arena · practice problem spec</small></li>
+    <li><a href="https://link.springer.com/article/10.1023/A:1019213109274">Mercator: A Scalable, Extensible Web Crawler</a><small>Heydon and Najork, 1999 · cited by 8.8</small></li>
+    <li><a href="https://research.google/pubs/pub33026/">Detecting Near-Duplicates for Web Crawling</a><small>Manku, Jain, Das Sarma, WWW 2007 · cited by 8.8</small></li>
+    <li><a href="https://dl.acm.org/doi/10.1145/509907.509965">Similarity estimation techniques from rounding algorithms</a><small>Charikar, STOC 2002 · SimHash · cited by 8.8</small></li>
+    <li><a href="https://www.rfc-editor.org/rfc/rfc9309.txt">RFC 9309: Robots Exclusion Protocol</a><small>IETF, 2022 · cited by 8.8</small></li>
+    <li><a href="https://en.wikipedia.org/wiki/Bloom_filter">Bloom filter</a><small>Wikipedia · sizing formulas · cited by 8.8</small></li>
+    <li><a href="https://www.eecs.harvard.edu/~michaelm/postscripts/im2005b.pdf">Network Applications of Bloom Filters: A Survey</a><small>Broder and Mitzenmacher · cited by 8.8</small></li>
+    <li><a href="https://iipc.github.io/warc-specifications/specifications/warc-format/warc-1.1/">The WARC Format 1.1 (ISO 28500)</a><small>IIPC · cited by 8.8</small></li>
+    <li><a href="https://nlnet.nl/project/URLFrontier/">URL Frontier project</a><small>NLnet · Crawler-Commons frontier API · cited by 8.8</small></li>
+    <li><a href="https://nutch.apache.org/documentation/javadoc/api/org/apache/nutch/scoring/opic/OPICScoringFilter.html">OPICScoringFilter (Apache Nutch)</a><small>Apache Nutch · OPIC · cited by 8.8</small></li>
+    <li><a href="https://github.com/internetarchive/heritrix3/blob/master/engine/src/main/java/org/archive/crawler/frontier/BdbFrontier.java">BdbFrontier.java (Heritrix3)</a><small>Internet Archive · cited by 8.8</small></li>
+    <li><a href="https://stormcrawler.apache.org/">Apache StormCrawler</a><small>Apache Software Foundation · cited by 8.8</small></li>
+    <li><a href="https://commoncrawl.org/blog/april-2026-crawl-archive-now-available">April 2026 Crawl Archive Now Available</a><small>Common Crawl · cited by 8.8</small></li>
+    <li><a href="https://commoncrawl.org/blog/october-2024-crawl-archive-now-available">October 2024 Crawl Archive Now Available</a><small>Common Crawl · cited by 8.8</small></li>
+    <li><a href="https://commoncrawl.org/faq">Common Crawl FAQ (CCBot)</a><small>Common Crawl · cited by 8.8</small></li>
+    <li><a href="https://commoncrawl.org/about">About Common Crawl</a><small>Common Crawl · cited by 8.8</small></li>
+    <li><a href="https://developers.google.com/search/docs/crawling-indexing/googlebot">Googlebot</a><small>Google Search Central · cited by 8.8</small></li>
+    <li><a href="https://developers.google.com/search/docs/crawling-indexing/large-site-managing-crawl-budget">Large site owner&rsquo;s guide to managing your crawl budget</a><small>Google Search Central · cited by 8.8</small></li>
+    <li><a href="https://developers.google.com/search/blog/2007/09/google-duplicate-content-caused-by-url">Google, duplicate content caused by URL parameters, and you</a><small>Google Search Central blog, 2007 · cited by 8.8</small></li>
+    <li><a href="https://blog.cloudflare.com/content-independence-day-no-ai-crawl-without-compensation/">Content Independence Day: no AI crawl without compensation</a><small>Cloudflare, July 2025 · cited by 8.8</small></li>
+    <li><a href="https://www.stackmatix.com/blog/how-googlebot-crawls-single-page-applications">How Googlebot Crawls Single-Page Applications</a><small>Stackmatix · rendering cost estimate · cited by 8.8</small></li>
+    <li><a href="https://www.cpomagazine.com/data-protection/reddit-sues-anthropic-over-unauthorized-ai-training/">Reddit Sues Anthropic Over Unauthorized AI Training</a><small>CPO Magazine · cited by 8.8</small></li>
+  </ol>
+</section>
+<p class="origin">Notes made from the HLD Handbook case study 8.8 (CC BY-SA 4.0) and the HLD Arena problem HLD-209 spec, written for complete beginners. The Arena solution is our own. All credit for the original material goes to its authors.</p>
+</main>
+</html>

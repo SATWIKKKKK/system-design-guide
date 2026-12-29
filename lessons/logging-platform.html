@@ -1,0 +1,1289 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Design a logging platform</title>
+<!-- Loaded into ../index.html. Adapted from https://coderraj07.github.io/system-design-notes/platform/logging-platform.html by coderraj07, CC BY-SA 4.0 -->
+<main>
+
+
+<section class="chapter" id="logging-platform--ch1" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">01</div><div class="ch-label">The problem</div><h2>What a logging platform does, and why it is hard</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What a log line is and who reads it</li><li>Why <code>tail -f</code> stops working when you have thousands of machines</li><li>The three ways the naive design fails: cost, durability, speed</li><li>The one idea that unlocks the design: separate the <b>durability boundary</b> from the <b>query boundary</b></li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/logging-platform/#intuition">Read · HLD 8.24 Intuition</a></div>
+
+  <p>A <b>log line</b> (or log event) is one line of text a program writes about what it just did: <code>2026-05-04T10:31:07Z ERROR checkout payment timeout after 3000ms order=8812</code>. Programs write thousands of these a second. Nobody reads most of them. But when something breaks at 3 a.m., the on-call engineer needs to find the few lines that explain it, fast.</p>
+  <p>A <b>logging platform</b> collects log lines from every service, stores them safely, and lets people search them. Well-known examples: the <b>ELK</b> stack (Elasticsearch, Logstash, Kibana), <b>Splunk</b>, <b>Grafana Loki</b>, and <b>Datadog Logs</b>.</p>
+
+  <h3>Small scale is easy</h3>
+  <p>With one server, <code>tail -f app.log</code> works. With a few containers, <code>kubectl logs</code> works. One Elasticsearch node holds a startup&rsquo;s logs. Then you grow.</p>
+  <p>The handbook&rsquo;s example: 500 microservices on 3,000 pods (a pod is one running copy of a service in Kubernetes). One bad retry loop makes each pod print 1,000 errors per second. Across a 1,000-pod deployment that is 1,000 &times; 1,000 = <b>1,000,000 log events per second from one bug</b>. The search cluster runs out of memory, the queues fill, and the engineer cannot search the logs of the incident because the incident killed the logging platform.</p>
+
+  <div class="story"><p>Think of an aircraft&rsquo;s black box. It must record <em>everything</em>, it must survive the crash, and investigators must be able to find the last ten seconds quickly. A logging platform is the black box for a whole company&rsquo;s software, with one twist: the crash often happens <em>to the black box too</em>, because the same outage that floods it with messages also overloads it.</p></div>
+
+  <h3>Why &ldquo;one big index&rdquo; fails</h3>
+  <ol>
+    <li><b>Cost.</b> Indexing every field of every line costs 3&ndash;10&times; the raw data in storage. At 10 PB a year of raw logs, that is 30&ndash;100 PB of index storage.</li>
+    <li><b>Durability.</b> With no buffer between the programs and the index, a slow or dead index means lost logs.</li>
+    <li><b>Query speed.</b> Searching 30 days of data that is <em>not</em> indexed means scanning it all, which takes minutes, not seconds.</li>
+  </ol>
+
+  <div class="note key"><span class="k">The idea that unlocks the design</span><p><b>Separate the durability boundary from the query boundary.</b> A durable log (Kafka) accepts writes at any rate and keeps them for days, whatever happens downstream. A separate store (an index or a chunk store) serves searches. The two scale, fail and cost independently. Agents, parsers, tiers and retention rules are plumbing between those two boundaries.</p></div>
+
+  <h3>Why it is hard, in one list</h3>
+  <ul>
+    <li><b>Volume.</b> Up to 10 million events per second at peak, 86 TB a day.</li>
+    <li><b>Spikes come with outages.</b> Traffic is highest exactly when things break.</li>
+    <li><b>Never lose a line</b> that was accepted, even if the index is down for hours.</li>
+    <li><b>Search must be fast</b> for the last few days, cheap for the last year.</li>
+    <li><b>Noisy neighbours.</b> One team&rsquo;s bug must not starve every other team.</li>
+    <li><b>Sensitive data.</b> Logs often contain card numbers or personal data that must be scrubbed.</li>
+  </ul>
+  <div class="note interview"><span class="k">Interview angle</span><p>Say early: &ldquo;What we index at write time is what we pay for at ingest; what we don&rsquo;t index is what we pay for at query time.&rdquo; That sentence frames every later decision.</p></div>
+</section>
+
+
+<section class="chapter" id="logging-platform--ch2" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">02</div><div class="ch-label">Vocabulary</div><h2>Words you need first</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Every building block this lesson uses, in plain words</li><li>Links to the foundations lessons</li></ul></div>
+  <div class="tbl"><table>
+    <tr><th>Word</th><th>Plain meaning</th><th>Learn more</th></tr>
+    <tr><td><b>Structured log</b></td><td>A log line written as fields (JSON or similar) instead of free text, e.g. <code>{"level":"ERROR","service":"checkout","msg":"timeout"}</code>.</td><td><a href="#logging-platform--ch6">Ch 6</a></td></tr>
+    <tr><td><b>OTLP / OpenTelemetry</b></td><td>An open standard for sending logs, metrics and traces, with one shared log schema.</td><td><a href="#logging-platform--ch6">Ch 6</a></td></tr>
+    <tr><td><b>Agent</b> (Fluent Bit, Vector)</td><td>A small program on every machine that reads local log files and ships them. Run as a <b>DaemonSet</b>: one copy per Kubernetes node.</td><td><a href="#logging-platform--ch9">Ch 9</a></td></tr>
+    <tr><td><b>Queue / stream</b> (Kafka)</td><td>A durable, append-only log of messages; producers write, consumers read at their own pace.</td><td><a href="#blocks-async">Async and files</a>, <a href="#message-queue">Message queue</a></td></tr>
+    <tr><td><b>Partition</b></td><td>One slice of a Kafka topic. Order is kept within a partition; partitions spread load over machines.</td><td><a href="#logging-platform--ch9">Ch 9</a></td></tr>
+    <tr><td><b>Consumer lag</b></td><td>How far behind a consumer is: messages (or seconds) written but not yet processed.</td><td><a href="#logging-platform--ch9">Ch 9</a></td></tr>
+    <tr><td><b>Ingester</b></td><td>A worker that reads from Kafka and writes into the storage engine.</td><td><a href="#logging-platform--ch7">Ch 7</a></td></tr>
+    <tr><td><b>Inverted index</b></td><td>A map from each word to the list of entries containing it; makes word search fast. Explained from scratch in <a href="#search-engine">Design a web search engine</a>.</td><td><a href="#logging-platform--ch8">Ch 8</a></td></tr>
+    <tr><td><b>Label</b> / <b>stream</b> (Loki)</td><td>A small set of key=value tags such as <code>app="checkout"</code>. All lines with the same labels form one stream.</td><td><a href="#logging-platform--ch8">Ch 8</a></td></tr>
+    <tr><td><b>Chunk</b></td><td>A compressed block of log lines from one stream, stored as a file in object storage.</td><td><a href="#logging-platform--ch8">Ch 8</a></td></tr>
+    <tr><td><b>Columnar storage</b></td><td>Stores all values of one field together (all timestamps, then all levels...), which compresses very well.</td><td><a href="#logging-platform--ch8">Ch 8</a></td></tr>
+    <tr><td><b>Shard</b> / <b>replica</b></td><td>A slice of an index on one machine / an extra copy of it on another.</td><td><a href="#blocks-data">Storing data</a></td></tr>
+    <tr><td><b>Cardinality</b></td><td>How many different values a field has. <code>env</code> has 3; <code>user_id</code> has millions.</td><td><a href="#logging-platform--ch14">Ch 14</a></td></tr>
+    <tr><td><b>Backpressure</b></td><td>A slow downstream part telling upstream parts to slow down instead of being overwhelmed.</td><td><a href="#logging-platform--ch9">Ch 9</a></td></tr>
+    <tr><td><b>Quota</b> / <b>rate limit</b></td><td>The most a tenant may send per second; extra is rejected or sampled.</td><td><a href="#rate-limiter">Rate limiter</a></td></tr>
+    <tr><td><b>Tenant</b></td><td>One customer or team sharing the platform, with its own limits.</td><td><a href="#multi-tenant-saas">Multi-tenant SaaS</a></td></tr>
+    <tr><td><b>Hot / warm / cold / frozen</b></td><td>Storage tiers from fast and expensive (SSD) to slow and cheap (archive object storage).</td><td><a href="#logging-platform--ch11">Ch 11</a></td></tr>
+    <tr><td><b>ILM</b></td><td>Index lifecycle management: rules that move data between tiers and delete it by age.</td><td><a href="#logging-platform--ch11">Ch 11</a></td></tr>
+    <tr><td><b>BM25</b></td><td>A formula that ranks text matches by relevance.</td><td><a href="#logging-platform--ch10">Ch 10</a></td></tr>
+    <tr><td><b>Object store</b> (S3)</td><td>Cheap, durable storage for files addressed by key.</td><td><a href="#blocks-async">Async and files</a></td></tr>
+    <tr><td><b>PII</b></td><td>Personally identifiable information: names, emails, card numbers.</td><td><a href="#logging-platform--ch13">Ch 13</a></td></tr>
+    <tr><td><b>p99</b></td><td>The time 99% of requests beat.</td><td><a href="#numbers-and-estimation">Numbers</a></td></tr>
+  </table></div>
+  <div class="note tip"><span class="k">Related lessons</span><p>Logs are one of three observability signals. Metrics (numbers over time) are in <a href="#metrics-monitoring">Design a metrics and monitoring system</a>; counting events in streams is in <a href="#ad-click-aggregation">ad-click aggregation</a>; tenant isolation and metering are in <a href="#multi-tenant-saas">multi-tenant SaaS</a>. The inverted index and BM25 are shared with <a href="#search-engine">web search</a>.</p></div>
+</section>
+
+
+<section class="chapter" id="logging-platform--ch3" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">03</div><div class="ch-label">Scope</div><h2>Requirements</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Clarifying questions and assumed answers</li><li>Functional requirements from the handbook and from HLD Arena</li><li>Non-functional targets, including compliance</li><li>What we leave out</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/logging-platform/#requirements">Read · HLD 8.24 Requirements</a></div>
+
+  <h3>Clarifying questions</h3>
+  <div class="tbl"><table>
+    <tr><th>Question</th><th>Assumed answer</th></tr>
+    <tr><td>Peak ingest rate?</td><td>10M events/s peak, 1M/s average; about 3 MB/s per service at steady state</td></tr>
+    <tr><td>Retention?</td><td>30 days hot (fast), 90 days warm, 13 months cold for compliance. PCI-DSS needs 12 months, with 3 months immediately available</td></tr>
+    <tr><td>Full-text search or only filters?</td><td>Both. Engineers type free text during incidents; dashboards use label filters</td></tr>
+    <tr><td>Multi-tenant?</td><td>Yes: per-team ingest quotas and query concurrency limits</td></tr>
+    <tr><td>Query latency?</td><td>p99 under 5 s for queries spanning 7 days of hot data</td></tr>
+    <tr><td>PII in logs?</td><td>Yes. PCI-DSS requires scrubbing cardholder data before it is stored</td></tr>
+  </table></div>
+
+  <h3>Functional requirements</h3>
+  <p>From the handbook:</p>
+  <ol>
+    <li>Ingest structured and unstructured logs from any container, VM or serverless function.</li>
+    <li>Parse, enrich and optionally sample logs in the pipeline.</li>
+    <li>Full-text search with relevance ranking (BM25) over hot data.</li>
+    <li>Label-based filtering with sub-second response for recent logs.</li>
+    <li>Tiered retention with automatic lifecycle transitions.</li>
+    <li>Per-tenant rate limiting and quota enforcement.</li>
+  </ol>
+  <p>HLD Arena&rsquo;s HLD-225 states four requirements (solved in <a href="#logging-platform--ch15">Chapter 15</a>):</p>
+  <ul>
+    <li><b>FR-1</b> <code>POST /v1/logs/ingest</code> buffers high-throughput log batches keyed by <code>tenant_service</code>.</li>
+    <li><b>FR-2</b> <code>GET /v1/logs/search?service={tenant_service}</code> queries recent indexed logs for incident triage.</li>
+    <li><b>FR-3</b> <code>PATCH</code> and <code>DELETE /v1/logs/ingest/{tenant_service}</code> update, revoke or delete entries, with a bounded TTL or explicit cache/index invalidation.</li>
+    <li><b>FR-4</b> Survive gray latency spikes in the indexing storage during production-outage log storms.</li>
+  </ul>
+
+  <h3>Non-functional requirements</h3>
+  <div class="tbl"><table>
+    <tr><th>Quality</th><th>Target</th><th>Plain meaning</th></tr>
+    <tr><td>Ingestion</td><td>10M events/s peak, lossless up to a 2&times; burst</td><td>Even 20M/s for a while must not lose data</td></tr>
+    <tr><td>Latency</td><td>p99 &lt; 5 s for 7-day queries; p99 &lt; 30 s for 30-day queries</td><td>Recent searches feel quick; month-long ones are allowed to be slow</td></tr>
+    <tr><td>Availability</td><td>99.9% write path, 99.95% read path</td><td>Writes may fail ~8.8 hours a year (0.001 &times; 8,760 h); reads ~4.4 hours</td></tr>
+    <tr><td>Durability</td><td>Zero log loss during downstream outages up to 24 hours</td><td>The buffer must hold at least a day</td></tr>
+    <tr><td>Compliance</td><td>SOX 7 years, HIPAA 6 years, PCI-DSS 12 months</td><td>Some logs must be kept for years, cheaply</td></tr>
+  </table></div>
+  <p>Read availability is higher than write availability because during an outage the logs are the main tool for fixing it, and agents can buffer writes for a while.</p>
+
+  <h3>Out of scope</h3>
+  <ul>
+    <li>Metrics and traces storage (see <a href="#metrics-monitoring">metrics and monitoring</a>), except linking logs to traces by id.</li>
+    <li>Building dashboards and the UI itself (we assume Grafana, Kibana or similar).</li>
+    <li>Security analytics (SIEM) rules beyond basic alerting.</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="logging-platform--ch4" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">04</div><div class="ch-label">Estimates</div><h2>Back-of-the-envelope numbers, worked</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Bandwidth, daily volume, hot and cold storage, Kafka buffer size</li><li>Compression ratios and index overhead</li><li>What it would cost on a SaaS product</li><li>One handbook figure that does not add up, and why that is fine</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/logging-platform/#capacity-estimation">Read · HLD 8.24 Capacity estimation</a></div>
+  <p>Method refresher: <a href="#numbers-and-estimation">Numbers, latency and estimation</a>. One day has 86,400 seconds.</p>
+  <ol class="steps">
+    <li><b>Peak events:</b> 1,000 services &times; 10,000 events/s at peak = <b>10M events/s</b>. Average is 1M/s.</li>
+    <li><b>Event size:</b> 1 KB (a JSON structured log with attributes).</li>
+    <li><b>Peak bandwidth:</b> 10M &times; 1 KB = <b>10 GB/s</b> = 80 Gbit/s into the platform.</li>
+    <li><b>Daily raw volume:</b> 1M events/s (average) &times; 1 KB &times; 86,400 s = 86,400,000,000 KB = <b>86.4 TB/day</b>. Per year: 86.4 &times; 365 &asymp; 31.5 PB raw.</li>
+    <li><b>30 days hot, uncompressed:</b> 86.4 TB &times; 30 = <b>2.6 PB</b>.</li>
+    <li><b>30 days hot, compressed 15&times;</b> (ClickHouse-style columnar): 2,592 TB &divide; 15 &asymp; <b>173 TB</b>. With 2 copies for safety: ~346 TB. At an assumed 6 TB usable per node (8 TB NVMe at 75% full), about 58 hot nodes.</li>
+    <li><b>13 months cold, compressed:</b> 86.4 TB &times; 395 days &divide; 15 &asymp; <b>2.3 PB</b>. (The handbook writes ~1.2 PB; see the note.)</li>
+    <li><b>Kafka buffer, 7 days:</b> 86.4 TB &times; 7 &asymp; <b>605 TB</b> before replication; with replication factor 3, 1.8 PB of disk, unless producers compress batches (JSON logs often compress several times with zstd).</li>
+    <li><b>Kafka partitions at peak:</b> assuming one partition comfortably takes 10 MB/s (an assumption), 10 GB/s &divide; 10 MB/s = <b>1,000 partitions</b>.</li>
+    <li><b>Queries:</b> about <b>500 QPS</b> on the hot path, mostly engineers during incidents. Write : read is roughly 100 : 1, because most logs are never searched.</li>
+  </ol>
+  <div class="note careful"><span class="k">Check the arithmetic, even in good sources</span><p>86.4 TB &times; 395 &divide; 15 is about 2,275 TB, not 1.2 PB. To land at 1.2 PB you need roughly 28&times; compression (86.4 &times; 395 &divide; 1,200 &asymp; 28), which is plausible with domain-specific compression such as CLP or with heavy sampling of old INFO logs. In an interview, pointing this out calmly (&ldquo;at 15&times; it is 2.3 PB; 1.2 PB needs about 28&times;&rdquo;) shows you actually do the maths.</p></div>
+
+  <h3>Key ratios</h3>
+  <div class="tbl"><table>
+    <tr><th>Ratio</th><th>Value</th><th>What it means</th></tr>
+    <tr><td>Compression, columnar + ZSTD</td><td>15&ndash;20&times;</td><td>1 TB of raw JSON logs becomes 50&ndash;67 GB</td></tr>
+    <tr><td>Compression, CLP (domain-specific)</td><td>169&times;</td><td>Uber&rsquo;s figure on Spark logs (<a href="#logging-platform--ch12">Ch 12</a>)</td></tr>
+    <tr><td>Elasticsearch index overhead</td><td>3&ndash;10&times; raw</td><td>Inverted index + stored original document (<code>_source</code>)</td></tr>
+    <tr><td>Write : read</td><td>~100 : 1</td><td>Optimise ingest cost first</td></tr>
+  </table></div>
+
+  <h3>What this costs on a SaaS product</h3>
+  <ul>
+    <li><b>Datadog</b> charges about $0.10 per GB ingested (indexing is charged separately). 86,400 GB/day &times; $0.10 = $8,640/day &asymp; <b>$3.2M a year</b> for ingestion alone.</li>
+    <li><b>Splunk</b> (bought by Cisco, March 2024) lists at $150&ndash;225 per GB/day. If that is an annual price per GB of daily volume (our reading of the pricing articles; check with the vendor), 86,400 &times; $150 &asymp; <b>$13M a year</b>.</li>
+  </ul>
+  <p>These numbers are why large companies build their own platform, and why compression, sampling and tiering matter so much.</p>
+</section>
+
+
+<section class="chapter" id="logging-platform--ch5" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">05</div><div class="ch-label">Interface</div><h2>API design</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Ingest, search, stream filter, live tail and retention endpoints</li><li>What the error codes mean for backpressure</li><li>The Arena variant of the API</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/logging-platform/#api-design">Read · HLD 8.24 API design</a></div>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Ships a batch of log records in the OpenTelemetry format. The answer says how many were accepted, or tells the sender to slow down.</p>
+    <div class="code"><pre><code>POST /v1/ingest
+Content-Type: application/x-protobuf        (OTLP)
+Body: ExportLogsServiceRequest { resource_logs: [ ... ] }
+
+200 OK  { "accepted": 50000 }
+429 Too Many Requests   (tenant over quota; Retry-After: 2)
+503 Service Unavailable (backpressure: buffer cannot accept right now)</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>OTLP / protobuf</dt><dd>a compact binary encoding of the standard OpenTelemetry log schema; smaller and faster to parse than JSON</dd>
+      <dt>resource_logs</dt><dd>logs grouped by the resource that produced them (service, pod), so shared fields are sent once</dd>
+      <dt>accepted</dt><dd>only counts records that are now <em>durable</em> (written to Kafka). Never acknowledge before that</dd>
+      <dt>429</dt><dd>this tenant sent more than its quota; the agent waits and retries with exponential backoff</dd>
+      <dt>503</dt><dd>the platform itself cannot accept now; the agent buffers on local disk and retries</dd>
+    </dl>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Four ways to read: relevance-ranked full-text search, label-filtered streams, a live tail, and the retention policies.</p>
+    <div class="code"><pre><code>GET /v1/search?query=error+timeout&amp;start=2026-05-01T00:00:00Z&amp;end=2026-05-04T00:00:00Z&amp;limit=100
+  → 200 { "hits": [ ... ], "total": 4521, "next_cursor": "..." }
+
+GET /v1/streams?labels={app="checkout",env="prod"}&amp;start=...&amp;end=...&amp;filter=|="timeout"
+  → 200 { "streams": [ ... ], "stats": { "bytes_processed": "2.1GB" } }
+
+POST /v1/tail        (WebSocket upgrade; streams new lines matching a label selector)
+
+GET /v1/retention/policies
+  → 200 { "policies": [ { "name": "hot", "days": 30 }, ... ] }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>/v1/search</dt><dd>full-text search with BM25 ranking over an inverted index (Elasticsearch style)</dd>
+      <dt>/v1/streams</dt><dd>label selector + grep filter, Loki style; results in time order. <code>bytes_processed</code> shows how much was scanned, a useful cost signal</dd>
+      <dt>next_cursor</dt><dd>an opaque position for the next page; safer than numeric offsets while new logs arrive</dd>
+      <dt>/v1/tail</dt><dd>a WebSocket stays open and pushes matching lines as they arrive (see <a href="#blocks-async">real-time communication</a>)</dd>
+    </dl>
+  </div>
+
+  <h3>The Arena variant (HLD-225)</h3>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>The same ideas with HLD-225&rsquo;s paths: batches keyed by <code>tenant_service</code>, a per-service search, and admin calls that change or remove a tenant-service.</p>
+    <div class="code"><pre><code>POST /v1/logs/ingest
+  {"tenant_service": "acme:checkout", "batch_id": "b-7f21", "records": [ {...}, ... ]}
+  → 202 Accepted {"batch_id": "b-7f21", "accepted": 100}
+
+GET /v1/logs/search?service=acme:checkout&amp;q=timeout&amp;since=15m&amp;limit=50
+  → 200 {"hits": [...], "took_ms": 41, "partial": false}
+
+PATCH  /v1/logs/ingest/acme:checkout   {"retention_days": 3, "quota_eps": 5000}  → 200 {"version": 8}
+DELETE /v1/logs/ingest/acme:checkout                                            → 202 (revoked; purge running)</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>tenant_service</dt><dd>tenant + service; the partition key in Kafka and the routing key in the index</dd>
+      <dt>batch_id</dt><dd>chosen by the sender. A retried batch with the same id is stored once (<b>idempotent</b>, see <a href="#blocks-async">idempotency</a>)</dd>
+      <dt>202 Accepted</dt><dd>durable in the buffer, searchable within ~5 s</dd>
+      <dt>partial</dt><dd>true if some index shards timed out; the engineer still gets what was found</dd>
+      <dt>PATCH / DELETE</dt><dd>change quota or retention; or revoke ingestion and remove the data</dd>
+    </dl>
+  </div>
+</section>
+
+
+<section class="chapter" id="logging-platform--ch6" style="--hue:var(--c6)">
+  <div class="ch-head"><div class="ch-num">06</div><div class="ch-label">Storage</div><h2>Data model: one log record, three ways to store it</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The OpenTelemetry log record, field by field</li><li>The severity number table</li><li>How Elasticsearch, Loki and ClickHouse key and partition logs</li><li>A ClickHouse table you could actually create</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/logging-platform/#data-model">Read · HLD 8.24 Data model</a><a class="watch" href="https://opentelemetry.io/docs/specs/otel/logs/data-model/">Read · OpenTelemetry logs data model</a></div>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>The canonical shape of one log record in OpenTelemetry. Every backend stores some version of these fields.</p>
+    <div class="code"><pre><code>LogRecord {
+  timestamp:          uint64   (nanoseconds since epoch, when it happened)
+  observed_timestamp: uint64   (when the collector saw it)
+  trace_id:           bytes    (W3C trace id, links the log to a trace)
+  span_id:            bytes
+  severity_number:    int      (1-24)
+  severity_text:      string   ("ERROR", "Warning", ...)
+  body:               AnyValue (free text or structured value)
+  resource:           { service.name, k8s.pod.name, ... }
+  attributes:         map&lt;string, AnyValue&gt;
+}</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>timestamp vs observed_timestamp</dt><dd>two clocks: when the event happened, and when it was collected. A big gap reveals a slow pipeline</dd>
+      <dt>trace_id, span_id</dt><dd>let the UI jump from a log line to the request trace it belongs to, and back</dd>
+      <dt>severity_number</dt><dd>a number so &ldquo;Error&rdquo;, &ldquo;ERR&rdquo; and &ldquo;Severe&rdquo; from different languages compare the same way</dd>
+      <dt>resource</dt><dd>who produced it (service, pod, host); low cardinality, good for labels</dd>
+      <dt>attributes</dt><dd>anything else (order id, latency); often high cardinality, so not good as labels</dd>
+    </dl>
+  </div>
+  <div class="tbl"><table>
+    <tr><th>severity_number</th><th>1&ndash;4</th><th>5&ndash;8</th><th>9&ndash;12</th><th>13&ndash;16</th><th>17&ndash;20</th><th>21&ndash;24</th></tr>
+    <tr><td>Bucket</td><td>TRACE</td><td>DEBUG</td><td>INFO</td><td>WARN</td><td>ERROR</td><td>FATAL</td></tr>
+  </table></div>
+  <p>With one numeric scale, a rule such as &ldquo;keep every record with severity_number &ge; 13, sample 1% of the rest&rdquo; works for every language.</p>
+
+  <h3>How each backend lays out the data</h3>
+  <div class="tbl"><table>
+    <tr><th>Backend</th><th>Primary key</th><th>Partitioning</th><th>Index type</th></tr>
+    <tr><td>Elasticsearch</td><td><code>_id</code> (auto)</td><td>One index per day (or hour), ILM rollover; each index split into shards</td><td>Inverted index on every field</td></tr>
+    <tr><td>Loki</td><td>(tenant, label set, timestamp)</td><td>Consistent hash ring assigns streams to ingesters</td><td>Small label index (TSDB) only</td></tr>
+    <tr><td>ClickHouse</td><td>(service, timestamp)</td><td>MergeTree table partitioned by day</td><td>Sparse primary index + bloom-filter skip indexes</td></tr>
+  </table></div>
+  <p>A <b>consistent hash ring</b> spreads keys over machines so that adding a machine moves only a small share of keys (<a href="#blocks-data">consistent hashing</a>). A <b>bloom filter</b> is a tiny bitmap that answers &ldquo;definitely not here&rdquo; or &ldquo;maybe here&rdquo;, so a query can skip blocks that cannot match.</p>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Creates a ClickHouse log table: sorted by service then time, partitioned by day, with token and trace-id skip indexes, and automatic deletion after 30 days.</p>
+    <div class="code"><pre><code>CREATE TABLE logs
+(
+    timestamp        DateTime64(9),
+    service          LowCardinality(String),
+    severity_number  UInt8,
+    trace_id         String,
+    body             String CODEC(ZSTD(3)),
+    attributes       Map(LowCardinality(String), String),
+    INDEX body_tokens body     TYPE tokenbf_v1(32768, 3, 0) GRANULARITY 4,
+    INDEX trace_bf    trace_id TYPE bloom_filter(0.01)      GRANULARITY 4
+)
+ENGINE = MergeTree
+PARTITION BY toDate(timestamp)
+ORDER BY (service, timestamp)
+TTL toDateTime(timestamp) + INTERVAL 30 DAY;</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>LowCardinality(String)</dt><dd>stores repeated strings (service names) as small dictionary codes; compresses very well</dd>
+      <dt>CODEC(ZSTD(3))</dt><dd>compress the body column with zstd level 3</dd>
+      <dt>tokenbf_v1</dt><dd>a bloom filter of the words in each block of rows, so <code>hasToken(body, 'timeout')</code> can skip blocks without that word. Not a full inverted index and no BM25 ranking</dd>
+      <dt>bloom_filter(0.01)</dt><dd>1% false-positive rate; finds all lines of one trace without scanning everything</dd>
+      <dt>ORDER BY (service, timestamp)</dt><dd>rows for one service sit together in time order, so &ldquo;checkout, last 15 minutes&rdquo; reads a narrow range</dd>
+      <dt>TTL ... 30 DAY</dt><dd>old rows are dropped automatically: retention as configuration</dd>
+    </dl>
+    <p class="result"><b>So:</b> this is the &ldquo;columnar&rdquo; option from <a href="#logging-platform--ch8">Chapter 8</a>: very cheap storage, fast filters and aggregations, but no relevance ranking.</p>
+  </div>
+</section>
+
+
+<section class="chapter" id="logging-platform--ch7" style="--hue:var(--c7)">
+  <div class="ch-head"><div class="ch-num">07</div><div class="ch-label">Big picture</div><h2>Architecture and the life of a log line</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The canonical pipeline: agents → Kafka → ingesters → hot index → warm and cold tiers</li><li>Write path, read path and alert path step by step</li><li>A sequence diagram of one log line from print to search result</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/logging-platform/#high-level-architecture">Read · HLD 8.24 Architecture</a></div>
+
+  <div class="story"><p>Think of a postal system. Every building has a mailroom (the agent) that collects letters, removes anything forbidden, and bags them. Bags go to a huge sorting warehouse (Kafka) that never refuses a bag and keeps them for a week. Delivery vans (ingesters) take bags from the warehouse at whatever pace the post offices (indexes) can handle. Old letters move to a cheap storage depot, then to an archive in the countryside.</p></div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 360" role="img" aria-label="Logging pipeline: pods, agents, Kafka buffer, ingesters, hot index, warm and cold tiers, query frontend, UI and alerting">
+      <defs><marker id="lp-a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="36" width="110" height="96" rx="10" class="d-box"/><text x="75" y="56" text-anchor="middle" class="d-tb">App fleet</text><text x="75" y="78" text-anchor="middle" class="d-ts">pod A stdout</text><text x="75" y="96" text-anchor="middle" class="d-ts">pod B stdout</text><text x="75" y="114" text-anchor="middle" class="d-ts">pod N stdout</text>
+      <rect x="150" y="54" width="120" height="60" rx="10" class="d-box"/><text x="210" y="76" text-anchor="middle" class="d-tb">Agents</text><text x="210" y="93" text-anchor="middle" class="d-ts">Fluent Bit / Vector</text><text x="210" y="108" text-anchor="middle" class="d-ts">parse, sample, scrub</text>
+      <rect x="290" y="54" width="110" height="60" rx="10" class="d-soft"/><text x="345" y="80" text-anchor="middle" class="d-tb">Kafka buffer</text><text x="345" y="98" text-anchor="middle" class="d-ts">7-day retention</text>
+      <rect x="420" y="54" width="120" height="60" rx="10" class="d-box"/><text x="480" y="80" text-anchor="middle" class="d-tb">Ingesters</text><text x="480" y="98" text-anchor="middle" class="d-ts">rate limit, enrich</text>
+      <rect x="560" y="30" width="120" height="56" rx="10" class="d-soft"/><text x="620" y="54" text-anchor="middle" class="d-tb">Hot index</text><text x="620" y="72" text-anchor="middle" class="d-ts">ES / ClickHouse</text>
+      <rect x="560" y="150" width="120" height="50" rx="10" class="d-box"/><text x="620" y="171" text-anchor="middle" class="d-tb">Warm tier</text><text x="620" y="188" text-anchor="middle" class="d-ts">Parquet on S3</text>
+      <rect x="560" y="260" width="120" height="50" rx="10" class="d-box"/><text x="620" y="281" text-anchor="middle" class="d-tb">Cold tier</text><text x="620" y="298" text-anchor="middle" class="d-ts">S3 Glacier</text>
+      <line x1="130" y1="84" x2="148" y2="84" class="d-line" marker-end="url(#lp-a1)"/>
+      <line x1="270" y1="84" x2="288" y2="84" class="d-hue" marker-end="url(#lp-a1)"/>
+      <text x="280" y="134" text-anchor="middle" class="d-ts">batched OTLP</text>
+      <line x1="400" y1="84" x2="418" y2="84" class="d-hue" marker-end="url(#lp-a1)"/>
+      <line x1="540" y1="72" x2="558" y2="62" class="d-hue" marker-end="url(#lp-a1)"/>
+      <line x1="540" y1="104" x2="562" y2="150" class="d-line" marker-end="url(#lp-a1)"/>
+      <line x1="640" y1="86" x2="640" y2="148" class="d-line d-dash" marker-end="url(#lp-a1)"/><text x="632" y="122" text-anchor="end" class="d-ts">age &gt; 30 d</text>
+      <line x1="640" y1="200" x2="640" y2="258" class="d-line d-dash" marker-end="url(#lp-a1)"/><text x="632" y="234" text-anchor="end" class="d-ts">age &gt; 90 d</text>
+      <rect x="330" y="200" width="150" height="50" rx="10" class="d-box"/><text x="405" y="221" text-anchor="middle" class="d-tb">Query frontend</text><text x="405" y="238" text-anchor="middle" class="d-ts">split, cache, scatter</text>
+      <line x1="572" y1="86" x2="470" y2="198" class="d-line" marker-end="url(#lp-a1)"/>
+      <line x1="560" y1="180" x2="482" y2="215" class="d-line" marker-end="url(#lp-a1)"/>
+      <rect x="330" y="296" width="150" height="44" rx="10" class="d-box"/><text x="405" y="322" text-anchor="middle" class="d-tb">Grafana / Kibana</text>
+      <line x1="405" y1="250" x2="405" y2="294" class="d-line" marker-end="url(#lp-a1)"/>
+      <rect x="150" y="200" width="140" height="50" rx="10" class="d-box"/><text x="220" y="221" text-anchor="middle" class="d-tb">Alert rules</text><text x="220" y="238" text-anchor="middle" class="d-ts">every 30 s</text>
+      <line x1="330" y1="225" x2="292" y2="225" class="d-line" marker-end="url(#lp-a1)"/>
+      <rect x="150" y="296" width="140" height="44" rx="10" class="d-box"/><text x="220" y="322" text-anchor="middle" class="d-tb">PagerDuty / Slack</text>
+      <line x1="220" y1="250" x2="220" y2="294" class="d-line" marker-end="url(#lp-a1)"/>
+    </svg>
+    <figcaption>Agents collect and scrub on each host; Kafka is the durability boundary; ingesters write to the hot index; lifecycle rules move data to warm and cold tiers; the query frontend splits and scatters searches; alert rules run every 30 seconds.</figcaption>
+  </figure>
+
+  <h3>Write path</h3>
+  <ol class="steps">
+    <li>An app prints to stdout. The container runtime writes it to a file on the node.</li>
+    <li>The <b>agent</b> on that node (Fluent Bit or Vector) tails the file, parses the line into fields (JSON, logfmt or regex), <b>scrubs PII</b>, <b>samples</b> chatty INFO traffic, and batches records.</li>
+    <li>The agent produces each batch to <b>Kafka</b>. If Kafka is briefly unreachable, the agent buffers on local disk.</li>
+    <li><b>Ingester</b> workers consume partitions, enforce per-tenant rate limits, add metadata (region, team), and write to the <b>hot index</b>.</li>
+    <li>With 7-day Kafka retention, a 24-hour downstream outage creates a backlog, not data loss. Meta&rsquo;s Scribe does this at more than 2.5 TB/s in and 7 TB/s out, with over 40 components.</li>
+    <li>Lifecycle rules later move data to the <b>warm</b> tier (compressed Parquet on S3) and then <b>cold</b> (Glacier).</li>
+  </ol>
+  <h3>Read path</h3>
+  <ol class="steps">
+    <li>An engineer searches in Grafana or Kibana. The request reaches the <b>query frontend</b>.</li>
+    <li>The frontend <b>splits</b> the time range into slices (for example one per hour or day) and checks a result cache for slices it already knows.</li>
+    <li>It <b>scatters</b> recent slices to the hot index and older ones to the warm tier, in parallel. For Loki-style storage it fetches many chunks from S3 at once.</li>
+    <li>It <b>merges</b> the partial results (by score or by time), applies the limit, and returns hits with a cursor.</li>
+  </ol>
+  <h3>Alert path</h3>
+  <p>Streaming queries over recent data check error-rate thresholds every 30 seconds. Firing alerts go through Alertmanager to PagerDuty or Slack. (At scale, alert evaluation moves off the index to a stream consumer; see the follow-ups in <a href="#logging-platform--ch17">Chapter 17</a>.)</p>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 380" role="img" aria-label="Sequence: agent produces to Kafka, ingester bulk-writes to index, engineer searches through the query frontend">
+      <defs><marker id="lp-a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="14" width="90" height="32" rx="8" class="d-box"/><text x="55" y="35" text-anchor="middle" class="d-tb">Agent</text>
+      <rect x="120" y="14" width="90" height="32" rx="8" class="d-soft"/><text x="165" y="35" text-anchor="middle" class="d-tb">Kafka</text>
+      <rect x="230" y="14" width="90" height="32" rx="8" class="d-box"/><text x="275" y="35" text-anchor="middle" class="d-tb">Ingester</text>
+      <rect x="345" y="14" width="100" height="32" rx="8" class="d-soft"/><text x="395" y="35" text-anchor="middle" class="d-tb">Hot index</text>
+      <rect x="465" y="14" width="100" height="32" rx="8" class="d-box"/><text x="515" y="35" text-anchor="middle" class="d-tb">Query FE</text>
+      <rect x="585" y="14" width="100" height="32" rx="8" class="d-box"/><text x="635" y="35" text-anchor="middle" class="d-tb">Engineer</text>
+      <line x1="55" y1="46" x2="55" y2="370" class="d-line d-dash"/>
+      <line x1="165" y1="46" x2="165" y2="370" class="d-line d-dash"/>
+      <line x1="275" y1="46" x2="275" y2="370" class="d-line d-dash"/>
+      <line x1="395" y1="46" x2="395" y2="370" class="d-line d-dash"/>
+      <line x1="515" y1="46" x2="515" y2="370" class="d-line d-dash"/>
+      <line x1="635" y1="46" x2="635" y2="370" class="d-line d-dash"/>
+      <line x1="55" y1="80" x2="163" y2="80" class="d-hue" marker-end="url(#lp-a2)"/><text x="110" y="73" text-anchor="middle" class="d-ts">produce batch</text>
+      <line x1="165" y1="106" x2="57" y2="106" class="d-line d-dash" marker-end="url(#lp-a2)"/><text x="110" y="99" text-anchor="middle" class="d-ts">ack (durable)</text>
+      <line x1="275" y1="140" x2="167" y2="140" class="d-line" marker-end="url(#lp-a2)"/><text x="220" y="133" text-anchor="middle" class="d-ts">poll</text>
+      <line x1="165" y1="164" x2="273" y2="164" class="d-line d-dash" marker-end="url(#lp-a2)"/><text x="220" y="157" text-anchor="middle" class="d-ts">records</text>
+      <line x1="275" y1="196" x2="393" y2="196" class="d-hue" marker-end="url(#lp-a2)"/><text x="335" y="189" text-anchor="middle" class="d-ts">bulk write</text>
+      <text x="403" y="222" class="d-ts">refresh (~1 s): searchable</text>
+      <line x1="275" y1="246" x2="167" y2="246" class="d-line" marker-end="url(#lp-a2)"/><text x="220" y="239" text-anchor="middle" class="d-ts">commit offset</text>
+      <line x1="635" y1="278" x2="517" y2="278" class="d-hue" marker-end="url(#lp-a2)"/><text x="576" y="271" text-anchor="middle" class="d-ts">search</text>
+      <line x1="515" y1="304" x2="397" y2="304" class="d-line" marker-end="url(#lp-a2)"/><text x="456" y="297" text-anchor="middle" class="d-ts">per-slice query</text>
+      <line x1="395" y1="330" x2="513" y2="330" class="d-line d-dash" marker-end="url(#lp-a2)"/><text x="456" y="323" text-anchor="middle" class="d-ts">hits</text>
+      <line x1="515" y1="356" x2="633" y2="356" class="d-hue" marker-end="url(#lp-a2)"/><text x="576" y="349" text-anchor="middle" class="d-ts">merged results</text>
+    </svg>
+    <figcaption>The agent is told &ldquo;done&rdquo; as soon as Kafka has the batch. The ingester commits its Kafka offset only after the index accepted the write, so a crash replays records instead of losing them.</figcaption>
+  </figure>
+  <div class="note key"><span class="k">Order of operations matters</span><p>The ingester writes to the index <em>first</em> and commits its Kafka offset <em>second</em>. If it crashes in between, the records are read again and re-written. To make that harmless, give each record a deterministic id (for example batch id + position) so a re-write overwrites instead of duplicating. That is at-least-once delivery made effectively exactly-once by idempotent writes.</p></div>
+</section>
+
+
+<section class="chapter" id="logging-platform--ch8" style="--hue:var(--c8)">
+  <div class="ch-head"><div class="ch-num">08</div><div class="ch-label">Deep dive 1</div><h2>Index everything, index labels, or go columnar</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>How Elasticsearch, Loki and ClickHouse store logs</li><li>What the same 1 GB of logs costs in each</li><li>Who should pick which</li><li>The 2021&ndash;2024 licensing and ownership changes you should know</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/logging-platform/#index-based-vs-label-based-storage">Read · HLD 8.24 Index vs label storage</a></div>
+  <p>The biggest decision: <b>how much do you index at write time?</b></p>
+  <div class="story"><p>A library can catalogue every word of every book (slow and expensive to set up, instant to search), or only catalogue each book&rsquo;s shelf and subject (cheap to set up; to find a sentence you pull the right shelf&rsquo;s books and skim them), or shrink-wrap the books into compact boxes sorted by subject and date (very cheap to store, fast to count, but you still skim to find a sentence).</p></div>
+
+  <div class="compare">
+    <div><h4>Index everything (Elasticsearch, Splunk)</h4><p>Every field of every record is split into words and added to an inverted index. Each Elasticsearch index is divided into shards; each shard is a self-contained Lucene index with posting lists. Any field query is fast.</p><p><b>Cost:</b> 3&ndash;10&times; raw size (index + stored <code>_source</code>); ingest CPU dominated by tokenising.</p></div>
+    <div><h4>Index labels only (Grafana Loki)</h4><p>Only a few stream labels (typically under 15 per stream) are indexed. Bodies are compressed into chunks in S3/GCS. The distributor hashes each stream&rsquo;s labels on a ring to pick an ingester, which builds chunks per (tenant, label set) and flushes them with a TSDB index of label → chunk.</p><p><b>Cost:</b> cheap ingest; full-text search is a parallel <em>grep</em> over the chunks.</p></div>
+    <div><h4>Columnar (ClickHouse)</h4><p>No traditional index. Data is stored column by column with LZ4/ZSTD at 15&ndash;20&times; compression. MergeTree primary keys give sparse ordering; bloom-filter skip indexes speed up high-cardinality lookups.</p><p><b>Cost:</b> very cheap storage and fast aggregations; no native BM25.</p></div>
+  </div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 280" role="img" aria-label="Bar chart: storage used by 1 GB of raw logs in Elasticsearch, Loki, ClickHouse and CLP">
+      <text x="20" y="22" class="d-th">STORAGE FOR THE SAME 1 GB OF RAW LOGS (scale: 100 px = 1 GB)</text>
+      <text x="150" y="58" text-anchor="end" class="d-tb">Raw logs</text>
+      <rect x="160" y="44" width="100" height="22" rx="4" class="d-box"/><text x="268" y="60" class="d-ts">1 GB</text>
+      <text x="150" y="102" text-anchor="end" class="d-tb">Elasticsearch</text>
+      <rect x="160" y="88" width="300" height="22" rx="4" class="d-soft"/><rect x="460" y="88" width="200" height="22" rx="4" class="d-box"/><rect x="460" y="88" width="200" height="22" rx="4" class="d-bad d-dash"/>
+      <text x="310" y="126" text-anchor="middle" class="d-ts">3–5 GB: inverted index + _source</text>
+      <text x="150" y="160" text-anchor="end" class="d-tb">Loki</text>
+      <rect x="160" y="146" width="110" height="22" rx="4" class="d-soft"/><text x="278" y="162" class="d-ts">~1.1 GB: chunks + label index</text>
+      <text x="150" y="204" text-anchor="end" class="d-tb">ClickHouse</text>
+      <rect x="160" y="190" width="15" height="22" rx="3" class="d-fill"/><text x="183" y="206" class="d-ts">50–150 MB: columnar + ZSTD, 15–20×</text>
+      <text x="150" y="248" text-anchor="end" class="d-tb">CLP</text>
+      <rect x="160" y="234" width="3" height="22" class="d-fill"/><text x="171" y="250" class="d-ts">~6 MB: 169×, log templates + variables</text>
+    </svg>
+    <figcaption>Same input, very different bills. Elasticsearch&rsquo;s range (3&ndash;5 GB) is shown solid to 3 GB and dashed to 5 GB. ClickHouse and CLP avoid per-field inverted indexes.</figcaption>
+  </figure>
+  <p>Elasticsearch gives sub-second arbitrary queries but uses 10&ndash;50&times; more storage than Loki in the handbook&rsquo;s comparison. Loki is cheap to ingest but slow for free-text search. Character.AI chose ClickHouse over Loki because, as their engineers put it, with label systems you must know your log structure ahead of time, and during incidents engineers need free-text keyword search.</p>
+  <div class="tbl"><table>
+    <tr><th>If your users mostly&hellip;</th><th>Pick</th><th>Because</th></tr>
+    <tr><td>Search free text daily during incidents, security and compliance investigations</td><td>Elasticsearch / OpenSearch, or ClickHouse with token bloom filters</td><td>Fast arbitrary queries; BM25 relevance (Elasticsearch only)</td></tr>
+    <tr><td>Debug occasionally, know which service to look at, are cost-sensitive</td><td>Loki</td><td>10&ndash;50&times; cheaper; label selectors narrow the scan</td></tr>
+    <tr><td>Have huge volumes of structured logs and want aggregations</td><td>ClickHouse</td><td>15&ndash;20&times; compression, fast GROUP BY</td></tr>
+    <tr><td>Are a large, diverse organisation</td><td>Both: ELK for security/compliance, Loki for app debugging</td><td>Each team pays for what it needs</td></tr>
+  </table></div>
+
+  <div class="note tip"><span class="k">Ecosystem context (as of May 2026, per the handbook)</span><ul>
+    <li>Elasticsearch moved from Apache 2.0 to ELv2 + SSPL in January 2021, and added AGPL as a third option in September 2024 (OSI-approved open source again).</li>
+    <li>AWS forked it as <b>OpenSearch</b> in April 2021; OpenSearch moved to the Linux Foundation in September 2024.</li>
+    <li>Cisco acquired Splunk in March 2024 for $28 billion.</li>
+    <li>Alternatives: Datadog Logs (SaaS, per-GB), Grafana Loki, VictoriaLogs (single binary, the handbook says about 30&times; less RAM than Elasticsearch), and ClickHouse-based stacks.</li>
+  </ul></div>
+</section>
+
+
+<section class="chapter" id="logging-platform--ch9" style="--hue:var(--c9)">
+  <div class="ch-head"><div class="ch-num">09</div><div class="ch-label">Deep dive 2</div><h2>The ingestion pipeline and backpressure</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Three failures the pipeline must survive</li><li>The agent layer and the Kafka buffer, with a real outage</li><li>Partitioning by tenant, quotas, 429s and sampling</li><li>Backlog maths: how long it takes to catch up</li><li>The handbook&rsquo;s burst exercise, worked</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/logging-platform/#ingestion-pipeline-with-backpressure">Read · HLD 8.24 Ingestion with backpressure</a></div>
+  <p>The path from a running process to durable storage must survive: (1) the store being slow, (2) one service flooding logs, and (3) a network partition between agents and the cluster.</p>
+
+  <h3>Agent layer</h3>
+  <p><b>Fluent Bit</b> runs as a DaemonSet with about 1 MB of baseline memory, against roughly 40 MB for Fluentd (handbook figures). It tails container log files, parses, scrubs PII, and produces batches to Kafka. On-disk buffering at the agent covers short Kafka outages. But agent buffers are finite: when they fill, agents drop logs <em>silently</em>.</p>
+
+  <h3>The Kafka buffer: the durability boundary</h3>
+  <p>With 7-day retention, a multi-hour downstream outage becomes a bounded backlog. The handbook&rsquo;s real example: Datadog&rsquo;s incident of 8 March 2023. A <code>systemd-networkd</code> restart cut network connectivity from 06:00 UTC; on AWS about 60% of instances were terminated and replaced by 08:00 UTC; recovery then ran at roughly twice normal throughput while the platform worked through the backlog. Buffers are what make such recovery possible.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 290" role="img" aria-label="Kafka topic partitioned by hash of tenant_service, with a large tenant salted across three partitions">
+      <defs><marker id="lp-a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="90" y="22" text-anchor="middle" class="d-th">PRODUCERS</text>
+      <rect x="20" y="40" width="140" height="38" rx="8" class="d-box"/><text x="90" y="64" text-anchor="middle" class="d-t">acme:checkout</text>
+      <rect x="20" y="96" width="140" height="38" rx="8" class="d-box"/><text x="90" y="120" text-anchor="middle" class="d-t">acme:search</text>
+      <rect x="20" y="152" width="140" height="38" rx="8" class="d-box"/><text x="90" y="176" text-anchor="middle" class="d-t">beta:api</text>
+      <rect x="20" y="208" width="140" height="38" rx="8" class="d-box"/><rect x="20" y="208" width="140" height="38" rx="8" class="d-bad"/><text x="90" y="232" text-anchor="middle" class="d-t">big:web (50%)</text>
+      <rect x="215" y="110" width="110" height="60" rx="10" class="d-soft"/><text x="270" y="134" text-anchor="middle" class="d-tb">hash(key)</text><text x="270" y="152" text-anchor="middle" class="d-ts">mod partitions</text>
+      <line x1="160" y1="59" x2="213" y2="125" class="d-line" marker-end="url(#lp-a3)"/>
+      <line x1="160" y1="115" x2="213" y2="135" class="d-line" marker-end="url(#lp-a3)"/>
+      <line x1="160" y1="171" x2="213" y2="150" class="d-line" marker-end="url(#lp-a3)"/>
+      <line x1="160" y1="227" x2="213" y2="160" class="d-line" marker-end="url(#lp-a3)"/>
+      <text x="515" y="22" text-anchor="middle" class="d-th">KAFKA TOPIC: logs (RF 3)</text>
+      <rect x="380" y="36" width="270" height="30" rx="6" class="d-box"/><text x="392" y="56" class="d-tm">P0</text><text x="430" y="56" class="d-ts">acme:checkout</text>
+      <rect x="380" y="74" width="270" height="30" rx="6" class="d-box"/><text x="392" y="94" class="d-tm">P1</text><text x="430" y="94" class="d-ts">acme:search, beta:api</text>
+      <rect x="380" y="112" width="270" height="30" rx="6" class="d-box"/><text x="392" y="132" class="d-tm">P2</text><text x="430" y="132" class="d-ts">(other tenants)</text>
+      <rect x="380" y="150" width="270" height="30" rx="6" class="d-soft"/><text x="392" y="170" class="d-tm">P3</text><text x="430" y="170" class="d-ts">big:web#0</text>
+      <rect x="380" y="188" width="270" height="30" rx="6" class="d-soft"/><text x="392" y="208" class="d-tm">P4</text><text x="430" y="208" class="d-ts">big:web#1</text>
+      <rect x="380" y="226" width="270" height="30" rx="6" class="d-soft"/><text x="392" y="246" class="d-tm">P5</text><text x="430" y="246" class="d-ts">big:web#2</text>
+      <line x1="325" y1="140" x2="378" y2="140" class="d-hue" marker-end="url(#lp-a3)"/>
+      <text x="515" y="280" text-anchor="middle" class="d-ts">big tenant salted (#0–#2) across 3 partitions</text>
+    </svg>
+    <figcaption>Partitioning by <code>tenant_service</code> keeps a tenant&rsquo;s lines in order and isolates noisy neighbours to their own partitions. A tenant too big for one partition is &ldquo;salted&rdquo; across several (its searches then read those few partitions&rsquo; data).</figcaption>
+  </figure>
+
+  <h3>Backpressure and quotas</h3>
+  <p>Meta&rsquo;s Scribe enforces per-category write quotas. Its engineers describe three responses to a category over quota: block-list it, accept only a fraction of its logs, or push back on the producers. Our platform does the same per tenant: the ingest gateway (or ingester) checks a <b>token bucket</b> per tenant; excess gets <code>429</code>, and the agent backs off exponentially.</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>A per-tenant token bucket. Each tenant earns tokens at its quota rate up to a burst size; each event spends one token. No tokens → reject with 429.</p>
+    <div class="code"><pre><code>import time
+
+class TokenBucket:
+    def __init__(self, rate_eps, burst):
+        self.rate, self.burst = rate_eps, burst
+        self.tokens, self.last = burst, time.monotonic()
+
+    def allow(self, n_events):
+        now = time.monotonic()
+        self.tokens = min(self.burst, self.tokens + (now - self.last) * self.rate)
+        self.last = now
+        if self.tokens &gt;= n_events:
+            self.tokens -= n_events
+            return True
+        return False
+
+buckets = {}   # tenant_service -&gt; TokenBucket
+
+def ingest(tenant, batch):
+    b = buckets.setdefault(tenant, TokenBucket(rate_eps=30_000, burst=60_000))
+    if not b.allow(len(batch)):
+        return 429, {"Retry-After": "2"}      # not accepted, so nothing is "lost"
+    kafka.produce(topic="logs", key=tenant, value=batch, acks="all")
+    return 202, {}</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>rate_eps=30_000</dt><dd>the tenant&rsquo;s sustained quota: 30,000 events/s (10&times; a 3,000 events/s baseline in this example)</dd>
+      <dt>burst=60_000</dt><dd>how far above the rate it may briefly go</dd>
+      <dt>429 + Retry-After</dt><dd>backpressure: the sender keeps the batch and retries later. Rejected is not the same as dropped</dd>
+      <dt>acks="all"</dt><dd>Kafka confirms only after all in-sync replicas have the batch</dd>
+    </dl>
+    <p class="result"><b>So:</b> one tenant&rsquo;s bug saturates its own bucket, not the platform. In a fleet of gateways, keep the buckets in Redis or give each gateway a share of the quota (see <a href="#rate-limiter">Design a rate limiter</a>).</p>
+  </div>
+  <h4>Log-flood mitigation</h4>
+  <ul>
+    <li><b>Per-tenant quotas</b> at the producer side.</li>
+    <li><b>Aggressive sampling</b> of INFO/DEBUG at the agent. Character.AI samples INFO logs from backbone services at 1 in 10,000.</li>
+    <li><b>Keep the important ones:</b> 100% of ERROR, a small share of INFO.</li>
+    <li><b>Alerts on partition lag</b> act as a circuit breaker signal.</li>
+  </ul>
+
+  <h3>Outage and recovery, with numbers</h3>
+  <figure class="figure">
+    <svg viewBox="0 0 700 290" role="img" aria-label="Kafka backlog grows linearly during a two-hour index outage and drains over the next two hours at double consume rate">
+      <line x1="80" y1="240" x2="660" y2="240" class="d-line"/>
+      <line x1="80" y1="240" x2="80" y2="40" class="d-line"/>
+      <text x="70" y="64" text-anchor="end" class="d-tm">7.2B</text>
+      <text x="70" y="244" text-anchor="end" class="d-tm">0</text>
+      <text x="22" y="150" class="d-ts">backlog</text>
+      <path d="M80,238 L200,238 L380,60 L560,238 L650,238" class="d-hue"/>
+      <line x1="200" y1="40" x2="200" y2="240" class="d-bad d-dash"/>
+      <line x1="380" y1="40" x2="380" y2="240" class="d-good d-dash"/>
+      <text x="204" y="36" class="d-ts">T0: index down</text>
+      <text x="384" y="36" class="d-ts">T1: index back</text>
+      <text x="280" y="150" text-anchor="end" class="d-ts">+1M events/s</text>
+      <text x="482" y="150" class="d-ts">−1M/s net</text>
+      <text x="200" y="260" text-anchor="middle" class="d-tm">0 h</text><text x="380" y="260" text-anchor="middle" class="d-tm">2 h</text><text x="560" y="260" text-anchor="middle" class="d-tm">4 h</text>
+      <text x="370" y="282" text-anchor="middle" class="d-ts">produce 1M/s throughout; consume 0 while down, 2M/s while draining</text>
+    </svg>
+    <figcaption>Backlog grows while the index is down and shrinks once ingesters drain at twice the produce rate. No accepted log is lost as long as Kafka retention is longer than the outage plus the drain.</figcaption>
+  </figure>
+  <ol class="steps">
+    <li>Index down for 2 hours while 1M events/s keep arriving: backlog = 1,000,000 &times; 7,200 s = <b>7.2 billion events</b> (7.2 TB at 1 KB each).</li>
+    <li>After recovery, ingesters consume at 2M/s while 1M/s still arrive: the backlog shrinks by a net 1M/s.</li>
+    <li>Time to catch up = 7.2B &divide; 1M/s = 7,200 s = <b>2 more hours</b>. Total time with stale search: 4 hours.</li>
+    <li>Rule of thumb: drain time = outage &times; produce rate &divide; (consume rate &minus; produce rate). Over-provision ingesters (and index write capacity) or the drain takes forever.</li>
+  </ol>
+
+  <h3>Exercise: a 50 MB/s burst (from the handbook)</h3>
+  <p><b>Question.</b> The fleet logs 3 MB/s normally. A library bug spikes it to 50 MB/s, maybe for hours. Design it so the spike loses nothing, the index does not run out of memory, and engineers can still search. Give Kafka retention, ingester autoscaling and the alert.</p>
+  <ol class="steps">
+    <li><b>Kafka sizing.</b> 50 MB/s for up to 24 h = 50 &times; 86,400 = 4,320,000 MB &asymp; <b>4.3 TB</b> per day of burst. With 7-day retention and replication factor 3, provision for at least 4.3 TB per topic (about 13 TB of broker disk with replicas). Zero loss even if the index is down the whole burst.</li>
+    <li><b>Ingester autoscaling.</b> A Kubernetes HPA scales ingesters on Kafka consumer lag. Steady state: 2 ingesters for 3 MB/s. If lag exceeds 5 minutes, scale to 10. Each ingester writes no faster than 80% of what the index can sustain.</li>
+    <li><b>Per-tenant limits.</b> The guilty tenant hits its quota (say 10&times; baseline = 30 MB/s). Above that: keep 100% of ERROR, 1% of INFO, or reject with 429. Other tenants are protected.</li>
+    <li><b>Alerts.</b> <code>kafka_consumer_group_lag_seconds &gt; 300</code> (5 minutes behind), plus per-tenant ingest rate above 10&times; baseline. Together: &ldquo;tenant X is flooding, and the buffer is absorbing it.&rdquo;</li>
+    <li><b>Querying during the outage.</b> Already-indexed data stays searchable. Burst data in Kafka is not yet searchable, and the alert says so. After recovery, ingesters drain at 2&times; until caught up.</li>
+  </ol>
+</section>
+
+
+<section class="chapter" id="logging-platform--ch10" style="--hue:var(--c10)">
+  <div class="ch-head"><div class="ch-num">10</div><div class="ch-label">Deep dive 3</div><h2>Search ranking with BM25</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The BM25 formula and its three parts</li><li>A worked example on three log lines</li><li>Why relevance ranking matters during incidents</li><li>How the same question runs in Elasticsearch and in Loki</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/logging-platform/#search-ranking-with-bm25">Read · HLD 8.24 BM25</a><a class="watch" href="https://www.elastic.co/blog/practical-bm25-part-2-the-bm25-algorithm-and-its-variables">Read · Practical BM25</a></div>
+  <p>An engineer types <code>error timeout payment</code>. Millions of lines contain at least one of those words. Which should appear first? <b>BM25</b> (Best Matching 25) is the scoring function Elasticsearch and most full-text engines use.</p>
+  <div class="term">
+    <p class="does"><span class="tag">The formula</span>Score of document D (one log line) for query Q.</p>
+    <div class="code"><pre><code>score(D, Q) = sum over query terms q_i of
+   IDF(q_i) * f(q_i,D) * (k1 + 1) / ( f(q_i,D) + k1 * (1 - b + b * |D| / avgDL) )
+
+IDF(q) = ln( 1 + (N - n(q) + 0.5) / (n(q) + 0.5) )        k1 = 1.2,  b = 0.75</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>IDF</dt><dd>rare words weigh more. In a sea of errors, &ldquo;error&rdquo; tells you little</dd>
+      <dt>f(q,D), k1</dt><dd>term frequency with saturation: &ldquo;timeout&rdquo; 50 times in one line does not score 50&times;</dd>
+      <dt>|D| / avgDL, b</dt><dd>length normalisation: long lines get no unfair advantage</dd>
+      <dt>N, n(q)</dt><dd>lines in the shard, and lines containing q</dd>
+    </dl>
+  </div>
+  <h4>Worked example</h4>
+  <p>A shard holds N = 10,000,000 lines. &ldquo;timeout&rdquo; appears in 50,000, &ldquo;payment&rdquo; in 200,000, &ldquo;error&rdquo; in 2,000,000. Each candidate line is 20 words long (average 25), and contains each matching word once.</p>
+  <ol class="steps">
+    <li><b>IDF(timeout)</b> = ln(1 + 9,950,000.5 &divide; 50,000.5) = ln(200.0) &asymp; <b>5.30</b>.</li>
+    <li><b>IDF(payment)</b> = ln(1 + 9,800,000.5 &divide; 200,000.5) = ln(50.0) &asymp; <b>3.91</b>.</li>
+    <li><b>IDF(error)</b> = ln(1 + 8,000,000.5 &divide; 2,000,000.5) = ln(5.0) &asymp; <b>1.61</b>. Common word, low weight.</li>
+    <li><b>Term part</b> (same for all three since f = 1): length factor = 1 &minus; 0.75 + 0.75 &times; 20 &divide; 25 = 0.85; k1 &times; 0.85 = 1.02; part = 1 &times; 2.2 &divide; (1 + 1.02) = <b>1.089</b>.</li>
+    <li><b>Line A</b> has all three words: 1.089 &times; (5.30 + 3.91 + 1.61) = 1.089 &times; 10.82 &asymp; <b>11.78</b>.</li>
+    <li><b>Line B</b> has &ldquo;error&rdquo; and &ldquo;payment&rdquo;: 1.089 &times; 5.52 &asymp; <b>6.01</b>.</li>
+    <li><b>Line C</b> has only &ldquo;timeout&rdquo;: 1.089 &times; 5.30 &asymp; <b>5.77</b>. Nearly as high as B with one word, because &ldquo;timeout&rdquo; is rare.</li>
+  </ol>
+  <p><b>Why it matters for logs:</b> most queries are structured filters (<code>service=checkout AND level=ERROR</code>), where a plain yes/no match is enough. But during incidents engineers search patterns they have never seen. BM25 puts the most telling lines first and saves minutes of scrolling. Loki cannot do this: LogQL returns lines in timestamp order.</p>
+  <p><b>The limitation:</b> BM25 needs an inverted index. Loki and ClickHouse rely on time order or simple matching. This is the core reason index-based systems survive despite their cost. For contrast, Cloudflare runs HTTP analytics for 6M requests per second through ClickHouse, with time-ordered rather than relevance-ranked results.</p>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 250" role="img" aria-label="Elasticsearch query path with posting lists and BM25 compared with Loki path of label match, chunk fetch, decompress and grep">
+      <defs><marker id="lp-a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="20" y="22" class="d-th">ELASTICSEARCH: "error timeout payment"</text>
+      <rect x="20" y="36" width="120" height="48" rx="10" class="d-box"/><text x="80" y="57" text-anchor="middle" class="d-tb">Tokenise</text><text x="80" y="74" text-anchor="middle" class="d-ts">3 terms</text>
+      <rect x="170" y="36" width="140" height="48" rx="10" class="d-soft"/><text x="240" y="57" text-anchor="middle" class="d-tb">Posting lists</text><text x="240" y="74" text-anchor="middle" class="d-ts">per shard</text>
+      <rect x="340" y="36" width="140" height="48" rx="10" class="d-soft"/><text x="410" y="57" text-anchor="middle" class="d-tb">BM25 score</text><text x="410" y="74" text-anchor="middle" class="d-ts">per shard, top N</text>
+      <rect x="510" y="36" width="170" height="48" rx="10" class="d-box"/><text x="595" y="57" text-anchor="middle" class="d-tb">Top N by _score</text><text x="595" y="74" text-anchor="middle" class="d-ts">most relevant first</text>
+      <line x1="140" y1="60" x2="168" y2="60" class="d-hue" marker-end="url(#lp-a4)"/>
+      <line x1="310" y1="60" x2="338" y2="60" class="d-hue" marker-end="url(#lp-a4)"/>
+      <line x1="480" y1="60" x2="508" y2="60" class="d-hue" marker-end="url(#lp-a4)"/>
+      <text x="20" y="130" class="d-th">LOKI: {app="pay"} |= "timeout"</text>
+      <rect x="20" y="144" width="120" height="48" rx="10" class="d-box"/><text x="80" y="165" text-anchor="middle" class="d-tb">Label index</text><text x="80" y="182" text-anchor="middle" class="d-ts">which streams</text>
+      <rect x="170" y="144" width="140" height="48" rx="10" class="d-box"/><text x="240" y="165" text-anchor="middle" class="d-tb">Fetch chunks</text><text x="240" y="182" text-anchor="middle" class="d-ts">from S3, in parallel</text>
+      <rect x="340" y="144" width="140" height="48" rx="10" class="d-box"/><text x="410" y="165" text-anchor="middle" class="d-tb">Decompress</text><text x="410" y="182" text-anchor="middle" class="d-ts">+ linear grep</text>
+      <rect x="510" y="144" width="170" height="48" rx="10" class="d-box"/><text x="595" y="165" text-anchor="middle" class="d-tb">Matching lines</text><text x="595" y="182" text-anchor="middle" class="d-ts">timestamp order only</text>
+      <line x1="140" y1="168" x2="168" y2="168" class="d-line" marker-end="url(#lp-a4)"/>
+      <line x1="310" y1="168" x2="338" y2="168" class="d-line" marker-end="url(#lp-a4)"/>
+      <line x1="480" y1="168" x2="508" y2="168" class="d-line" marker-end="url(#lp-a4)"/>
+      <text x="350" y="230" text-anchor="middle" class="d-ts">Index work at write time buys ranking at read time; Loki pays at read time instead.</text>
+    </svg>
+    <figcaption>Elasticsearch looks up posting lists and ranks by BM25. Loki narrows by labels, then fetches, decompresses and scans chunks, returning lines in time order.</figcaption>
+  </figure>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>The same question in Loki&rsquo;s LogQL: pick streams by label, keep lines containing &ldquo;timeout&rdquo;, parse JSON, keep slow requests.</p>
+    <div class="code"><pre><code>{app="checkout", env="prod"} |= "timeout" | json | latency_ms &gt; 500</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>{app=..., env=...}</dt><dd>stream selector: uses the label index; the narrower, the less data is scanned</dd>
+      <dt>|= "timeout"</dt><dd>line filter: a substring grep on decompressed chunks</dd>
+      <dt>| json</dt><dd>parse each surviving line&rsquo;s JSON into fields at query time</dd>
+      <dt>latency_ms &gt; 500</dt><dd>filter on a parsed field</dd>
+    </dl>
+  </div>
+</section>
+
+
+<section class="chapter" id="logging-platform--ch11" style="--hue:var(--c11)">
+  <div class="ch-head"><div class="ch-num">11</div><div class="ch-label">Deep dive 4</div><h2>Retention tiers, lifecycle rules and compliance</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Hot, warm, cold, frozen and deleted, and what each costs</li><li>An Elasticsearch ILM policy, line by line</li><li>Regulatory retention minimums</li><li>Deleting one person&rsquo;s logs from immutable storage (crypto-shredding)</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/logging-platform/#real-world-example">Read · HLD 8.24 ILM tiers</a></div>
+  <p>Fresh logs are searched often; year-old logs almost never, but some must be kept for years. So we move data to cheaper storage as it ages. The handbook says object storage is 10&ndash;50&times; cheaper than SSD-backed hot nodes.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 230" role="img" aria-label="Lifecycle: hot, warm, cold, frozen, deleted, with age thresholds">
+      <defs><marker id="lp-a5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="60" width="120" height="60" rx="10" class="d-soft"/><text x="80" y="84" text-anchor="middle" class="d-tb">Hot</text><text x="80" y="104" text-anchor="middle" class="d-ts">SSD, full replicas</text>
+      <rect x="160" y="60" width="122" height="60" rx="10" class="d-box"/><text x="221" y="84" text-anchor="middle" class="d-tb">Warm</text><text x="221" y="104" text-anchor="middle" class="d-ts">HDD, read-only</text>
+      <rect x="302" y="60" width="120" height="60" rx="10" class="d-box"/><text x="362" y="84" text-anchor="middle" class="d-tb">Cold</text><text x="362" y="104" text-anchor="middle" class="d-ts">S3 Parquet</text>
+      <rect x="442" y="60" width="120" height="60" rx="10" class="d-box"/><text x="502" y="84" text-anchor="middle" class="d-tb">Frozen</text><text x="502" y="104" text-anchor="middle" class="d-ts">S3 Glacier</text>
+      <rect x="582" y="60" width="98" height="60" rx="10" class="d-box"/><rect x="582" y="60" width="98" height="60" rx="10" class="d-bad d-dash"/><text x="631" y="95" text-anchor="middle" class="d-tb">Deleted</text>
+      <line x1="140" y1="90" x2="158" y2="90" class="d-line" marker-end="url(#lp-a5)"/>
+      <line x1="282" y1="90" x2="300" y2="90" class="d-line" marker-end="url(#lp-a5)"/>
+      <line x1="422" y1="90" x2="440" y2="90" class="d-line" marker-end="url(#lp-a5)"/>
+      <line x1="562" y1="90" x2="580" y2="90" class="d-line" marker-end="url(#lp-a5)"/>
+      <text x="150" y="48" text-anchor="middle" class="d-tm">&gt;7 d</text>
+      <text x="291" y="48" text-anchor="middle" class="d-tm">&gt;30 d</text>
+      <text x="431" y="48" text-anchor="middle" class="d-tm">&gt;90 d</text>
+      <text x="572" y="48" text-anchor="middle" class="d-tm">policy</text>
+      <text x="80" y="146" text-anchor="middle" class="d-ts">queried often</text>
+      <text x="221" y="146" text-anchor="middle" class="d-ts">fewer replicas</text>
+      <text x="362" y="146" text-anchor="middle" class="d-ts">compressed</text>
+      <text x="502" y="146" text-anchor="middle" class="d-ts">compliance only</text>
+      <line x1="40" y1="186" x2="660" y2="186" class="d-hue" marker-start="url(#lp-a5)" marker-end="url(#lp-a5)"/>
+      <text x="40" y="210" class="d-ts">faster, costlier per GB</text>
+      <text x="660" y="210" text-anchor="end" class="d-ts">slower, 10–50× cheaper</text>
+    </svg>
+    <figcaption>Each tier trades query speed for cost. Ages follow the handbook&rsquo;s lifecycle diagram (hot to warm at 7 days, cold at 30, frozen at 90).</figcaption>
+  </figure>
+  <div class="note careful"><span class="k">Two schedules in one source</span><p>The handbook&rsquo;s requirements say &ldquo;30 days hot, 90 days warm, 13 months cold&rdquo;, while its lifecycle diagram moves data out of hot at 7 days. Both are reasonable; the right numbers depend on how far back engineers usually search. Make the schedule a per-tenant policy (this is exactly what FR-3&rsquo;s <code>PATCH</code> changes in the Arena problem).</p></div>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>An Elasticsearch ILM policy for the schedule above: roll over daily, shrink and force-merge when warm, move to object storage when cold and frozen, delete after 13 months.</p>
+    <div class="code"><pre><code>PUT _ilm/policy/logs-default
+{
+  "policy": {
+    "phases": {
+      "hot":    { "actions": { "rollover": { "max_age": "1d", "max_primary_shard_size": "50gb" } } },
+      "warm":   { "min_age": "7d",
+                  "actions": { "shrink": { "number_of_shards": 1 },
+                               "forcemerge": { "max_num_segments": 1 } } },
+      "cold":   { "min_age": "30d",
+                  "actions": { "searchable_snapshot": { "snapshot_repository": "logs-s3" } } },
+      "frozen": { "min_age": "90d",
+                  "actions": { "searchable_snapshot": { "snapshot_repository": "logs-s3" } } },
+      "delete": { "min_age": "395d", "actions": { "delete": {} } }
+    }
+  }
+}</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>rollover</dt><dd>start a new index each day or when a shard reaches 50 GB, whichever comes first. At 10&times; load, the handbook suggests hourly rollover</dd>
+      <dt>shrink, forcemerge</dt><dd>old indexes no longer receive writes, so pack them into one shard and one segment: smaller and faster to search</dd>
+      <dt>searchable_snapshot</dt><dd>the data lives in S3 and is fetched on demand, so cold/frozen queries are slow but storage is cheap</dd>
+      <dt>395d</dt><dd>13 months, covering PCI-DSS&rsquo;s 12 months with margin</dd>
+    </dl>
+  </div>
+  <h3>How long the law says to keep logs</h3>
+  <div class="tbl"><table>
+    <tr><th>Rule</th><th>Minimum retention</th><th>Design impact</th></tr>
+    <tr><td>PCI-DSS (card payments)</td><td>12 months, 3 months immediately available</td><td>3 months in hot/warm, the rest cold</td></tr>
+    <tr><td>HIPAA (US health data)</td><td>6 years</td><td>Cold/frozen object storage</td></tr>
+    <tr><td>SOX (US public-company finance)</td><td>7 years</td><td>Cold/frozen object storage</td></tr>
+  </table></div>
+  <p>Auditors rarely need sub-second search over year-old data, which is why tiering cuts storage cost 10&ndash;50&times;.</p>
+  <h3>The opposite problem: deleting logs (GDPR)</h3>
+  <p>The right to erasure means you may have to delete one person&rsquo;s data. Logs are append-only and often immutable. Two options from the handbook:</p>
+  <ul>
+    <li><b>Crypto-shredding:</b> encrypt log bodies with a key per user, stored in a key management service. To &ldquo;delete&rdquo; a user&rsquo;s logs, delete their key; the ciphertext becomes unreadable everywhere, including backups.</li>
+    <li><b>Short retention:</b> make sure retention expires such data within the GDPR response window (30 days).</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="logging-platform--ch12" style="--hue:var(--c12)">
+  <div class="ch-head"><div class="ch-num">12</div><div class="ch-label">Real world</div><h2>Uber, Meta and Character.AI in real life</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Uber: from Elasticsearch to CLP, 169&times; compression, $1.8M to $10K a year</li><li>How CLP works, with a picture</li><li>Meta Scribe and Character.AI at hyperscale</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/logging-platform/#real-world-example">Read · HLD 8.24 Real-world example</a></div>
+
+  <h3>Uber and CLP</h3>
+  <ol class="steps">
+    <li><b>The problem.</b> Uber&rsquo;s Spark cluster produces up to 200 TB of logs a day at INFO level. On Elasticsearch, Uber&rsquo;s engineers found the operational and hardware costs prohibitive at that scale. SSDs wore out early: Log4j writes many small records over a job&rsquo;s life, causing write amplification. The stop-gap of logging only WARN and above lost vital debugging detail.</li>
+    <li><b>Phase 1.</b> A CLP-aware Log4j appender inside each JVM splits every line into a timestamp, a <b>log type</b> (the fixed template) and <b>variables</b> (dictionary and non-dictionary values), and writes this intermediate form to a ZSTD stream with a 4 MB buffer aligned to SSD blocks. Write amplification disappeared at once.</li>
+    <li><b>Phase 2.</b> An offline job gathers these files from many JVMs into CLP&rsquo;s final columnar format. 5.38 PB of raw Spark logs over 30 days became 31.4 TB: <b>169 : 1</b> (5,380 &divide; 31.4 &asymp; 171, close to the reported 169 : 1). That is 2.16&times; better than ZSTD alone and 2.28&times; better than Gzip. The OSDI 2021 CLP paper reports ingestion over 13&times; faster than Elasticsearch and Splunk.</li>
+    <li><b>The money.</b> 30-day retention went from a projected $1.8M a year to $10K a year after phase 1. Retention went from 3 days to 30 days at 17&times; lower cost. For non-Spark JSON logs, Uber moved to ClickHouse.</li>
+  </ol>
+  <figure class="figure">
+    <svg viewBox="0 0 700 230" role="img" aria-label="CLP splits a log line into a template and variables; the template is stored once and only variables are stored per line">
+      <defs><marker id="lp-a6" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="120" y="16" width="460" height="40" rx="8" class="d-box"/><text x="350" y="41" text-anchor="middle" class="d-tm">Task 12 finished in 3.2 s on host-7</text>
+      <line x1="300" y1="56" x2="190" y2="96" class="d-line" marker-end="url(#lp-a6)"/>
+      <line x1="400" y1="56" x2="510" y2="96" class="d-line" marker-end="url(#lp-a6)"/>
+      <rect x="20" y="98" width="340" height="70" rx="10" class="d-soft"/><text x="190" y="120" text-anchor="middle" class="d-tb">Log type (template), stored once</text><text x="190" y="146" text-anchor="middle" class="d-tm">Task &lt;int&gt; finished in &lt;float&gt; s on &lt;var&gt;</text>
+      <rect x="390" y="98" width="290" height="70" rx="10" class="d-box"/><text x="535" y="120" text-anchor="middle" class="d-tb">Variables, per line</text><text x="535" y="146" text-anchor="middle" class="d-tm">12 · 3.2 · host-7</text>
+      <text x="350" y="200" text-anchor="middle" class="d-ts">Millions of lines share a few thousand templates, so each line shrinks to an id plus a few numbers.</text>
+    </svg>
+    <figcaption>CLP&rsquo;s core trick: separate the repeated template from the changing values, store templates once, and compress the values column by column.</figcaption>
+  </figure>
+
+  <h3>Meta Scribe</h3>
+  <p>Meta&rsquo;s Scribe transports logs from daemons on every host through a buffered service into a durable log. It ingests over 2.5 TB per second and delivers about 7 TB per second to readers, with more than 40 components. Its per-category quotas (block-list, accept a fraction, or push back) are the model for our per-tenant limits.</p>
+  <h3>Character.AI</h3>
+  <p>Character.AI processes 450 PB of raw log data a month. Using ClickHouse Cloud with OpenTelemetry collectors, it reports about 15&times; compression (up to 50&times; on some columns), roughly 50% lower cost, 50 billion sampled entries a month, and queries over 15-day ranges completing in seconds. INFO logs from backbone services are sampled at 1 in 10,000.</p>
+  <div class="note key"><span class="k">The pattern</span><p>All three converge on the same shape: a durable buffer as the boundary, aggressive compression or sampling, tiered storage, and structure (templates or fields) as the main cost lever.</p></div>
+</section>
+
+
+<section class="chapter" id="logging-platform--ch13" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">13</div><div class="ch-label">Scale, failure, security</div><h2>Scaling, failure modes and security</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What breaks at 10&times;, 100&times; and 1,000&times;</li><li>Index OOM, broker loss and flood loops, and how we survive them</li><li>PII scrubbing, multi-tenancy and multi-region</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/logging-platform/#scaling-and-failure-modes">Read · HLD 8.24 Scaling and failure modes</a></div>
+  <div class="tbl"><table>
+    <tr><th>Load</th><th>What breaks</th><th>What we do</th></tr>
+    <tr><td><b>10&times;</b> (100M events/s)</td><td>Kafka partitions saturate; Elasticsearch hot tier runs out of memory on bursts</td><td>More partitions per topic, shard topics by service namespace; separate hot/warm/cold with ILM; hourly rollover instead of daily</td></tr>
+    <tr><td><b>100&times;</b> (1B events/s)</td><td>One Kafka cluster is not enough; the query frontend becomes the bottleneck</td><td>Regional Kafka clusters with cross-region replication for compliance queries; result caching (Memcached), query splitting by time range, per-tenant concurrency limits</td></tr>
+    <tr><td><b>1,000&times;</b> (Meta/Uber scale)</td><td>General-purpose tools</td><td>Rewrite: custom transport (Scribe, LogDevice), domain-specific compression (CLP), heavy pre-sampling at the agent, a dedicated query engine per use case</td></tr>
+  </table></div>
+
+  <h3>Failure modes</h3>
+  <ul>
+    <li><b>Index cluster runs out of memory.</b> Kafka absorbs ingest; alert on partition lag. Recover by adding hot nodes, force-merging segments, or temporarily routing to the warm tier. Careful: automatic shard reallocation after a node dies can overload neighbouring nodes and cascade.</li>
+    <li><b>Kafka broker failure.</b> With replication factor 3, losing one broker loses nothing. Producers retry to in-sync replicas; the controller elects new partition leaders automatically.</li>
+    <li><b>Agent flood loop.</b> Per-tenant quotas reject the excess; Scribe-style, block-list the category or accept a fraction. Alert on <code>fluentbit_output_errors_total</code> so silent drops become visible.</li>
+    <li><b>Query of death.</b> A broad <code>|= "error"</code> over 30 days scans terabytes. Per-tenant query concurrency limits, mandatory narrow label selectors and time-range splitting at the frontend contain it.</li>
+  </ul>
+
+  <h3>Security and abuse</h3>
+  <ul>
+    <li><b>Scrub PII at the agent</b>, before data leaves the host. Developers log whole request bodies with card numbers; PCI-DSS requires protecting cardholder data wherever it is stored or sent, including logs. Redacting after ingestion is too late: it is already in Kafka, replicas and backups. The OWASP Logging Cheat Sheet lists what must never be logged.</li>
+    <li><b>Tenant isolation:</b> per-tenant API keys at the gateway, tenant id stamped by the platform (never trusted from the payload), every query filtered by tenant, per-tenant quotas on ingest and query. Enterprise tenants can get dedicated partitions and index shards (see <a href="#multi-tenant-saas">multi-tenant SaaS</a>).</li>
+    <li><b>Access control and audit:</b> logs are sensitive; record who searched what.</li>
+    <li><b>Multi-region:</b> per-region Kafka clusters and ingesters writing to regional hot indexes; a global query frontend fans out across regions; cold data replicates to one bucket per compliance region. A cross-region query is as slow as the slowest region.</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="logging-platform--ch14" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">14</div><div class="ch-label">Judgement</div><h2>Trade-offs and common mistakes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Seven approaches and when to use each</li><li>Five classic mistakes</li><li>The key takeaways</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/logging-platform/#trade-offs">Read · HLD 8.24 Trade-offs</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/logging-platform/#common-pitfalls">Read · HLD 8.24 Pitfalls</a></div>
+  <div class="tbl"><table>
+    <tr><th>Choice</th><th>Why</th><th>What we give up</th><th>Use when / alternative</th></tr>
+    <tr><td>Index everything (ELK, Splunk)</td><td>Fast queries on any field, BM25 ranking</td><td>3&ndash;10&times; storage, high ingest CPU</td><td>Security, compliance, frequent ad-hoc search</td></tr>
+    <tr><td>Label-based (Loki)</td><td>Cheap ingest, S3-native</td><td>Slow full-text search; label cardinality limits</td><td>Debugging, occasional search, cost-sensitive</td></tr>
+    <tr><td>Columnar (ClickHouse)</td><td>15&ndash;20&times; compression, fast aggregations</td><td>No native BM25; schema tuning needed</td><td>High-volume structured logs, analytics</td></tr>
+    <tr><td>Hybrid (Loki + ELK hot tier)</td><td>Cheap overall, fast for recent data</td><td>Two systems to run</td><td>Large, diverse workloads</td></tr>
+    <tr><td>Tier to object storage</td><td>10&ndash;50&times; cheaper for cold data</td><td>Slow cold queries, rehydration time</td><td>Compliance retention (SOX, HIPAA)</td></tr>
+    <tr><td>Structured logs (OTLP)</td><td>Typed fields, trace correlation</td><td>Developers must adopt an SDK</td><td>Greenfield services</td></tr>
+    <tr><td>Unstructured logs</td><td>No code changes</td><td>Parsing cost, inconsistent fields</td><td>Legacy systems</td></tr>
+    <tr><td>Kafka buffer in front</td><td>Outages become backlog, not loss</td><td>Another cluster to run; extra seconds of latency</td><td>Always at scale; direct writes only for tiny setups</td></tr>
+  </table></div>
+  <p>The big meta-decision is <b>index-based versus label-based</b>. If engineers search free text daily during incidents, pay for the index. If logs are mainly for compliance and occasional debugging, Loki&rsquo;s cost advantage wins. Many large organisations run both.</p>
+
+  <h3>Common mistakes</h3>
+  <div class="note careful"><span class="k">Mistake 1: high-cardinality labels in Loki</span><p>A label like <code>trace_id</code> or <code>user_id</code> creates a new stream per request: tiny chunks flood object storage, the index grows without bound, ingestion slows. Loki defaults to 15 labels per stream and its docs say it is not built for high-cardinality label values. Put such fields in structured metadata instead.</p></div>
+  <div class="note careful"><span class="k">Mistake 2: logging PII without scrubbing</span><p>Scrub at the agent before data leaves the host; post-ingest redaction is too late.</p></div>
+  <div class="note careful"><span class="k">Mistake 3: no Kafka buffer between agents and the index</span><p>Agents have bounded memory; when it fills they drop logs silently. A durable buffer turns outages into backlog.</p></div>
+  <div class="note careful"><span class="k">Mistake 4: broad free-text queries over cold data</span><p>A 30-day <code>|= "error"</code> scans terabytes. Enforce concurrency limits, require selective label selectors, split by time.</p></div>
+  <div class="note careful"><span class="k">Mistake 5: ignoring agent drop metrics</span><p>Emit <code>fluentbit_output_errors_total</code> and <code>vector_buffer_full</code> and alert on any non-zero value: they are your only signal that logs are being lost.</p></div>
+
+  <div class="note key"><span class="k">Key takeaways</span><ul>
+    <li><b>What you index is what you pay at ingest; what you don&rsquo;t is what you pay at query time.</b></li>
+    <li><b>A Kafka durability buffer is not optional at scale.</b></li>
+    <li><b>Structured logging (OTLP) is a 10&times; quality-of-life gain.</b> Push it upstream.</li>
+    <li><b>Tiered retention cuts storage cost 10&ndash;50&times;.</b></li>
+    <li><b>Per-tenant rate limits</b> stop one service from killing the platform.</li>
+    <li><b>BM25 ranking is qualitatively different from time-ordered grep</b>, and justifies an inverted index for incident response.</li>
+  </ul></div>
+</section>
+
+
+<section class="chapter" id="logging-platform--ch15" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">15</div><div class="ch-label">Practice</div><h2>Solve it on HLD Arena: HLD-225</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The HLD-225 spec in plain words: scale, SLO, budget, points</li><li>All three sample test cases, the three waves, and what the four hidden cases probably are</li><li>Our solution: components, topology, and the ingest, search and admin paths</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://www.hldarena.com/problems/distributed-log-search">Open · HLD-225 on HLD Arena</a></div>
+  <div class="arena">
+    <span class="k">HLD Arena · HLD-225 · Medium · Search &amp; Indexing · 1,000 points</span>
+    <p><b>Centralized Log Ingestion &amp; Full-Text Search Pipeline.</b> Design a Datadog Logs or ELK-style pipeline that ingests structured JSON logs at high write throughput and serves search queries during incidents.</p>
+    <p><b>Our solution &mdash; written for these notes, not HLD Arena&rsquo;s official editorial.</b> The editorial is paid content; we did not read or use it.</p>
+  </div>
+
+  <h3>a) The spec, restated plainly</h3>
+  <div class="tbl"><table>
+    <tr><th>Item</th><th>Spec</th><th>Plain meaning</th></tr>
+    <tr><td>Difficulty / category / points</td><td>Medium · Search &amp; Indexing · max 1,000 points</td><td></td></tr>
+    <tr><td>Relevant practice for</td><td>Cloudflare, Databricks, Google</td><td>Companies that run very large observability pipelines</td></tr>
+    <tr><td>Steady scale</td><td>14,000 query RPS / 16,000 log-batch write RPS</td><td>Write-heavy even on a normal day</td></tr>
+    <tr><td>Incident storm</td><td>36,000 query RPS / 42,000 log write RPS (78,000 total, ~2.6&times;)</td><td>When services crash, they log more <em>and</em> engineers search more, at the same moment</td></tr>
+    <tr><td>Active working set</td><td>28 GB of hot 15-minute inverted log segments</td><td>Triage searches mostly look at the last 15 minutes; that slice must be in RAM</td></tr>
+    <tr><td>Traffic shape</td><td>Write-heavy bursts from crashing <code>tenant_service</code> clusters</td><td>A few keys suddenly dominate writes</td></tr>
+    <tr><td>SLO</td><td>p99 &le; 85 ms, availability &ge; 99.4%</td><td>For the baseline, budget and (presumably) hidden cases</td></tr>
+    <tr><td>Monthly budget cap</td><td>$8,650</td><td>Estimated cluster and egress cost must fit</td></tr>
+    <tr><td>Consistency model</td><td>Near-real-time search visibility (&lt; 5 s segment refresh); zero dropped accepted log batches</td><td>A log accepted now is searchable within 5 s, and once we say &ldquo;accepted&rdquo; we may never lose it</td></tr>
+    <tr><td>FR-1</td><td><code>POST /v1/logs/ingest</code> buffers high-throughput batches keyed by <code>tenant_service</code></td><td>Write path into a durable buffer, partitioned by tenant + service</td></tr>
+    <tr><td>FR-2</td><td><code>GET /v1/logs/search?service={tenant_service}</code> queries recent indexed logs for triage</td><td>Fast search over recent logs of one service</td></tr>
+    <tr><td>FR-3</td><td><code>PATCH</code> &amp; <code>DELETE /v1/logs/ingest/{tenant_service}</code>: update, revoke or delete with bounded TTL or explicit cache/index invalidation</td><td>Change a tenant-service&rsquo;s settings, or revoke it and remove its data; caches must forget within a bounded time</td></tr>
+    <tr><td>FR-4</td><td>Survive indexing-storage gray latency spikes during outage log storms</td><td>The index becomes slow (not dead) exactly when log volume explodes</td></tr>
+    <tr><td>Public hints (paraphrased)</td><td>Absorb the ~2.6&times; surge with caching and autoscaling rather than static peak capacity; use request coalescing and jittered cache TTLs; hash-partition on salted <code>tenant_service</code> with multi-AZ failover replicas</td><td>Our design uses all of these</td></tr>
+    <tr><td>Related</td><td>HLD-202 Typeahead (Medium), HLD-224 Top-K trending (Medium), HLD-417 Cloud data warehouse (Expert)</td><td>See <a href="#search-autocomplete">autocomplete</a> and <a href="#ad-click-aggregation">top-K</a></td></tr>
+  </table></div>
+  <p>A <b>gray failure</b> is a component that is still up and answering, but very slowly or only sometimes. Health checks often pass, so nothing fails over automatically. That makes FR-4 harder than a clean crash.</p>
+
+  <h3>b) Test cases and waves</h3>
+  <p>7 test cases in total: 3 samples and 4 hidden ones (#4&ndash;#7, run on Submit). Each sample runs for 20 seconds.</p>
+  <div class="tbl"><table>
+    <tr><th>Case</th><th>Read RPS</th><th>Write RPS</th><th>Key skew</th><th>Chaos fault</th><th>Pass criteria</th></tr>
+    <tr><td>1 · Smoke &amp; API contract</td><td>1,400</td><td>400</td><td>Uniform (low skew)</td><td>None</td><td>p99 &le; 170 ms; availability &ge; 99.4%; valid Client → Compute → Storage topology</td></tr>
+    <tr><td>2 · Baseline steady state</td><td>14,000</td><td>16,000</td><td>Normal production skew</td><td>None</td><td>p99 &le; 85 ms; availability &ge; 99.4%</td></tr>
+    <tr><td>3 · Monthly budget gate</td><td>14,000</td><td>16,000</td><td>Baseline provisioned cost</td><td>None (cost audit)</td><td>p99 &le; 85 ms; &ge; 99.4%; estimated cluster + egress cost &le; $8,650/month</td></tr>
+  </table></div>
+  <div class="tbl"><table>
+    <tr><th>Wave</th><th>Time</th><th>Type</th><th>What it stresses</th></tr>
+    <tr><td>1 · Steady microservice logs</td><td>0&ndash;20 s</td><td>baseline</td><td>14K read / 16K write</td></tr>
+    <tr><td>2 · Outage error-log flood</td><td>20&ndash;40 s</td><td>burst + skew</td><td>~78K RPS total (36K read / 42K write), concentrated on crashing <code>tenant_service</code> keys</td></tr>
+    <tr><td>3 · Search segment store 6&times; latency</td><td>40&ndash;60 s</td><td>chaos</td><td>The storage under the search segments becomes 6&times; slower (a gray failure), right after the flood</td></tr>
+  </table></div>
+  <p><b>Hidden-case plan (inferred, not stated):</b> the four hidden cases very likely cover the flood with key skew (Wave 2), the 6&times; segment-store latency (Wave 3), the full 60-second three-wave run (where Wave 3 hits while the flood&rsquo;s backlog is still draining), and the peak under the budget or SLO check. We size for every one below.</p>
+  <h3>c) Our solution: components and topology</h3>
+  <ul>
+    <li><b>Client</b> (agents) → <b>DNS</b> → <b>Load Balancer</b> → <b>API Gateway</b>: per-tenant API keys, per-<code>tenant_service</code> token-bucket quotas, request size limits. No <b>Edge CDN</b>: logs are private and dynamic, nothing to cache at the edge.</li>
+    <li><b>Service: Ingest</b> (stateless): validates the batch, stamps tenant and receive time, produces to the stream with <code>acks=all</code>, then answers 202. Never 202 before Kafka confirms.</li>
+    <li><b>Queue / Stream</b> (Kafka): topic <code>logs</code>, key = salted <code>tenant_service</code>, 32 partitions, RF 3, <code>min.insync.replicas=2</code>, idempotent producer, 72 h retention. This is the &ldquo;accepted&rdquo; boundary.</li>
+    <li><b>Service: Indexer</b>: consumer group; bulk-writes to the index with adaptive (AIMD) batch size; commits offsets after success; also archives raw batches to the object store.</li>
+    <li><b>Search Index</b> (OpenSearch hot tier, 8 data nodes with 64 GB RAM): hourly indexes, <code>refresh_interval</code> 1 s, 1 replica kept by <b>segment replication</b> (index once, copy segments), documents routed by <code>tenant_service</code> so a search touches one shard; the last 15 minutes of segments (the 28 GB working set) pre-loaded in RAM.</li>
+    <li><b>Service: Query</b>: builds the search, hedges to the replica copy, enforces deadlines, merges, caches.</li>
+    <li><b>Cache</b> (Redis): query results keyed by (tenant_service, query, time bucket), TTL 4&ndash;6 s (jittered so keys do not expire together) with request coalescing, so 20 engineers refreshing the same incident dashboard cost one index query.</li>
+    <li><b>NoSQL / KV</b>: tenant-service config (quota, retention, sampling, status) and tombstones; cached in Gateway and Query service with a 30 s TTL plus invalidation events.</li>
+    <li><b>Object Store</b>: compressed archive of every accepted batch (warm/cold tiers, replay source).</li>
+    <li><b>Lock / Consensus</b>: the index&rsquo;s master quorum and Kafka&rsquo;s KRaft controllers (3 each). No <b>SQL DB</b> needed.</li>
+  </ul>
+  <figure class="figure">
+    <svg viewBox="0 0 700 430" role="img" aria-label="HLD-225 topology: ingest path through gateway, ingest service, Kafka, indexer to search index and object store; search path through query service, cache and search index">
+      <defs><marker id="lp-a7" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="20" width="80" height="44" rx="10" class="d-box"/><text x="60" y="47" text-anchor="middle" class="d-tb">Client</text>
+      <rect x="115" y="20" width="70" height="44" rx="10" class="d-box"/><text x="150" y="47" text-anchor="middle" class="d-tb">DNS</text>
+      <rect x="200" y="20" width="90" height="44" rx="10" class="d-box"/><text x="245" y="47" text-anchor="middle" class="d-tb">LB</text>
+      <rect x="305" y="20" width="150" height="44" rx="10" class="d-box"/><text x="380" y="40" text-anchor="middle" class="d-tb">API Gateway</text><text x="380" y="56" text-anchor="middle" class="d-ts">tenant auth, quotas</text>
+      <rect x="480" y="20" width="200" height="44" rx="10" class="d-box"/><text x="580" y="40" text-anchor="middle" class="d-tb">NoSQL / KV</text><text x="580" y="56" text-anchor="middle" class="d-ts">tenant config, tombstones</text>
+      <line x1="100" y1="42" x2="113" y2="42" class="d-line" marker-end="url(#lp-a7)"/>
+      <line x1="185" y1="42" x2="198" y2="42" class="d-line" marker-end="url(#lp-a7)"/>
+      <line x1="290" y1="42" x2="303" y2="42" class="d-line" marker-end="url(#lp-a7)"/>
+      <line x1="455" y1="42" x2="478" y2="42" class="d-line d-dash" marker-end="url(#lp-a7)"/>
+      <rect x="20" y="110" width="110" height="44" rx="10" class="d-box"/><text x="75" y="130" text-anchor="middle" class="d-tb">Cache</text><text x="75" y="146" text-anchor="middle" class="d-ts">Redis, TTL 4–6 s</text>
+      <rect x="150" y="110" width="160" height="44" rx="10" class="d-soft"/><text x="230" y="130" text-anchor="middle" class="d-tb">Query Service</text><text x="230" y="146" text-anchor="middle" class="d-ts">deadline, hedge, merge</text>
+      <rect x="450" y="110" width="160" height="44" rx="10" class="d-soft"/><text x="530" y="130" text-anchor="middle" class="d-tb">Ingest Service</text><text x="530" y="146" text-anchor="middle" class="d-ts">validate, produce</text>
+      <line x1="330" y1="64" x2="262" y2="108" class="d-line" marker-end="url(#lp-a7)"/><text x="250" y="86" text-anchor="end" class="d-ts">search</text>
+      <line x1="430" y1="64" x2="508" y2="108" class="d-hue" marker-end="url(#lp-a7)"/><text x="484" y="86" class="d-ts">ingest</text>
+      <line x1="148" y1="132" x2="132" y2="132" class="d-line" marker-start="url(#lp-a7)" marker-end="url(#lp-a7)"/>
+      <rect x="450" y="200" width="160" height="44" rx="10" class="d-box"/><text x="530" y="220" text-anchor="middle" class="d-tb">Queue / Stream</text><text x="530" y="236" text-anchor="middle" class="d-ts">Kafka, RF 3, 32 parts</text>
+      <rect x="450" y="290" width="160" height="46" rx="10" class="d-box"/><text x="530" y="310" text-anchor="middle" class="d-tb">Indexer Service</text><text x="530" y="326" text-anchor="middle" class="d-ts">bulk, AIMD, archive</text>
+      <rect x="450" y="378" width="160" height="40" rx="10" class="d-box"/><text x="530" y="396" text-anchor="middle" class="d-tb">Object Store</text><text x="530" y="411" text-anchor="middle" class="d-ts">archive, replay</text>
+      <line x1="530" y1="154" x2="530" y2="198" class="d-hue" marker-end="url(#lp-a7)"/><text x="538" y="181" class="d-ts">acks=all, then 202</text>
+      <line x1="530" y1="244" x2="530" y2="288" class="d-hue" marker-end="url(#lp-a7)"/>
+      <line x1="530" y1="336" x2="530" y2="376" class="d-line" marker-end="url(#lp-a7)"/>
+      <rect x="150" y="270" width="200" height="74" rx="12" class="d-soft"/><text x="250" y="294" text-anchor="middle" class="d-tb">Search Index</text><text x="250" y="314" text-anchor="middle" class="d-ts">8 nodes, 15-min hot in RAM</text><text x="250" y="332" text-anchor="middle" class="d-ts">routed by tenant_service</text>
+      <line x1="450" y1="313" x2="352" y2="313" class="d-hue" marker-end="url(#lp-a7)"/><text x="400" y="305" text-anchor="middle" class="d-ts">1 s refresh</text>
+      <line x1="230" y1="154" x2="230" y2="268" class="d-line" marker-end="url(#lp-a7)"/><text x="238" y="214" class="d-ts">routed query</text>
+      <rect x="10" y="285" width="130" height="44" rx="10" class="d-box"/><text x="75" y="304" text-anchor="middle" class="d-tb">Lock/Consensus</text><text x="75" y="320" text-anchor="middle" class="d-ts">masters, KRaft</text>
+      <line x1="140" y1="307" x2="148" y2="307" class="d-line d-dash"/>
+    </svg>
+    <figcaption>Ingest (blue): Gateway → Ingest → Kafka (acks=all, then 202) → Indexer → Search Index, with an archive copy in the Object Store. Search: Gateway → Query Service → Redis → one routed shard. Gateway and Query Service read tenant config from KV (cached 30 s).</figcaption>
+  </figure>
+
+  <h4>Ingest path (FR-1)</h4>
+  <ol class="steps">
+    <li>The agent sends a batch with a <code>batch_id</code>. The Gateway authenticates the tenant and checks the <code>tenant_service</code> token bucket. Over quota → <code>429</code> with <code>Retry-After</code> (not accepted, so not &ldquo;dropped&rdquo;).</li>
+    <li>The Ingest service validates the JSON, checks the tenant-service is not revoked (cached config), and produces to Kafka keyed by <code>tenant_service</code> with <code>acks=all</code>. Big tenants are salted across a few partitions.</li>
+    <li>Only after Kafka confirms does it answer <code>202 Accepted</code>. If Kafka cannot confirm in time, it answers <code>503</code> and the agent retries from its disk buffer; the retry carries the same <code>batch_id</code>.</li>
+  </ol>
+  <h4>Indexing (towards FR-2&rsquo;s 5-second visibility)</h4>
+  <ol class="steps">
+    <li>Indexer consumers read their partitions and send <code>_bulk</code> requests. Each document id is <code>batch_id:position</code>, so replays overwrite rather than duplicate.</li>
+    <li>The index refreshes every second (Elasticsearch&rsquo;s default near-real-time behaviour: new segments become searchable on refresh). End-to-end visibility is typically 1&ndash;3 s.</li>
+    <li>After a bulk succeeds, the consumer commits its offset. A crash before commit replays harmlessly.</li>
+    <li>In parallel, batches are written as compressed files to the Object Store (archive and replay source).</li>
+  </ol>
+  <h4>Search path (FR-2)</h4>
+  <ol class="steps">
+    <li>Gateway → Query service. It checks Redis (TTL 5 s; key includes a 5-second time bucket so &ldquo;last 15 minutes&rdquo; stays fresh).</li>
+    <li>On a miss, it sends one search, routed by <code>tenant_service</code>, so only that service&rsquo;s shard (primary or replica) is searched, with a 55 ms hard timeout. Concurrent identical misses are coalesced into one search.</li>
+    <li>If no reply by ~25 ms (the shard&rsquo;s p95), it <b>hedges</b> to the other copy and takes the first answer.</li>
+    <li>It filters out tombstoned services, caches the result unless partial, and returns hits with <code>took_ms</code> and <code>partial</code>.</li>
+  </ol>
+  <h4>Admin path (FR-3)</h4>
+  <ol class="steps">
+    <li><code>PATCH</code> writes new config (quota, retention, sampling) with a version to KV, and publishes an invalidation event on a small Kafka control topic. Gateways and Query services drop their cached copy; without the event the 30 s cache TTL still bounds staleness.</li>
+    <li><code>DELETE</code> writes a tombstone: ingest for that tenant-service is rejected (<code>403</code>) within seconds (at most 30 s), searches filter it out immediately, and Redis keys with that prefix are purged.</li>
+    <li>A background job then removes the data: delete-by-query or dropping that tenant&rsquo;s indexes, and deleting archive objects. For GDPR-style erasure, delete the tenant&rsquo;s encryption key (crypto-shredding).</li>
+  </ol>
+</section>
+
+
+<section class="chapter" id="logging-platform--ch16" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">16</div><div class="ch-label">Practice, continued</div><h2>HLD-225: sizing, latency budget, cost, chaos and the write-up</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Instance counts for every sample case, each wave and the storm peak, with every assumption labelled</li><li>A p99 budget per hop for the 85 ms SLO, and the availability maths</li><li>A cost table that fits the $8,650 cap</li><li>How the 6&times; segment-store latency and the other faults are survived; FR mapping; a ready-to-paste write-up</li></ul></div>
+  <div class="arena"><span class="k">Our solution &mdash; written for these notes, not HLD Arena&rsquo;s official editorial</span><p>Per-node capacities and hit rates are our assumptions, labelled as such. HLD Arena&rsquo;s capacity model is not public, so swap in its numbers if the simulator shows different ones. Costs use HLD Arena&rsquo;s published price formula (<a href="https://www.hldarena.com/rules">rules page</a>); only the tier per box and the average RPS for egress are assumed.</p></div>
+
+  <h3>d) Sizing</h3>
+  <div class="tbl"><table>
+    <tr><th>Label</th><th>Assumption</th><th>Type</th></tr>
+    <tr><td>B1</td><td>One log batch is ~10 JSON events, ~5 KB compressed on the wire</td><td>assumed</td></tr>
+    <tr><td>B2</td><td>One Kafka partition takes 10 MB/s; one broker sustains 300 MB/s of disk writes</td><td>assumed</td></tr>
+    <tr><td>B3</td><td>One index data node (8 vCPU, 64 GB RAM, NVMe) indexes 6,000 batches/s at &le; 60% CPU. With <b>segment replication</b> (OpenSearch: the primary indexes once and copies finished segments to the replica) that CPU is spent once per batch, not twice</td><td>assumed</td></tr>
+    <tr><td>B4</td><td>One data node answers 3,000 routed searches/s over RAM-resident 15-minute segments with p99 &le; 40 ms</td><td>assumed</td></tr>
+    <tr><td>B5</td><td>Ingest node 8,000 batches/s; Query node 7,000 searches/s; Gateway node 15,000 req/s; Indexer consumer 5,000 batches/s (all 4 vCPU)</td><td>assumed</td></tr>
+    <tr><td>B6</td><td>Query cache hit rate: 50% steady, 60% in an incident (many engineers on the same crashing services, plus coalescing)</td><td>assumed</td></tr>
+  </table></div>
+  <h4>Baseline (Samples 2 and 3: 14,000 read, 16,000 write), worked</h4>
+  <ol class="steps">
+    <li><b>Write volume.</b> 16,000 batches/s &times; 5 KB (B1) = <b>80 MB/s</b> (about 160,000 events/s).</li>
+    <li><b>API Gateway:</b> 30,000 req/s &divide; 15,000 (B5) = 2 → <b>3</b> (one per AZ). <b>Ingest:</b> 16,000 &divide; 8,000 = 2 → <b>3</b>.</li>
+    <li><b>Kafka</b>, sized once for the storm (partitions cannot be added mid-incident without reshuffling keys): storm 42,000 &times; 5 KB = 210 MB/s &divide; 10 MB/s = 21 → <b>32 partitions</b> (320 MB/s of partition capacity, 66% busy in the storm; HLD Arena bills one queue unit per 8 partitions, so 32 is 4 units); disk writes with RF 3 = 630 MB/s &divide; 300 MB/s = 2.1 → <b>3 brokers</b> (~70% busy in the storm, ~27% at baseline). Crashing tenants&rsquo; keys are <b>salted</b> over several partitions.</li>
+    <li><b>Indexer consumers:</b> 16,000 &divide; 5,000 = 3.2 → <b>4</b>.</li>
+    <li><b>Index data nodes:</b> writes need 16,000 &divide; 6,000 (B3) = 2.7 nodes of CPU; reads 14,000 &times; 0.5 (B6) = 7,000 searches/s &divide; 3,000 (B4) = 2.3 nodes. We run <b>8 data nodes</b> so the <em>storm</em> fits without new nodes (index nodes cannot be added in seconds: shards must move).</li>
+    <li><b>Working set:</b> 28 GB of 15-minute segments &times; 2 copies = 56 GB over 8 nodes &asymp; 7 GB of RAM each, kept warm in memory (pre-loaded), far below 64 GB.</li>
+    <li><b>Query service:</b> 14,000 &divide; 7,000 = 2 → <b>3</b>. <b>Redis:</b> 1 primary + 1 replica; 14,000 keys/s &times; ~5 s TTL &times; ~20 KB &asymp; 1.4 GB.</li>
+  </ol>
+  <h4>Storm peak (Wave 2: 36,000 read, 42,000 write), worked</h4>
+  <ol class="steps">
+    <li><b>Writes:</b> 42,000 &times; 5 KB = 210 MB/s into the same 32 partitions and 3 brokers. Gateway autoscales 3 → <b>6</b> (78,000 &divide; 15,000 = 5.2); Ingest 3 → <b>6</b> (42,000 &divide; 8,000 = 5.25); Indexers 4 → <b>9</b> (42,000 &divide; 5,000 = 8.4).</li>
+    <li><b>Index writes:</b> 42,000 &divide; 6,000 = 7 nodes of CPU, inside the 8-node capacity of 48,000 batches/s (88% of B3&rsquo;s 60%-CPU figure, so about 53% CPU). Visibility stays ~1&ndash;3 s; nothing queues for long.</li>
+    <li><b>Reads:</b> 36,000 &times; 0.4 = 14,400 index searches/s &divide; 3,000 = 4.8 nodes of read capacity. Combined with writes, the 8 data nodes run at about 88% CPU for the 20-second wave (42/48 &times; 60% &asymp; 53% for writes + 14.4/24 &times; 60% = 36% for reads; at baseline it is ~38%). Hot but inside capacity; reads and writes use separate thread pools, and if latency rises the AIMD indexer throttles writes first so searches keep priority while Kafka holds the difference. Query service 3 → <b>6</b> (36,000 &divide; 7,000 = 5.1).</li>
+    <li><b>Safety valve:</b> if the index ever falls behind, Kafka holds the backlog. 10,000 extra batches/s for the whole 20-second wave is 200,000 batches &asymp; 1 GB, trivial for Kafka; nothing accepted is lost.</li>
+  </ol>
+  <h4>Every case at a glance</h4>
+  <div class="tbl"><table>
+    <tr><th>Case / wave</th><th>Write MB/s</th><th>Index writes (of 48K/s)</th><th>Index searches/s</th><th>Gateway / Ingest / Indexer / Query</th><th>Meets</th></tr>
+    <tr><td>Sample 1 (1.4K / 400)</td><td>2</td><td>400</td><td>~1,000 (uniform: ~30% hits)</td><td>3 / 3 / 4 / 3 (minimums)</td><td>p99 ~65 ms &le; 170</td></tr>
+    <tr><td>Sample 2 / Wave 1 (14K / 16K)</td><td>80</td><td>16,000</td><td>7,000</td><td>3 / 3 / 4 / 3</td><td>p99 ~65 ms &le; 85</td></tr>
+    <tr><td>Sample 3 (cost audit)</td><td colspan="4">Same fleet as Sample 2</td><td>$8,307.52 &le; $8,650</td></tr>
+    <tr><td>Wave 2 flood (36K / 42K, skewed)</td><td>210</td><td>42,000</td><td>14,400</td><td>6 / 6 / 9 / 6</td><td>p99 ~70 ms; zero loss</td></tr>
+    <tr><td>Wave 3 chaos (6&times; segment store)</td><td>80&ndash;210</td><td>AIMD-throttled; lag absorbed by Kafka</td><td>mostly served from RAM and cache</td><td>as Wave 2, scaling down</td><td>p99 &le; 85 via cache, RAM, hedges, partials</td></tr>
+  </table></div>
+  <p>The hint says to absorb the surge with caching and autoscaling, not static peak compute. That is what we do for the stateless tiers. The one place we keep fixed headroom is the index (8 nodes), because stateful nodes cannot be added in seconds; Kafka is the backstop if even that is not enough.</p>
+
+  <h3>e) p99 latency budget (search, SLO 85 ms)</h3>
+  <div class="tbl"><table>
+    <tr><th>Hop</th><th>p99 budget</th><th>Notes</th></tr>
+    <tr><td>Client → LB (same region)</td><td>3 ms</td><td>Kept-alive TLS</td></tr>
+    <tr><td>API Gateway (auth, quota, config from local cache)</td><td>3 ms</td><td>All in memory</td></tr>
+    <tr><td>Query service + Redis lookup (coalesced)</td><td>3 ms</td><td>A hit returns here (~12 ms total)</td></tr>
+    <tr><td>Routed search on one shard, RAM-resident segments, hedged</td><td>45 ms</td><td>Assumed shard p99 40 ms (B4); hedge to the other copy at ~25 ms; hard timeout 55 ms</td></tr>
+    <tr><td>Filter tombstones, merge, serialise</td><td>6 ms</td><td>~50 hits</td></tr>
+    <tr><td>Return to client</td><td>5 ms</td><td></td></tr>
+    <tr><td><b>Total (miss)</b></td><td><b>65 ms</b></td><td>20 ms under the 85 ms SLO (Sample 1 allows 170 ms)</td></tr>
+  </table></div>
+  <p>Ingest latency: LB 2 + Gateway 3 + Ingest 2 + Kafka <code>acks=all</code> p99 ~15 ms &asymp; 22 ms. The index is not on the ingest path at all.</p>
+  <h4>Availability maths (target 99.4%)</h4>
+  <ul>
+    <li>Load balancer and DNS: 99.99% each (managed, assumed).</li>
+    <li>3+ Ingest or Query nodes, each 99.5% up: all down = 0.005<sup>3</sup> &asymp; 1.3 &times; 10<sup>-7</sup>.</li>
+    <li>Kafka: RF 3 with <code>min.insync.replicas=2</code> keeps accepting with one broker or AZ down; assume 99.95% for the cluster.</li>
+    <li>Index shard with 2 copies in different AZs, each node 99.5% up: both down = 2.5 &times; 10<sup>-5</sup>, so 99.9975%.</li>
+    <li>Write path &asymp; 0.9999 &times; 0.9999 &times; 0.9995 &asymp; <b>99.93%</b>; read path &asymp; 0.9999 &times; 0.9999 &times; 0.999975 &asymp; <b>99.98%</b>. Both above 99.4%; Redis fails open.</li>
+  </ul>
+
+  <h3>f) Chaos faults, step by step</h3>
+  <h4>Wave 3 (FR-4): the search segment store becomes 6&times; slower</h4>
+  <ol class="steps">
+    <li><b>Most searches never touch the slow store.</b> Triage queries look at the last 15 minutes, and that 28 GB working set is pre-loaded in RAM (OpenSearch/Elasticsearch can pre-load index files into the page cache). A 40 ms p99 on disk-backed reads would become 240 ms; RAM-resident reads stay fast.</li>
+    <li><b>Cache first.</b> Redis serves repeated incident queries; TTLs are jittered (4&ndash;6 s) so keys do not all expire together, and request coalescing (singleflight) makes concurrent identical misses share one search. During the fault the Query service may serve a result up to 30 s stale, flagged as such (stale-while-revalidate).</li>
+    <li><b>Hedge and break.</b> No reply by ~25 ms → hedge to the other copy. A per-node circuit breaker stops first requests to a node whose p99 is &gt; 3&times; its peers for 10 s (30 s cool-down).</li>
+    <li><b>Degrade the range, not the answer.</b> If the breaker is open for the store, searches are limited to the RAM-resident hot window, and older ranges return &ldquo;partial: true&rdquo; at the 55 ms hard timeout instead of waiting.</li>
+    <li><b>Writes keep flowing.</b> &ldquo;Accepted&rdquo; means &ldquo;in Kafka&rdquo;, so ingest is untouched. The indexer&rsquo;s AIMD loop (below) halves its bulk size when bulks slow down or are rejected; lag grows in Kafka instead of the slow store being pushed over. In the full 60-second run this matters most: Wave 3 hits while the flood is just ending.</li>
+    <li><b>Recovery.</b> When latency normalises, the indexer ramps up and drains the backlog; visibility returns under 5 s.</li>
+  </ol>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>The indexer&rsquo;s AIMD loop: additive increase when the index is healthy, multiplicative decrease when it is slow or rejecting.</p>
+    <div class="code"><pre><code>batch, MIN, MAX = 2_000, 200, 20_000          # docs per _bulk request
+
+while True:
+    records = consumer.poll(max_records=batch)
+    t0 = time.monotonic()
+    resp = es.bulk(to_actions(records))        # _id = batch_id:position (idempotent)
+    took = time.monotonic() - t0
+    if resp.rejected or took &gt; 0.5:            # 429s or a gray spike
+        batch = max(MIN, batch // 2)           # back off fast
+        retry_rejected(resp)                   # same _ids, so no duplicates
+        time.sleep(0.2)
+    else:
+        consumer.commit()                      # only after the index has it
+        batch = min(MAX, int(batch * 1.1))     # recover slowly</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>batch // 2</dt><dd>multiplicative decrease: relieve a struggling index immediately</dd>
+      <dt>batch * 1.1</dt><dd>gentle increase: probe for capacity without causing the next spike</dd>
+      <dt>consumer.commit()</dt><dd>only after success, so a crash replays instead of losing</dd>
+    </dl>
+    <p class="result"><b>So:</b> the indexer behaves like TCP congestion control. A gray index slows the pipeline; it never breaks it.</p>
+  </div>
+  <div class="tbl"><table>
+    <tr><th>Other fault</th><th>What happens</th></tr>
+    <tr><td>Wave 2 error-log flood</td><td>Gateway quotas cap each tenant (over-quota → 429, which is &ldquo;not accepted&rdquo;, not &ldquo;dropped&rdquo;); stateless tiers autoscale; crashing tenants&rsquo; keys are salted over several partitions; the 8-node index absorbs 42K batches/s; Kafka is the backstop.</td></tr>
+    <tr><td>Hot tenant_service on reads</td><td>Coalescing + jittered TTLs: one index search per key per few seconds, however many engineers refresh.</td></tr>
+    <tr><td>Kafka broker loss</td><td>Leaders move to in-sync replicas; min ISR 2 still met; producers retry; acknowledged batches survive.</td></tr>
+    <tr><td>Index node loss</td><td>Its replica copies are promoted; searches continue; replacement copies rebuild with throttled recovery.</td></tr>
+    <tr><td>AZ loss</td><td>LB stops routing there; Kafka keeps 2 of 3 replicas; every shard still has a copy in another AZ (allocation awareness); remaining 5&ndash;6 data nodes carry baseline load (16K writes need 2.7 nodes, 7K searches need 2.3).</td></tr>
+    <tr><td>Redis loss</td><td>Fail open: every search goes to the index, which has the headroom at baseline.</td></tr>
+  </table></div>
+  <h4>FR mapping</h4>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>Satisfied by</th></tr>
+    <tr><td>FR-1 ingest buffered, keyed by tenant_service</td><td>Gateway quotas → Ingest → Kafka keyed by salted <code>tenant_service</code>, <code>acks=all</code>, RF 3, min ISR 2, 32 partitions; 202 only after commit; <code>batch_id</code> idempotency</td></tr>
+    <tr><td>FR-2 search recent logs</td><td>Indexer bulk → OpenSearch with 1 s refresh and segment replication; RAM-resident 15-minute segments; routed, hedged search; Redis with coalescing; 65 ms p99 budget</td></tr>
+    <tr><td>FR-3 PATCH/DELETE with bounded TTL or invalidation</td><td>Config and tombstones in KV; invalidation events; 30 s cache TTL bound; query-time tombstone filter; async purge of indexes and archive; crypto-shredding</td></tr>
+    <tr><td>FR-4 survive gray index spikes in storms</td><td>Kafka as commit point; AIMD indexer; RAM-resident hot window; cache with stale-while-revalidate; hedges, breakers, partial answers</td></tr>
+  </table></div>
+
+  <h3>g) Cost: fitting $8,650 a month</h3>
+  <div class="note key"><span class="k">How HLD Arena grades</span><p>Every problem splits its marks 60/40 (<a href="https://www.hldarena.com/rules">HLD Arena rules</a>). <b>Part A, 60%, is the write-up</b>: A1 every FR covered end to end (22.5%), A2 plain-English explanation (10.5%), A3 data model, keys and partitioning (10.5%), A4 consistency and failure handling (9%), A5 diagram and write-up matching one to one, with sizing for every box (7.5%). <b>Part B, 40%, is the simulation</b>: B1 latency against the SLO (11%), B2 throughput and burst goodput (11%), B3 resilience and availability (9%), B4 monthly cost efficiency (6%), B5 topology clarity (3%). For this Medium problem that is 600 + 400 of the 1,000 points. A design over the budget cap gets the verdict <code>MLE_OVER_BUDGET</code>, and each opt-in hint you reveal costs 5% of the maximum.</p></div>
+  <p>HLD Arena publishes its exact cost formula on its <a href="https://www.hldarena.com/rules">rules page</a>: each drawn box costs a Small, Medium or Large unit price times its scaling formula, times a Multi-AZ multiplier, plus network egress. Only these inputs are ours (<b>assumed</b>):</p>
+  <ul>
+    <li><b>Tier per box</b>, mapped from our sizing: about 2 vCPU = Small, 4 vCPU = Medium, 8 vCPU = Large. The index data nodes (8 vCPU, 64 GB) are Large, 8 nodes = 4 shards &times; (1 + 1 replica); the Kafka brokers are Medium; Redis is one Small node (its 1.4 GB fits in the included 8 GB) plus a replica; the small on-demand KV store is Small with the 0.55 serverless factor and RF 3; the three cluster-manager nodes are Small (Kafka KRaft runs on the brokers). The Load Balancer is two Small instances (30K RPS), DNS one Small node, the Object Store one Small instance (the formula prices boxes, not stored GB).</li>
+    <li><b>Multi-AZ multiplier per box</b>: 1.05 for a box with more than one instance or at least one replica, 1.30 for a single-instance box, 1.0 for the global Edge CDN.</li>
+    <li><b>Average RPS for egress</b> = the baseline load the budget gate audits, 14,000 + 16,000 = 30,000 RPS, rounded up to whole 10K blocks at $55 each (no Edge CDN: logs are private).</li>
+    <li><b>Auto-scaling</b>: where our design scales a tier up for the peak, we tick HLD Arena&rsquo;s Auto-scaling option on that box, which adds 25% to its cost. The rules page says only &ldquo;+25% burst pool&rdquo;; we read it as the price of elastic capacity, not a promise of exactly 25% more instances.</li>
+  </ul>
+  <div class="tbl"><table>
+    <tr><th>Box</th><th>Our sizing &rarr; tier (assumed)</th><th>Arena formula, worked</th><th>$/month</th></tr>
+    <tr><td>Anycast DNS</td><td>1 node &rarr; Small</td><td>$25 &times; 1 &times; 1.30</td><td>32.50</td></tr>
+    <tr><td>Load Balancer</td><td>2 instances &rarr; Small (30K RPS)</td><td>$35 &times; 2 &times; 1.05</td><td>73.50</td></tr>
+    <tr><td>API Gateway</td><td>3 &times; 4 vCPU &rarr; Medium; Auto-scaling on (3 &rarr; 6)</td><td>$115 &times; 3 &times; 1.25 &times; 1.05</td><td>452.81</td></tr>
+    <tr><td>Service: Ingest</td><td>3 &times; 4 vCPU &rarr; Medium; Auto-scaling on (3 &rarr; 6)</td><td>$95 &times; 3 &times; 1.25 &times; 1.05</td><td>374.06</td></tr>
+    <tr><td>Queue / Stream (Kafka)</td><td>3 brokers (300 MB/s disks), 32 partitions, RF 3 &rarr; Medium</td><td>$135 &times; max(3, &lceil;32/8&rceil;) &times; (1+2) &times; 1.05</td><td>1,701</td></tr>
+    <tr><td>Service: Indexer</td><td>4 &times; 4 vCPU &rarr; Medium; Auto-scaling on (4 &rarr; 9)</td><td>$95 &times; 4 &times; 1.25 &times; 1.05</td><td>498.75</td></tr>
+    <tr><td>Search Index (OpenSearch)</td><td>8 data nodes (8 vCPU, 64 GB) = 4 shards &times; (1+1 replica) &rarr; Large</td><td>$490 &times; 4 &times; (1+1) &times; 1.05</td><td>4,116</td></tr>
+    <tr><td>Service: Query</td><td>3 &times; 4 vCPU &rarr; Medium; Auto-scaling on (3 &rarr; 6)</td><td>$95 &times; 3 &times; 1.25 &times; 1.05</td><td>374.06</td></tr>
+    <tr><td>Cache (Redis)</td><td>1 node (8 GB included) + 1 replica &rarr; Small</td><td>$65 &times; 1 &times; (1+1) &times; 1.05</td><td>136.50</td></tr>
+    <tr><td>NoSQL / KV (on-demand)</td><td>1 shard, RF 3, serverless &rarr; Small &times; 0.55</td><td>$95 &times; 0.55 &times; 1 &times; (1+2) &times; 1.05</td><td>164.59</td></tr>
+    <tr><td>Lock / Consensus</td><td>3 cluster-manager nodes &rarr; Small</td><td>$55 &times; 3 &times; 1.05</td><td>173.25</td></tr>
+    <tr><td>Object Store</td><td>1 instance &rarr; Small</td><td>$35 &times; 1 &times; 1.30</td><td>45.50</td></tr>
+    <tr><td>Network egress</td><td>avg 30,000 RPS (assumed = baseline read + write), no Edge CDN</td><td>&lceil;30,000/10,000&rceil; = 3 &times; $55</td><td>165</td></tr>
+    <tr><td><b>Total</b></td><td></td><td></td><td><b>8,307.52</b> (cap $8,650; headroom $342.48)</td></tr>
+  </table></div>
+  <div class="note careful"><span class="k">What changed, and why</span><p>Priced as first drawn, with <b>48 Kafka partitions</b>, the formula gives <b>$9,158.02</b>: $508.02 over the cap, so Sample 3 would fail with <code>MLE_OVER_BUDGET</code>. The queue line is the reason. The formula bills one queue unit per 8 partitions and multiplies by the copies, so 48 partitions cost $135 &times; 6 &times; 3 &times; 1.05 = $2,551.50. Those 48 were headroom, not need: the storm needs 210 &divide; 10 = 21 partitions (B2). <b>32 partitions</b> give 320 MB/s of partition capacity (66% busy in the storm), still leave room to salt crashing tenants over several partitions and to run all 9 storm Indexers in parallel, and cost 4 units: $1,701, a saving of $850.50. Brokers, RF 3, min ISR 2, <code>acks=all</code> and the zero-loss guarantee are unchanged, and so are the latency and availability figures. New total: <b>$8,307.52</b>, $342.48 under the cap.</p></div>
+  <p>The Auto-scaling ticks pay for the storm scale-out of the stateless tiers (Gateway 3 &rarr; 6, Ingest 3 &rarr; 6, Indexer 4 &rarr; 9, Query 3 &rarr; 6), which is what the problem&rsquo;s hint asks for. If the simulator adds only 25% more instances, those tiers would need their storm counts provisioned, $1,119.57 more, which would break the cap; the index (8 nodes) and Kafka are sized for the storm either way, and Kafka holds any backlog.</p>
+  <ul>
+    <li>No Edge CDN: nothing public or cacheable at the edge. No SQL database.</li>
+    <li>Segment replication is the key saving: indexing CPU is spent once, so 8 nodes carry the storm instead of ~14 (in the formula, $4,116 instead of $490 &times; 7 &times; 2 &times; 1.05 = $7,203).</li>
+    <li>Keep only the hot window on NVMe and RAM; on a real bill, everything older goes to the Object Store (10&ndash;50&times; cheaper).</li>
+    <li>Agent-side sampling of INFO/DEBUG (keep 100% of WARN and above) cuts every line of this table.</li>
+    <li>Honest caveat: the formula charges egress by request rate ($165 here) and nothing for bytes. Real bandwidth for 80&ndash;210 MB/s sustained for a month is hundreds of TB; we assume in-region traffic with no internet egress charge.</li>
+  </ul>
+
+  <h3>h) Ready-to-paste write-up</h3>
+<pre><code>### Architecture
+Client (log agents with disk buffers) -&gt; DNS -&gt; Load Balancer -&gt; API Gateway (tenant API keys,
+token-bucket quota per tenant_service; 3, autoscale to 6) -&gt; Ingest Service (3 -&gt; 6) -&gt;
+Queue/Stream (Kafka "logs", 32 partitions keyed by salted tenant_service, RF 3,
+min.insync.replicas=2, idempotent producer, 72 h retention) -&gt; Indexer Service (4 -&gt; 9, AIMD
+bulk writes, offsets committed after success) -&gt; Search Index (OpenSearch, 8 data nodes x 64 GB,
+hourly indexes, refresh 1 s, 1 replica via segment replication, routing = tenant_service,
+15-minute hot segments pre-loaded in RAM). Indexer archives batches to Object Store.
+Query Service (3 -&gt; 6) + Cache (Redis primary+replica, TTL 4-6 s jittered, request coalescing).
+NoSQL/KV holds tenant_service config and tombstones (cached 30 s + invalidation events).
+Lock/Consensus = 3 index cluster-manager nodes + Kafka KRaft. No Edge CDN, no SQL DB.
+
+### FR-1 POST /v1/logs/ingest
+Quota check, validate, produce to Kafka with acks=all; 202 only after commit, else 503 so the
+agent retries. batch_id makes retries idempotent. Zero dropped accepted batches by construction.
+
+### FR-2 GET /v1/logs/search?service={tenant_service}
+Redis (coalesced) then one routed shard search over RAM-resident segments, hedged at ~25 ms,
+55 ms hard timeout, partial flag. p99: LB 3 + GW 3 + cache 3 + search 45 + merge 6 + return 5
+= 65 ms (SLO 85 ms). Visibility ~1-3 s via 1 s refresh (&lt; 5 s).
+
+### FR-3 PATCH and DELETE /v1/logs/ingest/{tenant_service}
+PATCH: versioned config in KV + invalidation event; caches bounded to 30 s TTL.
+DELETE: tombstone -&gt; ingest 403, query-time filter hides data at once, Redis keys purged,
+async delete of indexes and archive objects; crypto-shred the tenant key for erasure.
+
+### FR-4 survive indexing gray latency spikes during log storms (Waves 2-3)
+Kafka is the commit point; AIMD indexer halves bulk size on &gt;500 ms or 429; 15-minute working
+set (28 GB) in RAM; stale-while-revalidate cache; hedges; per-node circuit breakers; searches
+restricted to the hot window with partial results when the segment store is slow.
+
+### Sizing
+Baseline 14K read / 16K write (80 MB/s): 8 data nodes (16K/6K = 2.7 for writes, 7K/3K = 2.3 for
+reads). Storm 36K / 42K (210 MB/s): 42K/6K = 7 nodes of index CPU fits in 8; stateless tiers
+autoscale; Kafka 32 partitions (4 queue units) on 3 brokers sized for 210 MB/s x RF 3.
+
+### Availability and cost
+3 AZs, RF 3 Kafka, cross-AZ shard copies, fail-open cache: write ~99.93%, read ~99.98%
+(target 99.4%). Cost $8,307.52/month by HLD Arena's price formula, egress included, with
+Auto-scaling on the Gateway, Ingest, Indexer and Query tiers (cap $8,650).</code></pre>
+</section>
+
+
+<section class="chapter" id="logging-platform--ch17" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">17</div><div class="ch-label">Interview</div><h2>Interview playbook</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>A 45-minute plan and what to draw first</li><li>Twelve likely follow-ups with model answers</li></ul></div>
+  <p>General method: <a href="#how-to-approach">How to approach a design question</a>.</p>
+  <div class="tbl"><table>
+    <tr><th>Minutes</th><th>Do this</th></tr>
+    <tr><td>0&ndash;5</td><td>Clarify: peak rate, retention and compliance, full-text vs filters, multi-tenant, latency target, PII.</td></tr>
+    <tr><td>5&ndash;10</td><td>Estimate: 10 GB/s peak, 86 TB/day, hot 170 TB compressed, Kafka 7 days &asymp; 600 TB, 500 QPS.</td></tr>
+    <tr><td>10&ndash;20</td><td>Draw agents → Kafka → ingesters → hot index → warm/cold, plus the query frontend. Walk a log line and a search.</td></tr>
+    <tr><td>20&ndash;35</td><td>Deep dives: index vs label vs columnar; backpressure and quotas with backlog maths; BM25 vs grep.</td></tr>
+    <tr><td>35&ndash;42</td><td>Retention tiers and compliance; failure modes; PII and tenancy.</td></tr>
+    <tr><td>42&ndash;45</td><td>Trade-offs summary; what you would build first.</td></tr>
+  </table></div>
+  <div class="note interview"><span class="k">What to draw first</span><p>Agents → <b>Kafka</b> → Ingesters → Hot index, and write &ldquo;durability boundary&rdquo; under Kafka. Then add the query frontend on the side. The interviewer will see you separated writes from reads before any detail.</p></div>
+  <h3>Likely follow-ups</h3>
+  <details class="q"><summary>How do you aggregate logs across regions?</summary><div><p>Per-region Kafka clusters and ingesters writing to regional hot indexes; a global query frontend fans out across regions for cross-region searches. Cold data replicates to one bucket per compliance region. A cross-region query is bounded by the slowest region.</p></div></details>
+  <details class="q"><summary>How do you alert on logs without overloading the index?</summary><div><p>Evaluate rules on the stream, not the index: a Flink job or a dedicated alerting consumer reads Kafka and checks regex/threshold rules before indexing. Alert latency then no longer depends on index write latency.</p></div></details>
+  <details class="q"><summary>What changes for a SaaS logging product like Datadog or Splunk Cloud?</summary><div><p>Per-customer quotas with overage billing (about $0.10/GB at Datadog), tenant isolation at the Kafka partition level, dedicated index shards for enterprise customers, and a metering layer between ingestion and storage counting bytes per tenant per billing period.</p></div></details>
+  <details class="q"><summary>How do you correlate logs with traces?</summary><div><p>OpenTelemetry log records carry <code>trace_id</code> and <code>span_id</code>. Index them as structured fields; the UI links a log line to its trace span and a span to all its logs. This requires structured logging adoption.</p></div></details>
+  <details class="q"><summary>How do you honour a GDPR erasure request in immutable logs?</summary><div><p>Crypto-shredding: encrypt bodies with per-user keys in a KMS and delete the key. Or keep retention under the GDPR response window (30 days) for data that may contain personal information.</p></div></details>
+  <details class="q"><summary>How do you migrate from Elasticsearch to Loki without losing search?</summary><div><p>Dual-write during migration. Keep Elasticsearch for the hot 7 days where free-text search matters; send older data only to Loki. Shrink Elasticsearch retention as teams adopt structured logs and label selectors.</p></div></details>
+  <details class="q"><summary>The index was down for 2 hours at 1M events/s. Ingesters can do 2M/s. When is search current again?</summary><div><p>Backlog = 1M &times; 7,200 = 7.2B events. Net drain = 2M &minus; 1M = 1M/s, so 7,200 s: 2 hours after recovery, 4 hours after the outage started. Kafka retention must exceed that comfortably.</p></div></details>
+  <details class="q"><summary>Why not let agents write straight to Elasticsearch?</summary><div><p>Then the index&rsquo;s worst moment (an outage storm) is also the moment its producers have nowhere to put data. Agent buffers are small and drop silently. Kafka decouples them: it absorbs any rate for days and lets the index recover at its own pace.</p></div></details>
+  <details class="q"><summary>A team adds <code>user_id</code> as a Loki label. What happens?</summary><div><p>One stream per user: millions of tiny chunks, an exploding index, slow ingestion. Move <code>user_id</code> to structured metadata or the log body, keep labels static and low-cardinality.</p></div></details>
+  <details class="q"><summary>How do you stop one bad query from hurting everyone?</summary><div><p>Per-tenant query concurrency limits, mandatory label selectors or service filters, time-range splitting with per-slice timeouts, a cap on bytes scanned, and a result cache for repeated dashboard queries.</p></div></details>
+  <details class="q"><summary>Is &ldquo;exactly once&rdquo; possible for log ingestion?</summary><div><p>Delivery is at-least-once (retries, replays after crashes). Make the store idempotent with deterministic ids (batch id + position) so duplicates overwrite. The result is effectively exactly-once storage.</p></div></details>
+  <details class="q"><summary>Where do you scrub PII, and why there?</summary><div><p>At the agent, before data leaves the host. Once it reaches Kafka it is replicated, archived and backed up; redacting everywhere afterwards is practically impossible.</p></div></details>
+</section>
+
+
+<section class="chapter" id="logging-platform--timeline" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">A</div><div class="ch-label">Appendix</div><h2>Sources, part by part</h2></div>
+  <p>Every source used for this page, section by section, with where each part is covered here.</p>
+  <div class="vtools"><span>1 reading · 1 practice problem</span></div>
+  <div class="vids">
+  <details class="vdet" style="--hue:var(--c9)">
+    <summary><span class="vnum">1</span><span class="vtitle"><b>8.24 Design a Logging Platform (ELK / Loki / Splunk)</b><small>HLD Handbook · case study · intermediate · CC BY-SA 4.0</small></span></summary>
+    <div class="vbody">
+      <p>Ingestion at scale through a Kafka durability boundary, index-based vs label-based vs columnar storage, BM25 full-text search, tiered retention, and structured logging as the cost lever, with Uber, Meta and Character.AI as real examples.</p>
+      <p class="vk">Key takeaways</p>
+      <ul><li>Index at write time or scan at read time: the defining trade-off</li><li>Kafka converts downstream outages into backlog</li><li>Per-tenant quotas and agent-side sampling protect the platform</li><li>Tiering to object storage cuts cost 10&ndash;50&times;</li></ul>
+      <div class="tbl"><table><tr><th>Section</th><th>What it covers</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/logging-platform/">TL;DR, objectives</a></td><td>Pipeline shape; Scribe 2.5 TB/s; Character.AI 450 PB/month; CLP 169:1</td><td><a href="#logging-platform--ch1">Ch 1</a>, <a href="#logging-platform--ch12">Ch 12</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/logging-platform/#intuition">Intuition</a></td><td>Retry-loop flood; cost, durability, speed; durability vs query boundary</td><td><a href="#logging-platform--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/logging-platform/#clarifying-questions">Clarifying questions</a></td><td>Rate, retention, full-text, tenancy, latency, PII</td><td><a href="#logging-platform--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/logging-platform/#functional-requirements">Functional / non-functional</a></td><td>Six FRs; ingest, latency, availability, durability, compliance targets</td><td><a href="#logging-platform--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/logging-platform/#capacity-estimation">Capacity estimation</a></td><td>10M/s, 10 GB/s, 86 TB/day, hot/cold/Kafka sizes, ratios, pricing</td><td><a href="#logging-platform--ch4">Ch 4</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/logging-platform/#api-design">API design</a></td><td>ingest, search, streams, tail, retention</td><td><a href="#logging-platform--ch5">Ch 5</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/logging-platform/#data-model">Data model</a></td><td>OTel LogRecord; ES / Loki / ClickHouse layouts</td><td><a href="#logging-platform--ch6">Ch 6</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/logging-platform/#high-level-architecture">High-level architecture</a></td><td>Pipeline diagram; write, read and alert paths</td><td><a href="#logging-platform--ch7">Ch 7</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/logging-platform/#index-based-vs-label-based-storage">Index-based vs label-based storage</a></td><td>ES, Loki, ClickHouse; 1 GB comparison; ecosystem context</td><td><a href="#logging-platform--ch8">Ch 8</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/logging-platform/#ingestion-pipeline-with-backpressure">Ingestion pipeline with backpressure</a></td><td>Agents, Kafka, Datadog outage, Scribe quotas, flood mitigation</td><td><a href="#logging-platform--ch9">Ch 9</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/logging-platform/#search-ranking-with-bm25">Search ranking with BM25</a></td><td>Formula, k1, b; why it matters; limitation; ES vs Loki paths</td><td><a href="#logging-platform--ch10">Ch 10</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/logging-platform/#real-world-example">Real-world example</a></td><td>Uber CLP; ILM tier diagram</td><td><a href="#logging-platform--ch12">Ch 12</a>, <a href="#logging-platform--ch11">Ch 11</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/logging-platform/#trade-offs">Trade-offs</a></td><td>Seven approaches; index vs label meta-decision</td><td><a href="#logging-platform--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/logging-platform/#scaling-and-failure-modes">Scaling and failure modes</a></td><td>10&times;/100&times;/1,000&times;; index OOM, broker failure, flood loop</td><td><a href="#logging-platform--ch13">Ch 13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/logging-platform/#common-pitfalls">Common pitfalls</a></td><td>Five pitfalls</td><td><a href="#logging-platform--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/logging-platform/#follow-up-questions">Follow-up questions</a></td><td>Multi-region, alerting, SaaS, traces, GDPR, migration</td><td><a href="#logging-platform--ch17">Ch 17</a>, <a href="#logging-platform--ch11">Ch 11</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/logging-platform/#exercise">Exercise</a></td><td>50 MB/s burst design</td><td><a href="#logging-platform--ch9">Ch 9</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/logging-platform/#key-takeaways">Key takeaways</a></td><td>Six takeaways</td><td><a href="#logging-platform--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/logging-platform/#flashcards">Flashcards</a></td><td>Ten cards</td><td><a href="#logging-platform--quiz">Appendix C</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/logging-platform/#further-reading">Further reading, references</a></td><td>Scribe, CLP, Loki, BM25, OTel, ClickHouse</td><td><a href="#logging-platform--refs">Appendix D</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+  <details class="vdet" style="--hue:var(--c3)">
+    <summary><span class="vnum">2</span><span class="vtitle"><b>HLD-225 Centralized Log Ingestion &amp; Full-Text Search Pipeline</b><small>HLD Arena · Medium · Search &amp; Indexing · practice problem</small></span></summary>
+    <div class="vbody">
+      <p>A Datadog Logs / ELK-style pipeline: high-throughput JSON ingest keyed by tenant_service and incident search. Solved in full in Chapters 15&ndash;16 with our own design (the paid editorial was not used).</p>
+      <p class="vk">Spec items</p>
+      <div class="tbl"><table><tr><th>Item</th><th>Spec</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/distributed-log-search">Summary</a></td><td>Structured JSON logs, high write throughput, incident search</td><td><a href="#logging-platform--ch15">Ch 15</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/distributed-log-search">Consistency</a></td><td>&lt; 5 s refresh; zero dropped accepted batches</td><td><a href="#logging-platform--ch15">Ch 15</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/distributed-log-search">Companies</a></td><td>Cloudflare, Databricks, Google</td><td><a href="#logging-platform--ch15">Ch 15</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/distributed-log-search">FR-1 to FR-4</a></td><td>Ingest; search; PATCH/DELETE with bounded TTL; gray latency in storms</td><td><a href="#logging-platform--ch15">Ch 15</a>, <a href="#logging-platform--ch16">Ch 16</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/distributed-log-search">Scale specs</a></td><td>Steady 14K query / 16K batch-write RPS; storm 36K / 42K; 28 GB hot 15-minute segments; write-heavy bursts from crashing tenant_services</td><td><a href="#logging-platform--ch15">Ch 15</a>, <a href="#logging-platform--ch16">Ch 16</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/distributed-log-search">SLO, budget, points</a></td><td>p99 &le; 85 ms, &ge; 99.4%; $8,650/month cap; 1,000 points</td><td><a href="#logging-platform--ch16">Ch 16</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/distributed-log-search">Sample cases 1&ndash;3</a></td><td>Smoke 1.4K/400 (170 ms); baseline 14K/16K (85 ms); budget gate 14K/16K (&le; $8,650)</td><td><a href="#logging-platform--ch15">Ch 15</a>, <a href="#logging-platform--ch16">Ch 16</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/distributed-log-search">Waves</a></td><td>Steady 0&ndash;20 s; error-log flood (78K) 20&ndash;40 s; segment store 6&times; latency 40&ndash;60 s</td><td><a href="#logging-platform--ch15">Ch 15</a>, <a href="#logging-platform--ch16">Ch 16</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/distributed-log-search">Hints; hidden cases</a></td><td>Caching/autoscaling over static peak; coalescing + jittered TTLs; salted tenant_service with multi-AZ replicas; #4&ndash;#7 on Submit (contents inferred from the waves)</td><td><a href="#logging-platform--ch15">Ch 15</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/distributed-log-search">Related</a></td><td>HLD-202, HLD-224, HLD-417</td><td><a href="#logging-platform--ch15">Ch 15</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+  </div>
+</section>
+
+
+<section class="chapter" id="logging-platform--words" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">B</div><div class="ch-label">Appendix</div><h2>Word list</h2></div>
+  <dl class="glossary">
+    <dt>Agent</dt><dd>Per-host program (Fluent Bit, Vector) that collects, parses, scrubs and ships logs.</dd>
+    <dt>AIMD</dt><dd>Additive increase, multiplicative decrease: grow slowly when healthy, halve when overloaded.</dd>
+    <dt>Backpressure</dt><dd>Downstream telling upstream to slow down (429, 503, blocking).</dd>
+    <dt>BM25</dt><dd>Relevance scoring formula with IDF, saturating term frequency (k1) and length normalisation (b).</dd>
+    <dt>Bloom filter</dt><dd>Compact structure answering &ldquo;definitely not present&rdquo; or &ldquo;maybe present&rdquo;.</dd>
+    <dt>Cardinality</dt><dd>Number of distinct values of a field.</dd>
+    <dt>Chunk</dt><dd>Compressed block of one stream&rsquo;s log lines in object storage (Loki).</dd>
+    <dt>CLP</dt><dd>Compressed Log Processor: splits lines into templates and variables; 169&times; at Uber.</dd>
+    <dt>Consumer lag</dt><dd>How far a consumer is behind the newest messages.</dd>
+    <dt>Crypto-shredding</dt><dd>Deleting data by deleting the key that encrypts it.</dd>
+    <dt>DaemonSet</dt><dd>Kubernetes object that runs one copy of a pod on every node.</dd>
+    <dt>Durability boundary</dt><dd>The point after which accepted data cannot be lost (here: Kafka with acks=all).</dd>
+    <dt>Gray failure</dt><dd>A component that is up but slow or flaky, so it is not cleanly detected as dead.</dd>
+    <dt>Hot / warm / cold / frozen</dt><dd>Storage tiers from fast and costly to slow and cheap.</dd>
+    <dt>ILM</dt><dd>Index lifecycle management: age-based rollover, tier moves and deletion.</dd>
+    <dt>Ingester / indexer</dt><dd>Worker that consumes from Kafka and writes to storage.</dd>
+    <dt>Label / stream</dt><dd>Indexed key=value tag / all lines sharing one label set (Loki).</dd>
+    <dt>LogQL</dt><dd>Loki&rsquo;s query language: label selector plus pipeline filters.</dd>
+    <dt>OTLP</dt><dd>OpenTelemetry protocol for sending telemetry.</dd>
+    <dt>Partition</dt><dd>Ordered slice of a Kafka topic.</dd>
+    <dt>PII</dt><dd>Personally identifiable information.</dd>
+    <dt>Refresh</dt><dd>Making newly indexed documents searchable (Elasticsearch default: every second).</dd>
+    <dt>Salting</dt><dd>Adding a suffix to a hot key so it spreads over several partitions.</dd>
+    <dt>Severity number</dt><dd>OpenTelemetry&rsquo;s 1&ndash;24 scale: TRACE, DEBUG, INFO, WARN, ERROR, FATAL.</dd>
+    <dt>Token bucket</dt><dd>Rate limiter that refills tokens at a steady rate up to a burst size.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="logging-platform--quiz" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">C</div><div class="ch-label">Appendix</div><h2>Check yourself</h2></div>
+  <details class="q"><summary>What is the fundamental trade-off between index-based and label-based log storage?</summary><div><p>Index-based (Elasticsearch, Splunk) indexes every field at write time: fast arbitrary queries, 3&ndash;10&times; storage. Label-based (Loki) indexes only labels and stores compressed chunks: cheap ingest, slow full-text search (parallel grep).</p></div></details>
+  <details class="q"><summary>Why is Kafka essential in a logging pipeline at scale?</summary><div><p>It is the durability boundary between producers and the index. During index outages or partitions it absorbs ingest at full rate for days; without it, agents drop logs silently when their small buffers fill.</p></div></details>
+  <details class="q"><summary>What are the three components of BM25?</summary><div><p>IDF (rare terms weigh more), term frequency with saturation (k1 = 1.2), and document-length normalisation (b = 0.75).</p></div></details>
+  <details class="q"><summary>What compression did Uber get with CLP, and on what?</summary><div><p>169:1 on Spark logs: 5.38 PB over 30 days to 31.4 TB, 2.16&times; better than ZSTD alone.</p></div></details>
+  <details class="q"><summary>Why do high-cardinality labels break Loki?</summary><div><p>Each unique label set is a stream. <code>request_id</code> makes a stream per request: tiny chunks, an unbounded index, slow ingestion. Keep labels static and low-cardinality (default limit 15 per stream).</p></div></details>
+  <details class="q"><summary>What are the regulatory retention minimums?</summary><div><p>PCI-DSS 12 months (3 immediately available), HIPAA 6 years, SOX 7 years. They drive the cold tier on object storage.</p></div></details>
+  <details class="q"><summary>How does Meta Scribe handle a category over its write quota?</summary><div><p>Block-list it, accept only a fraction of its logs, or apply backpressure to its producers.</p></div></details>
+  <details class="q"><summary>What is Elasticsearch&rsquo;s typical storage overhead, and why?</summary><div><p>3&ndash;10&times; raw: posting lists for every tokenised field, the stored <code>_source</code>, and segment metadata. Uber called it prohibitive at 200 TB/day.</p></div></details>
+  <details class="q"><summary>How does ClickHouse reach 15&ndash;20&times; compression on logs?</summary><div><p>Columnar layout puts similar values together, so LZ4/ZSTD compress them well; sparse MergeTree keys avoid per-row index overhead. Character.AI reports up to 50&times; on some columns.</p></div></details>
+  <details class="q"><summary>What is OpenTelemetry&rsquo;s SeverityNumber range, and why does it matter?</summary><div><p>1&ndash;24 in buckets: TRACE 1&ndash;4, DEBUG 5&ndash;8, INFO 9&ndash;12, WARN 13&ndash;16, ERROR 17&ndash;20, FATAL 21&ndash;24. It normalises level names across languages so sampling and alert rules work everywhere.</p></div></details>
+  <details class="q"><summary>Daily raw volume at 1M events/s of 1 KB each?</summary><div><p>1,000,000 &times; 1 KB &times; 86,400 = 86.4 TB/day.</p></div></details>
+  <details class="q"><summary>An index outage lasts 1 hour at 500K events/s; ingesters drain at 1.5M/s. How long to catch up?</summary><div><p>Backlog 500K &times; 3,600 = 1.8B. Net drain 1M/s → 1,800 s = 30 minutes after recovery.</p></div></details>
+  <details class="q"><summary>HLD-225 storm: 42,000 batch writes/s at an assumed 6,000 per data node. Why do 8 nodes suffice with segment replication but not without it?</summary><div><p>With segment replication the primary indexes once: 42,000 &divide; 6,000 = 7 nodes of CPU, inside 8. With document replication both copies index every batch: 84,000 &divide; 6,000 = 14 nodes, which would also break the $8,650 budget.</p></div></details>
+  <details class="q"><summary>In HLD-225, why does a gray index spike not drop accepted batches?</summary><div><p>A batch is &ldquo;accepted&rdquo; only after Kafka commits it with acks=all to 2+ replicas. The index is downstream: when it slows, the AIMD indexer backs off and lag grows, but the data stays in Kafka until indexed.</p></div></details>
+</section>
+
+
+<section class="chapter" id="logging-platform--refs" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">D</div><div class="ch-label">Appendix</div><h2>References</h2></div>
+  <ol class="refs">
+    <li><a href="https://hld.handbook.academy/curriculum/case-studies/logging-platform/">8.24 Design a Logging Platform (ELK / Loki / Splunk)</a><small>HLD Handbook · case study · CC BY-SA 4.0 · main source of chapters 1&ndash;14 and 17</small></li>
+    <li><a href="https://www.hldarena.com/problems/distributed-log-search">HLD-225 Centralized Log Ingestion &amp; Full-Text Search Pipeline</a><small>HLD Arena · problem spec · chapters 15&ndash;16</small></li>
+    <li><a href="https://www.elastic.co/docs/manage-data/data-store/near-real-time-search">Elasticsearch: Near real-time search</a><small>Elastic docs · 1-second default refresh · chapter 15</small></li>
+    <li><a href="https://research.google/pubs/the-tail-at-scale/">The Tail at Scale</a><small>Dean and Barroso, 2013 · background for hedged reads · chapter 16</small></li>
+    <li><a href="https://engineering.fb.com/2019/10/07/data-infrastructure/scribe/">Scribe: Transporting petabytes per hour via a distributed, buffered queueing system</a><small>Meta Engineering, 2019 · cited by the handbook</small></li>
+    <li><a href="https://www.uber.com/blog/reducing-logging-cost-by-two-orders-of-magnitude-using-clp/">Reducing Logging Cost by Two Orders of Magnitude using CLP</a><small>Uber Engineering, 2022 · cited by the handbook</small></li>
+    <li><a href="https://www.usenix.org/conference/osdi21/presentation/rodrigues">CLP: Efficient and Scalable Search on Compressed Text Logs</a><small>Rodrigues et al., OSDI 2021 · cited by the handbook</small></li>
+    <li><a href="https://clickhouse.com/blog/scaling-observabilty-for-thousands-of-gpus-at-character-ai">Scaling observability at Character.AI with ClickStack</a><small>ClickHouse, 2025 · cited by the handbook</small></li>
+    <li><a href="https://www.datadoghq.com/blog/engineering/2023-03-08-deep-dive-into-platform-level-impact">2023-03-08 incident: A deep dive into the platform-level impact</a><small>Datadog Engineering, 2023 · cited by the handbook</small></li>
+    <li><a href="https://grafana.com/docs/loki/latest/get-started/overview/">Loki overview</a><small>Grafana Labs docs · cited by the handbook</small></li>
+    <li><a href="https://grafana.com/docs/loki/latest/get-started/architecture/">Loki architecture</a><small>Grafana Labs docs · cited by the handbook</small></li>
+    <li><a href="https://grafana.com/docs/loki/latest/get-started/labels/cardinality/">Loki: Cardinality</a><small>Grafana Labs docs · cited by the handbook</small></li>
+    <li><a href="https://grafana.com/docs/loki/latest/get-started/labels/bp-labels/">Loki: Label best practices</a><small>Grafana Labs docs · cited by the handbook</small></li>
+    <li><a href="https://grafana.com/docs/loki/latest/query/log_queries/">LogQL log queries</a><small>Grafana Labs docs · cited by the handbook</small></li>
+    <li><a href="https://www.elastic.co/blog/practical-bm25-part-2-the-bm25-algorithm-and-its-variables">Practical BM25, Part 2: The BM25 Algorithm and its Variables</a><small>Elastic blog, 2018 · cited by the handbook</small></li>
+    <li><a href="https://www.elastic.co/docs/deploy-manage/distributed-architecture/clusters-nodes-shards">Elastic: Clusters, nodes, and shards</a><small>Elastic docs · cited by the handbook</small></li>
+    <li><a href="https://www.baeldung.com/java-shards-replicas-elasticsearch">Shards and Replicas in Elasticsearch</a><small>Baeldung, 2024 · cited by the handbook</small></li>
+    <li><a href="https://opentelemetry.io/docs/specs/otel/logs/data-model/">OpenTelemetry Logs Data Model</a><small>OpenTelemetry spec · cited by the handbook</small></li>
+    <li><a href="https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html">OWASP Logging Cheat Sheet</a><small>OWASP · cited by the handbook</small></li>
+    <li><a href="https://bloo.io/blog/security-log-retention">Security Log Retention: Regulation, Risk, and Reality</a><small>Bloo · cited by the handbook</small></li>
+    <li><a href="https://www.datadoghq.com/pricing/?product=log-management">Datadog Log Management pricing</a><small>Datadog · cited by the handbook</small></li>
+    <li><a href="https://oneuptime.com/blog/post/2026-02-16-the-real-cost-of-datadog/view">The Real Cost of Datadog</a><small>OneUptime, 2026 · cited by the handbook</small></li>
+    <li><a href="https://expanso.io/blog/splunk-pricing-guide/">Splunk Pricing in 2026</a><small>Expanso · cited by the handbook</small></li>
+    <li><a href="https://nxlog.co/news-and-blog/posts/fluent-bit-vs-fluentd">Fluent Bit vs Fluentd</a><small>NXLog, 2025 · cited by the handbook</small></li>
+    <li><a href="https://blog.cloudflare.com/http-analytics-for-6m-requests-per-second-using-clickhouse/">HTTP Analytics for 6M requests per second using ClickHouse</a><small>Cloudflare, 2018 · cited by the handbook</small></li>
+  </ol>
+</section>
+<p class="origin">Notes written for complete beginners from the HLD Handbook case study 8.24 (CC BY-SA 4.0; this page paraphrases and adapts it under the same licence) and the HLD Arena problem HLD-225. The Arena solution is our own; HLD Arena&rsquo;s paid editorial was not used. All credit for the original material goes to its authors.</p>
+</main>
+</html>

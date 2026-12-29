@@ -1,0 +1,1417 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Design video conferencing (Zoom)</title>
+<!-- Loaded into ../index.html. Adapted from https://coderraj07.github.io/system-design-notes/media/video-conferencing.html by coderraj07, CC BY-SA 4.0 -->
+<main>
+
+
+<section class="chapter" id="video-conferencing--ch1" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">01</div><div class="ch-label">The problem</div><h2>What a video call system does, and why it is hard</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The product in one paragraph: meetings, participants, tracks</li><li>Why a 2-person call is easy and a 20-person call is not</li><li>The two pressures that shape everything: bandwidth and delay</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#intuition">Read · HLD 8.43 Intuition</a></div>
+
+  <p>Zoom, Google Meet, Microsoft Teams and Discord voice channels all do one job. People join a <b>meeting</b> (also called a <b>room</b>). Each person is a <b>participant</b>. Each participant sends <b>tracks</b>: a microphone audio track, a camera video track, and sometimes a screen-share track. Every participant sees and hears everybody else, live.</p>
+  <p>A call between two people is simple. Each side sends one stream and receives one stream. A small server helps them exchange connection details, they open a direct path through their home routers, and the audio and video flow straight between them. Done.</p>
+  <p>Now add 18 more people. The handbook walks through what goes wrong.</p>
+  <ol class="steps">
+    <li><b>Upload explodes.</b> If every person sends their camera directly to every other person (a <b>mesh</b>), each person uploads 19 copies. In total that is 20 &times; 19 = 380 one-way streams. A typical home upload speed is about 5 megabits per second (Mbps). One 720p video stream needs about 1.5 Mbps. 5 &divide; 1.5 = 3.3, so a home connection can upload only 3 such streams. The mesh breaks at the fifth participant, who would need to upload 4.</li>
+    <li><b>Networks differ.</b> One person is on office fibre, one on a phone in a train, one on hotel Wi-Fi. If everybody gets the best picture, the phone drowns; if everybody gets the worst, the fibre user sees a blurry mess.</li>
+    <li><b>Delay is unforgiving.</b> People notice audio delay above about <b>150 milliseconds (ms)</b>: conversations get awkward pauses and people talk over each other. Video can be a bit later, up to about 500 ms, but must stay roughly in step with the voice. Every hop, every conversion and every buffer eats into that budget.</li>
+  </ol>
+  <div class="story"><p>Picture a group video call as a classroom where every pupil must hear every other pupil. In a mesh, every pupil shouts a separate copy of each sentence to each classmate: twenty voices times nineteen copies, and everyone is hoarse in a minute. The fix is a teacher at the front with a microphone and speakers. Each pupil speaks <i>once</i> into the microphone, and the teacher&rsquo;s system plays it to everybody. A smart teacher even plays a quiet, low-quality copy to the pupil with the bad hearing aid and a clear one to the pupil in the front row. That teacher is the <b>Selective Forwarding Unit (SFU)</b>.</p></div>
+  <p>The handbook&rsquo;s key insight: <b>put a forwarding server in the middle</b>. Each participant uploads once. The server copies each stream to every subscriber. It never decodes the video, so its computer (CPU) cost stays low. But now it must decide which picture size each subscriber gets, because a phone on mobile data cannot handle 19 streams at 720p. Making that decision about 100 times per second per subscriber, using measured bandwidth, is what separates a real SFU from a toy.</p>
+  <div class="note key"><span class="k">Remember this</span><p>A 20-person meeting on an SFU is <b>20 uploads</b> (publishes) and <b>20 &times; 19 = 380 downloads</b> (subscribes), all inside a 150 ms audio budget, while packet loss, home routers and uneven bandwidth fight you. The modern default is <b>SFU + simulcast</b>: each sender uploads 2&ndash;3 sizes of its video, and the server forwards the right size to each viewer.</p></div>
+  <p>The system has two very different halves. The <b>control plane</b> (signaling) is ordinary web software: create a meeting, join it, keep the list of who is in it, mute people. The <b>media plane</b> is the real-time audio and video packets. The HLD Arena problem in <a href="#video-conferencing--ch18">chapter 18</a> tests the control plane at a 9 AM &ldquo;everyone joins at once&rdquo; storm. Related lessons: <a href="#chat-system">chat systems</a> (the same WebSocket signaling ideas), <a href="#collaborative-editing">collaborative editing</a> (presence and cursors), <a href="#video-streaming">video streaming</a> and <a href="#netflix">Netflix</a> (one-to-many video with seconds of delay instead of milliseconds).</p>
+</section>
+
+
+<section class="chapter" id="video-conferencing--ch2" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">02</div><div class="ch-label">Vocabulary</div><h2>Words you need first</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The connection words: WebRTC, signaling, SDP, ICE, NAT, STUN, TURN</li><li>The media words: RTP, SRTP, DTLS, codec, simulcast, SVC, jitter buffer</li><li>The server words: SFU, MCU, POP, cascading, and the building blocks behind the control plane</li></ul></div>
+  <p>This list is long because real-time video has its own vocabulary. Read it once quickly; each word comes back with pictures.</p>
+  <h3>Connecting two computers</h3>
+  <dl class="glossary">
+    <dt>WebRTC</dt><dd>&ldquo;Web Real-Time Communication&rdquo;: a set of standards built into every browser and mobile SDK for sending live audio, video and data with very low delay. Google Meet is built entirely on it.</dd>
+    <dt>Signaling</dt><dd>The conversation <i>about</i> the call: &ldquo;I want to join&rdquo;, &ldquo;here is how to reach me&rdquo;, &ldquo;Ana muted&rdquo;. It runs over a normal server, usually a <b>WebSocket</b> (a long-lived two-way connection; see <a href="#blocks-async">real-time communication</a>). WebRTC does not define it; each product builds its own.</dd>
+    <dt>SDP offer / answer</dt><dd><b>Session Description Protocol</b>: a text blob listing the codecs, tracks and encryption fingerprints a side supports. One side sends an <b>offer</b>, the other replies with an <b>answer</b>.</dd>
+    <dt>NAT</dt><dd><b>Network Address Translation</b>. Your home router gives your laptop a private address (like 192.168.1.20) and shares one public address among all devices. Outsiders cannot reach your laptop directly unless the router has a mapping for it.</dd>
+    <dt>ICE</dt><dd><b>Interactive Connectivity Establishment</b>: the procedure that collects every possible address for a device (its <b>candidates</b>) and tests pairs until one works.</dd>
+    <dt>STUN</dt><dd>A tiny server that tells a device &ldquo;this is the public address I see you coming from&rdquo;. Cheap: it only answers a question.</dd>
+    <dt>TURN</dt><dd>A <b>relay</b> server. When no direct path works (strict corporate firewalls, some mobile networks), all media flows <i>through</i> the TURN server. Expensive: it carries every byte.</dd>
+    <dt>Trickle ICE</dt><dd>Sending candidates one by one as they are found, instead of waiting for the full list. Saves hundreds of milliseconds at join.</dd>
+  </dl>
+  <h3>Moving the media</h3>
+  <dl class="glossary">
+    <dt>RTP / RTCP</dt><dd><b>Real-time Transport Protocol</b>: the packet format for audio and video, each packet stamped with a sequence number and a timestamp. <b>RTCP</b> is its control side channel: reports and feedback.</dd>
+    <dt>SSRC</dt><dd>A number in every RTP packet that says which stream it belongs to. Each simulcast layer has its own SSRC.</dd>
+    <dt>UDP vs TCP</dt><dd><b>UDP</b> sends packets without waiting for lost ones; <b>TCP</b> stops and waits to resend. For live media, a late packet is useless, so media uses UDP.</dd>
+    <dt>SRTP and DTLS</dt><dd><b>SRTP</b> is encrypted RTP. The keys are agreed with a <b>DTLS</b> handshake (TLS for UDP) over the same path. Every WebRTC call is encrypted hop by hop this way.</dd>
+    <dt>Codec</dt><dd>The method that squeezes audio or video into fewer bits. Audio: <b>Opus</b> (6&ndash;510 kbps). Video: <b>VP8</b>, <b>H.264</b>, <b>VP9</b>, <b>AV1</b> (newest, smallest, most CPU to encode).</dd>
+    <dt>Bitrate</dt><dd>Bits per second a stream needs, e.g. 1.5 Mbps for 720p video.</dd>
+    <dt>Simulcast</dt><dd>The sender encodes the same camera at 2&ndash;3 sizes (for example 180p, 360p, 720p) and uploads all of them at once.</dd>
+    <dt>SVC</dt><dd><b>Scalable Video Coding</b>: one stream built in layers; a server can peel off top layers to make it smaller, like removing floors from a cake.</dd>
+    <dt>Jitter buffer</dt><dd>A short waiting area in the receiver that reorders packets that arrive unevenly, so playback is smooth. Bigger buffer = smoother but later.</dd>
+    <dt>NACK, PLI, FEC</dt><dd><b>NACK</b>: &ldquo;I lost packet 812, please resend.&rdquo; <b>PLI</b> (picture loss indication): &ldquo;I lost too much, send me a fresh full picture.&rdquo; <b>FEC</b> (forward error correction): send a bit of extra data up front so small losses can be rebuilt without asking.</dd>
+    <dt>GCC and TWCC</dt><dd><b>Google Congestion Control</b> and <b>Transport-Wide Congestion Control</b>: the way WebRTC measures how much bandwidth a path has right now (<a href="#video-conferencing--ch11">chapter 11</a>).</dd>
+  </dl>
+  <h3>Servers and building blocks</h3>
+  <dl class="glossary">
+    <dt>P2P mesh</dt><dd>Every participant sends directly to every other. No media server.</dd>
+    <dt>SFU</dt><dd><b>Selective Forwarding Unit</b>: receives each participant&rsquo;s streams once and forwards copies (choosing a layer per viewer) without decoding them.</dd>
+    <dt>MCU</dt><dd><b>Multipoint Control Unit</b>: decodes every incoming stream, paints them into one combined picture (a grid), re-encodes it and sends one stream to each viewer.</dd>
+    <dt>POP</dt><dd><b>Point of presence</b>: a small data centre in a city where media servers live, close to users.</dd>
+    <dt>Cascading</dt><dd>Linking several SFUs so one meeting can span them, for big rooms or for people on different continents.</dd>
+    <dt>E2EE</dt><dd><b>End-to-end encryption</b>: only participants hold the keys; the server forwards scrambled bytes it cannot read.</dd>
+    <dt>Load balancer</dt><dd>Spreads requests over many servers. See <a href="#blocks-traffic">load balancers</a>.</dd>
+    <dt>Cache / Redis</dt><dd>Fast in-memory storage for hot data, such as who is in a meeting right now. See <a href="#blocks-traffic">caching</a> and <a href="#distributed-cache">Design a distributed cache</a>.</dd>
+    <dt>Sharding / replication</dt><dd>Splitting data across machines by a key (sharding), and keeping copies on other machines (replication). See <a href="#blocks-data">storing data</a>.</dd>
+    <dt>Queue / stream</dt><dd>A durable buffer where producers drop events and consumers process them later. See <a href="#blocks-async">queues and streams</a>.</dd>
+    <dt>Idempotent</dt><dd>Doing it twice has the same effect as once, so retries are safe. See <a href="#blocks-async">idempotency</a>.</dd>
+    <dt>p99</dt><dd>99% of requests are faster than this. See <a href="#numbers-and-estimation">latency and percentiles</a>.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="video-conferencing--ch3" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">03</div><div class="ch-label">Scope</div><h2>Requirements: what we build and what we skip</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The six clarifying questions and the handbook&rsquo;s assumed answers</li><li>Functional requirements from the handbook and from HLD Arena</li><li>Non-functional targets with numbers, and what is out of scope</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#clarifying-questions">Read · HLD 8.43 Clarifying Questions</a></div>
+  <p>Ask before you draw. The method is in <a href="#how-to-approach">How to approach a design question</a>. These are the handbook&rsquo;s questions and the answers it assumes.</p>
+  <div class="tbl"><table>
+    <tr><th>Question</th><th>Assumed answer</th><th>Why it changes the design</th></tr>
+    <tr><td>Max participants per meeting?</td><td>Standard meetings up to 100; webinars up to 1,000; large events up to 100,000 in broadcast mode</td><td>Above ~1,000 you stop treating everyone as a two-way participant</td></tr>
+    <tr><td>SFU, MCU or peer-to-peer?</td><td>SFU by default; MCU for phone dial-in and recording composition; P2P only for 1:1</td><td>Sets server CPU vs viewer bandwidth</td></tr>
+    <tr><td>End-to-end encryption?</td><td>Cloud-trust by default (allows recording, captions, AI); E2EE opt-in for sensitive meetings</td><td>E2EE switches off every server feature that needs to see the media</td></tr>
+    <tr><td>Recording?</td><td>Cloud recording: capture each track separately, combine later; live composition only for streaming out</td><td>Keeps recording off the live path</td></tr>
+    <tr><td>Global from day one?</td><td>Yes: media POPs in 50+ cities, users join the nearest</td><td>Needs routing between regions</td></tr>
+    <tr><td>Background effects, captions?</td><td>Background blur on the device (e.g. MediaPipe); captions by server-side speech recognition (ASR)</td><td>Blur costs device CPU, not server CPU; ASR needs plaintext audio</td></tr>
+  </table></div>
+
+  <h3>Functional requirements</h3>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#functional-requirements">Read · HLD 8.43 Functional Requirements</a></div>
+  <ul>
+    <li><b>Create and join</b> meetings with audio, video and screen-share tracks.</li>
+    <li><b>Simulcast</b>: publish 2&ndash;3 layers per video track; the SFU picks one per subscriber.</li>
+    <li><b>Host controls</b>: mute everyone, remove a participant, lock the meeting, waiting room.</li>
+    <li><b>Cloud recording</b> with playback after the meeting.</li>
+    <li><b>Live captions</b> via server-side speech recognition.</li>
+    <li><b>Breakout rooms</b>: smaller sub-meetings inside a meeting.</li>
+  </ul>
+  <p>HLD Arena&rsquo;s HLD-321 narrows this to the control plane and adds strict consistency rules (full details in <a href="#video-conferencing--ch18">chapter 18</a>):</p>
+  <div class="tbl"><table>
+    <tr><th>Arena FR</th><th>What it asks</th></tr>
+    <tr><td>FR-1</td><td><code>POST /meetings/{meeting_id}/join</code> picks the best regional SFU node and updates the participant list (the <b>roster</b>)</td></tr>
+    <tr><td>FR-2</td><td><code>GET /meetings/{meeting_id}/roster</code> returns the active speaker, mute and video flags, and the linked (cascaded) SFU endpoints</td></tr>
+    <tr><td>FR-3</td><td><code>PATCH</code> and <code>DELETE /meetings/{meeting_id}/join</code> update, cancel or delete the record and immediately update or invalidate any cached copy</td></tr>
+    <tr><td>FR-4</td><td>Read-after-write participant state that survives the failure of a signaling shard</td></tr>
+  </table></div>
+
+  <h3>Non-functional requirements</h3>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#non-functional-requirements">Read · HLD 8.43 Non-Functional Requirements</a></div>
+  <div class="tbl"><table>
+    <tr><th>Quality</th><th>Target</th><th>Plain meaning</th></tr>
+    <tr><td>Load</td><td>500,000 meetings at once, 10 million concurrent participants (average 20 per meeting)</td><td>Zoom-in-2020 scale</td></tr>
+    <tr><td>Latency</td><td>p99 audio end-to-end under 150 ms; p99 video under 500 ms</td><td>Mouth to ear in under a sixth of a second for 99% of packets</td></tr>
+    <tr><td>Availability</td><td>99.9% for the media path</td><td>About 43 minutes of media outage a month at most (30 days &times; 24 h &times; 60 min &times; 0.001 = 43.2 min)</td></tr>
+    <tr><td>Bandwidth</td><td>Participant upload 2&ndash;5 Mbps, download 5&ndash;20 Mbps</td><td>Fits home broadband and good 4G</td></tr>
+    <tr><td>Compliance</td><td>EU meetings stay in the EU; TURN relay for NAT traversal</td><td>Data residency constrains routing</td></tr>
+    <tr><td>Join time</td><td>About 3 seconds from click to first video</td><td>Longer and users think the app is broken</td></tr>
+  </table></div>
+  <h3>Out of scope</h3>
+  <ul>
+    <li>Calendar integration, chat inside meetings, whiteboards and file sharing (see <a href="#chat-system">chat</a> and <a href="#collaborative-editing">collaborative editing</a>).</li>
+    <li>Billing, accounts and single sign-on.</li>
+    <li>Codec internals (how VP8 or AV1 compress) beyond what drives design choices.</li>
+    <li>Client-side effects like background blur: they run on the device and do not touch our servers.</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="video-conferencing--ch4" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">04</div><div class="ch-label">Estimates</div><h2>Back-of-the-envelope numbers</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Media traffic in and out, worked step by step</li><li>Why TURN relays are the surprise cost line</li><li>Signaling, recording storage and the number of SFU servers</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#capacity-estimation">Read · HLD 8.43 Capacity Estimation</a></div>
+  <p>Estimates tell you which part of the system is big. The method is in <a href="#numbers-and-estimation">Numbers, latency and estimation</a>. Remember: <b>1 byte = 8 bits</b>, and network speeds are in bits.</p>
+
+  <h3>1. Media coming in (ingress)</h3>
+  <p>10 million participants each upload about 2 Mbps on average (some send 3 simulcast layers, some only audio).</p>
+  <p>10,000,000 &times; 2 Mbps = 20,000,000 Mbps = <b>20 terabits per second (Tbps)</b> arriving at the SFUs worldwide.</p>
+
+  <h3>2. Fan-out inside one meeting</h3>
+  <p>In a 20-person meeting, each of the 20 publishers is forwarded to 19 subscribers at about 1.5 Mbps per chosen layer:</p>
+  <p>20 publishers &times; 19 subscribers &times; 1.5 Mbps = 570 Mbps, which the handbook rounds to <b>about 500 Mbps out of the SFU per meeting</b>. In practice many tiles are thumbnails at 150 kbps, so the real figure is lower; this is the worst case.</p>
+  <p>That gives the <b>read:write ratio</b>: each publish creates N &minus; 1 subscribes. For 20 people that is <b>19:1</b>. Out-going media is much larger than in-coming.</p>
+
+  <h3>3. TURN relay traffic</h3>
+  <p>About <b>5&ndash;10% of sessions</b> cannot connect directly and must relay through TURN. 5% of 20 Tbps = 1 Tbps; 10% = 2 Tbps. So <b>1&ndash;2 Tbps</b> flows through TURN, and every byte of it is paid server bandwidth (in and out again). That is why the handbook calls TURN often the single largest bandwidth cost line, even though it serves only a small share of people.</p>
+
+  <h3>4. Signaling</h3>
+  <p>The handbook lists about 10 &ldquo;K&rdquo; per second of WebSocket control traffic per participant and a total of about 100 Gbps. Read as 10 <i>kilobits</i> per second: 10,000,000 &times; 10 kbps = 100,000,000 kbps = <b>100 Gbps</b>. (If it were 10 kilo<i>bytes</i> per second, it would be 8&times; more, 800 Gbps. Either way it is under 1% of the media traffic: signaling is small.)</p>
+
+  <h3>5. Recording storage</h3>
+  <p>The handbook estimates about <b>10 PB per day</b>. Here is one way to reach that number, with our assumptions labelled:</p>
+  <ul>
+    <li>Assume 10% of the 500,000 meetings record: 50,000 meetings.</li>
+    <li>Recording captures each track separately: 20 tracks &times; ~2 Mbps = 40 Mbps per meeting.</li>
+    <li>50,000 &times; 40 Mbps = 2,000,000 Mbps = 2 Tbps = 250 GB per second.</li>
+    <li>At full peak all day: 250 GB/s &times; 86,400 s = 21.6 PB. Load averages perhaps 40% of peak over a day: 21.6 &times; 0.4 &asymp; <b>8.6 PB/day</b>, close to the handbook&rsquo;s ~10 PB.</li>
+  </ul>
+  <p>So recordings need object storage (like S3) with lifecycle rules that move old files to cheaper tiers. See <a href="#blocks-async">blob storage</a>.</p>
+
+  <h3>6. SFU servers</h3>
+  <p>One SFU node handles roughly 500&ndash;2,000 participants depending on hardware and layers. At 1,000 per node: 10,000,000 &divide; 1,000 = <b>about 10,000 SFU nodes</b>, spread over 50+ POPs: 10,000 &divide; 50 = about 200 per POP on average.</p>
+
+  <h3>Summary table</h3>
+  <div class="tbl"><table>
+    <tr><th>Metric</th><th>Value</th><th>How</th></tr>
+    <tr><td>Media ingress</td><td>20 Tbps</td><td>10 M &times; 2 Mbps</td></tr>
+    <tr><td>Fan-out per 20-person meeting</td><td>~500 Mbps</td><td>20 &times; 19 &times; ~1.5 Mbps (worst case)</td></tr>
+    <tr><td>TURN relay</td><td>1&ndash;2 Tbps</td><td>5&ndash;10% of sessions</td></tr>
+    <tr><td>Signaling</td><td>~100 Gbps</td><td>10 M &times; ~10 kbps WebSocket control</td></tr>
+    <tr><td>Recording storage</td><td>~10 PB/day</td><td>Per-track capture of recorded meetings</td></tr>
+    <tr><td>SFU nodes</td><td>~10,000</td><td>10 M &divide; 1,000 per node</td></tr>
+    <tr><td>Read:write</td><td>19:1</td><td>N &minus; 1 subscribes per publish</td></tr>
+  </table></div>
+  <div class="note tip"><span class="k">Reference scale</span><p>Zoom reported about 300 million <i>daily meeting participants</i> in April 2020. It first called these &ldquo;daily active users&rdquo; and then corrected itself: participants counts the same person once per meeting, so one person in four meetings counts four times. Google Meet grew 30&times; in three months to about 100 million daily participants. Always ask what a big number actually counts.</p></div>
+</section>
+
+
+<section class="chapter" id="video-conferencing--ch5" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">05</div><div class="ch-label">Interfaces</div><h2>API design: REST, signaling and the media plane</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Four REST endpoints: create, join, record, stats</li><li>The WebSocket signaling messages</li><li>What travels on the media plane, and why it is not HTTP</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#api-design">Read · HLD 8.43 API Design</a></div>
+  <p>There are three kinds of interface. Plain <b>REST</b> calls for things that happen once (create, join). A <b>WebSocket</b> for the ongoing conversation about the call. And the <b>media plane</b>, which is not an API in the web sense at all: encrypted UDP packets.</p>
+
+  <div class="term">
+    <p class="does"><span class="tag">Create</span>The host creates a meeting and gets back its ID, a join link and a host token that proves who the host is.</p>
+    <div class="code"><pre><code>POST /v1/meetings
+{ "title": "Weekly sync", "host_id": "u_81", "settings": { "waiting_room": true, "e2ee": false } }
+
+201 Created
+{ "meeting_id": "5f1c...", "join_url": "https://meet.example.com/j/5f1c...", "host_token": "eyJ..." }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>settings</dt><dd>waiting room, E2EE flag, recording policy; stored as JSON in the meetings table</dd>
+      <dt>host_token</dt><dd>a signed token; later host-only calls (mute all, remove) must carry it</dd>
+    </dl>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Join</span>A participant asks to join. The server answers with where to open the signaling WebSocket and short-lived TURN credentials.</p>
+    <div class="code"><pre><code>POST /v1/meetings/{id}/join
+{ "participant_id": "p_204", "device_info": { "os": "ios", "codecs": ["vp8","h264"] }, "bandwidth_hint": 5000 }
+
+200 OK
+{ "signaling_ws_url": "wss://sig-fra-3.example.com/v1/meetings/5f1c.../signaling?t=...",
+  "turn_credentials": { "urls": ["turn:turn-fra.example.com:3478", "turns:turn-fra.example.com:443"],
+                        "username": "1733400000:p_204", "credential": "kZ4...", "ttl": 14400 } }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>bandwidth_hint</dt><dd>the client&rsquo;s guess of its downlink in kbps; a starting point before real measurement</dd>
+      <dt>signaling_ws_url</dt><dd>points at a signaling server in the region chosen for this <i>meeting</i>, not just for this user (<a href="#video-conferencing--ch13">chapter 13</a>)</dd>
+      <dt>turns:...:443</dt><dd>TURN over TLS on port 443 looks like normal web traffic, so strict firewalls let it through</dd>
+      <dt>ttl 14400</dt><dd>credentials live about 4 hours (14,400 s), so a leaked one expires soon</dd>
+    </dl>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Record &amp; stats</span>Start a recording job (async, so 202) and read live health numbers.</p>
+    <div class="code"><pre><code>POST /v1/meetings/{id}/record
+202 Accepted   { "job_id": "rec_9a2" }
+
+GET /v1/meetings/{id}/stats
+200 OK         { "participants": 18, "avg_bitrate_kbps": 1200, "packet_loss": 0.02 }</code></pre><button class="copy" type="button">Copy</button></div>
+    <p class="result"><b>Why 202:</b> recording runs in the background; the call only starts the job. <code>packet_loss: 0.02</code> means 2% of packets are lost.</p>
+  </div>
+
+  <h3>Signaling messages on the WebSocket</h3>
+  <div class="term">
+    <p class="does"><span class="tag">Signaling</span>The ongoing conversation about the call, both directions, as small JSON messages.</p>
+    <div class="code"><pre><code>WS /v1/meetings/{id}/signaling
+  sdp_offer / sdp_answer                  # codecs, tracks, DTLS fingerprints
+  ice_candidate                           # trickled one at a time
+  participant_joined / participant_left
+  layer_change_request { "track_id": "t_7", "max_height": 360 }
+  mute_changed / speaker_active</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>sdp_offer / answer</dt><dd>the &ldquo;what can we both do&rdquo; exchange</dd>
+      <dt>ice_candidate</dt><dd>&ldquo;you might reach me at this address&rdquo;, sent as each is discovered (trickle ICE)</dd>
+      <dt>layer_change_request</dt><dd>&ldquo;I only show this person as a small tile; never send me more than 360p&rdquo;</dd>
+      <dt>speaker_active</dt><dd>who is talking, so clients can enlarge that tile</dd>
+    </dl>
+  </div>
+  <h3>The media plane</h3>
+  <p>Media is <b>SRTP over UDP</b>, set up by ICE (find a path) and DTLS (agree keys). Alongside it, RTCP carries feedback: <b>NACK</b> (resend a lost packet), <b>PLI</b> (send a new full picture) and <b>TWCC</b> (arrival times, used to measure bandwidth). None of this is HTTP: HTTP rides on TCP, and TCP&rsquo;s &ldquo;wait for the lost packet&rdquo; behaviour turns small losses into freezes (<a href="#video-conferencing--ch16">chapter 16</a>).</p>
+</section>
+
+
+<section class="chapter" id="video-conferencing--ch6" style="--hue:var(--c6)">
+  <div class="ch-head"><div class="ch-num">06</div><div class="ch-label">Data</div><h2>Data model: durable facts vs live state</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The one durable table: meetings, in PostgreSQL</li><li>Live session state in Redis, keyed by meeting</li><li>Recording manifests and TURN credentials</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#data-model">Read · HLD 8.43 Data Model</a></div>
+  <p>The key idea: most data in a video call is <b>volatile</b>. Who is in the meeting, who is talking, which layer each viewer gets: this changes many times a second and is worthless an hour later. Only a small amount must last: the meeting itself, its settings, and recordings. So we split storage by lifetime.</p>
+  <div class="story"><p>A theatre keeps a permanent ledger of which plays it staged and when. But the seating chart for tonight&rsquo;s show lives on a whiteboard by the door: written fast, erased after the show. You would never carve tonight&rsquo;s seating chart into the ledger. PostgreSQL is the ledger; Redis is the whiteboard.</p></div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Durable</span>Meeting metadata in PostgreSQL, a relational database (see <a href="#blocks-data">SQL vs NoSQL</a>). Written once per meeting, read at join.</p>
+    <div class="code"><pre><code>CREATE TABLE meetings (
+  meeting_id   UUID PRIMARY KEY,
+  host_id      UUID NOT NULL,
+  title        TEXT,
+  settings     JSONB,          -- waiting_room, e2ee_flag, recording_policy
+  created_at   TIMESTAMPTZ,
+  ended_at     TIMESTAMPTZ
+);</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>UUID</dt><dd>a random 128-bit ID: hard to guess, so meeting links are not enumerable</dd>
+      <dt>JSONB settings</dt><dd>flexible per-meeting options without schema changes</dd>
+      <dt>ended_at</dt><dd>NULL while running; used for billing and history</dd>
+    </dl>
+    <p class="result"><b>Why SQL:</b> low volume (500,000 live meetings is small for a database), and you want transactions and queries like &ldquo;all meetings of host X&rdquo;.</p>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Volatile</span>Live session state in Redis, all keyed by <code>meeting_id</code> so one meeting&rsquo;s state sits together.</p>
+    <div class="code"><pre><code>meeting:{id}:participants   HASH  participant_id -&gt; {name, sfu_node, joined_at, audio_muted, video_on}
+meeting:{id}:tracks         HASH  track_id -&gt; {owner, kind, ssrcs: [180p, 360p, 720p]}
+meeting:{id}:layers         HASH  subscriber:track -&gt; chosen layer
+meeting:{id}:bwe            HASH  subscriber -&gt; target kbps (bandwidth estimate)
+meeting:{id}:speakers       LIST  recent dominant speakers (newest first)
+turn:{session}              STRING HMAC-signed username/password, TTL ~4 h</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>{id} in braces</dt><dd>a Redis Cluster <b>hash tag</b>: keys sharing the text in braces land on the same shard, so one meeting&rsquo;s keys can be updated together</dd>
+      <dt>layers / bwe</dt><dd>written by the SFU many times a second; also a recovery snapshot if the SFU dies</dd>
+      <dt>TTL</dt><dd>time to live: Redis deletes the key automatically when it expires</dd>
+    </dl>
+    <p class="result"><b>Why Redis:</b> sub-millisecond reads and writes, data that can be rebuilt (clients re-announce themselves), and automatic expiry. Losing it costs a few seconds of reconnecting, not lost business data.</p>
+  </div>
+
+  <h3>Recording manifest and TURN credentials</h3>
+  <ul>
+    <li><b>Recording manifest</b> (object store + a metadata row): for each track, the list of stored chunks, a timing index so tracks can be lined up, the <b>composition recipe</b> (layout, who was on screen when), and the job state. The media chunks themselves live in object storage such as S3.</li>
+    <li><b>TURN credentials</b> (Redis, TTL about 4 hours): a per-session username and password signed with an HMAC (a keyed hash). A common scheme puts the expiry time inside the username and makes the password a hash of the username with a secret that the TURN servers share, so TURN servers can check a credential with no database lookup.</li>
+  </ul>
+  <div class="note key"><span class="k">Partition key</span><p>Everything live is keyed by <code>meeting_id</code>. All participants of one meeting talk to the same SFU group and the same Redis shard. That is deliberate: the handbook&rsquo;s rule is <b>route on meeting, not on user</b> (<a href="#video-conferencing--ch13">chapter 13</a>). Very large meetings (a 10,000-person town hall) break this simple rule; <a href="#video-conferencing--ch18">chapter 18</a> shows how to split one hot meeting across shards.</p></div>
+</section>
+
+
+<section class="chapter" id="video-conferencing--ch7" style="--hue:var(--c7)">
+  <div class="ch-head"><div class="ch-num">07</div><div class="ch-label">Architecture</div><h2>High-level architecture and the life of a call</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The boxes: client, edge POP (SFU, TURN, signaling), cloud services</li><li>The publish path, the subscribe path and the async path</li><li>The 3-second join budget, hop by hop</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#high-level-architecture">Read · HLD 8.43 High-Level Architecture</a></div>
+  <figure class="figure">
+    <svg viewBox="0 0 700 420" role="img" aria-label="Architecture: client encoder publishes simulcast to SFU in an edge POP; TURN and signaling at the POP; peer SFU over backbone; recording and ASR branch off; controller with PostgreSQL and Redis">
+      <defs><marker id="vc-a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="20" width="170" height="380" rx="14" class="d-box"/><text x="95" y="44" text-anchor="middle" class="d-th">CLIENT</text>
+      <rect x="25" y="60" width="140" height="56" rx="10" class="d-soft"/><text x="95" y="82" text-anchor="middle" class="d-tb">Camera + mic</text><text x="95" y="102" text-anchor="middle" class="d-ts">encoder 180/360/720p</text>
+      <rect x="25" y="290" width="140" height="56" rx="10" class="d-soft"/><text x="95" y="312" text-anchor="middle" class="d-tb">Decoder</text><text x="95" y="332" text-anchor="middle" class="d-ts">display + speaker</text>
+      <rect x="25" y="175" width="140" height="56" rx="10" class="d-box"/><text x="95" y="197" text-anchor="middle" class="d-tb">Signaling client</text><text x="95" y="217" text-anchor="middle" class="d-ts">WebSocket</text>
+      <rect x="215" y="20" width="220" height="380" rx="14" class="d-box"/><text x="325" y="44" text-anchor="middle" class="d-th">EDGE POP (nearest city)</text>
+      <rect x="235" y="60" width="180" height="70" rx="10" class="d-soft"/><text x="325" y="88" text-anchor="middle" class="d-tb">SFU media server</text><text x="325" y="110" text-anchor="middle" class="d-ts">forwards, never decodes</text>
+      <rect x="235" y="150" width="180" height="46" rx="10" class="d-box"/><text x="325" y="178" text-anchor="middle" class="d-tb">TURN / STUN</text>
+      <rect x="235" y="215" width="180" height="46" rx="10" class="d-box"/><text x="325" y="243" text-anchor="middle" class="d-tb">Signaling (WS)</text>
+      <rect x="235" y="280" width="180" height="56" rx="10" class="d-box"/><text x="325" y="303" text-anchor="middle" class="d-tb">Meeting controller</text><text x="325" y="323" text-anchor="middle" class="d-ts">roster, host controls</text>
+      <rect x="470" y="20" width="220" height="380" rx="14" class="d-box"/><text x="580" y="44" text-anchor="middle" class="d-th">CLOUD</text>
+      <rect x="490" y="60" width="180" height="50" rx="10" class="d-box"/><text x="580" y="82" text-anchor="middle" class="d-tb">Peer SFU</text><text x="580" y="100" text-anchor="middle" class="d-ts">other region</text>
+      <rect x="490" y="125" width="85" height="50" rx="10" class="d-box"/><text x="532" y="155" text-anchor="middle" class="d-tb">Recorder</text>
+      <rect x="585" y="125" width="85" height="50" rx="10" class="d-box"/><text x="627" y="148" text-anchor="middle" class="d-tb">ASR</text><text x="627" y="165" text-anchor="middle" class="d-ts">captions</text>
+      <rect x="490" y="195" width="180" height="46" rx="10" class="d-box"/><text x="580" y="223" text-anchor="middle" class="d-tb">Object store (S3)</text>
+      <rect x="490" y="280" width="85" height="56" rx="10" class="d-box"/><text x="532" y="304" text-anchor="middle" class="d-tb">Postgres</text><text x="532" y="322" text-anchor="middle" class="d-ts">meetings</text>
+      <rect x="585" y="280" width="85" height="56" rx="10" class="d-box"/><text x="627" y="304" text-anchor="middle" class="d-tb">Redis</text><text x="627" y="322" text-anchor="middle" class="d-ts">live state</text>
+      <line x1="165" y1="88" x2="231" y2="88" class="d-hue" marker-end="url(#vc-a1)"/><text x="198" y="80" text-anchor="middle" class="d-tm">SRTP</text>
+      <path d="M235,118 C198,150 198,300 169,316" class="d-hue" marker-end="url(#vc-a1)"/>
+      <line x1="165" y1="203" x2="231" y2="238" class="d-line" marker-end="url(#vc-a1)"/>
+      <line x1="325" y1="261" x2="325" y2="276" class="d-line" marker-end="url(#vc-a1)"/>
+      <line x1="415" y1="85" x2="486" y2="85" class="d-line" marker-start="url(#vc-a1)" marker-end="url(#vc-a1)"/><text x="450" y="77" text-anchor="middle" class="d-tm">backbone</text>
+      <path d="M415,110 C450,118 470,140 486,148" class="d-line d-dash" marker-end="url(#vc-a1)"/>
+      <line x1="532" y1="175" x2="545" y2="191" class="d-line" marker-end="url(#vc-a1)"/>
+      <path d="M670,150 L682,150 L682,254 L419,254" class="d-line d-dash" marker-end="url(#vc-a1)"/><text x="480" y="273" class="d-ts">caption partials</text>
+      <line x1="415" y1="300" x2="486" y2="300" class="d-line" marker-end="url(#vc-a1)"/>
+      <path d="M415,325 C470,360 600,360 627,340" class="d-line" marker-end="url(#vc-a1)"/>
+      <text x="350" y="385" text-anchor="middle" class="d-ts">dashed = off the live media path</text>
+    </svg>
+    <figcaption>The handbook&rsquo;s architecture, redrawn. Clients publish simulcast layers to the nearest SFU POP. Meetings that cross regions relay between SFUs over a private backbone. Recording and captions branch off the hot path.</figcaption>
+  </figure>
+
+  <h3>Joining: from click to first video</h3>
+  <ol class="steps">
+    <li><b>DNS + TLS.</b> The app looks up the API name and opens a secure connection to the nearest region.</li>
+    <li><b>Join call.</b> <code>POST /join</code> checks the meeting exists, is not locked, and whether the waiting room applies. It picks an SFU for this meeting and returns the WebSocket URL and TURN credentials.</li>
+    <li><b>Signaling.</b> The client opens the WebSocket and sends an SDP offer listing its tracks (audio, video with 3 simulcast layers). The SFU replies with an SDP answer.</li>
+    <li><b>ICE.</b> Both sides gather candidates (local address, public address via STUN, relay address via TURN) and trickle them over the WebSocket. Connectivity checks find a working pair.</li>
+    <li><b>DTLS.</b> A handshake over the chosen path agrees the encryption keys for SRTP.</li>
+    <li><b>First media.</b> Audio packets flow first, then video. The SFU starts sending this participant the other people&rsquo;s streams.</li>
+  </ol>
+  <figure class="figure">
+    <svg viewBox="0 0 700 410" role="img" aria-label="Join sequence between client, API, signaling, SFU and TURN">
+      <defs><marker id="vc-a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="16" width="100" height="32" rx="8" class="d-soft"/><text x="70" y="37" text-anchor="middle" class="d-tb">Client</text>
+      <rect x="160" y="16" width="100" height="32" rx="8" class="d-box"/><text x="210" y="37" text-anchor="middle" class="d-tb">Join API</text>
+      <rect x="300" y="16" width="110" height="32" rx="8" class="d-box"/><text x="355" y="37" text-anchor="middle" class="d-tb">Signaling</text>
+      <rect x="450" y="16" width="100" height="32" rx="8" class="d-box"/><text x="500" y="37" text-anchor="middle" class="d-tb">SFU</text>
+      <rect x="590" y="16" width="90" height="32" rx="8" class="d-box"/><text x="635" y="37" text-anchor="middle" class="d-tb">STUN/TURN</text>
+      <line x1="70" y1="48" x2="70" y2="400" class="d-line d-dash"/><line x1="210" y1="48" x2="210" y2="400" class="d-line d-dash"/><line x1="355" y1="48" x2="355" y2="400" class="d-line d-dash"/><line x1="500" y1="48" x2="500" y2="400" class="d-line d-dash"/><line x1="635" y1="48" x2="635" y2="400" class="d-line d-dash"/>
+      <line x1="70" y1="75" x2="206" y2="75" class="d-hue" marker-end="url(#vc-a2)"/><text x="138" y="68" text-anchor="middle" class="d-ts">POST /join</text>
+      <line x1="210" y1="100" x2="74" y2="100" class="d-line" marker-end="url(#vc-a2)"/><text x="138" y="93" text-anchor="middle" class="d-ts">ws url + TURN creds</text>
+      <line x1="70" y1="130" x2="351" y2="130" class="d-hue" marker-end="url(#vc-a2)"/><text x="210" y="123" text-anchor="middle" class="d-ts">open WS, sdp_offer</text>
+      <line x1="355" y1="150" x2="496" y2="150" class="d-line" marker-end="url(#vc-a2)"/><text x="425" y="143" text-anchor="middle" class="d-ts">offer</text>
+      <line x1="500" y1="172" x2="359" y2="172" class="d-line" marker-end="url(#vc-a2)"/><text x="425" y="186" text-anchor="middle" class="d-ts">answer</text>
+      <line x1="355" y1="200" x2="74" y2="200" class="d-line" marker-end="url(#vc-a2)"/><text x="210" y="193" text-anchor="middle" class="d-ts">sdp_answer</text>
+      <line x1="70" y1="230" x2="631" y2="230" class="d-line" marker-end="url(#vc-a2)"/><text x="350" y="223" text-anchor="middle" class="d-ts">STUN: what is my public address? (and TURN allocate)</text>
+      <line x1="70" y1="258" x2="351" y2="258" class="d-line d-dash" marker-end="url(#vc-a2)"/><text x="210" y="251" text-anchor="middle" class="d-ts">ice_candidate (trickled)</text>
+      <line x1="70" y1="290" x2="496" y2="290" class="d-hue" marker-start="url(#vc-a2)" marker-end="url(#vc-a2)"/><text x="285" y="283" text-anchor="middle" class="d-ts">ICE connectivity checks (UDP)</text>
+      <line x1="70" y1="322" x2="496" y2="322" class="d-hue" marker-start="url(#vc-a2)" marker-end="url(#vc-a2)"/><text x="285" y="315" text-anchor="middle" class="d-ts">DTLS handshake: agree SRTP keys</text>
+      <line x1="70" y1="356" x2="496" y2="356" class="d-good" marker-end="url(#vc-a2)"/><text x="285" y="349" text-anchor="middle" class="d-ts">SRTP: audio first, then 3 video layers</text>
+      <line x1="500" y1="384" x2="74" y2="384" class="d-good" marker-end="url(#vc-a2)"/><text x="285" y="378" text-anchor="middle" class="d-ts">others&rsquo; streams, one layer each</text>
+    </svg>
+    <figcaption>The join conversation. REST gets you a ticket, the WebSocket negotiates, ICE finds a path, DTLS sets keys, then media flows over UDP.</figcaption>
+  </figure>
+
+  <h3>Write path (publish) and read path (subscribe)</h3>
+  <ol class="steps">
+    <li><b>Publish.</b> The client encodes its camera at 180p, 360p and 720p at the same time and sends all three as separate RTP streams, each with its own SSRC, to the SFU.</li>
+    <li><b>Measure.</b> Each subscriber sends TWCC feedback to the SFU. From it the SFU estimates each subscriber&rsquo;s downlink.</li>
+    <li><b>Select.</b> For each subscriber and each track, the SFU picks a layer that fits. Subscribers also signal <code>max_height</code> per source (&ldquo;this is only a thumbnail&rdquo;), so the SFU can drop high layers early.</li>
+    <li><b>Forward.</b> The SFU forwards the chosen layer&rsquo;s packets, rewriting RTP sequence numbers and timestamps so the decoder sees one smooth stream even when the layer changes.</li>
+  </ol>
+  <h3>The async path</h3>
+  <p>Recording captures each track to object storage; a batch compositor renders the final video after the meeting ends. Speech recognition (ASR) receives a mixed audio feed and sends caption fragments back over the signaling channel. Neither is allowed to slow the live meeting (<a href="#video-conferencing--ch13">chapter 13</a>).</p>
+
+  <h3>The 3-second join budget</h3>
+  <p>A healthy join must fit DNS, TLS, signaling, ICE, DTLS and first media inside about 3 seconds, or users think the app is broken and reload. The handbook&rsquo;s waterfall:</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 300" role="img" aria-label="Join-time waterfall from 0 to 3000 ms">
+      <line x1="200" y1="250" x2="680" y2="250" class="d-line"/>
+      <text x="200" y="270" text-anchor="middle" class="d-tm">0</text><text x="280" y="270" text-anchor="middle" class="d-tm">500</text><text x="360" y="270" text-anchor="middle" class="d-tm">1000</text><text x="440" y="270" text-anchor="middle" class="d-tm">1500</text><text x="520" y="270" text-anchor="middle" class="d-tm">2000</text><text x="600" y="270" text-anchor="middle" class="d-tm">2500</text><text x="680" y="270" text-anchor="middle" class="d-tm">3000</text>
+      <text x="440" y="292" text-anchor="middle" class="d-ts">milliseconds since click (1 px = 6.25 ms)</text>
+      <text x="190" y="38" text-anchor="end" class="d-t">DNS + TLS</text><rect x="200" y="24" width="48" height="20" rx="4" class="d-fill"/><text x="256" y="39" class="d-tm">0&ndash;300</text>
+      <text x="190" y="70" text-anchor="end" class="d-t">Signaling WS + SDP</text><rect x="248" y="56" width="96" height="20" rx="4" class="d-fill"/><text x="352" y="71" class="d-tm">300&ndash;900</text>
+      <text x="190" y="102" text-anchor="end" class="d-t">ICE candidate gather</text><rect x="264" y="88" width="224" height="20" rx="4" class="d-fill"/><text x="496" y="103" class="d-tm">400&ndash;1800</text>
+      <text x="190" y="134" text-anchor="end" class="d-t">DTLS handshake</text><rect x="488" y="120" width="64" height="20" rx="4" class="d-fill"/><text x="560" y="135" class="d-tm">1800&ndash;2200</text>
+      <text x="190" y="166" text-anchor="end" class="d-t">First audio packet</text><rect x="552" y="152" width="48" height="20" rx="4" class="d-fill"/><text x="606" y="167" class="d-tm">2200&ndash;2500</text>
+      <text x="190" y="198" text-anchor="end" class="d-t">First video packet</text><rect x="600" y="184" width="80" height="20" rx="4" class="d-fill"/><text x="600" y="224" class="d-tm">2500&ndash;3000</text>
+      <line x1="680" y1="18" x2="680" y2="250" class="d-bad d-dash"/>
+    </svg>
+    <figcaption>Join-time waterfall (handbook). ICE gathering is the longest bar; it overlaps signaling because candidates are trickled. Pre-fetched TURN credentials shorten it further.</figcaption>
+  </figure>
+  <p>Notice two tricks in that chart. ICE gathering starts at 400 ms, <i>before</i> signaling finishes at 900 ms: that is trickle ICE. And TURN credentials arrive with the join response, so the relay candidate can be gathered without an extra round trip.</p>
+</section>
+
+
+<section class="chapter" id="video-conferencing--ch8" style="--hue:var(--c8)">
+  <div class="ch-head"><div class="ch-num">08</div><div class="ch-label">Deep dive</div><h2>Mesh vs SFU vs MCU: who copies the video?</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The three ways to wire a group call, drawn side by side</li><li>Upload, download and server cost for a 20-person meeting, worked</li><li>A mouth-to-ear latency budget, and why an MCU spends 50&ndash;100 ms of it</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#trade-offs">Read · HLD 8.43 Trade-offs</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#intuition">Read · HLD 8.43 Intuition</a></div>
+  <p>Someone has to copy each person&rsquo;s video to everyone else. There are three choices: each person copies it themselves (<b>mesh</b>), a server copies it without opening it (<b>SFU</b>), or a server opens everything, paints one combined picture and sends that (<b>MCU</b>).</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 300" role="img" aria-label="Three topologies: P2P mesh with all pairs connected, SFU star with one upload per client, MCU star with decode-mix-encode">
+      <defs><marker id="vc-a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="115" y="24" text-anchor="middle" class="d-th">P2P MESH</text>
+      <text x="350" y="24" text-anchor="middle" class="d-th">SFU</text>
+      <text x="585" y="24" text-anchor="middle" class="d-th">MCU</text>
+      <line x1="55" y1="70" x2="175" y2="70" class="d-line"/><line x1="55" y1="70" x2="55" y2="190" class="d-line"/><line x1="55" y1="70" x2="175" y2="190" class="d-line"/>
+      <line x1="175" y1="70" x2="175" y2="190" class="d-line"/><line x1="175" y1="70" x2="55" y2="190" class="d-line"/><line x1="55" y1="190" x2="175" y2="190" class="d-line"/>
+      <circle cx="55" cy="70" r="18" class="d-soft"/><text x="55" y="75" text-anchor="middle" class="d-tb">A</text>
+      <circle cx="175" cy="70" r="18" class="d-soft"/><text x="175" y="75" text-anchor="middle" class="d-tb">B</text>
+      <circle cx="55" cy="190" r="18" class="d-soft"/><text x="55" y="195" text-anchor="middle" class="d-tb">C</text>
+      <circle cx="175" cy="190" r="18" class="d-soft"/><text x="175" y="195" text-anchor="middle" class="d-tb">D</text>
+      <text x="115" y="234" text-anchor="middle" class="d-ts">each uploads N&minus;1 copies</text>
+      <text x="115" y="252" text-anchor="middle" class="d-ts">no server media cost</text>
+      <text x="115" y="270" text-anchor="middle" class="d-ts">breaks beyond ~4 people</text>
+      <rect x="305" y="110" width="90" height="40" rx="10" class="d-fill"/><text x="350" y="135" text-anchor="middle" class="d-tw">SFU</text>
+      <circle cx="290" cy="60" r="18" class="d-soft"/><text x="290" y="65" text-anchor="middle" class="d-tb">A</text>
+      <circle cx="410" cy="60" r="18" class="d-soft"/><text x="410" y="65" text-anchor="middle" class="d-tb">B</text>
+      <circle cx="290" cy="200" r="18" class="d-soft"/><text x="290" y="205" text-anchor="middle" class="d-tb">C</text>
+      <circle cx="410" cy="200" r="18" class="d-soft"/><text x="410" y="205" text-anchor="middle" class="d-tb">D</text>
+      <line x1="302" y1="74" x2="322" y2="106" class="d-hue" marker-end="url(#vc-a3)"/><line x1="398" y1="74" x2="378" y2="106" class="d-hue" marker-end="url(#vc-a3)"/>
+      <line x1="322" y1="154" x2="302" y2="186" class="d-hue" marker-start="url(#vc-a3)"/><line x1="378" y1="154" x2="398" y2="186" class="d-hue" marker-start="url(#vc-a3)"/>
+      <text x="350" y="234" text-anchor="middle" class="d-ts">each uploads once (3 layers)</text>
+      <text x="350" y="252" text-anchor="middle" class="d-ts">downloads N&minus;1 streams</text>
+      <text x="350" y="270" text-anchor="middle" class="d-ts">forwards, never decodes</text>
+      <rect x="505" y="100" width="160" height="60" rx="10" class="d-fill"/><text x="585" y="125" text-anchor="middle" class="d-tw">MCU</text><text x="585" y="145" text-anchor="middle" class="d-tw">decode&middot;mix&middot;encode</text>
+      <circle cx="525" cy="55" r="18" class="d-soft"/><text x="525" y="60" text-anchor="middle" class="d-tb">A</text>
+      <circle cx="645" cy="55" r="18" class="d-soft"/><text x="645" y="60" text-anchor="middle" class="d-tb">B</text>
+      <circle cx="525" cy="205" r="18" class="d-soft"/><text x="525" y="210" text-anchor="middle" class="d-tb">C</text>
+      <circle cx="645" cy="205" r="18" class="d-soft"/><text x="645" y="210" text-anchor="middle" class="d-tb">D</text>
+      <line x1="530" y1="73" x2="540" y2="96" class="d-hue" marker-start="url(#vc-a3)" marker-end="url(#vc-a3)"/><line x1="640" y1="73" x2="630" y2="96" class="d-hue" marker-start="url(#vc-a3)" marker-end="url(#vc-a3)"/>
+      <line x1="540" y1="164" x2="530" y2="187" class="d-hue" marker-start="url(#vc-a3)" marker-end="url(#vc-a3)"/><line x1="630" y1="164" x2="640" y2="187" class="d-hue" marker-start="url(#vc-a3)" marker-end="url(#vc-a3)"/>
+      <text x="585" y="234" text-anchor="middle" class="d-ts">1 up, 1 combined down</text>
+      <text x="585" y="252" text-anchor="middle" class="d-ts">heavy server CPU/GPU</text>
+      <text x="585" y="270" text-anchor="middle" class="d-ts">+50&ndash;100 ms latency</text>
+    </svg>
+    <figcaption>Mesh: every pair connected. SFU: everyone uploads once, the server forwards a chosen layer to each viewer. MCU: the server decodes everything, paints one grid, re-encodes it per viewer.</figcaption>
+  </figure>
+
+  <h3>The numbers for a 20-person meeting</h3>
+  <p>Assume 720p = 1.5 Mbps, 360p = 500 kbps, 180p = 150 kbps (the handbook&rsquo;s exercise values).</p>
+  <div class="tbl"><table>
+    <tr><th></th><th>Upload per person</th><th>Download per person</th><th>Server work</th></tr>
+    <tr><td><b>Mesh</b></td><td>19 &times; 1.5 = 28.5 Mbps (impossible at 5 Mbps)</td><td>19 &times; 1.5 = 28.5 Mbps</td><td>None for media</td></tr>
+    <tr><td><b>SFU + simulcast</b></td><td>150 + 500 + 1,500 = 2.15 Mbps, whatever the room size</td><td>Depends on layout: e.g. 1 &times; 720p + 5 &times; 360p + 13 &times; 180p = 1.5 + 2.5 + 1.95 = 5.95 Mbps</td><td>Copy packets: cheap CPU, lots of network out</td></tr>
+    <tr><td><b>MCU</b></td><td>1.5 Mbps (one stream)</td><td>One combined stream, ~1.5&ndash;2.5 Mbps</td><td>Decode 20 streams, compose, encode per layout: expensive CPU/GPU</td></tr>
+  </table></div>
+  <p>The SFU&rsquo;s magic is in the first column: a publisher&rsquo;s upload stays at 2.15 Mbps whether the room has 5 people or 500. The cost moves to the subscriber&rsquo;s download and to the server&rsquo;s outgoing network, which data centres have plenty of.</p>
+
+  <h3>Where the 150 ms goes</h3>
+  <p>An illustrative mouth-to-ear budget for audio through an SFU in the same region. These are typical values we assume for teaching, not measurements from the handbook.</p>
+  <div class="tbl"><table>
+    <tr><th>Step</th><th>Time (assumed)</th></tr>
+    <tr><td>Capture + Opus encode (20 ms frames)</td><td>~25 ms</td></tr>
+    <tr><td>Network: sender to SFU (same region)</td><td>~20 ms</td></tr>
+    <tr><td>SFU forwarding (no decode)</td><td>~2 ms</td></tr>
+    <tr><td>Network: SFU to receiver</td><td>~20 ms</td></tr>
+    <tr><td>Jitter buffer</td><td>~40 ms</td></tr>
+    <tr><td>Decode + playout</td><td>~10 ms</td></tr>
+    <tr><td><b>Total</b></td><td><b>~117 ms</b>, under 150 ms</td></tr>
+  </table></div>
+  <p>Put an MCU in the middle and you add a decode, a compose and an encode, which the handbook puts at <b>50&ndash;100 ms</b>: 117 + 75 = 192 ms, over budget. Route one person through another continent and you add 150&ndash;200 ms more. That is why the SFU wins for interactive talk and why routing matters so much (<a href="#video-conferencing--ch13">chapter 13</a>).</p>
+
+  <h3>When to use which</h3>
+  <div class="compare">
+    <div><h4>P2P mesh</h4><p>1:1 calls and very small groups. No server media cost, lowest latency. Upload grows with N, so impractical beyond about 4 people.</p></div>
+    <div><h4>SFU</h4><p>The default for Zoom, Meet, Teams and Signal. Scales to 100+ per room, forwards without decoding, works with E2EE. Cost: heavy subscriber download; no server-side composition.</p></div>
+    <div><h4>MCU</h4><p>Phone (PSTN) bridges, webinars to thin clients, very weak links. Low subscriber bandwidth; heavy server CPU/GPU and extra latency.</p></div>
+    <div><h4>SFU + MCU hybrid</h4><p>Interactive people on the SFU; phone callers and recordings via an MCU-like mixer. Most complex to run, but what big products actually do.</p></div>
+  </div>
+  <div class="note key"><span class="k">The single biggest decision</span><p>SFU versus MCU. The SFU avoids the decode/encode round trip and keeps server CPU low. The MCU wins only when the subscriber&rsquo;s bandwidth is the binding limit: dial-in, 2G, thin VDI clients. Every major platform runs SFU first and bolts MCU behaviour on for the edge cases.</p></div>
+</section>
+
+
+<section class="chapter" id="video-conferencing--ch9" style="--hue:var(--c9)">
+  <div class="ch-head"><div class="ch-num">09</div><div class="ch-label">Deep dive</div><h2>Getting through home routers: ICE, STUN and TURN</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why your laptop has no address the internet can reach</li><li>The three kinds of candidate, and how ICE picks one</li><li>Why 5&ndash;10% of sessions need a TURN relay, and why it costs so much</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#scaling-and-failure-modes">Read · HLD 8.43 Scaling and Failure Modes</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#common-pitfalls">Read · HLD 8.43 Common Pitfalls</a></div>
+  <p>The handbook treats NAT traversal briefly (TURN cost, TURN on port 443). Because it decides whether a call connects at all, we explain it properly here.</p>
+  <div class="story"><p>You live in a big apartment block. The block has one street address; your flat is &ldquo;number 20 inside&rdquo;. A courier cannot deliver to &ldquo;flat 20&rdquo; without the building&rsquo;s address, and the doorman only lets in couriers he has seen you send a parcel to recently. <b>STUN</b> is a friend outside who tells you &ldquo;your building&rsquo;s address is 81 High Street&rdquo;. <b>ICE</b> is trying every way in: front door, side door, the doorman. <b>TURN</b> is a post-office box across town: if the doorman refuses everything, both sides send parcels to the box and a clerk forwards them. It always works, but the clerk charges for every parcel.</p></div>
+  <figure class="figure">
+    <svg viewBox="0 0 700 330" role="img" aria-label="Laptop behind NAT asks STUN for its public address; direct path to SFU; TURN relay fallback through a corporate firewall">
+      <defs><marker id="vc-a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="40" width="180" height="110" rx="12" class="d-box"/><text x="110" y="62" text-anchor="middle" class="d-th">HOME NETWORK</text>
+      <rect x="40" y="76" width="140" height="56" rx="10" class="d-soft"/><text x="110" y="98" text-anchor="middle" class="d-tb">Laptop</text><text x="110" y="118" text-anchor="middle" class="d-tm">192.168.1.20</text>
+      <rect x="225" y="70" width="110" height="60" rx="10" class="d-box"/><text x="280" y="94" text-anchor="middle" class="d-tb">NAT router</text><text x="280" y="114" text-anchor="middle" class="d-tm">81.2.3.4</text>
+      <rect x="400" y="20" width="130" height="46" rx="10" class="d-box"/><text x="465" y="48" text-anchor="middle" class="d-tb">STUN server</text>
+      <rect x="560" y="80" width="120" height="60" rx="10" class="d-fill"/><text x="620" y="115" text-anchor="middle" class="d-tw">SFU</text>
+      <line x1="180" y1="100" x2="221" y2="100" class="d-line" marker-end="url(#vc-a4)"/>
+      <path d="M335,82 C370,60 380,44 396,43" class="d-line d-dash" marker-end="url(#vc-a4)"/><text x="345" y="44" text-anchor="end" class="d-ts">&ldquo;you are 81.2.3.4:51000&rdquo;</text>
+      <line x1="335" y1="105" x2="556" y2="105" class="d-good" marker-end="url(#vc-a4)"/><text x="445" y="98" text-anchor="middle" class="d-ts">direct UDP (works ~90&ndash;95%)</text>
+      <rect x="20" y="200" width="180" height="110" rx="12" class="d-box"/><text x="110" y="222" text-anchor="middle" class="d-th">CORPORATE NETWORK</text>
+      <rect x="40" y="236" width="140" height="56" rx="10" class="d-soft"/><text x="110" y="258" text-anchor="middle" class="d-tb">Laptop</text><text x="110" y="278" text-anchor="middle" class="d-ts">UDP blocked</text>
+      <rect x="225" y="230" width="110" height="60" rx="10" class="d-box"/><text x="280" y="254" text-anchor="middle" class="d-tb">Firewall</text><text x="280" y="274" text-anchor="middle" class="d-ts">only 443 out</text>
+      <rect x="400" y="230" width="130" height="60" rx="10" class="d-soft"/><text x="465" y="254" text-anchor="middle" class="d-tb">TURN relay</text><text x="465" y="274" text-anchor="middle" class="d-ts">turns: TLS/443</text>
+      <line x1="180" y1="262" x2="221" y2="262" class="d-line" marker-end="url(#vc-a4)"/>
+      <line x1="335" y1="260" x2="396" y2="260" class="d-hue" marker-end="url(#vc-a4)"/>
+      <path d="M530,250 C580,230 610,180 616,144" class="d-hue" marker-end="url(#vc-a4)"/><text x="600" y="250" class="d-ts">relayed: every</text><text x="600" y="266" class="d-ts">byte costs</text>
+      <line x1="270" y1="160" x2="290" y2="190" class="d-bad"/><line x1="290" y1="160" x2="270" y2="190" class="d-bad"/><text x="300" y="180" class="d-ts">direct fails</text>
+    </svg>
+    <figcaption>Top: the common case. STUN reveals the public address and a direct UDP path to the SFU works. Bottom: a strict firewall allows only outbound TLS on port 443, so media relays through TURN over TLS.</figcaption>
+  </figure>
+  <h3>Candidates and ICE</h3>
+  <p>ICE collects three kinds of <b>candidate</b> (possible address) and tests them in order of preference:</p>
+  <ol class="steps">
+    <li><b>Host candidate</b>: the device&rsquo;s own address (192.168.1.20). Works only on the same network.</li>
+    <li><b>Server-reflexive candidate</b>: the public address and port the NAT assigned, learned from STUN (81.2.3.4:51000). Works through most home routers.</li>
+    <li><b>Relay candidate</b>: an address on a TURN server. Works almost always, at a price.</li>
+  </ol>
+  <p>Both sides exchange candidates over signaling (trickled one by one), then send small test packets on each pair. The best pair that answers wins. With an SFU, one side is a server with a public address, which makes the job easier than browser-to-browser; but strict corporate networks that block UDP or allow only port 443 still need TURN.</p>
+  <h3>Why TURN is the surprise cost</h3>
+  <ul>
+    <li>Normally <b>5&ndash;10%</b> of sessions need a relay. At 20 Tbps of media, that is 1&ndash;2 Tbps through TURN (<a href="#video-conferencing--ch4">chapter 4</a>), and the relay both receives and re-sends every byte.</li>
+    <li>During a corporate firewall rollout the relay rate can jump from 5% to <b>30% or more</b>: six times the planned traffic, overnight.</li>
+    <li>The fix is to plan TURN as a <b>first-class capacity line</b>: run TURN in every POP, auto-scale TURN nodes on the number of relay sessions, and offer <code>turns:</code> on TLS port 443 so even aggressive middleboxes let it through.</li>
+  </ul>
+  <div class="note careful"><span class="k">Pitfall</span><p><b>Ignoring TURN cost.</b> 5&ndash;10% of sessions need TURN routinely, and the rate can spike to 30%+. It is often the single largest bandwidth line in the budget. Treat it as a capacity item with its own dashboards and autoscaling, not an afterthought.</p></div>
+</section>
+
+
+<section class="chapter" id="video-conferencing--ch10" style="--hue:var(--c10)">
+  <div class="ch-head"><div class="ch-num">10</div><div class="ch-label">Deep dive</div><h2>Simulcast and layer selection</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>How one camera becomes three streams, and what that costs</li><li>How the SFU switches a viewer between layers without the picture breaking</li><li>SVC and AV1: the alternative, and why simulcast is still the default</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#sfu-simulcast-and-layer-selection">Read · HLD 8.43 SFU simulcast and layer selection</a></div>
+  <p>The core quality mechanism in a production SFU is <b>simulcast with per-subscriber layer selection</b>. The publisher encodes the same camera at 2&ndash;3 sizes, for example 180p at 15 frames per second (fps), 360p at 30 fps and 720p at 30 fps, and uploads all of them at once. That costs 2&ndash;3 times the upload of a single stream (in bitrate terms, 2.15 Mbps instead of 1.5 Mbps for the example ladder, because the small layers are cheap).</p>
+  <div class="story"><p>A restaurant kitchen cooks each dish in three portion sizes at once: small, medium, large. The waiter (the SFU) does not cook. He looks at each table and carries the portion that fits: a large to the hungry table by the window, a small to the table that ordered five dishes and has little room. If a table suddenly fills up, he switches to smaller portions on the next trip, and nobody notices the switch because the plates look the same.</p></div>
+  <figure class="figure">
+    <svg viewBox="0 0 700 300" role="img" aria-label="Publisher sends three SSRCs; subscriber A with 8 Mbps gets 720p; subscriber B with 500 kbps and 3% loss gets 180p">
+      <defs><marker id="vc-a5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="100" width="130" height="80" rx="12" class="d-soft"/><text x="85" y="135" text-anchor="middle" class="d-tb">Publisher</text><text x="85" y="155" text-anchor="middle" class="d-ts">2.15 Mbps up</text>
+      <line x1="150" y1="115" x2="286" y2="115" class="d-hue" marker-end="url(#vc-a5)"/><text x="218" y="108" text-anchor="middle" class="d-tm">SSRC1 180p 15fps</text>
+      <line x1="150" y1="140" x2="286" y2="140" class="d-hue" marker-end="url(#vc-a5)"/><text x="218" y="133" text-anchor="middle" class="d-tm">SSRC2 360p 30fps</text>
+      <line x1="150" y1="165" x2="286" y2="165" class="d-hue" marker-end="url(#vc-a5)"/><text x="218" y="158" text-anchor="middle" class="d-tm">SSRC3 720p 30fps</text>
+      <rect x="290" y="90" width="140" height="100" rx="12" class="d-fill"/><text x="360" y="130" text-anchor="middle" class="d-tw">SFU</text><text x="360" y="152" text-anchor="middle" class="d-tw">select + rewrite</text>
+      <rect x="520" y="30" width="160" height="70" rx="12" class="d-box"/><text x="600" y="55" text-anchor="middle" class="d-tb">Subscriber A</text><text x="600" y="75" text-anchor="middle" class="d-ts">good link</text>
+      <rect x="520" y="190" width="160" height="70" rx="12" class="d-box"/><text x="600" y="215" text-anchor="middle" class="d-tb">Subscriber B</text><text x="600" y="235" text-anchor="middle" class="d-ts">weak link</text>
+      <path d="M430,110 C470,90 490,70 516,66" class="d-good" marker-end="url(#vc-a5)"/><text x="470" y="112" class="d-tm">720p</text>
+      <path d="M430,170 C470,190 490,215 516,222" class="d-good" marker-end="url(#vc-a5)"/><text x="470" y="176" class="d-tm">180p</text>
+      <path d="M560,100 C520,130 470,130 434,128" class="d-line d-dash" marker-end="url(#vc-a5)"/><text x="590" y="122" class="d-ts">TWCC: 8 Mbps</text>
+      <path d="M560,190 C520,170 470,160 434,158" class="d-line d-dash" marker-end="url(#vc-a5)"/><text x="590" y="178" class="d-ts">TWCC: 500 kbps</text>
+      <text x="350" y="282" text-anchor="middle" class="d-ts">B also reports 3% loss. The output SSRC each subscriber sees never changes.</text>
+    </svg>
+    <figcaption>Per-subscriber layer selection (handbook sequence, redrawn). The SFU forwards SSRC3 to A and SSRC1 to B, rewriting packet headers so each decoder sees one continuous stream.</figcaption>
+  </figure>
+  <h3>Who gets what</h3>
+  <p>For each subscriber the SFU picks the layer that fits their estimated download capacity. A tile shown as a thumbnail gets 180p. The active speaker&rsquo;s big view gets 720p. Jitsi&rsquo;s open-source allocator orders sources by speech activity (dominant speaker first), applies a <b>LastN</b> cap that drops non-visible sources entirely, then greedily gives layers within the remaining budget (<a href="#video-conferencing--ch11">chapter 11</a> has the code).</p>
+  <h3>Switching layers without breaking the picture</h3>
+  <p>A video decoder expects one stream: sequence numbers going up by one, timestamps moving smoothly, one SSRC. When the SFU switches a viewer from 720p to 360p, the packets come from a different input stream with different numbers. So the SFU <b>rewrites</b> the RTP SSRC, sequence number, timestamp and the VP8 PictureID / TL0PICIDX fields. It also switches only at a <b>keyframe</b> of the new layer (a complete picture), requesting one with a PLI if needed.</p>
+  <div class="term">
+    <p class="does"><span class="tag">Pseudocode</span>How an SFU keeps one continuous output stream across layer switches (simplified; our sketch of the idea the handbook describes).</p>
+    <div class="code"><pre><code>on_packet(pkt, sub):                      # pkt from input layer L
+    if pkt.layer != sub.target_layer:
+        return                              # drop layers this viewer doesn't get
+    if sub.switching and not pkt.is_keyframe_start:
+        return                              # wait for a full picture on the new layer
+    if sub.switching:
+        sub.seq_offset = sub.last_out_seq + 1 - pkt.seq
+        sub.ts_offset  = sub.last_out_ts + frame_gap - pkt.ts
+        sub.switching  = False
+    out = copy(pkt)
+    out.ssrc = sub.output_ssrc              # never changes for this viewer
+    out.seq  = pkt.seq + sub.seq_offset     # continues +1, +1, +1
+    out.ts   = pkt.ts  + sub.ts_offset
+    sub.last_out_seq, sub.last_out_ts = out.seq, out.ts
+    send(sub, out)                          # payload untouched (works with E2EE)</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>target_layer</dt><dd>set by the allocator from TWCC estimates and the viewer&rsquo;s max_height</dd>
+      <dt>is_keyframe_start</dt><dd>switching mid-picture would show garbage; wait for a keyframe</dd>
+      <dt>seq_offset / ts_offset</dt><dd>shift the new layer&rsquo;s numbers so they continue where the old layer stopped</dd>
+      <dt>payload untouched</dt><dd>only header fields change, so encrypted payloads pass through (<a href="#video-conferencing--ch12">chapter 12</a>)</dd>
+    </dl>
+  </div>
+  <h3>The alternative: SVC</h3>
+  <p><b>Scalable Video Coding</b> (VP9-SVC, AV1-SVC) encodes one layered stream. The SFU simply drops the top layers for weaker viewers, with no rewriting. Two separate advantages often get mixed up:</p>
+  <ul>
+    <li><b>Scheme advantage</b> (SVC itself): one upload, fine-grained dropping at the server.</li>
+    <li><b>Codec advantage</b> (AV1 itself): AV1 compresses 30&ndash;50% better than VP9 and H.264, whether or not you use SVC. Google Meet uses AV1 to deliver usable video at <b>40 kbps</b>.</li>
+  </ul>
+  <p>The catch: SVC decoder support is uneven on older browsers and devices, and SVC encoders burn more CPU. Simulcast with VP8 or H.264 works everywhere. So simulcast stays the default, with SVC/AV1 for newer clients and bandwidth-starved users.</p>
+  <div class="tbl"><table>
+    <tr><th></th><th>Simulcast</th><th>SVC (VP9/AV1)</th></tr>
+    <tr><td>Upload</td><td>2&ndash;3&times; a single stream</td><td>One layered stream</td></tr>
+    <tr><td>SFU work</td><td>Pick a stream, rewrite headers</td><td>Drop layers, little rewriting</td></tr>
+    <tr><td>Device support</td><td>Universal</td><td>Uneven on older clients</td></tr>
+    <tr><td>Encoder CPU</td><td>Moderate</td><td>Higher</td></tr>
+    <tr><td>Use</td><td>Default WebRTC video path</td><td>Constrained publishers; next-gen clients</td></tr>
+  </table></div>
+</section>
+
+
+<section class="chapter" id="video-conferencing--ch11" style="--hue:var(--c11)">
+  <div class="ch-head"><div class="ch-num">11</div><div class="ch-label">Deep dive</div><h2>Bandwidth estimation with GCC and TWCC</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>How a sender learns a path&rsquo;s capacity from arrival times</li><li>The feedback loop: every ~100 ms, adapting within ~1 second</li><li>The allocation loop that turns estimates into layer choices, with a worked example</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#bandwidth-estimation-with-gcc-and-twcc">Read · HLD 8.43 Bandwidth estimation with GCC and TWCC</a></div>
+  <p>The SFU cannot choose a layer without knowing each viewer&rsquo;s bandwidth, and bandwidth changes constantly (someone starts a download, the train enters a tunnel). <b>Google Congestion Control (GCC)</b> infers capacity from <b>one-way delay gradients</b>: if packets start arriving further and further apart than they were sent, a queue is building somewhere, so you are sending too fast.</p>
+  <div class="story"><p>You pour water into a funnel. You cannot see the funnel&rsquo;s hole, but you can watch the water level. If the level is rising, you are pouring faster than the hole drains; ease off. If the level is steady and low, try pouring a little faster. Delay growing between packets is the water level rising.</p></div>
+  <h3>How TWCC works</h3>
+  <ol class="steps">
+    <li>Every outgoing RTP packet carries a <b>transport-wide sequence number</b> (one counter across all streams on that connection).</li>
+    <li>The receiver sends RTCP feedback roughly every <b>100 ms</b> (bounded between 50 and 250 ms): &ldquo;I got packet X at time Z, packet X+1 at time Z+3 ms, packet X+2 was lost&rdquo;.</li>
+    <li>The sender computes, per packet, how the gap on arrival compares with the gap on sending (the <b>delay gradient</b>), plus the loss rate.</li>
+    <li>A <b>trendline filter</b> smooths the gradients; an <b>overuse detector</b> decides &ldquo;overusing / normal / underusing&rdquo;.</li>
+    <li>An <b>AIMD</b> controller (additive increase, multiplicative decrease) produces a target send rate: creep up slowly when normal, cut sharply on overuse.</li>
+  </ol>
+  <figure class="figure">
+    <svg viewBox="0 0 700 260" role="img" aria-label="TWCC loop: sender stamps packets, receiver feeds back arrival times every 100 ms, trendline filter and overuse detector, AIMD target rate, allocator chooses layers">
+      <defs><marker id="vc-a6" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="40" width="150" height="60" rx="10" class="d-fill"/><text x="95" y="66" text-anchor="middle" class="d-tw">SFU sender</text><text x="95" y="86" text-anchor="middle" class="d-tw">seq# on packets</text>
+      <rect x="530" y="40" width="150" height="60" rx="10" class="d-box"/><text x="605" y="66" text-anchor="middle" class="d-tb">Subscriber</text><text x="605" y="86" text-anchor="middle" class="d-ts">records arrival times</text>
+      <line x1="170" y1="58" x2="526" y2="58" class="d-hue" marker-end="url(#vc-a6)"/><text x="350" y="50" text-anchor="middle" class="d-ts">RTP packets, transport-wide seq 1001, 1002, 1003 ...</text>
+      <line x1="530" y1="86" x2="174" y2="86" class="d-line d-dash" marker-end="url(#vc-a6)"/><text x="350" y="104" text-anchor="middle" class="d-ts">RTCP TWCC feedback every ~100 ms (50&ndash;250)</text>
+      <rect x="20" y="150" width="140" height="56" rx="10" class="d-soft"/><text x="90" y="174" text-anchor="middle" class="d-tb">Trendline</text><text x="90" y="193" text-anchor="middle" class="d-ts">delay gradients</text>
+      <rect x="190" y="150" width="140" height="56" rx="10" class="d-soft"/><text x="260" y="174" text-anchor="middle" class="d-tb">Overuse</text><text x="260" y="193" text-anchor="middle" class="d-ts">detector + loss</text>
+      <rect x="360" y="150" width="140" height="56" rx="10" class="d-soft"/><text x="430" y="174" text-anchor="middle" class="d-tb">AIMD</text><text x="430" y="193" text-anchor="middle" class="d-ts">target kbps</text>
+      <rect x="530" y="150" width="150" height="56" rx="10" class="d-box"/><text x="605" y="174" text-anchor="middle" class="d-tb">Allocator</text><text x="605" y="193" text-anchor="middle" class="d-ts">layers per source</text>
+      <line x1="95" y1="100" x2="92" y2="146" class="d-line" marker-end="url(#vc-a6)"/>
+      <line x1="160" y1="178" x2="186" y2="178" class="d-line" marker-end="url(#vc-a6)"/>
+      <line x1="330" y1="178" x2="356" y2="178" class="d-line" marker-end="url(#vc-a6)"/>
+      <line x1="500" y1="178" x2="526" y2="178" class="d-line" marker-end="url(#vc-a6)"/>
+      <path d="M605,206 L605,230 L10,230 L10,70 L16,70" class="d-good" marker-end="url(#vc-a6)"/><text x="350" y="252" text-anchor="middle" class="d-ts">new layer choices take effect; loop repeats, adapts in ~1 s</text>
+    </svg>
+    <figcaption>The bandwidth-estimation loop. Feedback every ~100 ms drives a target rate; the allocator turns that rate into one layer per visible source.</figcaption>
+  </figure>
+  <p>TWCC adapts within about <b>one second</b> of a link change. That is the difference between &ldquo;the video froze for 5 seconds&rdquo; and &ldquo;the video got slightly softer for a moment&rdquo;. It matters so much that when Signal evaluated open-source SFUs, it found only two with adequate congestion control, which pushed it to write its own SFU in Rust.</p>
+
+  <h3>The allocation loop</h3>
+  <p>With a target rate per subscriber, the SFU runs the allocation the handbook describes (following Jitsi&rsquo;s algorithm):</p>
+  <div class="term">
+    <p class="does"><span class="tag">Pseudocode</span>Turn one subscriber&rsquo;s bandwidth budget into a layer for each source.</p>
+    <div class="code"><pre><code>allocate(sub, sources, budget_kbps, last_n):
+    ranked  = sort(sources, by = speech_activity, dominant_first)   # 1. priority
+    visible = ranked[:last_n]                                        # 2. LastN cap
+    choice  = {s: OFF for s in sources}
+    for s in visible:                     # 3a. everyone visible gets the lowest layer first
+        if budget_kbps &gt;= s.layer[0].kbps:
+            choice[s] = 0; budget_kbps -= s.layer[0].kbps
+    for s in visible:                     # 3b. then upgrade in priority order
+        max_l = s.max_layer_for(sub.max_height[s])
+        while choice[s] != OFF and choice[s] &lt; max_l:
+            extra = s.layer[choice[s]+1].kbps - s.layer[choice[s]].kbps
+            if extra &gt; budget_kbps: break
+            choice[s] += 1; budget_kbps -= extra
+    return choice</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>speech_activity</dt><dd>the person talking matters most, so they are upgraded first</dd>
+      <dt>last_n</dt><dd>sources beyond N are not sent at all (audio usually still is)</dd>
+      <dt>max_height</dt><dd>never send 720p to a tile drawn at thumbnail size</dd>
+      <dt>greedy</dt><dd>simple and fast enough to run ~100 times per second per subscriber</dd>
+    </dl>
+    <p class="result"><b>Worked example:</b> budget 2,500 kbps, 6 visible sources, layers 150 / 500 / 1,500 kbps. Step 3a: 6 &times; 150 = 900, leaving 1,600. Step 3b: the speaker goes 150 &rarr; 500 (+350, leaves 1,250) &rarr; 1,500 (+1,000, leaves 250). The next source would need +350 to reach 360p, which does not fit. Result: speaker at 720p, five thumbnails at 180p, 2,400 kbps used.</p>
+  </div>
+  <div class="note careful"><span class="k">Pitfall</span><p><b>No rate allocation.</b> Sending every subscriber the publisher&rsquo;s top layer wastes download and triggers congestion that collapses bitrate for everyone. Run the full TWCC-driven allocation loop per subscriber.</p></div>
+</section>
+
+
+<section class="chapter" id="video-conferencing--ch12" style="--hue:var(--c12)">
+  <div class="ch-head"><div class="ch-num">12</div><div class="ch-label">Deep dive</div><h2>End-to-end encryption with an SFU in the middle</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>How the SFU forwards video it cannot read</li><li>Signal&rsquo;s key rotation on every join and leave, with a 3-second grace period</li><li>What E2EE switches off, and the history of Zoom&rsquo;s E2EE</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#end-to-end-encryption-with-sfu-forwarding">Read · HLD 8.43 End-to-end encryption with SFU forwarding</a></div>
+  <p>Normal WebRTC is encrypted <i>hop by hop</i>: client to SFU, then SFU to client. The SFU itself sees the plain media, which is what lets it record and caption. <b>End-to-end encryption</b> means the SFU forwards opaque ciphertext and cannot decode, transcode, record or caption.</p>
+  <div class="story"><p>Think of sealed envelopes going through a sorting office. The address on the outside (RTP headers: which stream, which packet number, what time) stays readable so the sorting office can route and even re-label it. The letter inside (the video frame) is sealed with a key only the participants hold. The sorting office can move envelopes perfectly well without opening them.</p></div>
+  <p>The browser feature that makes this possible is <b>Encoded Transforms</b> (formerly called Insertable Streams). It hands each <i>encoded</i> frame to the app&rsquo;s JavaScript before it is cut into packets. The app encrypts the frame payload and leaves the RTP headers in the clear for the SFU. Because layer switching only rewrites headers (<a href="#video-conferencing--ch10">chapter 10</a>), simulcast keeps working.</p>
+  <h3>Keys: Signal&rsquo;s design</h3>
+  <ul>
+    <li>Each client creates its own frame-encryption key when it joins.</li>
+    <li>Keys are delivered to the other participants over Signal&rsquo;s existing end-to-end encrypted messaging channel, never through the SFU in readable form.</li>
+    <li>On <b>any join or leave</b>, every client generates a fresh key and starts using it <b>3 seconds later</b>, giving the new key time to arrive.</li>
+    <li>Result: <b>forward secrecy</b> (a newcomer cannot decrypt what was said before they joined) and <b>post-compromise security</b> (someone who leaves cannot decrypt what is said after).</li>
+  </ul>
+  <figure class="figure">
+    <svg viewBox="0 0 700 360" role="img" aria-label="Key rotation sequence when client C joins: SFU announces, A and B send new keys over E2EE chat, wait 3 seconds, then all send ciphertext through SFU">
+      <defs><marker id="vc-a7" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="30" y="14" width="110" height="32" rx="8" class="d-soft"/><text x="85" y="35" text-anchor="middle" class="d-tb">Client A</text>
+      <rect x="200" y="14" width="110" height="32" rx="8" class="d-soft"/><text x="255" y="35" text-anchor="middle" class="d-tb">Client B</text>
+      <rect x="370" y="14" width="130" height="32" rx="8" class="d-soft"/><text x="435" y="35" text-anchor="middle" class="d-tb">Client C (new)</text>
+      <rect x="560" y="14" width="110" height="32" rx="8" class="d-fill"/><text x="615" y="35" text-anchor="middle" class="d-tw">SFU</text>
+      <line x1="85" y1="46" x2="85" y2="350" class="d-line d-dash"/><line x1="255" y1="46" x2="255" y2="350" class="d-line d-dash"/><line x1="435" y1="46" x2="435" y2="350" class="d-line d-dash"/><line x1="615" y1="46" x2="615" y2="350" class="d-line d-dash"/>
+      <rect x="60" y="56" width="220" height="22" rx="6" class="d-box"/><text x="170" y="72" text-anchor="middle" class="d-ts">A and B encrypting with K1</text>
+      <line x1="435" y1="96" x2="611" y2="96" class="d-line" marker-end="url(#vc-a7)"/><text x="525" y="89" text-anchor="middle" class="d-ts">join</text>
+      <line x1="615" y1="118" x2="259" y2="118" class="d-line" marker-end="url(#vc-a7)"/><text x="530" y="112" text-anchor="middle" class="d-ts">&ldquo;C joined&rdquo; (to A and B)</text>
+      <line x1="85" y1="146" x2="251" y2="146" class="d-hue" marker-end="url(#vc-a7)"/><text x="170" y="140" text-anchor="middle" class="d-ts">K2 via E2EE chat</text>
+      <path d="M85,166 C200,178 320,178 431,170" class="d-hue" marker-end="url(#vc-a7)"/><text x="330" y="162" text-anchor="middle" class="d-ts">K2 to C via E2EE chat</text>
+      <line x1="255" y1="214" x2="89" y2="214" class="d-hue" marker-end="url(#vc-a7)"/><line x1="255" y1="214" x2="431" y2="214" class="d-hue" marker-end="url(#vc-a7)"/><text x="345" y="207" text-anchor="middle" class="d-ts">B&rsquo;s new key</text>
+      <rect x="60" y="232" width="400" height="24" rx="6" class="d-soft"/><text x="260" y="249" text-anchor="middle" class="d-tb">wait 3 seconds for key delivery</text>
+      <line x1="85" y1="280" x2="611" y2="280" class="d-good" marker-end="url(#vc-a7)"/><text x="350" y="274" text-anchor="middle" class="d-ts">A: frames encrypted with K2</text>
+      <line x1="255" y1="304" x2="611" y2="304" class="d-good" marker-end="url(#vc-a7)"/><text x="430" y="298" text-anchor="middle" class="d-ts">B: frames with its new key</text>
+      <line x1="435" y1="328" x2="611" y2="328" class="d-good" marker-end="url(#vc-a7)"/><text x="525" y="322" text-anchor="middle" class="d-ts">C: frames with C&rsquo;s key</text>
+      <text x="615" y="346" text-anchor="middle" class="d-ts">forwards ciphertext only</text>
+    </svg>
+    <figcaption>Key rotation on membership change (handbook sequence, redrawn). Keys travel over the E2EE messaging channel; the SFU only ever carries ciphertext.</figcaption>
+  </figure>
+  <h3>What E2EE costs</h3>
+  <p>Every server feature that needs to <i>see</i> or <i>hear</i> the media stops working: transcription and captions, recording composition, server-side noise suppression and AI summaries. Microsoft Teams documents this directly: turning on meeting E2EE disables transcription and recording. Running those features on each device instead is impractical for composing a multi-person recording.</p>
+  <p>History is a useful warning. Zoom rolled out E2EE in October 2020 while under US Federal Trade Commission (FTC) scrutiny for misrepresenting its encryption; the FTC settlement was announced in November 2020 and finalised in February 2021. Researchers publishing through the IACR later described impersonation attacks on Zoom&rsquo;s E2EE design, mostly needing an insider colluding with meeting participants, and noted these were not an immediate threat.</p>
+  <div class="note key"><span class="k">Verdict</span><p>Scope E2EE narrowly (1:1 calls, sensitive meetings) and show the trade-off in the product: &ldquo;Turning this on disables recording and captions.&rdquo; Most users choose transcription and recording over zero-trust encryption.</p></div>
+  <div class="note careful"><span class="k">Pitfall</span><p><b>Treating E2EE as a free switch.</b> After enabling it, transcription, recording, noise suppression and AI summarisation all break. Decide per meeting type and make it visible in the UI.</p></div>
+</section>
+
+
+<section class="chapter" id="video-conferencing--ch13" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">13</div><div class="ch-label">Deep dive</div><h2>Global routing, recording, captions and webinars</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Route on meeting, not user: why, with numbers</li><li>Cascading SFUs across regions and moving a meeting to where its people are</li><li>Recording and captions off the hot path; webinars, phone dial-in and other add-ons</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#follow-up-questions">Read · HLD 8.43 Follow-up Questions</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#common-pitfalls">Read · HLD 8.43 Common Pitfalls</a></div>
+  <h3>Route on meeting, not on user</h3>
+  <p>Suppose a user in San Francisco joins a meeting where everyone else is in Paris. If we send each user to <i>their</i> nearest POP, the meeting splits across two regions, and every packet between them crosses the Atlantic through an extra SFU hop, adding <b>150&ndash;200 ms</b> to audio. If instead we send the San Francisco user to the Paris SFU, one person pays the long trip and nineteen people stay local. The handbook&rsquo;s rule: <b>media locality beats user locality</b>.</p>
+  <div class="note careful"><span class="k">Pitfall</span><p><b>Region pinning on user instead of meeting.</b> It fragments the meeting across regions and adds 150&ndash;200 ms to audio for everyone.</p></div>
+  <h3>Cascading SFUs</h3>
+  <p>Sometimes a meeting genuinely spans continents (Tokyo and S&atilde;o Paulo), or it is too big for one node (100+ participants, since one node handles about 500&ndash;2,000). Then each participant connects to a nearby SFU, and the SFUs relay to each other over a <b>private backbone</b>. Each SFU receives each remote stream once and fans it out locally, so the expensive long-haul link carries one copy per stream, not one per viewer. Worst-case audio stays under about 200 ms.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 300" role="img" aria-label="Cascaded SFUs in Tokyo, Frankfurt and Sao Paulo linked by private backbone; local participants fan out; controller tracks distribution">
+      <defs><marker id="vc-a8" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="30" y="110" width="150" height="60" rx="12" class="d-fill"/><text x="105" y="136" text-anchor="middle" class="d-tw">SFU Tokyo</text><text x="105" y="156" text-anchor="middle" class="d-tw">3 people</text>
+      <rect x="275" y="40" width="150" height="60" rx="12" class="d-fill"/><text x="350" y="66" text-anchor="middle" class="d-tw">SFU Frankfurt</text><text x="350" y="86" text-anchor="middle" class="d-tw">primary, 14</text>
+      <rect x="520" y="110" width="150" height="60" rx="12" class="d-fill"/><text x="595" y="136" text-anchor="middle" class="d-tw">SFU S&atilde;o Paulo</text><text x="595" y="156" text-anchor="middle" class="d-tw">3 people</text>
+      <path d="M180,125 C230,100 250,80 271,72" class="d-hue" marker-start="url(#vc-a8)" marker-end="url(#vc-a8)"/>
+      <path d="M425,72 C460,80 490,100 516,125" class="d-hue" marker-start="url(#vc-a8)" marker-end="url(#vc-a8)"/>
+      <line x1="180" y1="150" x2="516" y2="150" class="d-hue d-dash" marker-start="url(#vc-a8)" marker-end="url(#vc-a8)"/>
+      <text x="350" y="142" text-anchor="middle" class="d-ts">private backbone: one copy of each stream per link</text>
+      <circle cx="60" cy="220" r="14" class="d-soft"/><circle cx="105" cy="230" r="14" class="d-soft"/><circle cx="150" cy="220" r="14" class="d-soft"/>
+      <line x1="66" y1="207" x2="85" y2="174" class="d-line"/><line x1="105" y1="216" x2="105" y2="174" class="d-line"/><line x1="144" y1="207" x2="125" y2="174" class="d-line"/>
+      <circle cx="565" cy="220" r="14" class="d-soft"/><circle cx="610" cy="230" r="14" class="d-soft"/><circle cx="655" cy="220" r="14" class="d-soft"/>
+      <line x1="571" y1="207" x2="585" y2="174" class="d-line"/><line x1="610" y1="216" x2="605" y2="174" class="d-line"/><line x1="649" y1="207" x2="630" y2="174" class="d-line"/>
+      <rect x="250" y="200" width="200" height="60" rx="10" class="d-box"/><text x="350" y="224" text-anchor="middle" class="d-tb">Meeting controller</text><text x="350" y="244" text-anchor="middle" class="d-ts">tracks where people are</text>
+      <line x1="350" y1="100" x2="350" y2="196" class="d-line d-dash"/>
+      <text x="350" y="286" text-anchor="middle" class="d-ts">if most people move to one region, migrate the primary there</text>
+    </svg>
+    <figcaption>Cascading. Each region fans out locally; regions exchange one copy of each stream. The controller watches participant distribution and can move the primary SFU.</figcaption>
+  </figure>
+  <p><b>Migration.</b> The controller tracks the participant distribution. If a meeting that started in the US ends up with 3 people in the US and 17 in the EU, it migrates the meeting&rsquo;s primary SFU to the EU. <b>Data residency</b> fits the same mechanism: an EU-only meeting is simply never assigned an SFU outside the EU.</p>
+
+  <h3>Recording and captions: never on the hot path</h3>
+  <p>A recorder is a <b>virtual subscriber</b>: it joins the SFU like a participant and receives streams. If it does heavy work inline (composing a grid video live) and stalls, back-pressure can reach the SFU and pause the live meeting. The fix: capture each track as-is into object storage in small chunks, write a manifest, and compose the final video in a batch job after the meeting. Live composition is used only when streaming out (for example to a broadcast).</p>
+  <p>Captions work similarly: the ASR service gets a mixed audio feed, emits partial transcripts, and sends them over the signaling channel. If ASR is slow, captions lag; the meeting does not.</p>
+  <div class="note careful"><span class="k">Pitfall</span><p><b>Recording coupled to the SFU hot path.</b> A stalled compositor back-pressures and pauses the live meeting. Always decouple: per-track capture to object storage plus async composition.</p></div>
+
+  <h3>Webinars, phone dial-in and other add-ons</h3>
+  <div class="tbl"><table>
+    <tr><th>Feature</th><th>How it fits</th></tr>
+    <tr><td>1,000-person webinar</td><td>Split roles. <b>Panelists</b> are full SFU participants. <b>Viewers</b> are receive-only and get one composited stream (MCU-like compositor), via adaptive unicast or low-latency HLS. Microsoft Teams uses exactly this split for town halls.</td></tr>
+    <tr><td>100,000-person event</td><td>CDN-backed broadcast (LL-HLS or WHEP) for viewers, SFU only for the interactive few. Seconds of delay for viewers are fine. See <a href="#video-streaming">video streaming</a>.</td></tr>
+    <tr><td>Phone (PSTN) dial-in</td><td>A SIP gateway answers the call, converts G.711 phone audio to Opus, and joins the SFU as a virtual participant (audio only). An MCU mixes the room&rsquo;s audio and sends the caller a <b>mix-minus</b> feed: everyone except themselves, so they do not hear their own echo.</td></tr>
+    <tr><td>Server-side noise suppression</td><td>Route audio through an ML model (e.g. RNNoise, Krisp) before forwarding. Adds 10&ndash;20 ms. Needs plaintext audio, so incompatible with E2EE.</td></tr>
+    <tr><td>Broken camera (black frames)</td><td>Detect stuck frames from RTP timestamps (no new frame for over 2 s), show a &ldquo;camera may be off&rdquo; banner, suspend that track&rsquo;s layers to free bandwidth for others.</td></tr>
+    <tr><td>Breakout rooms</td><td>Sub-meetings with their own roster and SFU routing, linked to the parent meeting ID; moving a person is a leave from one roster and a join to another, ideally on the same SFU node so the media connection can stay up.</td></tr>
+  </table></div>
+</section>
+
+
+<section class="chapter" id="video-conferencing--ch14" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">14</div><div class="ch-label">Real world</div><h2>How Google Meet scaled 30&times; in three months</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The incident structure Google&rsquo;s SRE team used during COVID-19</li><li>The one switch that halved bandwidth overnight</li><li>Why bigger containers did more work, and what AV1 bought</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#real-world-example">Read · HLD 8.43 Real-World Example</a></div>
+  <p>Google Meet is built entirely on WebRTC. When COVID-19 hit in early 2020, usage grew <b>30 times in three months</b> to roughly 100 million daily meeting participants. You cannot buy and install servers 30&times; faster than usual, so the team needed ways to do more with what they had while new capacity arrived.</p>
+  <ol class="steps">
+    <li><b>Organise the response.</b> The SRE team ran it like a long incident with separate workstreams: <b>capacity</b> (forecast and add servers), <b>dependencies</b> (which other services would break first), <b>bottlenecks</b>, <b>control knobs</b> (pre-built mitigations) and <b>production changes</b>.</li>
+    <li><b>Pull the biggest knob first.</b> They switched the default video from HD to SD globally. That one change cut per-session bandwidth roughly in half and bought <b>days</b> of runway while servers were provisioned.</li>
+    <li><b>Make tasks fatter.</b> Containers with 4&times; the CPU and RAM did about 1.8&times; the work of four baseline containers combined. Fixed overhead per container (connection keepalives, logging, monitoring sockets) is paid once instead of four times. The general lesson for stateful media servers: fewer, larger instances amortise overhead better.</li>
+    <li><b>Invest in the codec.</b> AV1 produces usable video at about 40 kbps, reaching people on 2G mobile networks who previously could not hold any video call. Meta has similarly deployed AV1 for mobile calls where hardware decoding exists.</li>
+  </ol>
+  <div class="story"><p>A restaurant suddenly gets thirty times its normal customers. It cannot build a new kitchen this week. So it shrinks the portions slightly (HD to SD), moves to bigger pots so each cook wastes less time on setup (fatter tasks), and plans the new kitchen in parallel (capacity). The portion switch is the fastest win because it is a single decision that every table feels at once.</p></div>
+  <p>Meet also shares its codec and transport work with every other Google WebRTC product: improvements to GCC/TWCC flow into Meet automatically, and back. The design lesson: <b>build control knobs before you need them</b>. A global &ldquo;default to SD&rdquo; flag is a <a href="#feature-flags">feature flag</a> whose value during a crisis is enormous.</p>
+</section>
+
+
+<section class="chapter" id="video-conferencing--ch15" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">15</div><div class="ch-label">Operations</div><h2>Scaling, failures and security</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What breaks at 10&times;, 100&times; and 1,000&times; the load</li><li>Surviving an SFU crash, a lossy publisher and a TURN overload, step by step</li><li>Keeping strangers out: meeting security and abuse</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#scaling-and-failure-modes">Read · HLD 8.43 Scaling and Failure Modes</a></div>
+  <h3>Growing the load</h3>
+  <div class="tbl"><table>
+    <tr><th>Scale</th><th>What saturates</th><th>What you do</th></tr>
+    <tr><td>10&times; (100 M concurrent)</td><td>SFU nodes</td><td>A node handles 500&ndash;2,000 participants, sharded by <code>meeting_id</code>. Add nodes horizontally; keep each meeting on one node when possible; cascade meetings of 100+ across nodes over the private backbone.</td></tr>
+    <tr><td>100&times; (1 B concurrent)</td><td>TURN bandwidth becomes the top cost; regional imbalance</td><td>Deploy TURN globally with <code>turns</code> on TLS/443. Migrate meetings dynamically: if a meeting becomes 3 US + 17 EU, move its primary SFU to the EU.</td></tr>
+    <tr><td>1,000&times;</td><td>Interactive SFUs cannot serve huge passive audiences</td><td>CDN-backed broadcast (LL-HLS or WHEP) for 10,000+ viewers; SFU only for interactive participants.</td></tr>
+  </table></div>
+  <h3>Failure: an SFU node crashes mid-meeting</h3>
+  <figure class="figure">
+    <svg viewBox="0 0 700 280" role="img" aria-label="SFU crash recovery timeline: freeze, RTCP timeout, re-signal to healthy node, re-ICE, media resumes within 3-5 seconds using Redis meeting state">
+      <defs><marker id="vc-a9" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <line x1="40" y1="200" x2="670" y2="200" class="d-line" marker-end="url(#vc-a9)"/>
+      <text x="40" y="222" class="d-tm">0 s</text><text x="180" y="222" class="d-tm">~1 s</text><text x="330" y="222" class="d-tm">~2 s</text><text x="480" y="222" class="d-tm">~3 s</text><text x="610" y="222" class="d-tm">3&ndash;5 s</text>
+      <rect x="40" y="40" width="120" height="60" rx="10" class="d-box"/><text x="100" y="64" text-anchor="middle" class="d-tb">SFU-7 dies</text><text x="100" y="84" text-anchor="middle" class="d-ts">video freezes</text>
+      <rect x="180" y="40" width="120" height="60" rx="10" class="d-box"/><text x="240" y="64" text-anchor="middle" class="d-tb">RTCP timeout</text><text x="240" y="84" text-anchor="middle" class="d-ts">client notices</text>
+      <rect x="320" y="40" width="130" height="60" rx="10" class="d-soft"/><text x="385" y="64" text-anchor="middle" class="d-tb">Re-signal</text><text x="385" y="84" text-anchor="middle" class="d-ts">ask for a new SFU</text>
+      <rect x="470" y="40" width="100" height="60" rx="10" class="d-soft"/><text x="520" y="64" text-anchor="middle" class="d-tb">Re-ICE</text><text x="520" y="84" text-anchor="middle" class="d-ts">+ DTLS</text>
+      <rect x="590" y="40" width="90" height="60" rx="10" class="d-fill"/><text x="635" y="76" text-anchor="middle" class="d-tw">media back</text>
+      <line x1="160" y1="70" x2="176" y2="70" class="d-line" marker-end="url(#vc-a9)"/><line x1="300" y1="70" x2="316" y2="70" class="d-line" marker-end="url(#vc-a9)"/><line x1="450" y1="70" x2="466" y2="70" class="d-line" marker-end="url(#vc-a9)"/><line x1="570" y1="70" x2="586" y2="70" class="d-line" marker-end="url(#vc-a9)"/>
+      <rect x="250" y="130" width="250" height="44" rx="10" class="d-box"/><text x="375" y="150" text-anchor="middle" class="d-tb">Redis meeting state</text><text x="375" y="167" text-anchor="middle" class="d-ts">tracks, layers, roster survive</text>
+      <line x1="385" y1="100" x2="385" y2="126" class="d-line d-dash" marker-end="url(#vc-a9)"/>
+      <rect x="40" y="236" width="630" height="34" rx="8" class="d-soft"/><text x="355" y="258" text-anchor="middle" class="d-ts">the new SFU rebuilds the meeting from Redis: no server holds state that cannot be recovered</text>
+    </svg>
+    <figcaption>SFU crash recovery. Clients detect silence through RTCP timeouts, ask signaling for a healthy node, and redo ICE and DTLS. Meeting state in Redis makes the new node a drop-in replacement.</figcaption>
+  </figure>
+  <ol class="steps">
+    <li>Participants on the dead node see a freeze.</li>
+    <li>Clients detect it through an <b>RTCP timeout</b> (no reports arriving).</li>
+    <li>They re-signal over the WebSocket; the controller assigns a healthy SFU in the same POP.</li>
+    <li>They redo ICE and DTLS and republish. Total: about <b>3&ndash;5 seconds</b>.</li>
+    <li>The new SFU loads tracks, layer choices and roster from <b>Redis</b>, so failover is stateless from the server&rsquo;s point of view.</li>
+  </ol>
+  <h3>Failure: one publisher has heavy packet loss</h3>
+  <p>Everyone else sees that one person freeze. Mitigations: publisher-side <b>FEC</b> (extra recovery data), dropping that publisher&rsquo;s forwarded stream to its lowest layer, and a &ldquo;your connection is unstable&rdquo; banner so the person can move closer to the Wi-Fi router.</p>
+  <h3>Failure: TURN cluster saturation</h3>
+  <p>A large company rolls out a stricter firewall and its relay rate jumps from 5% to 30%+. TURN nodes saturate and calls fail to connect. Mitigation: plan TURN as a first-class capacity line, auto-scale TURN per POP on the number of active relay sessions, alert on the relay ratio.</p>
+  <h3>Failure: control-plane pieces</h3>
+  <ul>
+    <li><b>Signaling server dies:</b> media keeps flowing (it does not pass through signaling). Clients reconnect the WebSocket to another node with a resume token and their last-seen roster version, and receive the changes they missed.</li>
+    <li><b>Redis shard primary dies:</b> a replica is promoted. <a href="#video-conferencing--ch18">Chapter 18</a> works this through in detail, because it is exactly HLD Arena&rsquo;s chaos test.</li>
+    <li><b>PostgreSQL down:</b> running meetings continue (they live in Redis); only creating new meetings and loading cold ones fail until failover.</li>
+  </ul>
+  <h3>Security and abuse</h3>
+  <ul>
+    <li><b>Uninvited guests</b> (&ldquo;zoombombing&rdquo;): unguessable UUID meeting IDs, optional passcodes, a waiting room, a host &ldquo;lock meeting&rdquo; control, and a host token required for host actions.</li>
+    <li><b>Join flooding:</b> per-IP and per-meeting <a href="#rate-limiter">rate limits</a> at the gateway.</li>
+    <li><b>TURN abuse:</b> short-lived HMAC credentials (about 4 hours) so the relay cannot be used as a free open proxy.</li>
+    <li><b>Eavesdropping:</b> every WebRTC hop is DTLS-SRTP encrypted by default; E2EE for sensitive meetings (<a href="#video-conferencing--ch12">chapter 12</a>).</li>
+    <li><b>Compliance:</b> EU meetings pinned to EU SFUs and EU storage; recording shows a consent notice to everyone.</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="video-conferencing--ch16" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">16</div><div class="ch-label">Judgement</div><h2>Trade-offs and common mistakes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Each big choice: why, what we give up, the alternative</li><li>The six pitfalls the handbook warns about</li><li>The key takeaways in one list</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#trade-offs">Read · HLD 8.43 Trade-offs</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#common-pitfalls">Read · HLD 8.43 Common Pitfalls</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#key-takeaways">Read · HLD 8.43 Key Takeaways</a></div>
+  <div class="tbl"><table>
+    <tr><th>Choice</th><th>Why</th><th>What we give up</th><th>Alternative</th></tr>
+    <tr><td>SFU as the default</td><td>Scales to 100+; no decode; E2EE-compatible; low latency</td><td>Heavy subscriber download; no server-side composition</td><td>MCU for PSTN, webinars, thin clients; mesh for 1:1</td></tr>
+    <tr><td>Simulcast</td><td>Works on every client; per-viewer quality</td><td>2&ndash;3&times; upload</td><td>SVC (VP9/AV1): one upload, uneven decoder support, higher encoder CPU</td></tr>
+    <tr><td>TWCC-driven allocation</td><td>Adapts within ~1 s; no freezes</td><td>Complex per-subscriber loop</td><td>Static layers: simple, collapses under congestion</td></tr>
+    <tr><td>UDP (SRTP) for media</td><td>Late packets are skipped, not waited for</td><td>Needs NAT traversal, TURN for strict networks</td><td>TCP/WebSocket: easy through firewalls, freezes on loss</td></tr>
+    <tr><td>Cloud-trust by default</td><td>Recording, captions, AI, noise suppression</td><td>Server can see media</td><td>E2EE via Encoded Transforms for sensitive meetings</td></tr>
+    <tr><td>Route on meeting</td><td>Most participants local; one SFU hop</td><td>Remote minority pays a long path</td><td>Route on user: fragments meetings, +150&ndash;200 ms</td></tr>
+    <tr><td>Async recording</td><td>Live meeting never stalls</td><td>Recording ready minutes after the meeting</td><td>Live composition: needed only for streaming out</td></tr>
+    <tr><td>Redis for live state</td><td>Sub-ms, auto-expiry, rebuildable</td><td>Not a durable system of record</td><td>SQL for everything: too slow for per-second churn</td></tr>
+  </table></div>
+  <h3>Common mistakes</h3>
+  <ol class="steps">
+    <li><b>Using WebSockets (TCP) for media.</b> TCP head-of-line blocking turns 2% packet loss into a full freeze: one lost packet holds up everything behind it. Zoom&rsquo;s Web SDK runs video over data channels, and Daily documents visible freezes on moderate Wi-Fi as a result. SRTP over UDP is the only correct default.</li>
+    <li><b>Region pinning on user instead of meeting.</b> Fragments meetings; +150&ndash;200 ms audio.</li>
+    <li><b>No rate allocation.</b> Max layer to everyone wastes bandwidth and causes congestion collapse.</li>
+    <li><b>Recording coupled to the SFU hot path.</b> A stalled compositor pauses the live meeting.</li>
+    <li><b>Treating E2EE as a free switch.</b> It disables transcription, recording, noise suppression and AI.</li>
+    <li><b>Ignoring TURN cost.</b> 5&ndash;10% normally, 30%+ in firewall rollouts; often the largest bandwidth line.</li>
+  </ol>
+  <div class="note key"><span class="k">Key takeaways</span><ul>
+    <li><b>SFU + simulcast is the default.</b> P2P for 1:1, MCU for bridging and broadcast, SFU with per-subscriber layer selection for everything else.</li>
+    <li><b>TWCC drives quality.</b> Bandwidth estimation and the allocation loop separate a production SFU from a toy; codec choice is secondary.</li>
+    <li><b>Route on meeting, not user.</b></li>
+    <li><b>Decouple recording and captions</b> from the media hot path.</li>
+    <li><b>E2EE is a product trade-off</b>, not a free switch.</li>
+    <li><b>Budget TURN explicitly.</b></li>
+  </ul></div>
+</section>
+
+
+<section class="chapter" id="video-conferencing--ch17" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">17</div><div class="ch-label">Practice</div><h2>Exercise: bandwidth for a 50-person all-hands</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The handbook&rsquo;s exercise, worked line by line</li><li>What the SFU does when a viewer&rsquo;s link is too small</li><li>One extra step: the SFU&rsquo;s own outgoing traffic for this meeting</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#exercise">Read · HLD 8.43 Exercise</a></div>
+  <p><b>Setup.</b> A weekly all-hands has 50 participants. Each publishes 3 simulcast layers: 180p at 150 kbps, 360p at 500 kbps, 720p at 1.5 Mbps. The layout shows 1 person (the speaker) at 720p and 5 at 360p; the other 43 are thumbnails at 180p. What download does each viewer need?</p>
+  <details class="q"><summary>Hint</summary><div><p>Add up the layers a viewer actually receives. You do not receive your own stream, so there are 49 sources, not 50.</p></div></details>
+  <details class="q"><summary>Solution</summary><div>
+    <p>1 &times; 720p = 1,500 kbps</p>
+    <p>5 &times; 360p = 5 &times; 500 = 2,500 kbps</p>
+    <p>43 &times; 180p = 43 &times; 150 = 6,450 kbps</p>
+    <p><b>Total per viewer: 10,450 kbps &asymp; 10.5 Mbps.</b> Fine on 25+ Mbps broadband, too much for many mobile connections (5&ndash;10 Mbps).</p>
+    <p>On a constrained link the SFU applies <b>LastN</b>: show only 9 tiles, for example 1 &times; 720p + 5 &times; 360p + 3 &times; 180p = 1,500 + 2,500 + 450 = 4,450 kbps, and send audio only for the 40 others. The publisher&rsquo;s upload is 150 + 500 + 1,500 = 2.15 Mbps regardless of room size: that is the SFU&rsquo;s key advantage over mesh.</p>
+    <p><b>Extra step (ours):</b> if all 50 viewers have full broadband, the SFU sends 50 &times; 10.45 Mbps &asymp; 523 Mbps for this one meeting, from 50 &times; 2.15 = 107.5 Mbps coming in: about a 4.9:1 out-to-in ratio.</p>
+  </div></details>
+</section>
+
+
+<section class="chapter" id="video-conferencing--ch18" style="--hue:var(--c6)">
+  <div class="ch-head"><div class="ch-num">18</div><div class="ch-label">HLD Arena</div><h2>Solve it on HLD Arena: HLD-321, room signaling and SFU topology</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The HLD-321 spec in plain words, all three sample cases, the load waves and the budget</li><li>Our design using the Arena whiteboard pieces, with keys, scripts and a topology drawing</li><li>Sizing for every case, a p99 budget, availability maths, chaos survival, FR mapping and a cost table under $8,300</li><li>A write-up ready to paste</li></ul></div>
+  <div class="arena">
+    <span class="k">HLD Arena · HLD-321 · Hard · 1,500 points</span>
+    <p><b>Global Video Conferencing Room Signaling &amp; SFU Topology</b> (category: Coordination &amp; IDs). <a href="https://www.hldarena.com/problems/webrtc-video-conferencing-sfu">Open the problem</a>.</p>
+    <p><b>Our solution &mdash; written for these notes, not HLD Arena&rsquo;s official editorial.</b> The editorial is paid and we have not read it. Every number below that is not from the public spec is our own assumption and is labelled.</p>
+  </div>
+
+  <h3>a) The spec, restated plainly</h3>
+  <p><b>Summary.</b> Design the control plane of Zoom or Google Meet: room signaling, the participant roster, and choosing which regional SFU each participant connects to, surviving the 9:00 AM storm when everyone joins their meetings at once. The media itself (<a href="#video-conferencing--ch8">chapters 8&ndash;13</a>) is not tested; the APIs around it are.</p>
+  <div class="tbl"><table>
+    <tr><th>Item</th><th>Spec</th><th>Plain meaning</th></tr>
+    <tr><td>FR-1</td><td><code>POST /meetings/{meeting_id}/join</code> allocates the optimal regional SFU node and updates the roster</td><td>&ldquo;Let me in, and tell me which media server to connect to.&rdquo;</td></tr>
+    <tr><td>FR-2</td><td><code>GET /meetings/{meeting_id}/roster</code> serves active speaker, mute/video flags and cascaded SFU endpoints</td><td>Who is here, who is talking, who is muted, which SFUs this meeting spans. Read 5&times; more than written.</td></tr>
+    <tr><td>FR-3</td><td><code>PATCH</code> &amp; <code>DELETE /meetings/{meeting_id}/join</code> update, cancel or delete records and immediately invalidate or update cached state</td><td>Mute, unmute, video on/off, admit, leave, kick, mute-all: no stale cache afterwards</td></tr>
+    <tr><td>FR-4</td><td>Guarantee read-after-write participant state and survive signaling shard failover</td><td>After a successful write, reads show it, even if the shard that took the write dies right after</td></tr>
+    <tr><td>Consistency</td><td>Read-after-write on room admission, host mute-all controls and SFU cascade assignments</td><td>Three things must never look stale: who was let in, mute-all, which SFUs</td></tr>
+    <tr><td>SLO</td><td>p99 &le; 50 ms; availability &ge; 99.5%</td><td>Case 1 is looser: p99 &le; 100 ms</td></tr>
+    <tr><td>Budget</td><td>$8,300 per month</td><td>Cluster plus egress, checked by Sample 3</td></tr>
+    <tr><td>Scale</td><td>Mid-hour 42,000 read / 8,500 write RPS; 9:00 AM storm 120,000 read / 26,000 write RPS; working set 24 GB; synchronized top-of-hour burst plus a 10,000-attendee town hall skewing one <code>meeting_id</code></td><td>Peak is 146,000 / 50,500 = 2.9&times; baseline, and one meeting is far hotter than the rest</td></tr>
+    <tr><td>Relevant for</td><td>Discord, Google</td><td>Both run exactly this kind of real-time room service</td></tr>
+    <tr><td>Related problems</td><td>HLD-107 (64-bit ID and sequence service), HLD-121 (health-check and service discovery registry), HLD-244 (skill-based matchmaking queue)</td><td>See <a href="#unique-id-generator">unique IDs</a> and <a href="#api-gateway">API gateway / discovery</a></td></tr>
+  </table></div>
+
+  <h3>b) The test cases</h3>
+  <p>3 sample cases are public; hidden cases #4&ndash;#7 run on Submit (7 in total). Each sample case lasts 20 seconds.</p>
+  <div class="tbl"><table>
+    <tr><th>Case</th><th>Read RPS</th><th>Write RPS</th><th>Key skew</th><th>Chaos fault</th><th>Pass criteria</th></tr>
+    <tr><td>1 &middot; Smoke &amp; API contract</td><td>2,000</td><td>400</td><td>Uniform (low skew)</td><td>None (healthy cluster)</td><td>p99 &le; 100 ms; availability &ge; 99.5%; valid end-to-end Client &rarr; Compute &rarr; Storage topology</td></tr>
+    <tr><td>2 &middot; Baseline steady state</td><td>42,000</td><td>8,500</td><td>Normal production skew</td><td>None</td><td>p99 &le; 50 ms; availability &ge; 99.5%</td></tr>
+    <tr><td>3 &middot; Monthly budget gate</td><td>42,000</td><td>8,500</td><td>Baseline provisioned cost</td><td>None (cost audit)</td><td>p99 &le; 50 ms; availability &ge; 99.5%; estimated cluster + egress cost &le; $8,300/month</td></tr>
+    <tr><td>4&ndash;7 &middot; hidden, <i>inferred</i></td><td>up to 120,000</td><td>up to 26,000</td><td>Top-of-hour burst; 10,000-attendee town hall on one key</td><td>Primary room registry crash</td><td>Same SLO (p99 &le; 50 ms, &ge; 99.5%), probably still under budget</td></tr>
+  </table></div>
+  <p>The spec also publishes the three load <b>waves</b> a full run goes through. We assume the hidden cases are built from them (inferred, not stated):</p>
+  <div class="tbl"><table>
+    <tr><th>Wave</th><th>Seconds</th><th>Type</th><th>What we design for</th></tr>
+    <tr><td>1 &middot; Ongoing video meetings</td><td>0&ndash;20</td><td>Baseline</td><td>42,000 / 8,500 RPS with headroom</td></tr>
+    <tr><td>2 &middot; Top-of-hour all-hands join spike (146k RPS)</td><td>20&ndash;40</td><td>Burst + skew</td><td>120,000 / 26,000 RPS, one meeting with 10,000 attendees</td></tr>
+    <tr><td>3 &middot; Primary room registry crash</td><td>40&ndash;60</td><td>Chaos</td><td>The primary of a registry shard dies; RAW must hold, availability must stay &ge; 99.5%</td></tr>
+  </table></div>
+  <div class="note tip"><span class="k">Hints (public on the problem page)</span><p>Hint 1: buffer write spikes with a partitioned Queue/Stream and shard storage on <b>salted</b> <code>meeting_id</code>. Hint 2: for Wave 3, pair Multi-AZ synchronous or quorum replicas with circuit breakers, exponential backoff and connection pooling. Our design uses both, but with one caution: a queue in front of the roster would break read-after-write, so we queue only the <i>durable history</i>, not the live state.</p></div>
+
+  <h3>c) Our solution: components and how they connect</h3>
+  <p>The core idea in one sentence: <b>the live roster lives in a sharded, replicated in-memory registry; every write returns a version number; reads are served from the nearest copy that is at least that new.</b> Names in bold are HLD Arena&rsquo;s whiteboard pieces.</p>
+  <div class="tbl"><table>
+    <tr><th>Arena piece</th><th>Our use</th><th>Tier and count (our choice)</th></tr>
+    <tr><td><b>Client</b></td><td>Meeting apps (join, poll roster, mute) and SFU nodes (report load, active speaker)</td><td>free</td></tr>
+    <tr><td><b>DNS</b></td><td>Anycast DNS: routes to the region that hosts the meeting&rsquo;s state; in the Arena run, one region with 3 availability zones (AZs)</td><td>Small, 1 node</td></tr>
+    <tr><td><b>Load Balancer</b></td><td>Layer-4 load balancer across 3 AZs with health checks; long-lived keep-alive connections from clients</td><td>Medium &times; 2</td></tr>
+    <tr><td><b>API Gateway</b></td><td>Verifies the join/host token locally (signed JWT, no DB call), per-IP and per-meeting rate limits, request IDs and idempotency keys</td><td>Medium &times; 8, auto-scaling</td></tr>
+    <tr><td><b>Service</b> &middot; Room API</td><td>Stateless. Admission, SFU allocation, roster reads and writes, version tokens. Each node keeps an <b>in-process near cache</b> of <i>hot</i> meetings only (over 500 participants): control document and first roster page, invalidated by pub/sub and gated by version. It is part of this box, not a separate Cache box</td><td>Medium &times; 20, auto-scaling</td></tr>
+    <tr><td><b>NoSQL / KV</b> &middot; Room registry</td><td>Redis-compatible cluster: 6 shards, each a primary plus a replica in another AZ. Every acknowledged write waits for 1 replica (<code>WAIT 1</code>). Append-only file once per second. Holds control docs, roster entries (salted for hot meetings), SFU load counters</td><td>Medium, 6 shards, 1 replica</td></tr>
+    <tr><td><b>Lock / Consensus</b></td><td>etcd: SFU node membership with 5-second leases, the registry&rsquo;s shard map and failover epoch, leader election for background jobs, and the PostgreSQL failover lock</td><td>Small &times; 3</td></tr>
+    <tr><td><b>Queue / Stream</b></td><td>Kafka topic <code>roster-events</code> with 24 partitions keyed by salted <code>meeting_id</code>. Absorbs the 26,000 writes/s spike for durable history</td><td>Small, 3 brokers, 24 partitions, 2 replicas</td></tr>
+    <tr><td><b>Service</b> &middot; Persister</td><td>Consumes events, writes attendance and meeting history to SQL in batches of ~1,000 rows</td><td>Small &times; 2</td></tr>
+    <tr><td><b>SQL DB</b></td><td>PostgreSQL primary + synchronous standby in another AZ: <code>meetings</code> (settings, home region) and attendance history. Read only on a cold join or by the pre-warmer</td><td>Small, 1 shard, 1 replica</td></tr>
+    <tr><td>Not drawn</td><td><b>Cache</b> (the near cache lives inside the Room API), <b>Edge CDN</b> (roster data is dynamic and read-after-write; the static SDK is out of scope), <b>Object Store</b>, <b>Search Index</b>. Push over WebSockets is how the real product would cut polling, but the Arena workload polls, so we do not draw it. Fewer boxes also helps the &ldquo;topology clarity&rdquo; score</td><td>&mdash;</td></tr>
+  </table></div>
+  <figure class="figure">
+    <svg viewBox="0 0 700 470" role="img" aria-label="HLD-321 topology: client, DNS, load balancer, gateway, Room API service with in-process near cache, room registry KV with six shards, etcd, SFU nodes as clients, Kafka, persister, PostgreSQL">
+      <defs><marker id="vc-b1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="24" width="120" height="50" rx="10" class="d-box"/><text x="80" y="45" text-anchor="middle" class="d-tb">Client</text><text x="80" y="63" text-anchor="middle" class="d-ts">meeting app</text>
+      <rect x="20" y="96" width="120" height="34" rx="10" class="d-box"/><text x="80" y="118" text-anchor="middle" class="d-tb">DNS</text>
+      <rect x="165" y="24" width="115" height="50" rx="10" class="d-box"/><text x="222" y="45" text-anchor="middle" class="d-tb">Load</text><text x="222" y="63" text-anchor="middle" class="d-tb">Balancer</text>
+      <rect x="305" y="24" width="115" height="50" rx="10" class="d-box"/><text x="362" y="45" text-anchor="middle" class="d-tb">API Gateway</text><text x="362" y="63" text-anchor="middle" class="d-ts">JWT, rate limit</text>
+      <rect x="445" y="16" width="235" height="66" rx="12" class="d-soft"/><text x="562" y="40" text-anchor="middle" class="d-tb">Service: Room API</text><text x="562" y="60" text-anchor="middle" class="d-ts">Medium &times; 20 + auto-scaling, 3 AZs</text>
+      <rect x="445" y="98" width="200" height="40" rx="10" class="d-box d-dash"/><text x="545" y="123" text-anchor="middle" class="d-ts">in-process near cache (hot)</text>
+      <line x1="140" y1="49" x2="161" y2="49" class="d-line" marker-end="url(#vc-b1)"/>
+      <line x1="80" y1="74" x2="80" y2="92" class="d-line" marker-end="url(#vc-b1)"/>
+      <line x1="280" y1="49" x2="301" y2="49" class="d-line" marker-end="url(#vc-b1)"/>
+      <line x1="420" y1="49" x2="441" y2="49" class="d-line" marker-end="url(#vc-b1)"/>
+      <line x1="545" y1="82" x2="545" y2="98" class="d-line"/>
+      <rect x="215" y="170" width="300" height="120" rx="14" class="d-soft"/>
+      <text x="365" y="194" text-anchor="middle" class="d-tb">NoSQL / KV: room registry</text>
+      <text x="365" y="214" text-anchor="middle" class="d-ts">Medium, 6 shards &times; (primary + replica)</text>
+      <rect x="230" y="226" width="40" height="22" rx="4" class="d-fill"/><rect x="276" y="226" width="40" height="22" rx="4" class="d-fill"/><rect x="322" y="226" width="40" height="22" rx="4" class="d-fill"/><rect x="368" y="226" width="40" height="22" rx="4" class="d-fill"/><rect x="414" y="226" width="40" height="22" rx="4" class="d-fill"/><rect x="460" y="226" width="40" height="22" rx="4" class="d-fill"/>
+      <text x="365" y="270" text-anchor="middle" class="d-ts">salted keys &middot; WAIT 1 &middot; version per key</text>
+      <path d="M445,76 C430,110 420,140 410,166" class="d-hue" marker-end="url(#vc-b1)"/><text x="430" y="158" class="d-th">Lua + WAIT</text>
+      <rect x="20" y="170" width="170" height="56" rx="10" class="d-box"/><text x="105" y="192" text-anchor="middle" class="d-tb">Lock / Consensus</text><text x="105" y="211" text-anchor="middle" class="d-ts">etcd: leases, epoch</text>
+      <rect x="20" y="262" width="170" height="50" rx="10" class="d-box"/><text x="105" y="283" text-anchor="middle" class="d-tb">Client: SFU nodes</text><text x="105" y="300" text-anchor="middle" class="d-ts">heartbeat leases, load</text>
+      <line x1="105" y1="262" x2="105" y2="230" class="d-line" marker-end="url(#vc-b1)"/>
+      <line x1="190" y1="198" x2="211" y2="198" class="d-line d-dash" marker-end="url(#vc-b1)"/>
+      <rect x="555" y="170" width="125" height="66" rx="12" class="d-soft"/><text x="617" y="194" text-anchor="middle" class="d-tb">Queue / Stream</text><text x="617" y="212" text-anchor="middle" class="d-ts">Kafka, 24 parts</text><text x="617" y="228" text-anchor="middle" class="d-ts">salted meeting_id</text>
+      <path d="M660,82 C680,120 670,150 650,166" class="d-line" marker-end="url(#vc-b1)"/><text x="690" y="130" text-anchor="end" class="d-ts">events</text>
+      <rect x="555" y="268" width="125" height="46" rx="10" class="d-box"/><text x="617" y="288" text-anchor="middle" class="d-tb">Service:</text><text x="617" y="305" text-anchor="middle" class="d-ts">persister (batches)</text>
+      <line x1="617" y1="236" x2="617" y2="264" class="d-line" marker-end="url(#vc-b1)"/>
+      <rect x="555" y="350" width="125" height="60" rx="10" class="d-box"/><text x="617" y="372" text-anchor="middle" class="d-tb">SQL DB</text><text x="617" y="390" text-anchor="middle" class="d-ts">Postgres primary</text><text x="617" y="404" text-anchor="middle" class="d-ts">+ sync standby</text>
+      <line x1="617" y1="314" x2="617" y2="346" class="d-line" marker-end="url(#vc-b1)"/>
+      <path d="M555,362 C535,335 525,305 517,282" class="d-line d-dash" marker-end="url(#vc-b1)"/><text x="617" y="428" text-anchor="middle" class="d-ts">pre-warm / cold load</text>
+      <text x="365" y="460" text-anchor="middle" class="d-ts">solid = request path &middot; dashed = async or background</text>
+    </svg>
+    <figcaption>Our HLD-321 topology. The request path is Client &rarr; LB &rarr; Gateway &rarr; Room API &rarr; registry. Kafka, the persister and SQL are off the request path; etcd is consulted for SFU membership and shard epochs, cached in each node.</figcaption>
+  </figure>
+
+  <h4>The keys in the registry</h4>
+  <p>Small meetings keep all their keys together using a Redis Cluster <b>hash tag</b> (the text in braces decides the shard). A meeting that grows past 500 participants switches on <b>salting</b>: new roster entries go to one of 16 sub-keys chosen by <code>hash(participant_id) mod 16</code>, and each sub-key lands on a different shard. This is the &ldquo;salted <code>meeting_id</code>&rdquo; from the hint.</p>
+  <div class="tbl"><table>
+    <tr><th>Key</th><th>Type</th><th>Holds</th><th>Changes</th></tr>
+    <tr><td><code>ctl:{m}</code></td><td>Hash</td><td>host id, locked, waiting_room, <code>mute_epoch</code>, SFU cascade map, salts (0 or 16), <code>_v</code> version</td><td>Rarely: host actions, new cascade node</td></tr>
+    <tr><td><code>ppl:{m}</code></td><td>Hash</td><td>participant_id &rarr; entry (name, sfu_node, audio/video flags, mute ack epoch, admitted), <code>_v</code></td><td>Every join, leave, mute (small meetings)</td></tr>
+    <tr><td><code>ppl:{m#0}</code> &hellip; <code>ppl:{m#15}</code></td><td>Hash</td><td>Same entries, spread over 16 sub-keys for a hot meeting, each with its own <code>_v</code></td><td>~1/16 of the hot meeting&rsquo;s writes each</td></tr>
+    <tr><td><code>spk:{m}</code></td><td>String</td><td>Active speaker id, written by the SFU</td><td>Every few seconds; not RAW-critical</td></tr>
+    <tr><td><code>sfu:{node}:load</code></td><td>Counter</td><td>Participants assigned to that SFU node</td><td>INCR on join, DECR on leave</td></tr>
+  </table></div>
+  <figure class="figure">
+    <svg viewBox="0 0 700 270" role="img" aria-label="Key layout across four of six registry shards: the town hall's control doc on one shard, its 16 salted roster sub-keys spread across all shards, small meetings kept whole">
+      <text x="350" y="20" text-anchor="middle" class="d-th">4 OF 6 REGISTRY SHARDS (each = primary + replica in another AZ)</text>
+      <rect x="20" y="34" width="155" height="190" rx="12" class="d-box"/><text x="97" y="56" text-anchor="middle" class="d-tb">Shard A</text>
+      <rect x="190" y="34" width="155" height="190" rx="12" class="d-box"/><text x="267" y="56" text-anchor="middle" class="d-tb">Shard B</text>
+      <rect x="360" y="34" width="155" height="190" rx="12" class="d-box"/><text x="437" y="56" text-anchor="middle" class="d-tb">Shard C</text>
+      <rect x="530" y="34" width="155" height="190" rx="12" class="d-box"/><text x="607" y="56" text-anchor="middle" class="d-tb">Shard D</text>
+      <rect x="30" y="68" width="135" height="24" rx="5" class="d-fill"/><text x="97" y="85" text-anchor="middle" class="d-tw">ctl:{th}</text>
+      <rect x="30" y="98" width="135" height="22" rx="5" class="d-soft"/><text x="97" y="114" text-anchor="middle" class="d-tm">ppl:{th#3}  ~625</text>
+      <rect x="30" y="126" width="135" height="22" rx="5" class="d-soft"/><text x="97" y="142" text-anchor="middle" class="d-tm">ppl:{th#10} ~625</text>
+      <rect x="30" y="160" width="135" height="22" rx="5" class="d-box"/><text x="97" y="176" text-anchor="middle" class="d-tm">{m42}: ctl + ppl</text>
+      <rect x="200" y="68" width="135" height="22" rx="5" class="d-soft"/><text x="267" y="84" text-anchor="middle" class="d-tm">ppl:{th#0}  ~625</text>
+      <rect x="200" y="96" width="135" height="22" rx="5" class="d-soft"/><text x="267" y="112" text-anchor="middle" class="d-tm">ppl:{th#7}  ~625</text>
+      <rect x="200" y="124" width="135" height="22" rx="5" class="d-soft"/><text x="267" y="140" text-anchor="middle" class="d-tm">ppl:{th#12} ~625</text>
+      <rect x="200" y="160" width="135" height="22" rx="5" class="d-box"/><text x="267" y="176" text-anchor="middle" class="d-tm">{m7}: ctl + ppl</text>
+      <rect x="370" y="68" width="135" height="22" rx="5" class="d-soft"/><text x="437" y="84" text-anchor="middle" class="d-tm">ppl:{th#5}  ~625</text>
+      <rect x="370" y="96" width="135" height="22" rx="5" class="d-soft"/><text x="437" y="112" text-anchor="middle" class="d-tm">ppl:{th#14} ~625</text>
+      <rect x="370" y="132" width="135" height="22" rx="5" class="d-box"/><text x="437" y="148" text-anchor="middle" class="d-tm">sfu:fra-17:load</text>
+      <rect x="370" y="160" width="135" height="22" rx="5" class="d-box"/><text x="437" y="176" text-anchor="middle" class="d-tm">{m9}: ctl + ppl</text>
+      <rect x="540" y="68" width="135" height="22" rx="5" class="d-soft"/><text x="607" y="84" text-anchor="middle" class="d-tm">ppl:{th#1}  ~625</text>
+      <rect x="540" y="96" width="135" height="22" rx="5" class="d-soft"/><text x="607" y="112" text-anchor="middle" class="d-tm">ppl:{th#9}  ~625</text>
+      <rect x="540" y="132" width="135" height="22" rx="5" class="d-box"/><text x="607" y="148" text-anchor="middle" class="d-tm">spk:{th}</text>
+      <rect x="540" y="160" width="135" height="22" rx="5" class="d-box"/><text x="607" y="176" text-anchor="middle" class="d-tm">{m3}: ctl + ppl</text>
+      <text x="97" y="210" text-anchor="middle" class="d-ts">(other salts on E, F)</text>
+      <text x="350" y="250" text-anchor="middle" class="d-ts">th = the 10,000-person town hall: 16 sub-keys of ~625 entries each, spread over every shard</text>
+    </svg>
+    <figcaption>Small meetings stay whole on one shard (atomic admission). The town hall&rsquo;s roster is salted into 16 sub-keys, so its 10,000 entries and their writes spread across all 6 shards; its control document is read mostly from the near cache.</figcaption>
+  </figure>
+
+  <h4>FR-1: the join path</h4>
+  <ol class="steps">
+    <li><b>Gateway</b> verifies the signed join token and the rate limits; passes an idempotency key (<code>meeting_id + participant_id</code>).</li>
+    <li><b>Room API</b> reads the control doc (near cache if hot, else the registry). If the meeting is cold, it loads settings from SQL once and writes <code>ctl:{m}</code> (the pre-warmer usually did this at :55 for scheduled meetings).</li>
+    <li><b>SFU allocation.</b> From an in-memory copy of the SFU map (refreshed from etcd every second): use the meeting&rsquo;s home region (route on meeting, <a href="#video-conferencing--ch13">chapter 13</a>); pick the least-loaded live node in that region that already serves this meeting, else the least-loaded node overall; <code>INCR sfu:{node}:load</code>, and if it passes the node&rsquo;s cap (~1,000), pick the next. If the meeting needs a new cascade node (a big meeting has filled its current ones), add it to <code>ctl:{m}</code> with a version bump. The SFU itself enforces a hard limit at connect time, so a rare over-assignment just redirects.</li>
+    <li><b>Atomic roster write</b> (Lua script below) on the meeting&rsquo;s shard: check locked / waiting room / capacity, upsert the entry, bump <code>_v</code>.</li>
+    <li>On the same connection, <code>WAIT 1 5</code>: block up to 5 ms until one replica (in another AZ) has the write. In parallel, produce a <code>joined</code> event to Kafka (idempotent producer).</li>
+    <li>Publish an invalidation for hot meetings; reply <code>200</code> with the SFU endpoint, the cascade map and a <b>version token</b> like <code>ctl=812;ppl#7=4410</code>.</li>
+  </ol>
+  <div class="term">
+    <p class="does"><span class="tag">Lua</span>Atomic admission and roster upsert for a normal (unsalted) meeting. Both keys share the hash tag <code>{m}</code>, so they live on one shard and one script can touch both.</p>
+    <div class="code"><pre><code>-- KEYS[1] = ctl:{m}    KEYS[2] = ppl:{m}
+-- ARGV[1] = participant_id  ARGV[2] = entry_json  ARGV[3] = role ('host' or 'guest')
+local ctl = redis.call('HMGET', KEYS[1], 'locked', 'waiting_room', 'cap')
+if ctl[1] == '1' and ARGV[3] ~= 'host' then
+  return redis.error_reply('LOCKED')
+end
+local cap = tonumber(ctl[3] or '1000')
+local exists = redis.call('HEXISTS', KEYS[2], ARGV[1]) == 1
+if not exists and (redis.call('HLEN', KEYS[2]) - 1) &gt;= cap then  -- minus the _v field
+  return redis.error_reply('FULL')
+end
+local state = (ctl[2] == '1' and ARGV[3] ~= 'host') and 'waiting' or 'admitted'
+redis.call('HSET', KEYS[2], ARGV[1], ARGV[2] .. '|' .. state)
+local v = redis.call('HINCRBY', KEYS[2], '_v', 1)
+return {v, state}</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>HSET on participant_id</dt><dd>an upsert: a retried join replaces the same entry, so FR-1 is idempotent</dd>
+      <dt>_v</dt><dd>the version of this roster key; goes up on every change</dd>
+      <dt>waiting</dt><dd>the waiting room: the host&rsquo;s admit (PATCH) flips it to admitted with another version bump</dd>
+      <dt>no WAIT inside</dt><dd>Redis does not allow blocking inside scripts, so the service sends <code>WAIT 1 5</code> right after on the same connection</dd>
+    </dl>
+    <p class="result"><b>Salted meetings</b> cannot run one script across 16 shards. The service checks <code>locked</code> from <code>ctl:{m}</code> first, writes the entry to <code>ppl:{m#k}</code>, then re-reads <code>ctl:{m}</code>&rsquo;s version; if a lock committed in between, it removes the entry and returns 403. The window is a few milliseconds and the double check closes it.</p>
+  </div>
+
+  <h4>FR-3: updates, mute-all and leaving</h4>
+  <ul>
+    <li><b>PATCH (own flags).</b> Upsert the participant&rsquo;s entry with new audio/video flags; version bump; WAIT 1; event; invalidation.</li>
+    <li><b>PATCH (host admit / remove / lock).</b> Requires the host token. One script on the right key; version bump.</li>
+    <li><b>Mute-all in O(1).</b> Rewriting 10,000 entries would be 10,000 writes. Instead <code>HINCRBY ctl:{m} mute_epoch 1</code> and bump <code>_v</code>. A participant shows as muted if their entry&rsquo;s acknowledged epoch is below <code>mute_epoch</code>. Clients receive the new epoch and mute themselves; unmuting stores the current epoch in their entry.</li>
+    <li><b>DELETE.</b> Remove the entry, <code>DECR sfu:{node}:load</code>, version bump, WAIT 1, <code>left</code> event, invalidation. Idempotent: deleting a missing entry returns 204.</li>
+  </ul>
+
+  <h4>FR-2 and FR-4: reads that are never stale for you</h4>
+  <p>Every write returns the new versions. The client sends them back as <code>X-Min-Version</code> on its next read. The rule: <b>serve from the closest copy whose version is at least the one the client has seen.</b></p>
+  <div class="term">
+    <p class="does"><span class="tag">Pseudocode</span>The roster read. Near cache first, then the same-AZ replica, then the primary, each accepted only if fresh enough.</p>
+    <div class="code"><pre><code>get_roster(m, min_ver, cursor):
+    ctl = near_cache.get(m)                       # hot meetings only
+    if ctl is None or ctl.v &lt; min_ver.get('ctl', 0):
+        ctl = registry.read('ctl:{m}', prefer='local_replica')
+        if ctl.v &lt; min_ver.get('ctl', 0):
+            ctl = registry.read('ctl:{m}', prefer='primary')
+    keys = ['ppl:{m}'] + ['ppl:{%s#%d}' % (m, k) for k in range(ctl.salts)]
+    page = registry.pipeline_scan(keys, cursor, count=50,      # same freshness rule per key
+                                  min_ver=min_ver, prefer='local_replica')
+    return { 'speaker': registry.get('spk:{m}'),               # 250 ms near-cache TTL
+             'mute_epoch': ctl.mute_epoch, 'sfu_cascade': ctl.cascade,
+             'participants': page.items, 'cursor': page.next,
+             'versions': {'ctl': ctl.v, **page.versions} }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>min_ver</dt><dd>the versions this client has already seen (its own writes, or earlier reads); a copy older than that is never used</dd>
+      <dt>local_replica</dt><dd>same-AZ replica: cheaper (no cross-AZ traffic) and still read-after-write safe when its version is high enough</dd>
+      <dt>pipeline_scan</dt><dd>one round trip per shard; big rosters are paged 50 at a time (a 10,000-person list is never sent whole)</dd>
+      <dt>304</dt><dd>if nothing changed since the client&rsquo;s versions, reply 304 Not Modified with no body: most polls are tiny</dd>
+    </dl>
+    <p class="result"><b>Why this satisfies RAW:</b> a write is acknowledged only after it is on the primary and (via WAIT) one replica. Any later read either finds a copy at least that new, or falls through to the primary, which has it.</p>
+  </div>
+
+  <h3>d) Sizing for every case</h3>
+  <p>One whiteboard is graded against every case, so we draw one topology (the tiers in the table above) and check its utilisation per case. Assumptions (ours, labelled): a Medium Room API node handles <b>5,000 mixed requests/s at 60% CPU</b> and ~7,500 at 90% in an emergency; a Medium gateway node handles ~20,000 requests/s; auto-scaling adds a 25% burst pool (HLD Arena&rsquo;s rule), so 20 Room API nodes can grow to 25 and 8 gateways to 10; a Medium registry primary handles ~100,000 simple operations/s; a read costs ~3 registry operations (pipelined), a write ~6 (script, WAIT, counter, publish); the near cache serves 50% of reads at baseline and 60% at peak; half of the remaining reads go to same-AZ replicas.</p>
+  <div class="tbl"><table>
+    <tr><th>Item</th><th>Case 1 (2,000 / 400)</th><th>Cases 2&ndash;3 (42,000 / 8,500)</th><th>Wave 2 peak (120,000 / 26,000)</th></tr>
+    <tr><td>Total RPS</td><td>2,400</td><td>50,500</td><td>146,000</td></tr>
+    <tr><td>API Gateway (8 Medium, up to 10)</td><td>2,400 &divide; 8 = 300 per node</td><td>50,500 &divide; 8 &asymp; 6,300 per node (32%)</td><td>146,000 &divide; 10 = 14,600 per node (73%)</td></tr>
+    <tr><td>Room API (20 Medium, up to 25)</td><td>2,400 &divide; 20 = 120 per node</td><td>50,500 &divide; 20 &asymp; 2,500 per node (~30% CPU); lose an AZ and ~13 nodes carry ~3,900 each</td><td>146,000 &divide; 25 = 5,840 per node (~70% CPU); needs 146,000 &divide; 5,000 = 29.2 nodes to stay at 60%, so the burst pool runs a little hot for the 20-second spike</td></tr>
+    <tr><td>Registry ops on primaries</td><td>reads 2,000 &times; 3 &divide; 2 = 3,000 + writes 400 &times; 6 = 2,400 &rarr; ~0.9k per primary</td><td>reads 42,000 &times; 0.5 &times; 3 &divide; 2 = 31,500 + writes 8,500 &times; 6 = 51,000 = 82,500 &divide; 6 &asymp; <b>14k per primary</b></td><td>reads 120,000 &times; 0.4 &times; 3 &divide; 2 = 72,000 + writes 26,000 &times; 6 = 156,000 = 228,000 &divide; 6 &asymp; <b>38k per primary</b> (38% of 100k)</td></tr>
+    <tr><td>Registry memory</td><td colspan="3">24 GB working set &divide; 6 shards = 4 GB each; &times;1.5 for overhead = 6 GB, plus room for copy-on-write during snapshots: fits a 16 GB node. Replication factor 2 (primary + replica in different AZs).</td></tr>
+    <tr><td>Kafka</td><td>24 partitions, trivial</td><td>8,500 &divide; 24 &asymp; 350 events/s per partition</td><td>26,000 &divide; 24 &asymp; 1,083 events/s per partition; 26,000 &times; 300 B = 7.8 MB/s in, RF 3</td></tr>
+    <tr><td>PostgreSQL writes</td><td>&lt; 1 batch/s</td><td>8,500 &divide; 1,000 rows = ~9 batches/s</td><td>~26 batches/s of 1,000 rows (a queue-buffered spike, not 26,000 single inserts)</td></tr>
+    <tr><td>Hot town hall</td><td>&mdash;</td><td>&mdash;</td><td>10,000 joins over ~10 s = 1,000/s &divide; 16 salts &asymp; 63 writes/s per sub-key; control doc served from 20&ndash;25 near caches</td></tr>
+  </table></div>
+
+  <h3>e) p99 latency budget and availability</h3>
+  <p>Per-hop p99 values are our assumptions for one region with 3 AZs (cross-AZ round trip ~1 ms).</p>
+  <div class="tbl"><table>
+    <tr><th>Hop</th><th>Read (FR-2) p99</th><th>Write (FR-1/FR-3) p99</th></tr>
+    <tr><td>Client &rarr; LB &rarr; gateway network</td><td>2 ms</td><td>2 ms</td></tr>
+    <tr><td>Gateway (local JWT check, local rate limit)</td><td>2 ms</td><td>2 ms</td></tr>
+    <tr><td>Room API compute</td><td>3 ms</td><td>4 ms</td></tr>
+    <tr><td>Near cache</td><td>0.1 ms (hit)</td><td>&mdash;</td></tr>
+    <tr><td>Registry round trip (pipelined)</td><td>3 ms (miss; replica or primary)</td><td>2 ms (Lua script)</td></tr>
+    <tr><td>SFU allocation (in-memory map + INCR)</td><td>&mdash;</td><td>2 ms</td></tr>
+    <tr><td>WAIT 1 replica &#8741; Kafka produce</td><td>&mdash;</td><td>5 ms (max of ~3 and ~5)</td></tr>
+    <tr><td>Response network</td><td>2 ms</td><td>2 ms</td></tr>
+    <tr><td>Queueing headroom at &le; 60% utilisation</td><td>8 ms</td><td>10 ms</td></tr>
+    <tr><td><b>Total</b></td><td><b>~20 ms</b> (target 50)</td><td><b>~29 ms</b> (target 50)</td></tr>
+  </table></div>
+  <p><b>Availability.</b> Components in series on the request path, with our assumed availabilities: load balancer 99.99%, gateway (3 AZs) 99.95%, Room API (3 AZs) 99.95%, registry (replicated, ~2 s failovers) 99.9%. Product: 0.9999 &times; 0.9995 &times; 0.9995 &times; 0.999 = 0.9979, so <b>~99.79%</b>, above the 99.5% target. Kafka and SQL are off the request path: if Kafka is down, the service opens a circuit breaker, acknowledges anyway and spools events locally for replay, so roster requests do not fail.</p>
+
+  <h3>f) Surviving the chaos, and mapping every FR</h3>
+  <h4>Wave 3: the primary of a registry shard crashes</h4>
+  <figure class="figure">
+    <svg viewBox="0 0 700 260" role="img" aria-label="Chaos timeline from 40 to 46 seconds: shard primary crashes at 40, reads switch to replica immediately, writes held with backoff, replica promoted at about 41.5 seconds, held writes complete, new replica rebuilt">
+      <line x1="60" y1="210" x2="680" y2="210" class="d-line"/>
+      <text x="60" y="230" text-anchor="middle" class="d-tm">40 s</text><text x="160" y="230" text-anchor="middle" class="d-tm">41</text><text x="260" y="230" text-anchor="middle" class="d-tm">42</text><text x="360" y="230" text-anchor="middle" class="d-tm">43</text><text x="460" y="230" text-anchor="middle" class="d-tm">44</text><text x="560" y="230" text-anchor="middle" class="d-tm">45</text><text x="660" y="230" text-anchor="middle" class="d-tm">46</text>
+      <text x="350" y="252" text-anchor="middle" class="d-ts">seconds into the run (Wave 3 starts at 40 s)</text>
+      <line x1="60" y1="20" x2="60" y2="210" class="d-bad d-dash"/><text x="66" y="34" class="d-ts">shard C primary dies</text>
+      <line x1="210" y1="20" x2="210" y2="210" class="d-good d-dash"/><text x="216" y="49" class="d-ts">replica promoted, epoch +1</text>
+      <text x="55" y="70" text-anchor="end" class="d-ts">reads</text><rect x="60" y="56" width="620" height="20" rx="4" class="d-soft"/><text x="370" y="71" text-anchor="middle" class="d-ts">served by same-AZ replica (version-gated): no errors</text>
+      <text x="55" y="110" text-anchor="end" class="d-ts">writes</text><rect x="60" y="96" width="150" height="20" rx="4" class="d-fill"/><text x="135" y="111" text-anchor="middle" class="d-tw">held + retried</text><rect x="210" y="96" width="470" height="20" rx="4" class="d-soft"/><text x="445" y="111" text-anchor="middle" class="d-ts">to the new primary</text>
+      <text x="55" y="150" text-anchor="end" class="d-ts">breaker</text><rect x="60" y="136" width="20" height="20" rx="4" class="d-fill"/><rect x="80" y="136" width="130" height="20" rx="4" class="d-box"/><text x="145" y="151" text-anchor="middle" class="d-ts">open</text><rect x="210" y="136" width="40" height="20" rx="4" class="d-box"/><text x="230" y="151" text-anchor="middle" class="d-ts">half</text><text x="300" y="151" class="d-ts">closed</text>
+      <text x="55" y="190" text-anchor="end" class="d-ts">rebuild</text><rect x="260" y="176" width="420" height="20" rx="4" class="d-box"/><text x="470" y="191" text-anchor="middle" class="d-ts">spare node syncs as the new replica (other AZ)</text>
+    </svg>
+    <figcaption>Wave 3, one shard. Reads never notice; writes to that shard wait about 1.5 s and then succeed; the replica count is restored in the background.</figcaption>
+  </figure>
+  <ol class="steps">
+    <li><b>t = 40.0 s.</b> Shard C&rsquo;s primary dies. Writes to it fail fast (connection refused); after 3 failures in 200 ms the service&rsquo;s <b>circuit breaker</b> for shard C opens so threads stop piling up.</li>
+    <li><b>Reads</b> for shard C keys go to the same-AZ replica. Because every acknowledged write waited for that replica, its version is at least what any client has seen, so the version check passes: no stale data, no errors.</li>
+    <li><b>Writes</b> for shard C are held in the service and retried with exponential backoff and jitter (50, 100, 200, 400 ms) for up to 1.5 s, using pooled connections that reconnect to the new topology.</li>
+    <li><b>t &asymp; 41&ndash;41.5 s.</b> The cluster detects the failure (node timeout tuned to ~1 s, our assumption) and promotes the replica. The shard map epoch in etcd goes up by one; services refresh their slot map. A returning old primary with a lower epoch is fenced and becomes a replica.</li>
+    <li>Held writes succeed; the breaker goes half-open, then closed. A spare node starts syncing as the new replica in another AZ.</li>
+    <li><b>The rare loss case.</b> Redis documents that WAIT improves safety but does not make Redis strongly consistent: in rare failovers even a replicated write can be lost. Our backstop: if a client&rsquo;s <code>min_ver</code> is higher than anything the new primary has, the service returns <code>409 resync</code>, and the client re-sends its own entry (an idempotent upsert). Clients also re-assert their entry with every heartbeat (every 10 s), so the roster heals itself.</li>
+  </ol>
+  <p><b>The arithmetic.</b> Shard C is 1/6 of the keys; writes are 8,500 &divide; 50,500 = 17% of traffic; they are delayed for at most 2 s of the 20-s wave. Delayed share = 1/6 &times; 0.17 &times; 2/20 &asymp; <b>0.28%</b> of all requests. That is below 1%, so p99 is unaffected, and none of them fail, so availability stays above 99.5%. With no hold-and-retry, the same 0.28% would be errors, still inside the 0.5% error allowance but with little margin, which is why we hold and retry.</p>
+  <p><b>Other faults the hidden cases may inject (inferred):</b> a Room API node dies (stateless; the load balancer drops it in seconds, N+1 per AZ); a whole AZ is lost (20 nodes become ~13, which still serve the 50,500 baseline at ~50% CPU; registry replicas in the surviving AZs are promoted); Kafka broker loss (replication factor 3, producers retry).</p>
+
+  <h4>FR mapping</h4>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>How we satisfy it</th></tr>
+    <tr><td>FR-1 join + SFU allocation</td><td>Token check at the gateway; meeting-locality SFU choice from an etcd-fed in-memory map with load counters; cascade nodes added to the control doc; atomic admission script; <code>WAIT 1</code>; event to Kafka; version token returned</td></tr>
+    <tr><td>FR-2 roster</td><td>Near cache (hot meetings) &rarr; same-AZ replica &rarr; primary, each accepted only if its version &ge; the client&rsquo;s; active speaker from <code>spk:{m}</code>; cascade endpoints from <code>ctl:{m}</code>; paging; 304 when unchanged</td></tr>
+    <tr><td>FR-3 PATCH / DELETE</td><td>Versioned upserts and deletes; mute-all as an O(1) epoch bump; pub/sub invalidation of near caches in the same request; idempotent deletes</td></tr>
+    <tr><td>FR-4 RAW + shard failover</td><td>Version tokens; writes acknowledged only after a replica has them; replica reads during failover; hold-and-retry with breakers; epoch fencing; 409 resync and heartbeat re-assertion as the backstop</td></tr>
+  </table></div>
+
+  <h3>g) Cost under the $8,300 cap</h3>
+  <p>HLD Arena computes the monthly cost deterministically from the boxes you draw, using the price schedule on its <a href="https://www.hldarena.com/rules">rules page</a>: total = sum of component costs + network egress, and going over the cap fails the case with <code>MLE_OVER_BUDGET</code>. The unit prices and formulas below are the published ones; only the tier and count per box, and the average RPS used for egress, are our choices (labelled). Boxes with redundancy (more than one instance or at least one replica) across AZs get the 1.05&times; Multi-AZ multiplier; we leave the single flat-priced DNS node outside it.</p>
+  <div class="tbl"><table>
+    <tr><th>Box</th><th>Tier and count (our choice)</th><th>Published formula</th><th>Monthly</th></tr>
+    <tr><td>Client</td><td>&mdash;</td><td>external traffic source, free</td><td>$0</td></tr>
+    <tr><td>Load Balancer</td><td>Medium &times; 2</td><td>$80 &times; 2</td><td>$160.00</td></tr>
+    <tr><td>API Gateway</td><td>Medium &times; 8, auto-scaling</td><td>$115 &times; 8 &times; 1.25 (auto-scaling burst pool)</td><td>$1,150.00</td></tr>
+    <tr><td>Service: Room API</td><td>Medium &times; 20, auto-scaling</td><td>$95 &times; 20 &times; 1.25</td><td>$2,375.00</td></tr>
+    <tr><td>NoSQL / KV registry</td><td>Medium, 6 shards, 1 replica</td><td>$210 &times; 6 shards &times; (1 + 1)</td><td>$2,520.00</td></tr>
+    <tr><td>Queue / Stream</td><td>Small, 3 instances, 24 partitions, 2 replicas</td><td>$60 &times; max(3, ceil(24 &divide; 8) = 3) &times; (1 + min(2, 2))</td><td>$540.00</td></tr>
+    <tr><td>Service: Persister</td><td>Small &times; 2</td><td>$45 &times; 2</td><td>$90.00</td></tr>
+    <tr><td>SQL DB</td><td>Small, 1 shard, 1 replica</td><td>$115 &times; 1 &times; (1 + 1)</td><td>$230.00</td></tr>
+    <tr><td>Lock / Consensus</td><td>Small &times; 3</td><td>$55 &times; 3</td><td>$165.00</td></tr>
+    <tr><td colspan="3">Subtotal of redundant boxes</td><td>$7,230.00</td></tr>
+    <tr><td colspan="3">&times; 1.05 Multi-AZ multiplier</td><td>$7,591.50</td></tr>
+    <tr><td>Anycast DNS</td><td>Small, 1 node</td><td>$25 flat per DNS node</td><td>$25.00</td></tr>
+    <tr><td>Network egress</td><td>average goodput &asymp; baseline 50,500 RPS (our assumption)</td><td>$55 per 10,000 average RPS: 5.05 &times; $55 (no Edge CDN on this path)</td><td>$277.75</td></tr>
+    <tr><td colspan="3"><b>Total</b></td><td><b>$7,894.25</b> (about $406 under the cap)</td></tr>
+  </table></div>
+  <ul>
+    <li><b>Why the registry is the biggest line.</b> Key-value storage is priced per shard and per copy; the 6 &times; 2 layout is what FR-4 needs (every acknowledged write on two nodes in different AZs). We would not cut it.</li>
+    <li><b>Why auto-scaling instead of a fixed fleet for the peak.</b> Drawing 33 fixed Medium Room API nodes would cost $95 &times; 33 = $3,135 plus 9 fixed gateways at $1,035, and the total would reach about $8,570: over the cap. Twenty nodes with the 25% burst pool ($2,375) is the hint&rsquo;s &ldquo;do not provision static peak compute&rdquo; in numbers.</li>
+    <li><b>Cheap where it is safe.</b> SQL is Small because the persister writes only ~26 batches a second; Kafka is Small with 3 brokers, which also satisfies the partition rule (24 partitions &divide; 8 = 3).</li>
+    <li><b>Levers if a hidden case tightens the budget:</b> Room API 18 nodes instead of 20 (&minus;$249), Kafka replicas 1 instead of 2 (&minus;$189), gateway 7 instead of 8 (&minus;$151), each including the multiplier. An Edge CDN would cut egress to $32 per 10,000 RPS but only for traffic that actually passes through it, which roster reads cannot.</li>
+    <li><b>Global multi-region</b> would multiply the cluster cost by 2.35&times; under the rules and break the cap; we keep per-meeting home regions inside one control-plane region and route media globally through the SFU fleet, which is not part of this problem.</li>
+  </ul>
+  <div class="note tip"><span class="k">How the score is split</span><p>The same rules page splits every problem 60% for the write-up (A1 FR coverage, A2 plain-English explanation, A3 data model and partitioning, A4 consistency and failure handling, A5 diagram&ndash;write-up alignment and sizing) and 40% for the simulation (B1 latency, B2 throughput, B3 resilience, B4 cost efficiency, B5 topology clarity). That is why the write-up below names a tier and count for every drawn box, and mentions no box that is not drawn.</p></div>
+
+  <h3>h) Design write-up (ready to paste)</h3>
+  <pre><code>### Architecture
+Clients (meeting apps and SFU nodes) resolve the API through one Small anycast DNS node
+and reach two Medium load balancers spread over three availability zones. The load
+balancers forward to eight Medium API Gateway nodes with auto-scaling, which verify the
+signed join or host token locally, apply per-IP and per-meeting rate limits and pass an
+idempotency key. The gateways call the Room API service, twenty Medium stateless nodes
+with auto-scaling, which hold an in-process near cache for meetings above 500 people.
+The Room API reads and writes the room registry, a Medium NoSQL key-value cluster with
+six shards, each a primary plus one replica in another zone, where every acknowledged
+write waits for one replica (WAIT 1) and every key carries a version number. A Small
+three-node Lock/Consensus cluster (etcd) holds SFU node leases of five seconds, the
+registry shard map and its failover epoch. A Small Queue/Stream (Kafka, three brokers,
+24 partitions keyed by salted meeting_id, two replicas) buffers roster events, and two
+Small Persister service nodes write them in batches of 1,000 rows into a Small SQL
+database with one primary and one synchronous standby that stores meetings and history.
+
+### Data model and partitioning
+The control document ctl:{meeting_id} holds host, locked, waiting_room, mute_epoch, the
+SFU cascade map, salt count and version. The roster hash ppl:{meeting_id} holds one
+entry per participant_id. Both use the hash tag {meeting_id}, so a normal meeting lives
+on one registry shard. When a meeting passes 500 people its new entries go to
+ppl:{meeting_id#k} with k = hash(participant_id) mod 16, which spreads a 10,000-person
+town hall across all six shards. Counters sfu:{node}:load track SFU assignments.
+
+### FR-1 POST /meetings/{meeting_id}/join
+The Room API reads the control document, chooses an SFU in the meeting's home region
+from an in-memory copy of the etcd node list and increments that node's load counter,
+adding a cascade node to the control document when the current ones are full. A Lua
+script then atomically checks lock, waiting room and capacity, upserts the participant
+(so retries are idempotent) and bumps the version. The service waits for one replica,
+publishes a Kafka event and returns the SFU endpoint, the cascade map and a version token.
+
+### FR-2 GET /meetings/{meeting_id}/roster
+The Room API serves the roster from the closest copy whose version is at least the
+client's X-Min-Version: first its near cache, then the same-zone registry replica, then
+the primary. It returns the active speaker, mute_epoch, audio and video flags and SFU
+cascade endpoints, pages participants 50 at a time and replies 304 when nothing changed.
+
+### FR-3 PATCH and DELETE /meetings/{meeting_id}/join
+Updates and deletes are versioned writes on the registry that wait for one replica,
+emit a Kafka event and immediately publish an invalidation so every near cache drops the
+old copy. Host mute-all increments mute_epoch in one write instead of rewriting every
+participant. DELETE also decrements the SFU load counter and returns 204 if already gone.
+
+### FR-4 Read-after-write that survives signaling shard failover
+Because writes are acknowledged only after a cross-zone replica has them, and reads
+honour version tokens, a client never sees older state than it wrote. When a registry
+primary crashes, reads move to the replica, writes for that shard are held and retried
+with exponential backoff and jitter behind a circuit breaker, the replica is promoted
+in about 1.5 seconds and the etcd epoch fences the old primary. If a write was lost the
+service answers 409 and the client re-sends its own entry; heartbeats every 10 seconds
+re-assert every participant.
+
+### Sizing, latency, availability and cost
+At the baseline of 50,500 requests per second each Room API node serves about 2,500 and
+each registry primary about 14,000 operations; at the 146,000 peak the burst pool of 25
+nodes serves about 5,840 each and primaries about 38,000. The p99 budget is about 20 ms
+for reads and 29 ms for writes against the 50 ms target, availability is about 99.79%,
+and the published cost formula gives $7,894 per month against the $8,300 cap.</code></pre>
+</section>
+
+
+<section class="chapter" id="video-conferencing--ch19" style="--hue:var(--c7)">
+  <div class="ch-head"><div class="ch-num">19</div><div class="ch-label">Interview</div><h2>Interview playbook</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>A 45-minute plan, minute by minute</li><li>What to draw first</li><li>Twelve follow-up questions with model answers, including all six from the handbook</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#follow-up-questions">Read · HLD 8.43 Follow-up Questions</a></div>
+  <div class="tbl"><table>
+    <tr><th>Minutes</th><th>What you do</th><th>What you say or draw</th></tr>
+    <tr><td>0&ndash;5</td><td>Clarify</td><td>Max room size? 1:1 vs group vs webinar? E2EE? Recording and captions? Global? Phone dial-in?</td></tr>
+    <tr><td>5&ndash;10</td><td>Estimate</td><td>20 Tbps in; 19:1 fan-out; 10.5 Mbps per viewer in a 50-person room; TURN 1&ndash;2 Tbps; ~10,000 SFU nodes</td></tr>
+    <tr><td>10&ndash;15</td><td>API</td><td>REST create/join (returns WS URL + TURN creds); WebSocket signaling messages; SRTP over UDP for media</td></tr>
+    <tr><td>15&ndash;25</td><td>Architecture</td><td>Client &rarr; edge POP (SFU, TURN, signaling) &rarr; cloud (controller, Redis, Postgres, recorder, ASR); join sequence</td></tr>
+    <tr><td>25&ndash;38</td><td>Deep dives (pick 2&ndash;3)</td><td>Mesh vs SFU vs MCU; simulcast + TWCC allocation; route on meeting + cascading; E2EE trade-off</td></tr>
+    <tr><td>38&ndash;45</td><td>Failures and trade-offs</td><td>SFU crash (3&ndash;5 s re-ICE), TURN spikes, recording decoupling, 10&times;/100&times; growth</td></tr>
+  </table></div>
+  <div class="note interview"><span class="k">What to draw first</span><p>Draw the three topologies side by side (mesh, SFU, MCU) with the 20-person numbers under each: 380 streams, 20 up / 380 down, 1 up / 1 down. Circle the SFU. Then draw one SFU with a publisher sending three layers and two subscribers receiving different ones. Those two pictures carry the whole interview.</p></div>
+  <h3>Follow-up questions</h3>
+  <details class="q"><summary>1. How do you add E2EE without losing SFU selective forwarding?</summary><div><p>Encoded Transforms encrypt frame payloads and leave RTP headers (SSRC, sequence, timestamp) in plaintext. The SFU rewrites headers for layer switching without touching ciphertext. Rotate keys on every join and leave with a 3-second grace period for delivery over an E2EE channel.</p></div></details>
+  <details class="q"><summary>2. How does a 1,000-person webinar differ from a 20-person meeting?</summary><div><p>Split roles: panelists are bidirectional SFU participants; viewers are receive-only and get one composited stream (adaptive unicast or LL-HLS). Microsoft Teams uses exactly this split for town halls. Beyond ~10,000 viewers, use CDN broadcast.</p></div></details>
+  <details class="q"><summary>3. What is the minimum viable phone dial-in?</summary><div><p>A SIP gateway terminates the call, transcodes G.711 to Opus and joins the SFU as an audio-only virtual participant. An MCU mixes the room audio and sends the caller a mix-minus feed (everyone except themselves).</p></div></details>
+  <details class="q"><summary>4. A participant&rsquo;s camera is broken and sends black frames. What do you do?</summary><div><p>Detect stuck frames from RTP timestamps (no new frame for over 2 s), show a &ldquo;camera may be off&rdquo; banner, and suspend that track&rsquo;s simulcast layers to free bandwidth for others.</p></div></details>
+  <details class="q"><summary>5. What changes for server-side noise suppression?</summary><div><p>Audio passes through an ML model (RNNoise, Krisp) before forwarding: +10&ndash;20 ms latency, much better audio in noisy rooms, and it needs plaintext audio, so it is incompatible with E2EE.</p></div></details>
+  <details class="q"><summary>6. Tokyo and S&atilde;o Paulo in one meeting: how do you route?</summary><div><p>Each participant connects to their nearest SFU; SFUs relay over a private backbone, one copy per stream per link. Worst-case audio stays under ~200 ms. The controller tracks participant distribution and can migrate the primary SFU to the majority region.</p></div></details>
+  <details class="q"><summary>7. An SFU node crashes. What does the user see and how do you recover?</summary><div><p>A freeze. Clients detect it via RTCP timeout, re-signal to a healthy node and redo ICE/DTLS within 3&ndash;5 s. The new node rebuilds tracks, layers and roster from Redis, so no state is lost.</p></div></details>
+  <details class="q"><summary>8. Why not send media over WebSockets? They pass every firewall.</summary><div><p>WebSockets run on TCP. A lost packet blocks everything behind it until it is resent (head-of-line blocking), so 2% loss becomes a freeze. Media must be SRTP over UDP; for firewalls, use TURN, including TURN over TLS on port 443.</p></div></details>
+  <details class="q"><summary>9. How does the SFU decide which layer to send each person?</summary><div><p>TWCC feedback every ~100 ms gives a bandwidth estimate per subscriber (delay gradients, trendline, overuse detector, AIMD). The allocator ranks sources by speech activity, applies LastN, gives everyone visible the lowest layer, then upgrades in priority order within the budget and each tile&rsquo;s max height.</p></div></details>
+  <details class="q"><summary>10. Your TURN bill tripled overnight. What happened and what do you do?</summary><div><p>Probably a large customer rolled out a stricter firewall and the relay ratio jumped from ~5% to 30%+. Short term: auto-scale TURN per POP on relay session count. Long term: treat TURN as a capacity line with its own alerts, and check whether TURN-over-TLS-443 is being chosen where plain UDP TURN would work.</p></div></details>
+  <details class="q"><summary>11. How do you handle the 9:00 AM join storm on the control plane?</summary><div><p>Pre-scale stateless services on a schedule before the hour; pre-warm control documents of scheduled meetings from SQL into the registry; keep live state in a sharded in-memory registry with version tokens for read-after-write; salt the roster of huge meetings; buffer durable history writes through a partitioned stream instead of hitting SQL with 26,000 inserts per second (<a href="#video-conferencing--ch18">chapter 18</a>).</p></div></details>
+  <details class="q"><summary>12. How do you keep uninvited people out of meetings?</summary><div><p>Unguessable meeting IDs, passcodes, waiting rooms, host lock, host-only actions protected by a signed host token, rate limits on join attempts, and short-lived TURN credentials so the relay cannot be abused.</p></div></details>
+</section>
+
+
+<section class="chapter" id="video-conferencing--timeline" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">A</div><div class="ch-label">Appendix</div><h2>Sources, part by part</h2></div>
+  <p>Every source used for this page, section by section, with where each part is covered. This lesson has no videos.</p>
+  <div class="vtools"><span>1 case study · 1 practice problem · 0 videos</span></div>
+  <div class="vids">
+  <details class="vdet" style="--hue:var(--c8)">
+    <summary><span class="vnum">1</span><span class="vtitle"><b>8.43 Design a Video Conferencing System (Zoom / Google Meet)</b><small>HLD Handbook · case study · advanced · CC BY-SA 4.0 · reading</small></span></summary>
+    <div class="vbody">
+      <p>A video platform for 500,000 simultaneous meetings and 10 million concurrent participants with p99 audio under 150 ms and video under 500 ms. The dominant design is SFU + simulcast: publishers upload 2&ndash;3 layers, the SFU picks one per subscriber from TWCC bandwidth estimates and never decodes media. Covers topologies, estimation, simulcast vs SVC, GCC/TWCC, E2EE with Encoded Transforms, Google Meet&rsquo;s COVID scaling, regional routing, recording and TURN cost.</p>
+      <p class="vk">Key takeaways</p>
+      <ul><li>SFU + simulcast is the default; P2P for 1:1, MCU for bridging and broadcast</li><li>TWCC-driven allocation separates production SFUs from toys</li><li>Route on meeting, not user; decouple recording and captions</li><li>E2EE is a product trade-off; budget TURN explicitly</li></ul>
+      <div class="tbl"><table><tr><th>Section</th><th>What it covers</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#learning-objectives">Learning Objectives</a></td><td>SFU design at 10 M, topology comparison, bandwidth/TURN/recording estimates, simulcast vs SVC, cloud-trust vs E2EE</td><td><a href="#video-conferencing--ch1">Ch 1</a>&ndash;<a href="#video-conferencing--ch13">13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#intuition">Intuition</a></td><td>2-person call vs 20-person mesh (380 streams, 5 Mbps uplink); the SFU insight; 150/500 ms budgets; MCU adds 50&ndash;100 ms</td><td><a href="#video-conferencing--ch1">Ch 1</a>, <a href="#video-conferencing--ch8">Ch 8</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#clarifying-questions">Clarifying Questions</a></td><td>Room size, topology, E2EE, recording, global, effects/captions</td><td><a href="#video-conferencing--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#functional-requirements">Functional Requirements</a></td><td>Create/join, simulcast, host controls, recording, captions, breakout rooms</td><td><a href="#video-conferencing--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#non-functional-requirements">Non-Functional Requirements</a></td><td>500 K meetings / 10 M participants, &lt;150/&lt;500 ms, 99.9%, 2&ndash;5 / 5&ndash;20 Mbps, EU residency, TURN</td><td><a href="#video-conferencing--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#capacity-estimation">Capacity Estimation</a></td><td>20 Tbps, ~500 Mbps per meeting, TURN 1&ndash;2 Tbps, signaling ~100 Gbps, ~10 PB/day, ~10,000 SFUs, 19:1, Zoom 300 M / Meet 100 M</td><td><a href="#video-conferencing--ch4">Ch 4</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#api-design">API Design</a></td><td>Create, join, record, stats; WebSocket signaling messages; SRTP + RTCP feedback</td><td><a href="#video-conferencing--ch5">Ch 5</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#data-model">Data Model</a></td><td>Postgres meetings; Redis session state; recording manifest; TURN credentials with TTL</td><td><a href="#video-conferencing--ch6">Ch 6</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#high-level-architecture">High-Level Architecture</a></td><td>Client / edge POP / cloud diagram; write, read and async paths; 3-second join waterfall</td><td><a href="#video-conferencing--ch7">Ch 7</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#sfu-simulcast-and-layer-selection">SFU simulcast and layer selection</a></td><td>Layers, Jitsi allocation, RTP rewriting, SVC/AV1 alternative</td><td><a href="#video-conferencing--ch10">Ch 10</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#bandwidth-estimation-with-gcc-and-twcc">Bandwidth estimation with GCC and TWCC</a></td><td>Delay gradients, ~100 ms feedback, trendline/overuse/AIMD, ~1 s adaptation, Signal&rsquo;s Rust SFU, the 3-step allocation loop</td><td><a href="#video-conferencing--ch11">Ch 11</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#end-to-end-encryption-with-sfu-forwarding">End-to-end encryption with SFU forwarding</a></td><td>Encoded Transforms, Signal key rotation with 3 s grace, lost features, Zoom/FTC/IACR history, verdict</td><td><a href="#video-conferencing--ch12">Ch 12</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#real-world-example">Real-World Example</a></td><td>Google Meet 30&times;, SRE workstreams, HD&rarr;SD knob, fatter tasks, AV1 at 40 kbps, Meta AV1</td><td><a href="#video-conferencing--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#trade-offs">Trade-offs</a></td><td>Mesh, SFU, MCU, hybrid, simulcast, SVC, E2EE; SFU vs MCU meta-decision</td><td><a href="#video-conferencing--ch8">Ch 8</a>, <a href="#video-conferencing--ch16">Ch 16</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#scaling-and-failure-modes">Scaling and Failure Modes</a></td><td>10&times;/100&times;/1000&times;; SFU crash, asymmetric loss, TURN saturation</td><td><a href="#video-conferencing--ch9">Ch 9</a>, <a href="#video-conferencing--ch15">Ch 15</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#common-pitfalls">Common Pitfalls</a></td><td>WebSockets for media, user pinning, no allocation, coupled recording, E2EE as free switch, ignoring TURN</td><td><a href="#video-conferencing--ch16">Ch 16</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#follow-up-questions">Follow-up Questions</a></td><td>E2EE with SFU, webinars, PSTN, broken camera, noise suppression, cross-region</td><td><a href="#video-conferencing--ch13">Ch 13</a>, <a href="#video-conferencing--ch19">Ch 19</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#exercise">Exercise</a></td><td>50-person all-hands downlink: ~10.5 Mbps; LastN; 2.15 Mbps uplink</td><td><a href="#video-conferencing--ch17">Ch 17</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#key-takeaways">Key Takeaways</a></td><td>Six takeaways</td><td><a href="#video-conferencing--ch16">Ch 16</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#further-reading">Further Reading</a></td><td>Signal, Meet, Daily, Jitsi, TWCC draft, Opus RFC, AV1, LiveKit</td><td><a href="#video-conferencing--refs">App. D</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/#flashcards">Flashcards</a></td><td>10 cards</td><td><a href="#video-conferencing--quiz">App. C</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+  <details class="vdet" style="--hue:var(--c6)">
+    <summary><span class="vnum">2</span><span class="vtitle"><b>HLD-321 Global Video Conferencing Room Signaling &amp; SFU Topology</b><small>HLD Arena · Hard · Coordination &amp; IDs · 1,500 points · practice problem</small></span></summary>
+    <div class="vbody">
+      <p>The control plane of a Zoom/Meet-style service: room signaling, participant roster state and regional SFU relay allocation during 9:00 AM join storms, with read-after-write on admission, host mute-all and SFU cascade assignments. Solved in <a href="#video-conferencing--ch18">chapter 18</a> with our own design.</p>
+      <p class="vk">Spec items used</p>
+      <div class="tbl"><table><tr><th>Spec item</th><th>Value</th><th>Where</th></tr>
+        <tr><td>FR-1 &hellip; FR-4</td><td>join + SFU allocation; roster; PATCH/DELETE with cache update; RAW + shard failover</td><td><a href="#video-conferencing--ch18">Ch 18 a, c, f</a></td></tr>
+        <tr><td>Consistency</td><td>Read-after-write on admission, mute-all, cascade assignments</td><td><a href="#video-conferencing--ch18">Ch 18 c</a></td></tr>
+        <tr><td>Scale specs</td><td>42,000 / 8,500 RPS mid-hour; 120,000 / 26,000 storm; 24 GB working set; top-of-hour + 10k town hall skew</td><td><a href="#video-conferencing--ch18">Ch 18 d</a></td></tr>
+        <tr><td>SLO</td><td>p99 &le; 50 ms; availability &ge; 99.5%</td><td><a href="#video-conferencing--ch18">Ch 18 e</a></td></tr>
+        <tr><td>Budget</td><td>$8,300 / month</td><td><a href="#video-conferencing--ch18">Ch 18 g</a></td></tr>
+        <tr><td>Waves</td><td>Baseline 0&ndash;20 s; burst + skew 146k RPS 20&ndash;40 s; registry crash 40&ndash;60 s</td><td><a href="#video-conferencing--ch18">Ch 18 b, f</a></td></tr>
+        <tr><td>Sample cases</td><td>Smoke 2,000/400 (p99 &le; 100); baseline 42,000/8,500; budget gate 42,000/8,500 &le; $8,300</td><td><a href="#video-conferencing--ch18">Ch 18 b, d, g</a></td></tr>
+        <tr><td>Hidden cases</td><td>#4&ndash;#7 (7 total)</td><td><a href="#video-conferencing--ch18">Ch 18 b</a></td></tr>
+        <tr><td>Hints</td><td>Partitioned queue + salted meeting_id; multi-AZ sync replicas, breakers, backoff, pooling</td><td><a href="#video-conferencing--ch18">Ch 18 b, c, f</a></td></tr>
+        <tr><td>Companies / related</td><td>Discord, Google; HLD-107, HLD-121, HLD-244</td><td><a href="#video-conferencing--ch18">Ch 18 a</a></td></tr>
+        <tr><td>Rules page (cost and rubric)</td><td>Published per-box prices and scaling formulas, 1.05&times; Multi-AZ, +25% auto-scaling, egress per 10,000 RPS; 60% write-up (A1&ndash;A5) / 40% simulation (B1&ndash;B5)</td><td><a href="#video-conferencing--ch18">Ch 18 g</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+  </div>
+</section>
+
+
+<section class="chapter" id="video-conferencing--words" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">B</div><div class="ch-label">Appendix</div><h2>Word list</h2></div>
+  <dl class="glossary">
+    <dt>AIMD</dt><dd>Additive increase, multiplicative decrease: raise the send rate slowly, cut it sharply on congestion.</dd>
+    <dt>AV1 / VP8 / VP9 / H.264</dt><dd>Video codecs; AV1 compresses best (30&ndash;50% better than VP9/H.264) and costs most CPU.</dd>
+    <dt>Cascading</dt><dd>Linking SFUs so one meeting spans several nodes or regions.</dd>
+    <dt>Circuit breaker</dt><dd>Stops calling a failing dependency for a while so requests fail fast instead of piling up.</dd>
+    <dt>Control plane / media plane</dt><dd>Signaling and state vs the actual audio/video packets.</dd>
+    <dt>DTLS-SRTP</dt><dd>Keys agreed by a DTLS handshake, media encrypted as SRTP: WebRTC&rsquo;s default hop-by-hop encryption.</dd>
+    <dt>E2EE</dt><dd>End-to-end encryption: only participants can read the media.</dd>
+    <dt>Encoded Transforms</dt><dd>Browser API exposing encoded frames to the app so it can encrypt payloads (formerly Insertable Streams).</dd>
+    <dt>FEC</dt><dd>Forward error correction: extra data sent ahead so small losses can be repaired.</dd>
+    <dt>GCC / TWCC</dt><dd>WebRTC congestion control; TWCC numbers every packet so the sender can estimate bandwidth.</dd>
+    <dt>Hash tag</dt><dd>The part of a Redis Cluster key in braces that decides its shard.</dd>
+    <dt>ICE / candidate</dt><dd>The procedure that tests possible addresses (host, server-reflexive, relay) to find a working path.</dd>
+    <dt>Jitter buffer</dt><dd>A short receiver buffer that smooths uneven packet arrival.</dd>
+    <dt>LastN</dt><dd>Forward video only for the N most relevant sources.</dd>
+    <dt>MCU</dt><dd>Server that decodes, composites and re-encodes streams into one per viewer.</dd>
+    <dt>Mix-minus</dt><dd>An audio mix of everyone except the listener.</dd>
+    <dt>NACK / PLI</dt><dd>Requests to resend a packet / to send a fresh keyframe.</dd>
+    <dt>NAT</dt><dd>Router feature that shares one public address among private devices.</dd>
+    <dt>Near cache</dt><dd>A cache inside the service process itself.</dd>
+    <dt>POP</dt><dd>Point of presence: a small city data centre.</dd>
+    <dt>RTP / RTCP / SSRC</dt><dd>Media packet format / its feedback channel / the stream identifier inside each packet.</dd>
+    <dt>Salting</dt><dd>Adding a small suffix to a hot key so its data spreads over several shards.</dd>
+    <dt>SDP</dt><dd>Text description of codecs, tracks and fingerprints exchanged as offer and answer.</dd>
+    <dt>SFU</dt><dd>Selective Forwarding Unit: forwards a chosen layer of each stream without decoding.</dd>
+    <dt>Signaling</dt><dd>The messages about a call (join, offers, candidates, mute), usually over a WebSocket.</dd>
+    <dt>Simulcast</dt><dd>Uploading the same video at 2&ndash;3 sizes at once.</dd>
+    <dt>STUN / TURN</dt><dd>Server that reveals your public address / server that relays media when no direct path works.</dd>
+    <dt>SVC</dt><dd>Scalable video coding: one layered stream the server can thin.</dd>
+    <dt>Version token</dt><dd>A number returned by a write that later reads must meet or exceed, giving read-after-write.</dd>
+    <dt>WAIT</dt><dd>Redis command that blocks until N replicas have received the connection&rsquo;s writes.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="video-conferencing--quiz" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">C</div><div class="ch-label">Appendix</div><h2>Check yourself</h2></div>
+  <details class="q"><summary>1. Why does a P2P mesh fail beyond about 4 participants?</summary><div><p>Each person uploads N &minus; 1 streams. At 5 people a 5 Mbps home uplink would need 4 &times; 1.5 = 6 Mbps of 720p. Upload grows linearly with room size.</p></div></details>
+  <details class="q"><summary>2. What is the key difference between an SFU and an MCU?</summary><div><p>An SFU forwards packets without decoding: low server CPU, but each subscriber downloads N &minus; 1 tracks. An MCU decodes everything, composites one picture per viewer and re-encodes: low subscriber bandwidth, heavy server CPU/GPU and 50&ndash;100 ms extra latency.</p></div></details>
+  <details class="q"><summary>3. How does simulcast work in WebRTC?</summary><div><p>The publisher encodes the same camera at 2&ndash;3 resolutions (e.g. 180p, 360p, 720p) and uploads each as a separate RTP stream. The SFU forwards one layer per subscriber based on that subscriber&rsquo;s estimated bandwidth.</p></div></details>
+  <details class="q"><summary>4. What is TWCC and why does it matter?</summary><div><p>Transport-Wide Congestion Control numbers every outgoing packet; the receiver reports arrival times about every 100 ms; the sender turns delay gradients and loss into a bandwidth estimate, adapting within about a second. That estimate drives layer selection.</p></div></details>
+  <details class="q"><summary>5. Why route on meeting locality rather than user locality?</summary><div><p>Sending each user to their own nearest POP splits a meeting across regions and adds 150&ndash;200 ms of inter-SFU relay. Routing on the meeting keeps most participants on one SFU cluster.</p></div></details>
+  <details class="q"><summary>6. How does E2EE work with an SFU that must rewrite RTP headers?</summary><div><p>Encoded Transforms encrypt only the frame payload. Headers (SSRC, sequence number, timestamp) stay readable, so the SFU can rewrite them for layer switches. Keys rotate on every join or leave with a 3-second grace period.</p></div></details>
+  <details class="q"><summary>7. What share of sessions typically needs TURN, and why is it costly?</summary><div><p>5&ndash;10% (symmetric NATs, corporate firewalls). TURN relays every byte of those sessions in and out, so it is often the largest bandwidth cost, and the share can spike to 30%+.</p></div></details>
+  <details class="q"><summary>8. What did Google Meet do first when demand grew 30&times;?</summary><div><p>Flipped one control knob: default video from HD to SD globally, roughly halving per-session bandwidth and buying days while servers were added.</p></div></details>
+  <details class="q"><summary>9. Why does enabling E2EE disable transcription and recording?</summary><div><p>They need plaintext media on the server; with E2EE the server only has ciphertext. Doing them on each device is impractical for composing multi-person recordings.</p></div></details>
+  <details class="q"><summary>10. What is the join-time budget, and where does it go?</summary><div><p>About 3 seconds: DNS + TLS ~300 ms, signaling/SDP ~600 ms, ICE gathering ~1,000+ ms (overlapping), DTLS ~400 ms, first audio ~300 ms, first video by ~3,000 ms. Beyond that users assume the app is broken.</p></div></details>
+  <details class="q"><summary>11. A viewer has 2,500 kbps and 6 visible sources with layers 150/500/1,500 kbps. What does the allocator send?</summary><div><p>Everyone gets 180p first (900 kbps, 1,600 left). The speaker upgrades to 360p (+350) and then 720p (+1,000), leaving 250, not enough for another upgrade (+350). Speaker at 720p, five at 180p, 2,400 kbps used.</p></div></details>
+  <details class="q"><summary>12. In HLD-321, how can a read from a replica still be read-after-write?</summary><div><p>Every write is acknowledged only after one replica has it (WAIT 1) and returns a version. The client sends that version on its next read; the service uses a replica only if the replica&rsquo;s version is at least that high, otherwise it reads the primary.</p></div></details>
+  <details class="q"><summary>13. Why should recording never sit on the SFU hot path?</summary><div><p>The recorder is a virtual subscriber; if it composes live and stalls, back-pressure can pause the meeting. Capture each track to object storage and compose asynchronously after the meeting.</p></div></details>
+</section>
+
+
+<section class="chapter" id="video-conferencing--refs" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">D</div><div class="ch-label">Appendix</div><h2>References</h2></div>
+  <ol class="refs">
+    <li><a href="https://hld.handbook.academy/curriculum/case-studies/video-conferencing/">8.43 Design a Video Conferencing System (Zoom / Google Meet)</a><small>HLD Handbook · case study (CC BY-SA 4.0) · source of chapters 1&ndash;17 and 19</small></li>
+    <li><a href="https://www.hldarena.com/problems/webrtc-video-conferencing-sfu">HLD-321 Global Video Conferencing Room Signaling &amp; SFU Topology</a><small>HLD Arena · practice problem · chapter 18</small></li>
+    <li><a href="https://www.hldarena.com/rules">HLD Arena evaluation rules, marks distribution and costing price schedule</a><small>HLD Arena · rules page · cost formula and rubric used in chapter 18</small></li>
+    <li><a href="https://redis.io/docs/latest/commands/wait/">WAIT command</a><small>Redis documentation · used in chapter 18 (replica acknowledgement; not strong consistency)</small></li>
+    <li><a href="https://signal.org/blog/how-to-build-encrypted-group-calls/">How to build large-scale end-to-end encrypted group video calls</a><small>Signal, 2021 · cited by the handbook</small></li>
+    <li><a href="https://cloud.google.com/blog/products/g-suite/keeping-google-meet-ahead-of-usage-demand-during-covid-19">Three months, 30x demand: how we scaled Google Meet during COVID-19</a><small>Google Cloud Blog, 2020 · cited by the handbook</small></li>
+    <li><a href="https://www.wired.com/story/how-google-meet-weathered-work-from-home-explosion/">How Google Meet weathered the work-from-home explosion</a><small>Wired, 2020 · cited by the handbook</small></li>
+    <li><a href="https://techcrunch.com/2020/04/30/zoom-retracts-statement-that-it-has-300m-daily-active-users/">Zoom retracts statement that it has 300M daily active users</a><small>TechCrunch, 2020 · cited by the handbook</small></li>
+    <li><a href="https://signalwire.com/blogs/industry/p2p-sfu-mcu-find-out-which-webrtc-architecture-is-right-for-you">P2P? SFU? MCU? Which WebRTC architecture is right for you</a><small>SignalWire · cited by the handbook</small></li>
+    <li><a href="https://docs.livekit.io/reference/internals/livekit-sfu/">LiveKit SFU internals</a><small>LiveKit docs · cited by the handbook</small></li>
+    <li><a href="https://blog.livekit.io/scaling-webrtc-with-distributed-mesh/">How we built a globally distributed mesh network to scale WebRTC</a><small>LiveKit blog, 2022 · cited by the handbook</small></li>
+    <li><a href="https://bloggeek.me/webrtcglossary/svc/">Scalable Video Coding (SVC)</a><small>BlogGeek.me · cited by the handbook</small></li>
+    <li><a href="https://github.com/jitsi/jitsi-videobridge/blob/master/doc/allocation.md">Jitsi Videobridge bandwidth allocation algorithm</a><small>Jitsi · cited by the handbook</small></li>
+    <li><a href="https://jitsi.org/blog/av1-and-more-how-does-jitsi-meet-pick-video-codecs/">AV1 and more: how does Jitsi Meet pick video codecs?</a><small>Jitsi blog, 2024 · cited by the handbook</small></li>
+    <li><a href="https://developer.chrome.com/blog/av1/">Improved video calling with faster AV1 encoding</a><small>Chrome Developers, 2023 · cited by the handbook</small></li>
+    <li><a href="https://walterfan.github.io/webrtc_primer/3.media/webrtc_tcc.html">Transport-wide Congestion Control</a><small>Walter Fan, WebRTC notes · cited by the handbook</small></li>
+    <li><a href="https://datatracker.ietf.org/doc/html/draft-holmer-rmcat-transport-wide-cc-extensions-01">RTP Extensions for Transport-wide Congestion Control</a><small>IETF Internet-Draft, 2015 · cited by the handbook</small></li>
+    <li><a href="https://blog.mozilla.org/webrtc/end-to-end-encrypt-webrtc-in-all-browsers/">End-to-end-encrypt WebRTC in all browsers</a><small>Mozilla WebRTC blog · cited by the handbook</small></li>
+    <li><a href="https://trtc.io/blog/details/what-is-webrtc-insertable-streams">Comprehensive guide to WebRTC Encoded Transform</a><small>TRTC · cited by the handbook</small></li>
+    <li><a href="https://learn.microsoft.com/en-us/microsoftteams/end-to-end-encrypted-meetings">Require end-to-end encryption for sensitive Teams meetings</a><small>Microsoft Learn · cited by the handbook</small></li>
+    <li><a href="https://www.ftc.gov/news-events/news/press-releases/2020/11/ftc-requires-zoom-enhance-its-security-practices-part-settlement">FTC requires Zoom to enhance its security practices</a><small>FTC, 2020 · cited by the handbook</small></li>
+    <li><a href="https://eprint.iacr.org/2021/486">Security analysis of end-to-end encryption for Zoom meetings</a><small>IACR ePrint 2021/486 · cited by the handbook</small></li>
+    <li><a href="https://engineering.fb.com/2024/03/20/video-engineering/mobile-rtc-video-av1-hd/">Better video for mobile RTC with AV1 and HD</a><small>Meta Engineering, 2024 · cited by the handbook</small></li>
+    <li><a href="https://www.daily.co/blog/zoom-web-sdk-technical-notes/">A technical guide to the Zoom Web SDK</a><small>Daily, 2023 · cited by the handbook</small></li>
+    <li><a href="https://learn.microsoft.com/en-us/microsoftteams/overview-meetings-webinars-town-halls">Overview of meetings, webinars and town halls</a><small>Microsoft Learn · cited by the handbook</small></li>
+    <li><a href="https://www.rfc-editor.org/rfc/rfc6716">RFC 6716: Opus audio codec</a><small>IETF · handbook further reading</small></li>
+  </ol>
+</section>
+<p class="origin">Notes made from the HLD Handbook case study 8.43 (CC BY-SA 4.0) and the HLD Arena problem HLD-321, written for complete beginners. The HLD Arena solution is our own, not the official editorial. All credit for the original material goes to its authors.</p>
+</main>
+</html>

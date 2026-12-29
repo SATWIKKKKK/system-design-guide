@@ -1,0 +1,1337 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Design a ticketing system (flash sales)</title>
+<!-- Loaded into ../index.html. Adapted from https://coderraj07.github.io/system-design-notes/commerce/ticketing-system.html by coderraj07, CC BY-SA 4.0 -->
+<main>
+
+
+<section class="chapter" id="ticketing-system--ch1" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">01</div><div class="ch-label">The problem</div><h2>What a ticketing system does, and why it is hard</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What the product does and who uses it</li><li>Why a &ldquo;simple shop&rdquo; collapses when millions arrive at once</li><li>The three forces that shape every design decision in this lesson</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/ticketing-system/#intuition">Read · HLD 8.18 Intuition</a></div>
+
+  <p>A <b>ticketing system</b> sells places at an event: a concert, a football match, a film show. Ticketmaster and BookMyShow are well-known examples. The product looks simple. An organiser creates an event. A buyer opens a seat map, picks seats, pays, and gets an e-ticket.</p>
+  <p>With ten buyers, this is an ordinary web shop with a database. With ten million buyers arriving in the same second for the same seats, it breaks. The reason has a name: <b>contention</b>. Contention means many people trying to change the same thing at the same moment.</p>
+  <p>The numbers are real. Live Nation (Ticketmaster&rsquo;s owner) sells about <b>500 million tickets a year</b>. But one hot sale can bring about <b>14 million people</b> to fight over <b>70,000 seats</b>. That is 200 people for every seat (14,000,000 &divide; 70,000 = 200).</p>
+
+  <div class="story"><p>Picture a bakery with 50 numbered tickets on the counter. One customer walks in, takes ticket #7, pays, and leaves. Easy. Now open the doors to 5,000 people at once. Everyone lunges for the counter. Two people grab ticket #7 together. One tears it; both say they had it first, and the baker has no record of who touched it when. The fix has three parts. A <b>bouncer</b> at the door lets in a few people per minute (the waiting room). Each ticket has a <b>clip that only one hand can close</b> (the atomic lock). And the baker <b>holds the ticket for exactly 10 minutes</b> while your card is checked, so a buyer who walks away does not block it forever (the hold with a timer, plus the payment saga).</p></div>
+
+  <h3>Who uses it</h3>
+  <ul>
+    <li><b>Buyers</b> browse events, look at the seat map, hold seats, pay and receive tickets.</li>
+    <li><b>Organisers and venues</b> create events, set prices and seat maps, and watch sales live.</li>
+    <li><b>Bots and scalpers</b> are also &ldquo;users&rdquo;. They try to grab seats faster than humans to resell them. In a hot sale they are often the biggest source of traffic.</li>
+  </ul>
+
+  <h3>The three forces</h3>
+  <ol class="steps">
+    <li><b>The seat-to-buyer link must be perfectly correct.</b> Selling one seat to two people is a credibility-ending failure. This one fact needs <b>strong consistency</b>: everyone must see the same truth about a seat at the same time.</li>
+    <li><b>Hostile traffic is normal, not rare.</b> Bots are the main load in a hot sale. In the 2022 Taylor Swift &ldquo;Eras Tour&rdquo; sale, bot traffic was three times Ticketmaster&rsquo;s previous peak.</li>
+    <li><b>Demand is 10 to 100 times supply.</b> For hot events, most people will leave without a ticket. The system must say &ldquo;no&rdquo; quickly and fairly, millions of times.</li>
+  </ol>
+  <div class="note key"><span class="k">Remember this</span><p>Ticketing is the textbook case of <b>&ldquo;strong consistency for inventory, eventual consistency for everything else&rdquo;</b>. Make exactly one operation strict (changing a seat&rsquo;s state). Let everything else (catalogue, seat-map pictures, emails, analytics) be a little stale and very fast.</p></div>
+  <p>The central trade-off of the whole design is the <b>hold timer</b> versus <b>payment time</b>. Hold a seat too briefly and slow payers lose it mid-payment. Hold it too long and abandoned carts lock seats that real fans want.</p>
+</section>
+
+
+<section class="chapter" id="ticketing-system--ch2" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">02</div><div class="ch-label">Vocabulary</div><h2>Words you need first</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Fifteen terms used in every later chapter, each in one or two plain sentences</li><li>Links to the foundations lessons that teach each building block in depth</li></ul></div>
+
+  <p>Skim this list now and come back when a word feels fuzzy. Each building block links to a foundations lesson.</p>
+  <div class="tbl"><table>
+    <tr><th>Term</th><th>Plain meaning</th><th>Learn more</th></tr>
+    <tr><td><b>Atomic</b></td><td>Happens as one step that cannot be split. Nobody can sneak in between the &ldquo;check&rdquo; and the &ldquo;change&rdquo;.</td><td><a href="#blocks-data">Storing data</a></td></tr>
+    <tr><td><b>Lock</b></td><td>A marker that says &ldquo;this thing is mine right now; everyone else wait or go away&rdquo;.</td><td>Ch 8, Ch 9</td></tr>
+    <tr><td><b>TTL</b> (time to live)</td><td>An expiry timer on a piece of data. When it runs out, the data disappears by itself.</td><td><a href="#blocks-traffic">Caching</a></td></tr>
+    <tr><td><b>Hold</b></td><td>A temporary claim on a seat, with a TTL, while the buyer pays.</td><td>Ch 8</td></tr>
+    <tr><td><b>Linearizable</b></td><td>The strongest everyday consistency: every read sees the latest write, as if there were one copy of the data and one queue of operations.</td><td><a href="#blocks-data">Consistency models</a></td></tr>
+    <tr><td><b>Eventual consistency</b></td><td>Copies may disagree for a short time but catch up. Fine for a seat-map picture; not fine for the seat itself.</td><td><a href="#blocks-data">Consistency models</a></td></tr>
+    <tr><td><b>Cache</b></td><td>A fast copy of data kept in memory (often Redis) so you do not ask the slow database every time.</td><td><a href="#blocks-traffic">Caching</a></td></tr>
+    <tr><td><b>CDN</b></td><td>Servers near users around the world that keep copies of pages and files.</td><td><a href="#blocks-traffic">CDNs</a></td></tr>
+    <tr><td><b>Load balancer / API gateway</b></td><td>The front doors that spread requests over many servers and check who you are.</td><td><a href="#blocks-traffic">Traffic</a></td></tr>
+    <tr><td><b>Replication</b></td><td>Keeping copies of a database on several machines. <b>Asynchronous</b> copies can lag; <b>synchronous</b> copies confirm before the write counts.</td><td><a href="#blocks-data">Replication</a></td></tr>
+    <tr><td><b>Sharding</b></td><td>Splitting data across machines by a key, here usually <code>event_id</code>.</td><td><a href="#blocks-data">Sharding</a></td></tr>
+    <tr><td><b>Queue / stream</b> (Kafka)</td><td>A durable list of events that other services read at their own pace.</td><td><a href="#blocks-async">Queues</a></td></tr>
+    <tr><td><b>Idempotency key</b></td><td>A unique id sent with a request so that repeating it (after a timeout) does the work only once.</td><td><a href="#blocks-async">Idempotency</a></td></tr>
+    <tr><td><b>Fencing token</b></td><td>A number that goes up every time a lock is granted. Storage rejects writes carrying an old number.</td><td>Ch 9</td></tr>
+    <tr><td><b>Saga</b></td><td>A multi-step business process where each step has an &ldquo;undo&rdquo; step (a <b>compensation</b>) in case a later step fails.</td><td>Ch 10, <a href="#payment-ledger">Ledger lesson</a></td></tr>
+    <tr><td><b>Virtual waiting room</b></td><td>A queue page in front of the site that lets people in at a safe rate.</td><td>Ch 11, <a href="#rate-limiter">Rate limiter</a></td></tr>
+  </table></div>
+  <div class="story"><p>A <b>lock</b> is the &ldquo;occupied&rdquo; sign on a changing-room door. A <b>TTL</b> is the shop assistant who knocks after 10 minutes and frees the room if nobody answers. A <b>fencing token</b> is the numbered wristband: if a person with wristband 33 comes back after wristband 34 was issued, the assistant says &ldquo;your turn has passed&rdquo;.</p></div>
+</section>
+
+
+<section class="chapter" id="ticketing-system--ch3" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">03</div><div class="ch-label">Requirements</div><h2>What we must build, and what we will not</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The clarifying questions to ask first, with the answers we assume</li><li>Functional and non-functional requirements from the handbook and from HLD Arena HLD-301</li><li>What is out of scope</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/ticketing-system/#requirements">Read · HLD 8.18 Requirements</a><a class="watch" href="https://www.hldarena.com/problems/flash-sale-tickets">Practice · HLD-301 spec</a></div>
+
+  <h3>Clarifying questions</h3>
+  <p>In an interview, never start drawing. Ask questions first. These six change the design the most:</p>
+  <div class="tbl"><table>
+    <tr><th>Question</th><th>Assumed answer</th><th>Why it matters</th></tr>
+    <tr><td>Assigned seats or general admission?</td><td>Both. Assigned seating is the hard case.</td><td>General admission is just a counter going down (see Ch 16, follow-up 1).</td></tr>
+    <tr><td>How long is a seat held before payment must finish?</td><td>10 minutes (5 minutes in HLD-301).</td><td>Must be longer than slow (p99) payments, with margin.</td></tr>
+    <tr><td>Do we own payments?</td><td>No. External: Stripe, Adyen.</td><td>We cannot run one big transaction across their systems (Ch 10).</td></tr>
+    <tr><td>What is the peak burst?</td><td>500,000 concurrent buyers on one event; 100,000 seat-selection requests per second.</td><td>Sets the lock throughput we need.</td></tr>
+    <tr><td>Are bots a design concern?</td><td>Yes. They tripled peak traffic in 2022.</td><td>Anti-bot work must be in the architecture (Ch 12).</td></tr>
+    <tr><td>Multi-region?</td><td>Yes for reads (catalogue, seat maps). One leader per event for inventory writes.</td><td>Keeps the seat truth in one place.</td></tr>
+  </table></div>
+
+  <h3>Functional requirements</h3>
+  <ul>
+    <li><b>Browse</b> events and see a near-real-time seat availability map.</li>
+    <li><b>Hold</b> specific seats for a bounded time (10 minutes).</li>
+    <li><b>Buy</b>: complete payment inside the hold window; the seat becomes sold.</li>
+    <li><b>Release</b> held seats automatically when the timer runs out or payment fails.</li>
+    <li><b>Queue fairly</b> when demand is bigger than what the backend can serve.</li>
+    <li><b>Deliver e-tickets</b> with rotating encrypted barcodes (Ticketmaster calls this <b>SafeTix</b>), so a screenshot cannot be resold.</li>
+  </ul>
+  <div class="arena"><span class="k">HLD Arena HLD-301 adds</span>
+    <ul>
+      <li><b>FR-1</b> <code>GET /events/{event_id}/seats</code> returns live available seats.</li>
+      <li><b>FR-2</b> <code>POST /events/{event_id}/reserve</code> atomically reserves one <code>seat_id</code> for <b>5 minutes</b>, never double-booking or overselling.</li>
+      <li><b>FR-3</b> <code>DELETE /events/{event_id}/reservations/{seat_id}</code> releases cancelled or expired holds atomically.</li>
+      <li><b>FR-4</b> no committed reservation may be lost if a primary storage node crashes mid-sale.</li>
+    </ul>
+    <p>FR-4 is stricter than the handbook. It forbids losing a hold even on a crash, which rules out a cache-only lock. We solve this in <a href="#ticketing-system--ch15">Chapter 15</a>.</p>
+  </div>
+
+  <h3>Non-functional requirements</h3>
+  <div class="tbl"><table>
+    <tr><th>Quality</th><th>Target</th><th>Plain meaning</th></tr>
+    <tr><td>Load</td><td>500M tickets/year; 3.5 billion requests on a peak sale day; 100K seat-lock requests/s in a burst</td><td>Huge spikes on top of a modest average</td></tr>
+    <tr><td>Latency</td><td>p99 &lt; 500 ms for seat selection; payment confirmation &lt; 30 s end to end</td><td>99 of 100 seat clicks answer within half a second</td></tr>
+    <tr><td>Availability</td><td>99.9% purchase path; 99.99% catalogue reads</td><td>Buying may be down ~43 min/month; browsing ~4.3 min/month</td></tr>
+    <tr><td>Consistency</td><td>Linearizable seat state changes; eventual for catalogue and recommendations</td><td>Strict where money and uniqueness meet</td></tr>
+    <tr><td>Durability</td><td>Zero double-booking; zero ticket loss after payment is confirmed</td><td>Once paid, the ticket exists forever</td></tr>
+  </table></div>
+  <p>Where do the downtime numbers come from? A 30-day month has 30 &times; 24 &times; 60 = 43,200 minutes. 99.9% allows 0.1% downtime: 43,200 &times; 0.001 = 43.2 minutes. 99.99% allows 4.32 minutes. See <a href="#numbers-and-estimation">Numbers and estimation</a> for the full &ldquo;nines&rdquo; table.</p>
+
+  <h3>Out of scope</h3>
+  <ul>
+    <li>Building our own card processing (we call Stripe or Adyen; see <a href="#payment-system">Design a payment system</a>).</li>
+    <li>Recommendations, search ranking and marketing emails (they read events from the stream later).</li>
+    <li>The resale marketplace, beyond a sketch (Ch 16, follow-up 5).</li>
+    <li>Venue and seat-map editing tools for organisers.</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="ticketing-system--ch4" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">04</div><div class="ch-label">Estimates</div><h2>Back-of-the-envelope numbers, worked</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Average and peak request rates, worked from yearly totals</li><li>Seat record size, seat-map size, yearly storage, bandwidth and cache size</li><li>The key ratios that justify the architecture</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/ticketing-system/#capacity-estimation">Read · HLD 8.18 Capacity</a><a class="watch" href="#numbers-and-estimation">Foundations · estimation</a></div>
+
+  <p>Estimates tell you <i>which</i> parts are hard. Here the average is tiny and the peak is enormous, and that gap drives everything.</p>
+  <div class="tbl"><table>
+    <tr><th>Metric</th><th>Value</th><th>Worked derivation</th></tr>
+    <tr><td>Tickets per year</td><td>500M</td><td>Ticketmaster platform-wide (given)</td></tr>
+    <tr><td>Average ticket rate</td><td>~16/s</td><td>A year has 365 &times; 86,400 = 31,536,000 s. 500,000,000 &divide; 31,536,000 = 15.9</td></tr>
+    <tr><td>Peak-day requests</td><td>3.5B</td><td>Eras Tour sale day (given)</td></tr>
+    <tr><td>Peak-day request rate</td><td>~40,500/s</td><td>3,500,000,000 &divide; 86,400 = 40,509. Bursts are 3&ndash;5&times; higher: 120K&ndash;200K/s</td></tr>
+    <tr><td>Seat-lock rate (burst)</td><td>100K/s</td><td>Design target for the hottest minute</td></tr>
+    <tr><td>Concurrent buyers (peak)</td><td>500K</td><td>14M visitors, of whom ~500K are actively checking out</td></tr>
+    <tr><td>Seat record</td><td>~200 B</td><td>event_id 8 + seat_id 32 + state 8 + holder 8 + timestamps 32 + version 8 = 96 B of fields; row header, index entry and padding roughly double it, so ~200 B</td></tr>
+    <tr><td>Hot-event seat map</td><td>~14 MB</td><td>70,000 seats &times; 200 B = 14,000,000 B</td></tr>
+    <tr><td>Ticket storage per year</td><td>~100 GB</td><td>500M &times; 200 B = 100 GB (plus payment references)</td></tr>
+    <tr><td>Waiting-room store (Queue-it)</td><td>100&ndash;200K writes/s per table</td><td>Queue-it&rsquo;s DynamoDB backend (given)</td></tr>
+  </table></div>
+
+  <h3>Numbers we add ourselves (labelled assumptions)</h3>
+  <ul>
+    <li><b>Seat-map bandwidth.</b> <i>Assume</i> 500K active buyers refresh a section map every 2 s, and a compact section map is 5 KB. That is 500,000 &divide; 2 = 250,000 requests/s &times; 5 KB = 1.25 GB/s. This is why seat maps come from a cache and a CDN, and why sending only <i>changes</i> (server-sent events with deltas) beats full refreshes.</li>
+    <li><b>Cache size.</b> <i>Assume</i> 1,000 events are on sale at the same time, each with a 14 MB seat map: 1,000 &times; 14 MB = 14 GB. That fits easily in a small Redis cluster.</li>
+    <li><b>One Redis node per hot event.</b> One Redis node handles roughly 100K simple operations per second (Redis&rsquo;s published benchmarks). That matches the 100K/s burst target, but leaves no headroom. At a safe 70% load you would split the hottest event across two nodes by section (Ch 13).</li>
+  </ul>
+
+  <h3>Key ratios</h3>
+  <div class="compare">
+    <div style="--hue:var(--c4)"><h4>Browsing</h4><p>Reads to writes on the seat map are about <b>50 : 1</b>. People look far more than they click.</p></div>
+    <div style="--hue:var(--c8)"><h4>Active checkout</h4><p>The ratio collapses to about <b>2 : 1</b>. Every buyer is now clicking &ldquo;hold&rdquo; and &ldquo;pay&rdquo;.</p></div>
+    <div style="--hue:var(--c2)"><h4>The waiting room</h4><p>Absorbs <b>90%+</b> of incoming traffic before it reaches the inventory service.</p></div>
+  </div>
+  <div class="note interview"><span class="k">Interview angle</span><p>Say the punchline out loud: &ldquo;Average load is 16 tickets a second, which a laptop could handle. The design problem is a 10,000&times; spike on a few thousand rows. So the architecture is about <b>shaping the spike</b> (waiting room) and <b>making one write atomic and fast</b> (the seat lock).&rdquo;</p></div>
+</section>
+
+
+<section class="chapter" id="ticketing-system--ch5" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">05</div><div class="ch-label">API</div><h2>API design: four calls do the whole job</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The hold, confirm, release and seat-map endpoints, with examples</li><li>Why the hold and confirm calls carry an <b>Idempotency-Key</b> header</li><li>Why the hold returns a <b>version</b>, and why the seat map may be 1&ndash;2 s stale</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/ticketing-system/#api-and-data-model">Read · HLD 8.18 API and data model</a></div>
+
+  <p>An <b>API</b> is the menu of requests a client may send. We keep it small. Each call does one job, and every call that changes money or seats can safely be retried.</p>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Holds one or more seats for the buyer. Returns a hold id, the time the hold expires and a version number.</p>
+    <div class="code"><pre><code>POST /v1/events/{event_id}/seats/hold
+Idempotency-Key: 6f1c2b9e-...-uuid
+{ "seat_ids": ["sec-A:row-12:seat-7"], "user_id": "u-abc" }
+
+201 Created
+{ "hold_id": "h-xyz", "held_until": "2026-05-04T10:10:00Z", "version": 1 }
+
+Errors: 409 seat already held · 429 rate limited · 403 not admitted</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>Idempotency-Key</dt><dd>a random id the client creates once per attempt. If the network drops and the client sends the same request again, the server sees the same key and returns the first answer instead of making a second hold</dd>
+      <dt>seat_ids</dt><dd>the seats wanted. The id encodes section, row and seat number</dd>
+      <dt>held_until</dt><dd>when the hold expires (10 minutes later). The page shows a countdown</dd>
+      <dt>version</dt><dd>a number that goes up every time this seat changes state. It is the <b>fencing token</b> the confirm step checks (Ch 9)</dd>
+      <dt>409 / 429 / 403</dt><dd>someone else has it; you are sending too fast; you have not been let in by the waiting room</dd>
+    </dl>
+    <p class="result"><b>So:</b> a buyer either gets the seat for 10 minutes, or a fast, clear &ldquo;no&rdquo;.</p>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Turns a hold into a sale after payment succeeds.</p>
+    <div class="code"><pre><code>POST /v1/holds/{hold_id}/confirm
+Idempotency-Key: 0b7d4c...-uuid
+{ "payment_intent_id": "pi_stripe_123" }
+
+200 OK
+{ "ticket_id": "t-final", "status": "sold" }
+
+Errors: 410 hold expired · 402 payment failed</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>payment_intent_id</dt><dd>Stripe&rsquo;s id for this payment attempt. The server checks with Stripe that it really succeeded</dd>
+      <dt>410 Gone</dt><dd>the hold timer ran out and the seat may already belong to someone else</dd>
+      <dt>402</dt><dd>&ldquo;payment required&rdquo;: the card was declined</dd>
+    </dl>
+    <p class="result"><b>So:</b> only a buyer whose hold is still the current one (matching version) can become the owner.</p>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Releases a hold early (the buyer clicked &ldquo;cancel&rdquo;), and reads the seat map.</p>
+    <div class="code"><pre><code>DELETE /v1/holds/{hold_id}
+204 No Content          (seat released)
+
+GET /v1/events/{event_id}/seats?section=A
+200 OK
+{ "seats": [{"id": "sec-A:row-12:seat-7", "state": "available"},
+            {"id": "sec-A:row-12:seat-8", "state": "held"}],
+  "updated_at": "2026-05-04T10:00:01Z" }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>DELETE</dt><dd>gives the seat back now instead of waiting 10 minutes for the timer</dd>
+      <dt>state</dt><dd>one of <code>available</code>, <code>held</code>, <code>sold</code></dd>
+      <dt>updated_at</dt><dd>the seat map comes from a cache that may be 1&ndash;2 s old. The hold call is the only thing that decides</dd>
+    </dl>
+    <p class="result"><b>So:</b> the map is a fast, slightly old picture; the hold is the strict truth.</p>
+  </div>
+  <div class="note careful"><span class="k">Careful</span><p>A stale seat map can show a seat as free that was taken a second ago. That is fine: the hold call returns 409 and the buyer picks another seat. A stale map must <b>never</b> be used to <i>decide</i> a sale.</p></div>
+</section>
+
+
+<section class="chapter" id="ticketing-system--ch6" style="--hue:var(--c6)">
+  <div class="ch-head"><div class="ch-num">06</div><div class="ch-label">Data model</div><h2>Data model: one row per seat, one atomic statement</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The <code>seat</code> table in PostgreSQL, the source of truth</li><li>The single <code>UPDATE ... WHERE ... RETURNING</code> that reserves a seat atomically</li><li>Redis keys for the fast lock, Kafka topics for events, and why <code>event_id</code> is the partition key</li></ul></div>
+
+  <p>We keep three kinds of data, each in the store that suits it:</p>
+  <div class="compare">
+    <div style="--hue:var(--c6)"><h4>PostgreSQL: the truth</h4><p>One row per seat with its state, holder and version. Durable, transactional. See <a href="#blocks-data">SQL vs NoSQL</a>.</p></div>
+    <div style="--hue:var(--c8)"><h4>Redis: the fast lock</h4><p>One key per held seat with a TTL. Sub-millisecond, ~100K ops/s per node.</p></div>
+    <div style="--hue:var(--c9)"><h4>Kafka: the news feed</h4><p>Every hold, sale and release becomes an event for notifications, audit and cache refresh.</p></div>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Creates the seat table and reserves a seat in <b>one</b> statement, with no separate read first (schema from HLD Handbook 8.18, CC BY-SA 4.0).</p>
+    <div class="code"><pre><code>-- Source of truth (PostgreSQL)
+CREATE TABLE seat (
+  event_id   BIGINT  NOT NULL,
+  seat_id    TEXT    NOT NULL,
+  state      TEXT    NOT NULL DEFAULT 'available',
+  holder_id  BIGINT,
+  held_until TIMESTAMPTZ,
+  version    BIGINT  NOT NULL DEFAULT 0,
+  PRIMARY KEY (event_id, seat_id)
+);
+
+-- Atomic reserve: check and change in a single statement
+UPDATE seat
+SET state = 'held', holder_id = $1,
+    held_until = now() + interval '10 minutes',
+    version = version + 1
+WHERE event_id = $2 AND seat_id = $3
+  AND (state = 'available' OR (state = 'held' AND held_until &lt; now()))
+RETURNING version;</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>PRIMARY KEY (event_id, seat_id)</dt><dd>one row per seat per event. The database builds an index on it, so finding a seat is instant</dd>
+      <dt>state / holder_id / held_until</dt><dd>who has it and until when</dd>
+      <dt>version</dt><dd>goes up by one on every change. Used as the fencing token</dd>
+      <dt>WHERE ... AND (state = 'available' OR ...)</dt><dd>the check lives <i>inside</i> the write. The database locks the row while it runs the statement, so two buyers cannot both pass</dd>
+      <dt>held_until &lt; now()</dt><dd>a hold whose timer has passed counts as free, even if no cleaner has run yet (&ldquo;lazy expiry&rdquo;)</dd>
+      <dt>RETURNING version</dt><dd>returns the new version if the row changed. Zero rows back means &ldquo;someone else has it&rdquo; &rarr; 409</dd>
+    </dl>
+    <p class="result"><b>So:</b> no <code>SELECT ... FOR UPDATE</code> is needed. One statement both checks and claims.</p>
+  </div>
+
+  <h3>Tables we add for the rest of the flow</h3>
+  <p>The handbook shows only the seat table. A working system also needs these (our additions):</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Stores holds, issued tickets and idempotency keys.</p>
+    <div class="code"><pre><code>CREATE TABLE hold (
+  hold_id      UUID PRIMARY KEY,
+  event_id     BIGINT NOT NULL,
+  user_id      BIGINT NOT NULL,
+  seat_ids     TEXT[] NOT NULL,
+  versions     BIGINT[] NOT NULL,      -- fencing tokens per seat
+  owner_token  TEXT NOT NULL,          -- random value stored in Redis
+  pay_idem_key TEXT NOT NULL,          -- reused on every Stripe retry
+  held_until   TIMESTAMPTZ NOT NULL,
+  status       TEXT NOT NULL           -- active | confirmed | released
+);
+CREATE UNIQUE INDEX one_active_hold_per_user
+  ON hold (event_id, user_id) WHERE status = 'active';
+
+CREATE TABLE ticket (
+  ticket_id  UUID PRIMARY KEY,
+  event_id   BIGINT NOT NULL,
+  seat_id    TEXT NOT NULL,
+  owner_id   BIGINT NOT NULL,
+  payment_id TEXT NOT NULL,
+  UNIQUE (event_id, seat_id)           -- a second sale is impossible
+);
+
+CREATE TABLE idempotency_key (
+  key        TEXT PRIMARY KEY,
+  response   JSONB,
+  created_at TIMESTAMPTZ DEFAULT now()
+);</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>one_active_hold_per_user</dt><dd>a <b>partial unique index</b>: a user may have only one active hold per event, which stops one person blocking seats from many tabs (Ch 16, follow-up 2)</dd>
+      <dt>UNIQUE (event_id, seat_id) on ticket</dt><dd>a last safety net: even a bug cannot create two tickets for one seat</dd>
+      <dt>idempotency_key</dt><dd>first request inserts the key; a retry finds it and returns the stored response</dd>
+    </dl>
+    <p class="result"><b>So:</b> the database itself refuses double-sells and duplicate requests, even if application code is wrong.</p>
+  </div>
+
+  <h3>Redis keys and Kafka topics</h3>
+  <ul>
+    <li><code>seat:{event_id}:{seat_id}</code> &rarr; random owner token, with <code>PX 600000</code> (10 minutes). The lock.</li>
+    <li><code>seatmap:{event_id}:{section}</code> &rarr; a compact map of states for the seat-map page, refreshed every 1&ndash;2 s.</li>
+    <li>Kafka topic <code>seat-events</code>, keyed by <code>event_id</code> so all events for one show stay in order: <code>seat.held</code>, <code>seat.sold</code>, <code>seat.released</code>, <code>seat.expired</code>.</li>
+  </ul>
+
+  <h3>Partition key: event_id</h3>
+  <p>Almost every request names one event. So we <a href="#blocks-data">shard</a> by <code>event_id</code>: all seats of one show live together, and a multi-seat hold never crosses machines. A hot event gets its own Redis node; quiet events share.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 300" role="img" aria-label="Data is partitioned by event id. The hot event has a dedicated Redis node and Postgres partition; quieter events share nodes.">
+      <defs><marker id="tka3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="340" y="22" text-anchor="middle" class="d-th">PARTITION KEY = event_id</text>
+      <rect x="20" y="40" width="200" height="90" rx="12" class="d-soft"/>
+      <text x="120" y="62" text-anchor="middle" class="d-tb">Redis node 1 (dedicated)</text>
+      <text x="120" y="86" text-anchor="middle" class="d-tm">seat:101:A-12-7 = tok_x9</text>
+      <text x="120" y="106" text-anchor="middle" class="d-tm">PX 600000 (10 min)</text>
+      <text x="120" y="124" text-anchor="middle" class="d-ts">hot event 101 only</text>
+      <rect x="240" y="40" width="200" height="90" rx="12" class="d-box"/>
+      <text x="340" y="62" text-anchor="middle" class="d-tb">Redis node 2 (shared)</text>
+      <text x="340" y="86" text-anchor="middle" class="d-tm">seat:102:B-3-1 = tok_a1</text>
+      <text x="340" y="106" text-anchor="middle" class="d-tm">seat:177:F-9-4 = tok_q7</text>
+      <text x="340" y="124" text-anchor="middle" class="d-ts">events 102&ndash;180</text>
+      <rect x="460" y="40" width="200" height="90" rx="12" class="d-box"/>
+      <text x="560" y="62" text-anchor="middle" class="d-tb">Redis node 3 (shared)</text>
+      <text x="560" y="86" text-anchor="middle" class="d-tm">seat:203:C-1-2 = tok_m4</text>
+      <text x="560" y="106" text-anchor="middle" class="d-tm">seatmap:203:C</text>
+      <text x="560" y="124" text-anchor="middle" class="d-ts">events 181&ndash;260</text>
+      <line x1="120" y1="130" x2="120" y2="168" class="d-line" marker-end="url(#tka3)"/>
+      <line x1="340" y1="130" x2="340" y2="168" class="d-line" marker-end="url(#tka3)"/>
+      <line x1="560" y1="130" x2="560" y2="168" class="d-line" marker-end="url(#tka3)"/>
+      <text x="128" y="154" class="d-ts">persist + version</text>
+      <rect x="20" y="172" width="200" height="80" rx="12" class="d-soft"/>
+      <text x="120" y="196" text-anchor="middle" class="d-tb">Postgres partition</text>
+      <text x="120" y="218" text-anchor="middle" class="d-tm">event_id = 101</text>
+      <text x="120" y="238" text-anchor="middle" class="d-ts">70,000 rows &asymp; 14 MB</text>
+      <rect x="240" y="172" width="200" height="80" rx="12" class="d-box"/>
+      <text x="340" y="196" text-anchor="middle" class="d-tb">Postgres partition</text>
+      <text x="340" y="218" text-anchor="middle" class="d-tm">event_id 102&ndash;180</text>
+      <text x="340" y="238" text-anchor="middle" class="d-ts">many small events</text>
+      <rect x="460" y="172" width="200" height="80" rx="12" class="d-box"/>
+      <text x="560" y="196" text-anchor="middle" class="d-tb">Postgres partition</text>
+      <text x="560" y="218" text-anchor="middle" class="d-tm">event_id 181&ndash;260</text>
+      <text x="560" y="238" text-anchor="middle" class="d-ts">many small events</text>
+      <text x="340" y="282" text-anchor="middle" class="d-ts">All seats of one event live together, so a multi-seat hold never crosses machines.</text>
+    </svg>
+    <figcaption>Partitioning by <code>event_id</code>. The hot event gets a dedicated Redis node; Postgres keeps the durable rows and the version used as a fencing token.</figcaption>
+  </figure>
+  <p><b>Indexes.</b> The primary key covers hold and confirm. Add an index on <code>(event_id, state)</code> for &ldquo;list free seats&rdquo; and on <code>held_until</code> (partial, <code>WHERE state = 'held'</code>) so the expiry sweeper finds old holds quickly.</p>
+</section>
+
+
+<section class="chapter" id="ticketing-system--ch7" style="--hue:var(--c7)">
+  <div class="ch-head"><div class="ch-num">07</div><div class="ch-label">Architecture</div><h2>High-level architecture and the life of a request</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Every box in the system and what it does</li><li>The write path (holding a seat), the read path (seat map) and the async path (events)</li><li>A sequence diagram of one hold, step by step</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/ticketing-system/#high-level-architecture">Read · HLD 8.18 Architecture</a></div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 420" role="img" aria-label="Ticketing architecture: client, CDN and WAF, waiting room, API gateway, four services, Redis, Postgres, Kafka, payment and consumers">
+      <defs><marker id="tka1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="30" width="100" height="44" rx="10" class="d-box"/><text x="70" y="57" text-anchor="middle" class="d-tb">Client</text>
+      <rect x="150" y="30" width="110" height="44" rx="10" class="d-box"/><text x="205" y="57" text-anchor="middle" class="d-tb">CDN + WAF</text>
+      <rect x="290" y="30" width="130" height="44" rx="10" class="d-soft"/><text x="355" y="50" text-anchor="middle" class="d-tb">Waiting room</text><text x="355" y="66" text-anchor="middle" class="d-ts">edge compute</text>
+      <rect x="450" y="30" width="130" height="44" rx="10" class="d-box"/><text x="515" y="57" text-anchor="middle" class="d-tb">API Gateway</text>
+      <line x1="120" y1="52" x2="148" y2="52" class="d-line" marker-end="url(#tka1)"/>
+      <line x1="260" y1="52" x2="288" y2="52" class="d-line" marker-end="url(#tka1)"/>
+      <line x1="420" y1="52" x2="448" y2="52" class="d-line" marker-end="url(#tka1)"/>
+      <text x="434" y="22" text-anchor="middle" class="d-ts">admitted token</text>
+      <line x1="515" y1="74" x2="85" y2="128" class="d-line" marker-end="url(#tka1)"/>
+      <line x1="515" y1="74" x2="235" y2="128" class="d-line" marker-end="url(#tka1)"/>
+      <line x1="515" y1="74" x2="385" y2="128" class="d-line" marker-end="url(#tka1)"/>
+      <line x1="515" y1="74" x2="535" y2="128" class="d-line" marker-end="url(#tka1)"/>
+      <rect x="20" y="130" width="130" height="44" rx="10" class="d-box"/><text x="85" y="150" text-anchor="middle" class="d-tb">Auth</text><text x="85" y="166" text-anchor="middle" class="d-ts">+ Verified Fan</text>
+      <rect x="170" y="130" width="130" height="44" rx="10" class="d-box"/><text x="235" y="150" text-anchor="middle" class="d-tb">Seat Map svc</text><text x="235" y="166" text-anchor="middle" class="d-ts">cached reads</text>
+      <rect x="320" y="130" width="130" height="44" rx="10" class="d-soft"/><text x="385" y="150" text-anchor="middle" class="d-tb">Inventory svc</text><text x="385" y="166" text-anchor="middle" class="d-ts">the seat truth</text>
+      <rect x="470" y="130" width="130" height="44" rx="10" class="d-box"/><text x="535" y="150" text-anchor="middle" class="d-tb">Saga</text><text x="535" y="166" text-anchor="middle" class="d-ts">Temporal</text>
+      <line x1="470" y1="152" x2="452" y2="152" class="d-line" marker-end="url(#tka1)"/>
+      <rect x="170" y="230" width="130" height="44" rx="10" class="d-box"/><text x="235" y="250" text-anchor="middle" class="d-tb">Seat-map cache</text><text x="235" y="266" text-anchor="middle" class="d-ts">Redis</text>
+      <rect x="320" y="230" width="130" height="44" rx="10" class="d-soft"/><text x="385" y="250" text-anchor="middle" class="d-tb">Redis locks</text><text x="385" y="266" text-anchor="middle" class="d-ts">SET NX PX</text>
+      <rect x="470" y="230" width="130" height="44" rx="10" class="d-box"/><text x="535" y="257" text-anchor="middle" class="d-tb">Payment svc</text>
+      <line x1="235" y1="174" x2="235" y2="228" class="d-line" marker-end="url(#tka1)"/>
+      <line x1="385" y1="174" x2="385" y2="228" class="d-line" marker-end="url(#tka1)"/>
+      <line x1="535" y1="174" x2="535" y2="228" class="d-line" marker-end="url(#tka1)"/>
+      <rect x="20" y="300" width="280" height="40" rx="10" class="d-soft"/><text x="160" y="325" text-anchor="middle" class="d-tb">Kafka (seat-events)</text>
+      <rect x="320" y="300" width="130" height="44" rx="10" class="d-soft"/><text x="385" y="320" text-anchor="middle" class="d-tb">PostgreSQL</text><text x="385" y="336" text-anchor="middle" class="d-ts">source of truth</text>
+      <rect x="470" y="300" width="130" height="44" rx="10" class="d-box"/><text x="535" y="327" text-anchor="middle" class="d-tb">Stripe / Adyen</text>
+      <line x1="385" y1="274" x2="385" y2="298" class="d-line" marker-end="url(#tka1)"/>
+      <line x1="535" y1="274" x2="535" y2="298" class="d-line" marker-end="url(#tka1)"/>
+      <line x1="325" y1="274" x2="296" y2="302" class="d-line" marker-end="url(#tka1)"/>
+      <text x="300" y="292" text-anchor="end" class="d-ts">events</text>
+      <rect x="20" y="370" width="85" height="36" rx="8" class="d-box"/><text x="62" y="393" text-anchor="middle" class="d-ts">Notify</text>
+      <rect x="117" y="370" width="85" height="36" rx="8" class="d-box"/><text x="160" y="393" text-anchor="middle" class="d-ts">Audit log</text>
+      <rect x="214" y="370" width="86" height="36" rx="8" class="d-box"/><text x="257" y="393" text-anchor="middle" class="d-ts">Invalidator</text>
+      <line x1="62" y1="340" x2="62" y2="368" class="d-line" marker-end="url(#tka1)"/>
+      <line x1="160" y1="340" x2="160" y2="368" class="d-line" marker-end="url(#tka1)"/>
+      <line x1="257" y1="340" x2="257" y2="368" class="d-line" marker-end="url(#tka1)"/>
+      <text x="470" y="390" class="d-ts">Saga also publishes to Kafka;</text>
+      <text x="470" y="406" class="d-ts">the invalidator refreshes the cache.</text>
+    </svg>
+    <figcaption>The waiting room gates who reaches the origin. Only admitted users reach the inventory service, which locks seats in Redis and persists them to PostgreSQL. Kafka fans out every change.</figcaption>
+  </figure>
+
+  <h3>What each box does</h3>
+  <ul>
+    <li><b>CDN + WAF.</b> The <a href="#blocks-traffic">CDN</a> serves the event catalogue, venue pictures and static pages from near the user. The <b>WAF</b> (web application firewall) blocks obvious attacks and scores bots.</li>
+    <li><b>Virtual waiting room.</b> Runs on edge servers. Lets users into the site at a fixed rate and gives the rest a queue position (Ch 11).</li>
+    <li><b>API gateway.</b> Checks the &ldquo;admitted&rdquo; token, logs in the user, applies <a href="#rate-limiter">rate limits</a> and routes requests.</li>
+    <li><b>Auth + Verified Fan.</b> Login and pre-registration codes. This was the part that broke in 2022 (Ch 12).</li>
+    <li><b>Seat map service.</b> Answers &ldquo;what is free?&rdquo; from a Redis cache that a Kafka consumer refreshes every 1&ndash;2 s.</li>
+    <li><b>Inventory service.</b> The only service allowed to change seat state. Uses Redis for the fast lock and PostgreSQL for the durable truth.</li>
+    <li><b>Saga orchestrator (Temporal).</b> Runs reserve &rarr; charge &rarr; confirm, and the undo steps on failure (Ch 10).</li>
+    <li><b>Payment service.</b> Talks to Stripe or Adyen with idempotency keys.</li>
+    <li><b>Kafka consumers.</b> Notifications (email, SMS, push), an event-sourced <b>audit log</b> for compliance, and the seat-map cache invalidator. See <a href="#message-queue">Design a message queue</a>.</li>
+  </ul>
+
+  <h3>Write path: holding a seat</h3>
+  <ol class="steps">
+    <li>An admitted buyer clicks a seat. The request reaches the gateway with the admitted cookie and an Idempotency-Key.</li>
+    <li>The inventory service runs <code>SET seat:{event}:{id} {owner_token} NX PX 600000</code> on Redis. <code>NX</code> means &ldquo;only if nobody holds it&rdquo;.</li>
+    <li>If Redis answers <code>OK</code>, the buyer has the lock. If it answers nothing (nil), return 409 at once.</li>
+    <li>The service publishes <code>seat.held</code> to Kafka and writes the hold to PostgreSQL (the atomic <code>UPDATE</code> from Ch 6), which bumps the <code>version</code>. In the handbook&rsquo;s high-throughput design this database write happens off the hot path; in our Arena solution (Ch 15) it is on the hot path to meet FR-4.</li>
+    <li>The saga starts the reserve &rarr; charge &rarr; confirm workflow. The buyer sees a 10-minute countdown.</li>
+  </ol>
+
+  <h3>Read path: the seat map</h3>
+  <ol class="steps">
+    <li>The browser asks the seat map service for a section.</li>
+    <li>The service reads the Redis-backed cache, refreshed every 1&ndash;2 s by a Kafka consumer.</li>
+    <li>Browsers either poll or receive <b>SSE</b> (server-sent events) updates. The CDN caches the catalogue and venue data until it is invalidated.</li>
+  </ol>
+
+  <h3>Async path</h3>
+  <p>Kafka fans out hold, sale and expiry events to notifications, the audit log and real-time ops dashboards. None of these can slow down a hold, because they read the stream later.</p>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 380" role="img" aria-label="Sequence diagram of holding a seat: user, gateway, inventory, Redis, Postgres, Kafka">
+      <defs><marker id="tka2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="16" width="80" height="30" rx="8" class="d-box"/><text x="60" y="36" text-anchor="middle" class="d-tb">User</text>
+      <rect x="135" y="16" width="80" height="30" rx="8" class="d-box"/><text x="175" y="36" text-anchor="middle" class="d-tb">Gateway</text>
+      <rect x="245" y="16" width="90" height="30" rx="8" class="d-soft"/><text x="290" y="36" text-anchor="middle" class="d-tb">Inventory</text>
+      <rect x="365" y="16" width="80" height="30" rx="8" class="d-box"/><text x="405" y="36" text-anchor="middle" class="d-tb">Redis</text>
+      <rect x="475" y="16" width="90" height="30" rx="8" class="d-box"/><text x="520" y="36" text-anchor="middle" class="d-tb">Postgres</text>
+      <rect x="590" y="16" width="70" height="30" rx="8" class="d-box"/><text x="625" y="36" text-anchor="middle" class="d-tb">Kafka</text>
+      <line x1="60" y1="46" x2="60" y2="364" class="d-line d-dash"/>
+      <line x1="175" y1="46" x2="175" y2="364" class="d-line d-dash"/>
+      <line x1="290" y1="46" x2="290" y2="364" class="d-line d-dash"/>
+      <line x1="405" y1="46" x2="405" y2="364" class="d-line d-dash"/>
+      <line x1="520" y1="46" x2="520" y2="364" class="d-line d-dash"/>
+      <line x1="625" y1="46" x2="625" y2="364" class="d-line d-dash"/>
+      <line x1="60" y1="80" x2="173" y2="80" class="d-hue" marker-end="url(#tka2)"/><text x="117" y="72" text-anchor="middle" class="d-ts">POST hold</text>
+      <line x1="175" y1="116" x2="288" y2="116" class="d-hue" marker-end="url(#tka2)"/><text x="232" y="108" text-anchor="middle" class="d-ts">hold(seat, key)</text>
+      <line x1="290" y1="152" x2="403" y2="152" class="d-hue" marker-end="url(#tka2)"/><text x="347" y="144" text-anchor="middle" class="d-tm">SET NX PX</text>
+      <line x1="405" y1="186" x2="292" y2="186" class="d-line" marker-end="url(#tka2)"/><text x="347" y="178" text-anchor="middle" class="d-ts">OK (or nil &rarr; 409)</text>
+      <line x1="290" y1="222" x2="518" y2="222" class="d-hue" marker-end="url(#tka2)"/><text x="462" y="214" text-anchor="middle" class="d-ts">UPDATE, v+1</text>
+      <line x1="520" y1="256" x2="292" y2="256" class="d-line" marker-end="url(#tka2)"/><text x="462" y="248" text-anchor="middle" class="d-ts">version = 1</text>
+      <line x1="290" y1="292" x2="623" y2="292" class="d-line d-dash" marker-end="url(#tka2)"/><text x="457" y="284" text-anchor="middle" class="d-ts">seat.held (async)</text>
+      <line x1="290" y1="332" x2="62" y2="332" class="d-line" marker-end="url(#tka2)"/><text x="232" y="324" text-anchor="middle" class="d-ts">201 + hold</text>
+    </svg>
+    <figcaption>One hold. Redis decides quickly who wins; Postgres records the durable state and the version; Kafka tells everyone else. Losers get a 409 at step 4 without touching Postgres.</figcaption>
+  </figure>
+</section>
+
+
+<section class="chapter" id="ticketing-system--ch8" style="--hue:var(--c8)">
+  <div class="ch-head"><div class="ch-num">08</div><div class="ch-label">Deep dive 1</div><h2>Seat locking: three states, one atomic step</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The seat state machine: available, held, sold (and refunded)</li><li><code>SET key value NX PX</code> line by line, and the safe-release Lua script</li><li>How long a hold should last, and the race at the very end of the hold</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/ticketing-system/#deep-dives">Read · HLD 8.18 Deep dives</a><a class="watch" href="https://redis.io/docs/latest/develop/clients/patterns/distributed-locks/">Read · Redis distributed locks</a></div>
+
+  <p>A seat is always in exactly one of three states. A <b>state machine</b> is just a list of allowed states and allowed moves between them. Anything not on the list is forbidden.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 260" role="img" aria-label="Seat state machine: available to held, held to sold or back to available, sold to refunded, refunded to available">
+      <defs><marker id="tka4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <circle cx="100" cy="40" r="7" class="d-fill"/>
+      <line x1="100" y1="47" x2="100" y2="88" class="d-line" marker-end="url(#tka4)"/>
+      <rect x="30" y="90" width="140" height="50" rx="25" class="d-soft"/><text x="100" y="120" text-anchor="middle" class="d-tb">Available</text>
+      <rect x="270" y="90" width="140" height="50" rx="25" class="d-soft"/><text x="340" y="120" text-anchor="middle" class="d-tb">Held</text>
+      <rect x="510" y="90" width="140" height="50" rx="25" class="d-soft"/><text x="580" y="120" text-anchor="middle" class="d-tb">Sold</text>
+      <rect x="510" y="200" width="140" height="44" rx="22" class="d-box"/><text x="580" y="227" text-anchor="middle" class="d-tb">Refunded</text>
+      <line x1="170" y1="104" x2="268" y2="104" class="d-good" marker-end="url(#tka4)"/>
+      <text x="219" y="96" text-anchor="middle" class="d-ts">reserve, TTL</text>
+      <line x1="270" y1="128" x2="172" y2="128" class="d-bad" marker-end="url(#tka4)"/>
+      <text x="221" y="152" text-anchor="middle" class="d-ts">TTL expired or</text>
+      <text x="221" y="168" text-anchor="middle" class="d-ts">payment failed</text>
+      <line x1="410" y1="115" x2="508" y2="115" class="d-good" marker-end="url(#tka4)"/>
+      <text x="459" y="105" text-anchor="middle" class="d-ts">paid + version</text>
+      <line x1="580" y1="140" x2="580" y2="198" class="d-line" marker-end="url(#tka4)"/>
+      <text x="590" y="174" class="d-ts">refund</text>
+      <path d="M510,222 L100,222 L100,142" class="d-line d-dash" marker-end="url(#tka4)"/>
+      <text x="300" y="214" text-anchor="middle" class="d-ts">relisted</text>
+      <line x1="580" y1="90" x2="580" y2="52" class="d-line" marker-end="url(#tka4)"/>
+      <circle cx="580" cy="42" r="9" class="d-box"/><circle cx="580" cy="42" r="5" class="d-fill"/>
+      <text x="566" y="66" text-anchor="end" class="d-ts">event completed</text>
+    </svg>
+    <figcaption>The seat state machine. A seat moves from available to held atomically; a timer or a failed payment moves it back without anyone doing anything.</figcaption>
+  </figure>
+
+  <h3>The lock command, piece by piece</h3>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Claims a seat in Redis for 10 minutes, but only if nobody else has it.</p>
+    <div class="code"><pre><code>SET seat:101:sec-A:row-12:seat-7  tok_9f3a1c...  NX  PX 600000</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>SET key value</dt><dd>store a value under a name</dd>
+      <dt>seat:{event_id}:{seat_id}</dt><dd>one key per seat</dd>
+      <dt>tok_9f3a1c...</dt><dd>a random <b>owner token</b>, new for every attempt. It proves who owns the lock</dd>
+      <dt>NX</dt><dd>&ldquo;only set if the key does <b>not</b> exist&rdquo;. This makes the claim atomic: of a thousand simultaneous requests, exactly one gets <code>OK</code>, the rest get nil</dd>
+      <dt>PX 600000</dt><dd>expire after 600,000 milliseconds = 600 s = 10 minutes. Abandoned holds free themselves</dd>
+    </dl>
+    <p class="result"><b>So:</b> one round trip, under a millisecond inside a data centre, and the winner is decided by Redis, not by luck.</p>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Releases the lock, but only if it still belongs to you (the release script from the Redis docs, also used by HLD 8.18).</p>
+    <div class="code"><pre><code>-- EVAL script 1 seat:101:sec-A:row-12:seat-7 tok_9f3a1c...
+if redis.call('get', KEYS[1]) == ARGV[1] then
+  return redis.call('del', KEYS[1])
+else
+  return 0
+end</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>KEYS[1]</dt><dd>the seat key</dd>
+      <dt>ARGV[1]</dt><dd>the owner token you were given at hold time</dd>
+      <dt>get == token</dt><dd>is this still my lock? Redis runs the whole script as one atomic step, so nobody can change the key between the check and the delete</dd>
+      <dt>return 0</dt><dd>the lock expired and someone else took it; do nothing</dd>
+    </dl>
+    <p class="result"><b>So:</b> a slow client (say, paused for garbage collection) cannot delete a lock that now belongs to another buyer. Redis 8.4 adds a built-in <code>DELEX key IFEQ value</code> that does the same thing without a script.</p>
+  </div>
+
+  <h3>Why exactly 10 minutes?</h3>
+  <p>The hold must be <b>longer than slow payments</b>, not average ones. Card authorisation usually takes 5&ndash;15 s at p99. Add time for the buyer to type card details, a <b>3-D Secure</b> bank challenge (an extra &ldquo;confirm in your banking app&rdquo; step, often about 30 s), and network retries. 10 minutes covers all of that with a big margin. Set it at the <b>median</b> (p50) payment time and half of all slower payments hit the boundary race below. Set it too long (30 minutes) and abandoned carts block real fans.</p>
+  <p>HLD Arena&rsquo;s HLD-301 asks for 5 minutes: still about 20 times the 15-second p99 card authorisation (300 &divide; 15 = 20), so it is safe for card flows.</p>
+
+  <h3>The boundary race</h3>
+  <p>What if payment succeeds at 9:58 but the confirm request reaches us at 10:02, after the hold expired and another buyer took the seat?</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 260" role="img" aria-label="Timeline of the last 40 seconds of a hold: A pays at 9:58, the hold expires at 10:00, B takes the seat, A's confirm at 10:02 fails the version check and A is refunded">
+      <rect x="60" y="56" width="420" height="28" rx="6" class="d-soft"/>
+      <text x="270" y="75" text-anchor="middle" class="d-t">A holds seat 14C (version 1)</text>
+      <rect x="270" y="98" width="182" height="28" rx="6" class="d-box"/>
+      <text x="361" y="117" text-anchor="middle" class="d-ts">card auth + 3-D Secure</text>
+      <rect x="480" y="160" width="140" height="28" rx="6" class="d-soft"/>
+      <text x="550" y="179" text-anchor="middle" class="d-t">B holds (v2)</text>
+      <circle cx="508" cy="142" r="6" class="d-bad"/>
+      <text x="470" y="147" text-anchor="end" class="d-ts">confirm(version 1) at 10:02 &rarr; 0 rows &rarr; refund A</text>
+      <line x1="480" y1="40" x2="480" y2="205" class="d-bad d-dash"/>
+      <text x="486" y="44" class="d-ts">hold TTL ends</text>
+      <line x1="60" y1="215" x2="640" y2="215" class="d-line"/>
+      <line x1="60" y1="210" x2="60" y2="220" class="d-line"/><text x="60" y="234" text-anchor="middle" class="d-tm">9:30</text>
+      <line x1="270" y1="210" x2="270" y2="220" class="d-line"/><text x="270" y="234" text-anchor="middle" class="d-tm">9:45</text>
+      <line x1="452" y1="210" x2="452" y2="220" class="d-line"/><text x="452" y="234" text-anchor="middle" class="d-tm">9:58</text>
+      <line x1="480" y1="210" x2="480" y2="220" class="d-line"/><text x="480" y="250" text-anchor="middle" class="d-tm">10:00</text>
+      <line x1="508" y1="210" x2="508" y2="220" class="d-line"/><text x="508" y="234" text-anchor="middle" class="d-tm">10:02</text>
+      <line x1="620" y1="210" x2="620" y2="220" class="d-line"/><text x="620" y="234" text-anchor="middle" class="d-tm">10:10</text>
+      <text x="60" y="30" class="d-th">LAST 40 SECONDS OF A 10-MINUTE HOLD</text>
+    </svg>
+    <figcaption>The boundary race. The confirm step checks the version (fencing token). A&rsquo;s version 1 no longer matches B&rsquo;s version 2, so the sale is refused and A is refunded. The seat is never sold twice.</figcaption>
+  </figure>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Confirms a sale only if the hold is still the one this buyer was given.</p>
+    <div class="code"><pre><code>UPDATE seat SET state = 'sold'
+WHERE event_id = $1 AND seat_id = $2
+  AND version = $3          -- the version returned at hold time
+  AND state = 'held';
+-- 1 row  -&gt; sold, issue the ticket
+-- 0 rows -&gt; hold lost: refund the payment</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>version = $3</dt><dd>the fencing check. If anyone else held the seat since, the version moved on and this matches nothing</dd>
+      <dt>state = 'held'</dt><dd>you cannot sell a seat that is free or already sold</dd>
+    </dl>
+    <p class="result"><b>So:</b> the confirm does not trust Redis&rsquo;s timer or anyone&rsquo;s clock. It trusts one number in the database.</p>
+  </div>
+  <div class="note key"><span class="k">Remember this</span><p>The fencing token on confirm is the <b>last line of defence</b> against double-selling. Redis decides quickly; PostgreSQL decides correctly.</p></div>
+</section>
+
+
+<section class="chapter" id="ticketing-system--ch9" style="--hue:var(--c9)">
+  <div class="ch-head"><div class="ch-num">09</div><div class="ch-label">Deep dive 2</div><h2>Which lock? Redis, Redlock, ZooKeeper, etcd or the database</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Five ways to lock a seat, with their speed and safety</li><li>Kleppmann&rsquo;s critique of Redlock and the fencing-token fix</li><li>The pattern we use: an <b>efficiency lock</b> plus a <b>correctness fence</b></li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html">Read · Kleppmann on locking</a><a class="watch" href="https://zookeeper.apache.org/doc/current/recipes.html">Read · ZooKeeper recipes</a></div>
+
+  <p>Locks sit on a line from &ldquo;fast but can fail&rdquo; to &ldquo;safe but slow&rdquo;. Here are the five candidates (throughput figures from the handbook):</p>
+  <div class="tbl"><table>
+    <tr><th>Mechanism</th><th>Throughput</th><th>Safety</th><th>Fencing</th><th>Best for</th></tr>
+    <tr><td>Redis <code>SET NX PX</code>, single node</td><td>~100K ops/s</td><td>Lock can be lost on failover</td><td>Manual (version column)</td><td>Most production ticketing</td></tr>
+    <tr><td>Redlock (5 Redis nodes, majority)</td><td>~20K ops/s</td><td>Debated</td><td>None built in</td><td>Avoid for correctness</td></tr>
+    <tr><td>ZooKeeper ephemeral sequential nodes</td><td>~5&ndash;20K ops/s</td><td>Consensus-backed</td><td><code>zxid</code> as fencing token</td><td>When correctness is paramount</td></tr>
+    <tr><td>etcd lease + compare-and-swap</td><td>~10&ndash;30K ops/s</td><td>Raft-backed</td><td>Revision as fencing token</td><td>Kubernetes-native stacks</td></tr>
+    <tr><td>PostgreSQL <code>SELECT ... FOR UPDATE</code></td><td>~few hundred/s per row</td><td>Transactional</td><td>Version column</td><td>Small events, simple stack</td></tr>
+  </table></div>
+  <p><b>Why does Redis lose locks on failover?</b> Redis copies data to its replica <i>asynchronously</i>. The Redis docs spell out the race: client A gets the lock on the primary; the primary crashes before the key reaches the replica; the replica is promoted; client B gets the same lock. Two owners. <b>Consensus</b> systems (ZooKeeper, etcd) avoid this by agreeing on every write with a majority of nodes before saying &ldquo;OK&rdquo;, which is why they are slower. See <a href="#blocks-data">Replication and CAP</a>.</p>
+
+  <h3>The Kleppmann debate</h3>
+  <p>Redlock asks five independent Redis nodes and takes the lock if a majority (3) say yes. Martin Kleppmann&rsquo;s well-known critique argues it is &ldquo;neither fish nor fowl&rdquo;: too costly if you only need an <b>efficiency lock</b>, and not safe enough if you need a <b>correctness lock</b>.</p>
+  <div class="compare">
+    <div style="--hue:var(--c9)"><h4>Efficiency lock</h4><p>Stops duplicate work. If it fails now and then, the cost is small: an extra email, a wasted computation.</p></div>
+    <div style="--hue:var(--c1)"><h4>Correctness lock</h4><p>Stops corruption. If it fails, data is wrong for good: a seat sold twice. Needs fencing tokens checked by storage.</p></div>
+  </div>
+  <p>The core problem: a client can <b>pause</b> (a long garbage-collection stop, a slow network) for longer than its lease. It wakes up still believing it holds the lock and writes. Redlock has no fencing token to catch this.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 330" role="img" aria-label="Fencing tokens: client 1 gets token 33 and pauses; client 2 gets token 34 and writes; client 1 writes with 33 and storage rejects it">
+      <defs><marker id="tka6" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="30" y="16" width="100" height="30" rx="8" class="d-box"/><text x="80" y="36" text-anchor="middle" class="d-tb">Client 1</text>
+      <rect x="195" y="16" width="110" height="30" rx="8" class="d-box"/><text x="250" y="36" text-anchor="middle" class="d-tb">Lock service</text>
+      <rect x="370" y="16" width="100" height="30" rx="8" class="d-box"/><text x="420" y="36" text-anchor="middle" class="d-tb">Client 2</text>
+      <rect x="540" y="16" width="100" height="30" rx="8" class="d-soft"/><text x="590" y="36" text-anchor="middle" class="d-tb">Storage</text>
+      <line x1="80" y1="46" x2="80" y2="318" class="d-line d-dash"/>
+      <line x1="250" y1="46" x2="250" y2="318" class="d-line d-dash"/>
+      <line x1="420" y1="46" x2="420" y2="318" class="d-line d-dash"/>
+      <line x1="590" y1="46" x2="590" y2="318" class="d-line d-dash"/>
+      <line x1="80" y1="76" x2="248" y2="76" class="d-line" marker-end="url(#tka6)"/><text x="165" y="68" text-anchor="middle" class="d-ts">acquire</text>
+      <line x1="250" y1="104" x2="82" y2="104" class="d-line" marker-end="url(#tka6)"/><text x="165" y="96" text-anchor="middle" class="d-ts">ok, token 33</text>
+      <rect x="66" y="118" width="28" height="150" rx="4" class="d-bad d-dash"/>
+      <text x="102" y="196" class="d-ts">long pause</text>
+      <text x="258" y="146" class="d-ts">lease expires</text>
+      <line x1="420" y1="170" x2="252" y2="170" class="d-line" marker-end="url(#tka6)"/><text x="335" y="162" text-anchor="middle" class="d-ts">acquire</text>
+      <line x1="250" y1="196" x2="418" y2="196" class="d-line" marker-end="url(#tka6)"/><text x="335" y="188" text-anchor="middle" class="d-ts">ok, token 34</text>
+      <line x1="420" y1="230" x2="588" y2="230" class="d-good" marker-end="url(#tka6)"/><text x="505" y="222" text-anchor="middle" class="d-ts">write, token 34 &#10003;</text>
+      <line x1="80" y1="284" x2="588" y2="284" class="d-bad" marker-end="url(#tka6)"/><text x="335" y="276" text-anchor="middle" class="d-ts">write, token 33</text>
+      <text x="584" y="306" text-anchor="end" class="d-ts">33 &lt; 34 seen &rarr; rejected</text>
+    </svg>
+    <figcaption>Kleppmann&rsquo;s fencing example. The lock service hands out ever-increasing tokens; storage remembers the highest it has seen and refuses anything older. Our seat <code>version</code> column plays exactly this role.</figcaption>
+  </figure>
+
+  <h3>Our choice: efficiency lock + correctness fence</h3>
+  <p>For ticketing the practical answer is: <b>single-node Redis <code>SET NX PX</code> per hot event</b> to decide quickly who gets to try, paired with the <b>PostgreSQL version column</b> as the fencing token on confirm. If Redis fails over, there may be a brief window where two buyers both &ldquo;hold&rdquo; the same seat. But only one confirm can match the version, so there is never a double <i>sale</i>. We do not rely on the lock alone for correctness.</p>
+  <p>Use ZooKeeper or etcd as a fallback for special events (say, VIP allocations) where you value correctness over throughput and can accept 5&ndash;20 ms per lock.</p>
+  <div class="note interview"><span class="k">Interview angle</span><p>If asked &ldquo;Is Redis safe as a lock?&rdquo;, answer: &ldquo;As an efficiency lock, yes. For correctness I never trust any lease-based lock alone. I add a monotonic fencing token that the storage layer checks on every write; in our schema that is the <code>version</code> column.&rdquo;</p></div>
+</section>
+
+
+<section class="chapter" id="ticketing-system--ch10" style="--hue:var(--c10)">
+  <div class="ch-head"><div class="ch-num">10</div><div class="ch-label">Deep dive 3</div><h2>The reserve-pay saga: why not one big transaction</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why two-phase commit (2PC) cannot include Stripe</li><li>The saga: reserve, charge, confirm, with compensations</li><li>Idempotency keys for payments, and why a refund is not an &ldquo;undo&rdquo;</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://microservices.io/patterns/data/saga.html">Read · Saga pattern</a><a class="watch" href="https://stripe.com/blog/idempotency">Read · Stripe on idempotency</a><a class="watch" href="https://learn.temporal.io/tutorials/python/trip-booking-app/">Read · Temporal trip booking</a></div>
+
+  <p>Buying a ticket touches two systems we do not control together: our seat database and the card network behind Stripe. Ideally both would commit or both would roll back. The classic tool for that is <b>two-phase commit (2PC)</b>: a coordinator asks every participant &ldquo;can you commit?&rdquo; (PREPARE), and only if all say yes does it say &ldquo;commit&rdquo;.</p>
+  <p>2PC needs every participant to support PREPARE. Stripe does not. You cannot &ldquo;prepare&rdquo; a card authorisation and leave it hanging for our coordinator. So 2PC is not an option. The industry answer is a <b>saga</b>. See <a href="#payment-ledger">the ledger lesson</a> for distributed transactions in depth.</p>
+  <div class="story"><p>A saga is planning a trip. You book the hotel, then the flight. If the flight is sold out, you do not &ldquo;un-happen&rdquo; the hotel booking; you <i>cancel</i> it, which is a new action with its own rules (maybe a fee). Each step has a matching cancel step, and you run the cancels in reverse order if something later fails.</p></div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 430" role="img" aria-label="Saga sequence: book, reserve, payment intent; on success confirm, sold, send ticket, confirmed; on decline release and fail">
+      <defs><marker id="tka7" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="14" width="80" height="30" rx="8" class="d-box"/><text x="60" y="34" text-anchor="middle" class="d-tb">User</text>
+      <rect x="140" y="14" width="100" height="30" rx="8" class="d-soft"/><text x="190" y="34" text-anchor="middle" class="d-tb">Saga</text>
+      <rect x="275" y="14" width="90" height="30" rx="8" class="d-box"/><text x="320" y="34" text-anchor="middle" class="d-tb">Inventory</text>
+      <rect x="405" y="14" width="110" height="30" rx="8" class="d-box"/><text x="460" y="34" text-anchor="middle" class="d-tb">Stripe</text>
+      <rect x="550" y="14" width="110" height="30" rx="8" class="d-box"/><text x="605" y="34" text-anchor="middle" class="d-tb">Notification</text>
+      <line x1="60" y1="44" x2="60" y2="418" class="d-line d-dash"/>
+      <line x1="190" y1="44" x2="190" y2="418" class="d-line d-dash"/>
+      <line x1="320" y1="44" x2="320" y2="418" class="d-line d-dash"/>
+      <line x1="460" y1="44" x2="460" y2="418" class="d-line d-dash"/>
+      <line x1="605" y1="44" x2="605" y2="418" class="d-line d-dash"/>
+      <line x1="60" y1="72" x2="188" y2="72" class="d-line" marker-end="url(#tka7)"/><text x="125" y="64" text-anchor="middle" class="d-ts">book(14C)</text>
+      <line x1="190" y1="100" x2="318" y2="100" class="d-line" marker-end="url(#tka7)"/><text x="255" y="92" text-anchor="middle" class="d-ts">reserve, TTL</text>
+      <line x1="320" y1="126" x2="192" y2="126" class="d-line" marker-end="url(#tka7)"/><text x="255" y="118" text-anchor="middle" class="d-ts">held, v1</text>
+      <line x1="190" y1="154" x2="458" y2="154" class="d-line" marker-end="url(#tka7)"/><text x="325" y="146" text-anchor="middle" class="d-ts">PaymentIntent, key k1</text>
+      <rect x="30" y="170" width="630" height="150" rx="8" class="d-good d-dash"/>
+      <text x="40" y="188" class="d-th">ALT · PAYMENT OK</text>
+      <line x1="460" y1="206" x2="192" y2="206" class="d-good" marker-end="url(#tka7)"/><text x="325" y="198" text-anchor="middle" class="d-ts">succeeded (pi_123)</text>
+      <line x1="190" y1="232" x2="318" y2="232" class="d-line" marker-end="url(#tka7)"/><text x="255" y="226" text-anchor="middle" class="d-ts">confirm(v1)</text>
+      <line x1="320" y1="258" x2="192" y2="258" class="d-line" marker-end="url(#tka7)"/><text x="255" y="252" text-anchor="middle" class="d-ts">sold, t-abc</text>
+      <line x1="190" y1="284" x2="603" y2="284" class="d-line" marker-end="url(#tka7)"/><text x="525" y="278" text-anchor="middle" class="d-ts">send ticket</text>
+      <line x1="190" y1="308" x2="62" y2="308" class="d-line" marker-end="url(#tka7)"/><text x="125" y="302" text-anchor="middle" class="d-ts">confirmed</text>
+      <rect x="30" y="330" width="630" height="84" rx="8" class="d-bad d-dash"/>
+      <text x="40" y="348" class="d-th">ELSE · DECLINED</text>
+      <line x1="460" y1="362" x2="192" y2="362" class="d-bad" marker-end="url(#tka7)"/><text x="325" y="356" text-anchor="middle" class="d-ts">declined</text>
+      <line x1="190" y1="384" x2="318" y2="384" class="d-line" marker-end="url(#tka7)"/><text x="255" y="378" text-anchor="middle" class="d-ts">release(token)</text>
+      <line x1="190" y1="406" x2="62" y2="406" class="d-line" marker-end="url(#tka7)"/><text x="125" y="400" text-anchor="middle" class="d-ts">failed</text>
+    </svg>
+    <figcaption>The saga reserves the seat, charges the card with a Stripe idempotency key, and then either confirms or compensates. If the orchestrator crashes at any step, Temporal replays the workflow history and carries on.</figcaption>
+  </figure>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>The saga as a durable workflow, with compensations pushed onto a list as steps succeed (pseudocode in the style of a Temporal workflow).</p>
+    <div class="code"><pre><code>def book_tickets(event_id, seat_ids, user_id, attempt_nonce):
+    pay_key = hash(user_id, seat_ids, attempt_nonce)   # made once, stored in workflow state
+    undo = []
+    try:
+        hold = run(reserve_seats, event_id, seat_ids, user_id)   # all-or-nothing
+        undo.append(lambda: run(release_seats, hold.id, hold.owner_token))
+
+        pay = run(charge_card, hold.price, idempotency_key=pay_key,
+                  retries=3, backoff="exponential")
+        undo.append(lambda: run(refund, pay.id, idempotency_key=pay_key + ":refund"))
+
+        tickets = run(confirm_seats, hold.id, hold.versions)     # version check
+        run_async(send_ticket_email, tickets)                     # at-least-once
+        return tickets
+    except Failure:
+        for step in reversed(undo):
+            step()            # compensations run in reverse order
+        raise</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>pay_key</dt><dd>the payment idempotency key, built server-side at reservation time from user, seats and an attempt nonce, and saved with the saga. Every retry sends the same key</dd>
+      <dt>run(...)</dt><dd>runs an <b>activity</b> (one step). The workflow engine records the result, so after a crash it does not run a finished step again</dd>
+      <dt>retries=3, backoff</dt><dd>retry a slow payment provider three times with growing waits; then give up and release the seat</dd>
+      <dt>confirm_seats with versions</dt><dd>the fencing check from Ch 8. If it fails, the exception path refunds the card</dd>
+      <dt>reversed(undo)</dt><dd>undo the latest successful step first: refund, then release</dd>
+    </dl>
+    <p class="result"><b>So:</b> no matter where a crash happens, the buyer ends up either with a ticket and a charge, or with no ticket and no (net) charge.</p>
+  </div>
+
+  <h3>Idempotency keys are non-negotiable</h3>
+  <p>Stripe stores the key-to-response mapping for 24 hours. If our request times out and we retry with the <b>same</b> key, Stripe returns the first result instead of charging again. Retry without the key and the customer may be billed twice, and reconciliation later finds extra charges with no matching seat. See <a href="#blocks-async">Idempotency</a> and <a href="#payment-system">Design a payment system</a>.</p>
+
+  <h3>Compensation is not rollback</h3>
+  <p>A refund is not an &ldquo;uncharge&rdquo;. It shows on the customer&rsquo;s statement, may take 5&ndash;10 business days, and can itself fail. So the saga must handle a failed compensation too: retry, then send it to a <b>dead-letter queue</b> (a holding area for messages that keep failing) for manual reconciliation.</p>
+
+  <h3>Which orchestrator?</h3>
+  <p><b>Temporal</b> (MIT-licensed, built by the creators of Uber&rsquo;s Cadence) stores workflow state in Cassandra or PostgreSQL, survives process restarts, and has built-in retries with exponential backoff. <b>AWS Step Functions</b> is an alternative for teams already on AWS. The other style, <b>choreography</b> (each service reacts to the previous service&rsquo;s event with no central coordinator), is harder to follow for a flow with money in it, so we orchestrate.</p>
+</section>
+
+
+<section class="chapter" id="ticketing-system--ch11" style="--hue:var(--c11)">
+  <div class="ch-head"><div class="ch-num">11</div><div class="ch-label">Deep dive 4</div><h2>The virtual waiting room: turning a spike into a trickle</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>How an edge waiting room decides &ldquo;let in&rdquo; or &ldquo;wait&rdquo;</li><li>How Cloudflare splits one global admission budget across data centres without per-request coordination</li><li>The estimated-wait formula, worked, and sizing the admission rate</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://blog.cloudflare.com/building-waiting-room-on-workers-and-durable-objects/">Read · Cloudflare Waiting Room</a><a class="watch" href="https://queue-it.com/blog/virtual-waiting-room/">Read · Queue-it guide</a></div>
+
+  <p>When 14 million people arrive at 10:00:00 for 70,000 seats, no backend can serve them all at once. The <b>virtual waiting room</b> converts the spike into a steady flow the inventory service can handle. It runs on the <b>edge</b> (CDN servers near users), so the flood never reaches our data centre.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 320" role="img" aria-label="Waiting room decision flow: admitted cookie passes; under the limit gets admitted; otherwise gets a queue cookie and polls">
+      <defs><marker id="tka8" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="20" width="150" height="44" rx="10" class="d-box"/><text x="95" y="47" text-anchor="middle" class="d-tb">Request at edge</text>
+      <polygon points="210,42 300,8 390,42 300,76" class="d-soft"/><text x="300" y="47" text-anchor="middle" class="d-t">admitted cookie?</text>
+      <rect x="500" y="20" width="160" height="44" rx="10" class="d-soft"/><text x="580" y="47" text-anchor="middle" class="d-tb">Pass to origin</text>
+      <polygon points="210,160 300,126 390,160 300,194" class="d-soft"/><text x="300" y="165" text-anchor="middle" class="d-t">under the limit?</text>
+      <rect x="500" y="138" width="160" height="44" rx="10" class="d-box"/><text x="580" y="165" text-anchor="middle" class="d-tb">Issue admitted cookie</text>
+      <rect x="200" y="230" width="200" height="44" rx="10" class="d-box"/><text x="300" y="249" text-anchor="middle" class="d-tb">Queue cookie</text><text x="300" y="266" text-anchor="middle" class="d-ts">bucket = arrival minute</text>
+      <rect x="450" y="230" width="210" height="44" rx="10" class="d-box"/><text x="555" y="249" text-anchor="middle" class="d-tb">Waiting page</text><text x="555" y="266" text-anchor="middle" class="d-ts">shows estimated wait</text>
+      <line x1="170" y1="42" x2="208" y2="42" class="d-line" marker-end="url(#tka8)"/>
+      <line x1="390" y1="42" x2="498" y2="42" class="d-good" marker-end="url(#tka8)"/><text x="444" y="34" text-anchor="middle" class="d-ts">yes</text>
+      <line x1="300" y1="76" x2="300" y2="124" class="d-line" marker-end="url(#tka8)"/><text x="310" y="104" class="d-ts">no</text>
+      <line x1="390" y1="160" x2="498" y2="160" class="d-good" marker-end="url(#tka8)"/><text x="444" y="152" text-anchor="middle" class="d-ts">yes</text>
+      <line x1="580" y1="138" x2="580" y2="66" class="d-line" marker-end="url(#tka8)"/>
+      <line x1="300" y1="194" x2="300" y2="228" class="d-line" marker-end="url(#tka8)"/><text x="310" y="215" class="d-ts">no</text>
+      <line x1="400" y1="252" x2="448" y2="252" class="d-line" marker-end="url(#tka8)"/>
+      <path d="M555,274 L555,305 L95,305 L95,66" class="d-line d-dash" marker-end="url(#tka8)"/>
+      <text x="330" y="298" text-anchor="middle" class="d-ts">poll every few seconds</text>
+    </svg>
+    <figcaption>The edge checks the visitor&rsquo;s cookie and a per-data-centre admission budget. Visitors over budget get a queue cookie and poll until their bucket is admitted.</figcaption>
+  </figure>
+
+  <h3>How Cloudflare builds it</h3>
+  <p>Cloudflare Waiting Room uses <b>Durable Objects</b> (small stateful programs that run at the edge) in two tiers:</p>
+  <ul>
+    <li>A <b>per-data-centre</b> object adds up the counts from local workers and hands the current state back to them; workers cache that state so the object is not hit on every request.</li>
+    <li>One <b>global</b> object combines every data centre&rsquo;s report and saves snapshots so it can recover from restarts.</li>
+    <li>The visitor&rsquo;s cookie is encrypted and records their bucket, when they were last seen and when they were admitted. People who arrive in the same minute share a <b>bucket</b>, so the system tracks groups, not individuals.</li>
+    <li>The global admission budget is split across data centres in proportion to each one&rsquo;s recent share of traffic (the handbook says the previous minute; Cloudflare&rsquo;s blog says two minutes earlier). Because those past numbers never change, a delayed update cannot cause a big overshoot, and no data centre has to ask the others per request.</li>
+  </ul>
+  <p>Ticketmaster&rsquo;s <b>Smart Queue</b> looks the same to fans: sign in before the sale, get a queue position when it starts, and enter the purchase flow at a rate matched to backend capacity. <b>Queue-it</b> handles tens of millions of requests per minute on DynamoDB at 100&ndash;200K writes/s per table.</p>
+
+  <h3>The estimated-wait formula, worked</h3>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Tells a visitor roughly how long they will wait.</p>
+    <div class="code"><pre><code>estimated_wait = users_ahead / avg_admission_rate_per_minute</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>users_ahead</dt><dd>people in earlier buckets still waiting</dd>
+      <dt>avg_admission_rate_per_minute</dt><dd>the rate <b>actually</b> achieved in the last minute, not the theoretical maximum. Wrong estimates destroy trust</dd>
+    </dl>
+    <p class="result"><b>So:</b> Cloudflare&rsquo;s example: 60 people ahead, 30 admitted per minute &rarr; 60 &divide; 30 = 2 minutes.</p>
+  </div>
+  <p><b>Sizing the admission rate (our assumptions).</b> Suppose the backend can safely hold 500,000 active checkout sessions and a session lasts about 5 minutes. Then it can admit 500,000 &divide; 5 = <b>100,000 people per minute</b>. A fan at position 1,200,000 waits 1,200,000 &divide; 100,000 = 12 minutes. Now compare with supply: 70,000 seats at an assumed 2 seats per order is 35,000 orders, fewer than one minute of admissions. So most of the 14 million will never reach the seat map. A good waiting room says &ldquo;sold out&rdquo; early and honestly instead of letting people wait an hour for nothing.</p>
+  <div class="note careful"><span class="k">Careful</span><p><b>Always keep a waiting room on standby.</b> A show expected to sell 5,000 tickets can go viral and bring 500,000 people. Configure the waiting room to switch on automatically when traffic passes a threshold.</p></div>
+</section>
+
+
+<section class="chapter" id="ticketing-system--ch12" style="--hue:var(--c12)">
+  <div class="ch-head"><div class="ch-num">12</div><div class="ch-label">Real world</div><h2>Bots, security and the Eras Tour meltdown</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What happened on 15 November 2022, with the real numbers</li><li>Why the failure was in login codes, not in seat locking</li><li>Anti-bot defences, rotating barcodes, the audit log and the law (BOTS Act, antitrust)</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/ticketing-system/#real-world-example">Read · HLD 8.18 Real-world example</a><a class="watch" href="https://business.ticketmaster.com/press-release/taylor-swift-the-eras-tour-onsale-explained/">Read · Ticketmaster&rsquo;s explanation</a></div>
+
+  <h3>What happened</h3>
+  <ul>
+    <li>The presale produced <b>3.5 billion system requests</b> in one day, four times Ticketmaster&rsquo;s previous peak.</li>
+    <li><b>3.5 million</b> people pre-registered for Verified Fan (a record); <b>1.5 million</b> received presale codes.</li>
+    <li>About <b>14 million</b> users (including bots) showed up for the sale.</li>
+    <li>Bots attacked the <b>Verified Fan code-validation service</b> &ldquo;for the first time&rdquo;, at three times the previous peak. Those servers buckled, about <b>15% of interactions errored</b>, and some fans lost carted tickets because their codes failed.</li>
+    <li>Ticketmaster <b>slowed the queue drain rate</b> to stabilise: longer waits, fewer checkout errors. The general sale was cancelled on 17 November because too little inventory remained.</li>
+    <li>Even so, more than <b>2 million tickets</b> sold on 15 November, the most ever for one artist in one day. Tour sales reached 2.4 million across Verified Fan and Capital One sales on Ticketmaster and SeatGeek.</li>
+  </ul>
+  <div class="note key"><span class="k">The lesson</span><p>Attackers hit the <b>cheapest bottleneck</b> (code validation), not the hardest one (inventory). Anti-bot defences must protect <b>every endpoint on the critical path</b>, not only &ldquo;Buy&rdquo;.</p></div>
+  <p>Live Nation&rsquo;s president Joe Berchtold told the US Senate Judiciary Committee on 24 January 2023 that &ldquo;industrial scalpers&rdquo; and bot traffic caused the failure. The hearing became a debate about Live Nation&rsquo;s market power after its 2010 merger with Ticketmaster. As the handbook reports: the US Department of Justice and 30 state attorneys general sued on 23 May 2024; the trial began 2 March 2026; the DOJ settled on 9 March 2026 without a forced break-up, but 33 states continued; on 15 April 2026 a federal jury found Live Nation and Ticketmaster liable for illegally keeping monopoly power. Remedies were still pending as of May 2026.</p>
+
+  <h3>Anti-bot defences (an architecture concern)</h3>
+  <ol class="steps">
+    <li><b>Edge bot scoring on every endpoint.</b> The WAF scores each request (headers, behaviour, IP reputation) before it reaches login, codes, seat maps or holds.</li>
+    <li><b>Verified Fan pre-registration.</b> Fans register days before; codes go to accounts that look human. This moves the fight away from the sale minute.</li>
+    <li><b>Device fingerprinting and CAPTCHA</b> for suspicious sessions only, so real fans are not punished.</li>
+    <li><b>Bind the admitted cookie</b> to a device fingerprint and IP range, invalidate it on mismatch, and rate-limit requests per cookie. This stops <b>cookie replay</b>, where an attacker copies one admitted cookie to many machines.</li>
+    <li><b>One active hold per user per event</b> (the partial unique index from Ch 6) and per-account purchase limits.</li>
+    <li><b>Rotating encrypted barcodes (SafeTix).</b> The ticket&rsquo;s barcode changes every few seconds in the app, so a screenshot sold on a forum does not work at the gate.</li>
+  </ol>
+  <h3>The law and the audit log</h3>
+  <p>The US <b>BOTS Act of 2016</b> makes it illegal to get around ticket-purchase controls. A 2025 FTC case under it alleged scalpers took <b>107,265 tickets over 14 months</b> using fake accounts and SIM farms. Proving such a case needs evidence, so every seat state change goes to an <b>event-sourced audit log</b> (Kafka into an immutable store) with actor, time, IP and device fingerprint. For GDPR&rsquo;s right to erasure, personal data is replaced with a <b>tombstone</b> while anonymised transaction records stay.</p>
+</section>
+
+
+<section class="chapter" id="ticketing-system--ch13" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">13</div><div class="ch-label">Scale and failure</div><h2>Scaling up, and how the system survives failures</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What breaks first at 10&times;, 100&times; and 1000&times; load, and the fix for each</li><li>Three failure modes: Redis crash, payment timeout, cookie replay</li><li>A step-by-step picture of surviving a Redis crash mid-sale</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/ticketing-system/#scaling-and-failure-modes">Read · HLD 8.18 Scaling and failure modes</a></div>
+
+  <div class="lstack">
+    <div class="layer" style="--hue:var(--c4)"><span class="ln">1</span><span class="lt"><b>10&times;: 5B tickets/year, 1M lock requests/s burst</b><span>One Redis node saturates. Shard inventory by <code>event_id</code>; each hot event gets its own Redis instance (and the hottest event is split by section). The edge waiting room absorbs the extra traffic unchanged.</span></span><em>shard Redis</em></div>
+    <div class="layer" style="--hue:var(--c8)"><span class="ln">2</span><span class="lt"><b>100&times;: 50B tickets/year, 10M/s burst</b><span>The saga orchestrator&rsquo;s state storage becomes the bottleneck. Partition Temporal namespaces by event; run event-local orchestrators that share nothing. Payment provider rate limits bind: negotiate dedicated capacity or spread across providers.</span></span><em>split orchestration</em></div>
+    <div class="layer" style="--hue:var(--c1)"><span class="ln">3</span><span class="lt"><b>1000&times;: CDN-first</b><span>The seat map becomes a static file updated by invalidation. The only request that reaches the origin is the atomic lock. The waiting room becomes the main user interface, not just a gate.</span></span><em>edge everything</em></div>
+  </div>
+  <p><b>Splitting one hot event across Redis nodes (worked).</b> At 100K lock requests/s on one event and a safe 70% load on a ~100K ops/s node, you need 100,000 &divide; 70,000 = 1.43, so 2 nodes. Split by section (A&ndash;M on node 1, N&ndash;Z on node 2). A multi-seat hold stays within one section, so the Lua script never crosses nodes.</p>
+
+  <h3>Failure modes</h3>
+  <div class="tbl"><table>
+    <tr><th>Failure</th><th>What happens</th><th>Mitigation</th><th>Blast radius</th></tr>
+    <tr><td>Redis node crashes during the sale</td><td>In-flight holds in Redis are lost; a replica may be promoted without the last writes</td><td>The Postgres version column stops double-sales on confirm. Affected buyers see &ldquo;hold expired&rdquo; and re-select</td><td>One event&rsquo;s in-flight holds (seconds of data)</td></tr>
+    <tr><td>Payment provider times out</td><td>The saga cannot tell whether the charge happened</td><td>Retry with the <b>same</b> idempotency key; after 3 retries release the hold and tell the user. The seat is free again in seconds, not 10 minutes</td><td>Buyers mid-payment</td></tr>
+    <tr><td>Waiting-room cookie replay</td><td>One admitted cookie is copied to many bots</td><td>Bind the cookie to device fingerprint and IP range; invalidate on mismatch; rate-limit per cookie</td><td>Fairness of the queue</td></tr>
+  </table></div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 290" role="img" aria-label="Surviving a Redis crash: replica lacks recent keys, buyer B wins Redis, Postgres rejects B, A keeps the seat">
+      <defs><marker id="tka9" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="30" width="300" height="96" rx="12" class="d-box"/>
+      <text x="36" y="56" class="d-tb">1 · Redis primary crashes</text>
+      <text x="36" y="80" class="d-ts">The replica is promoted, but it is missing</text>
+      <text x="36" y="98" class="d-ts">the last second of keys, including A&rsquo;s hold</text>
+      <text x="36" y="116" class="d-ts">on seat 14C (async replication).</text>
+      <rect x="360" y="30" width="300" height="96" rx="12" class="d-box"/>
+      <text x="376" y="56" class="d-tb">2 · B&rsquo;s SET NX succeeds</text>
+      <text x="376" y="80" class="d-ts">The new Redis primary has no key for 14C,</text>
+      <text x="376" y="98" class="d-ts">so B &ldquo;wins&rdquo; the efficiency lock.</text>
+      <text x="376" y="116" class="d-ts">Two buyers now think they hold it.</text>
+      <rect x="360" y="170" width="300" height="96" rx="12" class="d-soft"/>
+      <text x="376" y="196" class="d-tb">3 · Postgres says no</text>
+      <text x="376" y="220" class="d-ts">B&rsquo;s UPDATE ... WHERE state = 'available'</text>
+      <text x="376" y="238" class="d-ts">finds A&rsquo;s unexpired hold: 0 rows.</text>
+      <text x="376" y="256" class="d-ts">B gets &ldquo;seat taken, pick another&rdquo;.</text>
+      <rect x="20" y="170" width="300" height="96" rx="12" class="d-soft"/>
+      <text x="36" y="196" class="d-tb">4 · A keeps the seat</text>
+      <text x="36" y="220" class="d-ts">A&rsquo;s confirm matches version 1 and sells.</text>
+      <text x="36" y="238" class="d-ts">If A&rsquo;s own Postgres write was still in flight,</text>
+      <text x="36" y="256" class="d-ts">A sees &ldquo;hold expired&rdquo; instead. Never both.</text>
+      <line x1="320" y1="78" x2="358" y2="78" class="d-line" marker-end="url(#tka9)"/>
+      <line x1="510" y1="126" x2="510" y2="168" class="d-line" marker-end="url(#tka9)"/>
+      <line x1="360" y1="218" x2="322" y2="218" class="d-line" marker-end="url(#tka9)"/>
+    </svg>
+    <figcaption>Efficiency lock plus correctness fence in action. Losing Redis data can confuse who <i>holds</i> a seat for a moment, but the database decides who <i>owns</i> it.</figcaption>
+  </figure>
+</section>
+
+
+<section class="chapter" id="ticketing-system--ch14" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">14</div><div class="ch-label">Trade-offs</div><h2>Trade-offs, and the mistakes everyone makes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Each major choice: why we made it, what we give up, and the alternative</li><li>The meta-decision: where to draw the strict-consistency line</li><li>Six common pitfalls</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/ticketing-system/#trade-offs">Read · HLD 8.18 Trade-offs</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/ticketing-system/#common-pitfalls">Read · HLD 8.18 Pitfalls</a><a class="watch" href="#how-to-approach">Foundations · trade-off thinking</a></div>
+
+  <div class="tbl"><table>
+    <tr><th>Choice</th><th>Why</th><th>What we give up</th><th>Alternative</th></tr>
+    <tr><td>Redis <code>SET NX PX</code> as the hot-path lock</td><td>~100K ops/s, sub-millisecond</td><td>Lock can be lost on async failover</td><td>DB row lock (caps at a few hundred writes/s per row; fine for &lt; 1K seats)</td></tr>
+    <tr><td>Postgres version column as fencing token</td><td>Makes double-sale impossible even if the lock fails</td><td>An extra durable write per hold</td><td>ZooKeeper zxid / etcd revision (5&ndash;20 ms, lower throughput); fallback for VIP events</td></tr>
+    <tr><td>Avoid Redlock for correctness</td><td>No fencing tokens; assumes bounded pauses and clock drift</td><td>Survive-one-node-failure convenience</td><td>Use Redlock only as an efficiency lock, with idempotency or a fence</td></tr>
+    <tr><td>Saga on Temporal</td><td>Works across services we do not control; durable state and retries</td><td>Compensation logic is real business logic to write and test</td><td>2PC (impossible with Stripe); choreography (harder to reason about)</td></tr>
+    <tr><td>Queue-based waiting room</td><td>Smooth load, FIFO fairness</td><td>Perceived wait; cookie-replay attacks to defend</td><td>Open sale (fine under ~1K buyers; caused 15% errors at Eras scale)</td></tr>
+    <tr><td>10-minute hold</td><td>Longer than p99 payment incl. 3-D Secure</td><td>Abandoned carts block seats up to 10 min</td><td>Shorter holds with explicit release on decline (we do both)</td></tr>
+    <tr><td>Cached seat map (1&ndash;2 s stale)</td><td>Read path scales on cache and CDN</td><td>Some 409s when buyers click seats just taken</td><td>Read the database for every map view (melts under load)</td></tr>
+  </table></div>
+  <div class="note key"><span class="k">The meta-decision</span><p>Where do you put the <b>linearization boundary</b>? Linearize only the seat state transition (Redis + fencing token). Push everything else (catalogue, seat-map reads, notifications, analytics) to eventually consistent cached paths. This keeps the strict, expensive part as small as possible.</p></div>
+
+  <h3>Common mistakes</h3>
+  <div class="note careful"><span class="k">1 · Non-atomic check-then-set</span><p>Running <code>SELECT state</code> and then <code>UPDATE state='held'</code> as two statements leaves a gap. Two buyers both read &ldquo;available&rdquo; and both write &ldquo;held&rdquo;. Use one atomic statement (<code>UPDATE ... WHERE state='available' RETURNING ...</code>) or Redis <code>SET NX</code>.</p></div>
+  <div class="note careful"><span class="k">2 · Trusting Redlock for correctness</span><p>A paused client can wake up after its lease expired and overwrite another client&rsquo;s work. Use single-node Redis for efficiency plus a version-column fence for correctness.</p></div>
+  <div class="note careful"><span class="k">3 · Hold TTL at median payment time</span><p>If holds last 2 minutes but card auth p99 is 8 s and 3-D Secure adds 30 s, you guarantee races at the boundary. Size the TTL comfortably above the p99 of the <i>whole</i> payment flow.</p></div>
+  <div class="note careful"><span class="k">4 · No idempotency key on payment calls</span><p>A network retry without the same key creates a duplicate charge. Generate the key server-side at reservation time and persist it with the saga.</p></div>
+  <div class="note careful"><span class="k">5 · Anti-bot only on the purchase endpoint</span><p>The Eras Tour failure came through code validation, not inventory. Every critical-path endpoint needs edge bot scoring.</p></div>
+  <div class="note careful"><span class="k">6 · No waiting room for &ldquo;small&rdquo; events</span><p>A 5,000-ticket show endorsed by a celebrity can draw 500,000 people. Keep the waiting room on standby with automatic switch-on.</p></div>
+</section>
+
+
+<section class="chapter" id="ticketing-system--ch15" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">15</div><div class="ch-label">HLD Arena</div><h2>Solve it on HLD Arena: HLD-301 Flash-Sale Concert Ticket Checkout</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The full public spec: three sample cases, peak scale, SLO, the $8,250/month budget and the three test waves</li><li>A complete solution using HLD Arena&rsquo;s component names, sized for every sample case and the 73,000 RPS peak</li><li>Latency budget, availability and chaos maths, FR mapping, a cost table under the cap, and a paste-ready write-up</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://www.hldarena.com/problems/flash-sale-tickets">Practice · HLD-301</a></div>
+
+  <div class="arena"><span class="k">HLD Arena · HLD-301 · Hard · Transactions &amp; Locking · 1,500 points</span>
+    <p><b>Flash-Sale Concert Ticket Checkout.</b> A high-contention seat reservation and checkout backend for stadium concert drops, where thousands of buyers compete at the same moment for the same event inventory.</p>
+    <p><b>Consistency model:</b> strict linearizable / serializable seat allocation; <b>RPO = 0</b> (no acknowledged write may be lost); zero overselling; zero stale availability reads during booking.</p>
+    <p><b>Scale:</b> baseline browse 25,000 read RPS / 2,500 write RPS; T=0 drop surge 45,000 read RPS / 28,000 concurrent reserve RPS (73,000 total); active working set 12 GB of event and seat state; extreme write hotspot on a single popular <code>event_id</code>. <b>SLO:</b> p99 &le; 160 ms, availability &ge; 99.3%. <b>Budget:</b> &le; $8,250/month. <b>Test cases:</b> 7 (3 sample + 4 hidden).</p>
+    <p><b>Relevant practice for:</b> Amazon, Shopify. <b>Related problems:</b> HLD-401 Low-Latency Equity Order Gateway &amp; Risk Pre-Check (Expert), HLD-302 Global Hotel Room Inventory &amp; Overbooking Guard (Hard, see <a href="#hotel-reservation">next lesson</a>), HLD-323 High-Concurrency Timed Online Auction &amp; Sniping Guard (Hard, see <a href="#online-auction">online auction</a>).</p>
+    <p><b>Our solution &mdash; written for these notes, not HLD Arena&rsquo;s official editorial.</b></p>
+  </div>
+
+  <h3>a) The spec, plainly</h3>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>Endpoint</th><th>Plain meaning</th></tr>
+    <tr><td>FR-1</td><td><code>GET /events/{event_id}/seats</code></td><td>Show which seats are free right now</td></tr>
+    <tr><td>FR-2</td><td><code>POST /events/{event_id}/reserve</code></td><td>Claim one <code>seat_id</code> for 5 minutes, atomically; never double-book or oversell</td></tr>
+    <tr><td>FR-3</td><td><code>DELETE /events/{event_id}/reservations/{seat_id}</code></td><td>Give a cancelled or expired hold back, atomically</td></tr>
+    <tr><td>FR-4</td><td>(durability)</td><td>If the primary storage node crashes mid-sale, no committed reservation is lost</td></tr>
+  </table></div>
+  <p>The key difference from the handbook design: FR-4 plus RPO = 0 means a hold must be <b>durably replicated before we say yes</b>. A Redis-only lock (asynchronous replication) cannot promise that. So the database write moves onto the hot path, and Redis becomes a fast-fail filter and a read cache. The other big fact is the <b>28,000 reserve requests per second on one event</b>, which no single database row, or even a single database primary, should absorb directly.</p>
+
+  <h3>b) Test cases and waves</h3>
+  <div class="tbl"><table>
+    <tr><th>Case</th><th>Read RPS</th><th>Write RPS</th><th>Key skew</th><th>Chaos fault</th><th>Pass criteria</th></tr>
+    <tr><td>Sample 1 · Smoke &amp; API contract (20 s)</td><td>2,000</td><td>250</td><td>Uniform (low skew)</td><td>None (healthy)</td><td>p99 &le; 320 ms; availability &ge; 99.3%; valid Client &rarr; Compute &rarr; Storage topology</td></tr>
+    <tr><td>Sample 2 · Baseline steady state (20 s)</td><td>25,000</td><td>2,500</td><td>Normal production skew</td><td>None (healthy)</td><td>p99 &le; 160 ms; availability &ge; 99.3%</td></tr>
+    <tr><td>Sample 3 · Monthly budget gate (20 s)</td><td>25,000</td><td>2,500</td><td>Baseline provisioned cost</td><td>None (cost audit)</td><td>p99 &le; 160 ms; availability &ge; 99.3%; estimated cluster + egress cost &le; $8,250/month</td></tr>
+  </table></div>
+  <p>The public page also lists the three <b>waves</b> of the full load test, 60 seconds in all:</p>
+  <div class="tbl"><table>
+    <tr><th>Wave</th><th>Time</th><th>Type</th><th>What it stresses</th></tr>
+    <tr><td>1 · Waiting room and seat browse</td><td>0&ndash;18 s</td><td>baseline</td><td>Seat-map reads at baseline (~25K read / 2.5K write RPS)</td></tr>
+    <tr><td>2 · T=0 ticket drop checkout surge</td><td>18&ndash;40 s</td><td>burst + skew</td><td>45K read / 28K reserve RPS, all on one hot <code>event_id</code></td></tr>
+    <tr><td>3 · Primary DB crash mid-sale</td><td>40&ndash;60 s</td><td>chaos</td><td>FR-4: no lost holds, availability &ge; 99.3%, p99 &le; 160 ms through a failover</td></tr>
+  </table></div>
+  <p><b>Hidden cases 4&ndash;7 (inferred, not confirmed):</b> most likely these three waves run as separate cases and as one combined 60-second run, judged against the SLO (p99 &le; 160 ms, availability &ge; 99.3%) and the budget. Design for all of them. Note that Sample 1&rsquo;s relaxed 320 ms is a smoke test; every other case uses 160 ms.</p>
+  <p><b>How HLD Arena grades this.</b> Its <a href="https://www.hldarena.com/rules">rules page</a> splits the 1,500 points into 60% for the write-up (900) and 40% for the simulation (600). The write-up part covers A1 coverage of every FR (22.5%), A2 plain-English explanation (10.5%), A3 data model, keys and partitioning (10.5%), A4 consistency and failure handling (9%) and A5 diagram&ndash;write-up alignment with sizing for every box (7.5%). The simulation part covers B1 p99 latency (11%), B2 throughput and burst capacity (11%), B3 resilience and availability (9%), B4 monthly cost efficiency (6%) and B5 topology clarity (3%). An accepted (AC) run must pass all 7 waves; going over the budget cap returns MLE_OVER_BUDGET, and each opt-in hint you reveal costs 5% of the marks.</p>
+
+  <h3>c) Our solution: components and how they connect</h3>
+  <figure class="figure">
+    <svg viewBox="0 0 680 400" role="img" aria-label="HLD-301 solution topology using HLD Arena component names">
+      <defs><marker id="tka10" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="30" width="90" height="44" rx="10" class="d-box"/><text x="65" y="57" text-anchor="middle" class="d-tb">Client</text>
+      <rect x="135" y="30" width="105" height="44" rx="10" class="d-box"/><text x="187" y="50" text-anchor="middle" class="d-tb">Edge CDN</text><text x="187" y="66" text-anchor="middle" class="d-ts">+ waiting room</text>
+      <rect x="265" y="30" width="125" height="44" rx="10" class="d-box"/><text x="327" y="57" text-anchor="middle" class="d-tb">Load Balancer</text>
+      <rect x="415" y="30" width="125" height="44" rx="10" class="d-box"/><text x="477" y="57" text-anchor="middle" class="d-tb">API Gateway</text>
+      <rect x="20" y="110" width="90" height="40" rx="10" class="d-box"/><text x="65" y="135" text-anchor="middle" class="d-tb">DNS</text>
+      <line x1="65" y1="74" x2="65" y2="108" class="d-line d-dash" marker-end="url(#tka10)"/>
+      <line x1="110" y1="52" x2="133" y2="52" class="d-line" marker-end="url(#tka10)"/>
+      <line x1="240" y1="52" x2="263" y2="52" class="d-line" marker-end="url(#tka10)"/>
+      <line x1="390" y1="52" x2="413" y2="52" class="d-line" marker-end="url(#tka10)"/>
+      <rect x="300" y="118" width="230" height="60" rx="12" class="d-soft"/>
+      <text x="415" y="142" text-anchor="middle" class="d-tb">Service: Reservation API</text>
+      <text x="415" y="162" text-anchor="middle" class="d-ts">18 pods, 57 pre-scaled for drops</text>
+      <line x1="477" y1="74" x2="440" y2="116" class="d-line" marker-end="url(#tka10)"/>
+      <rect x="110" y="230" width="160" height="56" rx="10" class="d-box"/><text x="190" y="253" text-anchor="middle" class="d-tb">Cache (Redis)</text><text x="190" y="272" text-anchor="middle" class="d-ts">3 shards: map + NX</text>
+      <rect x="320" y="230" width="190" height="56" rx="10" class="d-soft"/><text x="415" y="253" text-anchor="middle" class="d-tb">SQL DB (Postgres)</text><text x="415" y="272" text-anchor="middle" class="d-ts">4 shards &times; (1 + 2 sync)</text>
+      <rect x="540" y="230" width="120" height="56" rx="10" class="d-box"/><text x="600" y="253" text-anchor="middle" class="d-tb">Queue / Stream</text><text x="600" y="272" text-anchor="middle" class="d-ts">outbox events</text>
+      <line x1="340" y1="178" x2="230" y2="228" class="d-line" marker-end="url(#tka10)"/>
+      <line x1="415" y1="178" x2="415" y2="228" class="d-hue" marker-end="url(#tka10)"/>
+      <line x1="510" y1="258" x2="538" y2="258" class="d-line" marker-end="url(#tka10)"/>
+      <rect x="110" y="330" width="160" height="50" rx="10" class="d-box"/><text x="190" y="351" text-anchor="middle" class="d-tb">Object Store</text><text x="190" y="369" text-anchor="middle" class="d-ts">WAL archive, backups</text>
+      <rect x="330" y="330" width="170" height="50" rx="10" class="d-box"/><text x="415" y="351" text-anchor="middle" class="d-tb">Lock / Consensus</text><text x="415" y="369" text-anchor="middle" class="d-ts">etcd: leader + fencing</text>
+      <rect x="540" y="330" width="120" height="50" rx="10" class="d-box"/><text x="600" y="351" text-anchor="middle" class="d-tb">Service</text><text x="600" y="369" text-anchor="middle" class="d-ts">sweeper + cache</text>
+      <line x1="415" y1="286" x2="415" y2="328" class="d-line" marker-end="url(#tka10)" marker-start="url(#tka10)"/>
+      <line x1="340" y1="286" x2="262" y2="330" class="d-line d-dash" marker-end="url(#tka10)"/>
+      <line x1="600" y1="286" x2="600" y2="328" class="d-line" marker-end="url(#tka10)"/>
+      <line x1="548" y1="330" x2="506" y2="288" class="d-line d-dash" marker-end="url(#tka10)"/>
+      <text x="422" y="208" class="d-ts">sync commit</text>
+      <text x="275" y="196" text-anchor="end" class="d-ts">read / NX</text>
+    </svg>
+    <figcaption>HLD-301 topology. The SQL DB, sharded by <code>(event_id, section)</code>, is the only source of truth for holds and commits synchronously to a standby before answering (RPO = 0). Redis filters losers in about a millisecond and serves the seat map. An outbox relay feeds the stream that drives cache repair and expiry.</figcaption>
+  </figure>
+  <ol class="steps">
+    <li><b>Client, DNS, Edge CDN.</b> DNS points to the CDN. The CDN serves static assets and hosts the <b>waiting room</b> (Ch 11): during the drop it admits buyers to the origin at a fixed rate (we cap it at the 30K reserve/s the origin is sized for) and serves the queue page itself, so a flood beyond that never reaches our servers.</li>
+    <li><b>Load Balancer &rarr; API Gateway.</b> The gateway authenticates, checks the waiting-room token, rate-limits per user and per IP, and requires an <code>Idempotency-Key</code> on POST/DELETE. It keeps <b>connection pools</b> to the services so a surge does not open thousands of new connections.</li>
+    <li><b>Service (Reservation API).</b> Stateless pods across 3 availability zones (AZs). Each pod keeps a small connection pool per database shard and a <b>circuit breaker</b> per shard (stop sending to a shard that keeps failing, test it again after a short pause).</li>
+    <li><b>Cache (Redis, 3 shards, each primary + replica).</b> (1) A seat-map bitmap per event section for FR-1, updated <i>write-through</i> right after each database commit. (2) A fast-fail filter: <code>SET seat:{e}:{s} {token} NX PX 300000</code> before touching the database. Seat keys carry no hash tag, so one hot event&rsquo;s seats spread across all three shards.</li>
+    <li><b>SQL DB (PostgreSQL, 4 shards).</b> The <code>seat</code> table from Ch 6, sharded by <code>(event_id, section)</code>, so even one hot event is spread over 4 primaries, while a multi-seat hold (always within one section) stays on one shard. Each shard has one primary and two synchronous standbys in other AZs: <code>synchronous_standby_names = 'ANY 1 (s1, s2)'</code>, <code>synchronous_commit = on</code>.</li>
+    <li><b>Lock / Consensus (etcd, 3 nodes).</b> A failover manager (for example Patroni) uses etcd leases to elect exactly one primary per shard and fence the old one.</li>
+    <li><b>Queue / Stream.</b> A transactional <b>outbox</b> row is written in the same transaction as each seat change; a relay publishes it keyed by <code>event_id</code>. See <a href="#message-queue">the message queue lesson</a>.</li>
+    <li><b>Service (sweeper + cache updater).</b> Repairs the seat-map cache if a write-through was missed, and releases holds past <code>held_until</code> every second.</li>
+    <li><b>Object Store.</b> Continuous WAL archiving and base backups for point-in-time recovery (replication faithfully copies an operator&rsquo;s mistake; backups do not).</li>
+  </ol>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>The FR-2 reserve handler: fast-fail in Redis, decide in Postgres, then refresh the cache.</p>
+    <div class="code"><pre><code>def reserve(event_id, seat_id, user_id, idem_key):
+    if (prev := db.get_idempotent(idem_key)): return prev          # retry-safe
+    token = random_token()
+    if not redis.set(f"seat:{event_id}:{seat_id}", token, nx=True, px=300_000):
+        return 409                                                  # fast loser path
+    shard = shard_for(event_id, section_of(seat_id))
+    with shard.transaction(retry=backoff(0.1, 1.6), deadline=8.0):  # sync commit
+        row = shard.one("""UPDATE seat SET state='held', holder_id=%s,
+                          held_until=now()+interval '5 minutes', version=version+1
+                        WHERE event_id=%s AND seat_id=%s
+                          AND (state='available' OR (state='held' AND held_until &lt; now()))
+                        RETURNING version""", user_id, event_id, seat_id)
+        if row is None:
+            redis_release(seat_id, token); return 409               # DB is the truth
+        shard.insert_outbox("seat.held", event_id, seat_id, row.version)
+        resp = {"seat_id": seat_id, "version": row.version, "token": token}
+        shard.save_idempotent(idem_key, resp)
+    redis.setbit(f"seatmap:{event_id}:{section_of(seat_id)}", seat_index(seat_id), 1)
+    return 201, resp</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>get_idempotent / save_idempotent</dt><dd>a retried request returns the stored answer; the save is inside the same transaction, so it is exactly as durable as the hold</dd>
+      <dt>redis.set(... nx=True)</dt><dd>efficiency lock only. Of thousands of requests for the same seat, one passes; if Redis ever lost the key in a failover, the database still refuses a second holder</dd>
+      <dt>shard_for(event_id, section)</dt><dd>spreads one hot event across 4 primaries</dd>
+      <dt>retry=backoff(0.1, 1.6), deadline=8.0</dt><dd>during a failover, retry with growing pauses (0.1, 0.2, 0.4, 0.8, 1.6 s) for up to 8 s, reusing the same idempotency key, instead of failing the buyer</dd>
+      <dt>with shard.transaction()</dt><dd>commits only after a synchronous standby has the WAL: RPO = 0 (FR-4)</dd>
+      <dt>setbit seatmap</dt><dd>updates the FR-1 view immediately; the sweeper repairs it if this step is lost</dd>
+    </dl>
+    <p class="result"><b>So:</b> the decision is always made by the strongly consistent database, never by the cache. That is what &ldquo;zero stale availability reads during booking&rdquo; means.</p>
+  </div>
+  <p><b>FR-3 release</b> is the reverse: <code>UPDATE seat SET state='available', holder_id=NULL, version=version+1 WHERE event_id=$1 AND seat_id=$2 AND state='held' AND holder_id=$3</code>, plus the owner-checked Redis release script, an outbox row and a seat-map bit flip. The holder check stops one user from releasing another user&rsquo;s seat.</p>
+
+  <h3>d) Sizing for every case and the peak</h3>
+  <p>Assumptions (all <b>assumed</b>, not measured): a 2-vCPU Service pod serves ~3,000 cache-backed reads/s or ~1,500 reserve calls/s (they mostly wait on Redis and the database), planned at 60% = <b>1,800 reads</b> or <b>900 reserves</b> per pod; a Redis node does ~100K simple ops/s (Redis benchmark scale), planned at 60K; a 4-vCPU / 32 GB Postgres primary commits ~4,000 short write transactions/s with synchronous replication and group commit, planned at 60% = <b>2,400 tx/s</b>; the stadium has 70,000 seats.</p>
+  <p><b>The key insight for the surge: the database only sees winners.</b> Redis turns away every request for a seat that is already held. There cannot be more winners than seats. If all 70,000 seats sold during the 22-second surge, that is 70,000 &divide; 22 &asymp; <b>3,200 database writes/s</b> on average; we plan for a 5,000/s burst. So 28,000 reserve RPS becomes at most ~5,000 database transactions per second.</p>
+  <div class="tbl"><table>
+    <tr><th>Resource</th><th>Sample 1 (2,000 R / 250 W)</th><th>Samples 2 + 3, Wave 1 (25,000 R / 2,500 W)</th><th>Wave 2 peak (45,000 R / 28,000 W, one event)</th></tr>
+    <tr><td>Service pods</td><td>2,000 &divide; 1,800 + 250 &divide; 900 = 1.4 &rarr; floor of 6 (2 per AZ)</td><td>25,000 &divide; 1,800 = 13.9 &rarr; 14; 2,500 &divide; 900 = 2.8 &rarr; 3; total 17 &rarr; <b>18</b> (6 per AZ)</td><td>45,000 &divide; 1,800 = 25; 28,000 &divide; 900 = 31.1 &rarr; 32; total <b>57</b>, pre-scaled before the announced on-sale time (autoscaling cannot react within an 18-second wave)</td></tr>
+    <tr><td>Cache ops/s</td><td>~2,500</td><td>25,000 reads + 2,500 NX + 2,500 bit flips = 30,000 &rarr; 10,000 per shard (17% of plan)</td><td>45,000 + 28,000 NX + 5,000 flips = 78,000 &rarr; 26,000 per shard (43%)</td></tr>
+    <tr><td>Cache memory</td><td colspan="3">12 GB working set &divide; 3 shards = 4 GB per 13 GB node; replicas double it. Hit rate ~100% for FR-1 (write-through); a miss rebuilds one section from SQL</td></tr>
+    <tr><td>SQL tx/s</td><td>~250 (1 shard would do; we keep the production layout)</td><td>2,500 &divide; 4 shards = 625 per shard (26%)</td><td>&le; 5,000 winners &divide; 4 = 1,250 per shard (52%)</td></tr>
+    <tr><td>Replication factor</td><td colspan="3">3 copies per shard (primary + 2 sync standbys, <code>ANY 1</code>), 12 SQL nodes in total</td></tr>
+    <tr><td>Stream</td><td>~500 events/s</td><td>~5,000 events/s; 12 partitions keyed by <code>event_id</code>, RF 3</td><td>~10,000 events/s (holds + expiries)</td></tr>
+  </table></div>
+  <p><b>Why the fast-fail filter matters for hot seats.</b> In Postgres a synchronous commit keeps its row locks until the standby confirms. <i>Assume</i> a reserve holds the row lock for ~3 ms. One row then serves at most 1 &divide; 0.003 &asymp; 330 contenders per second, one after another. If 1,000 buyers hit the same seat in one second without the filter, the last waits ~1,000 &times; 3 ms = 3 s, nearly 20&times; the 160 ms p99. With Redis <code>NX</code> in front, 999 get a 409 in ~1 ms.</p>
+
+  <h3>e) Latency budget and availability</h3>
+  <div class="tbl"><table>
+    <tr><th>Hop (FR-2 reserve, p99)</th><th>Budget</th><th>Note</th></tr>
+    <tr><td>Client &harr; Edge CDN network</td><td>40 ms</td><td>assumed</td></tr>
+    <tr><td>Edge CDN &rarr; Load Balancer</td><td>5 ms</td><td>same region</td></tr>
+    <tr><td>Load Balancer</td><td>1 ms</td><td></td></tr>
+    <tr><td>API Gateway (auth, token, rate limit)</td><td>4 ms</td><td>local checks, pooled connections</td></tr>
+    <tr><td>Service logic</td><td>5 ms</td><td>incl. idempotency lookup</td></tr>
+    <tr><td>Cache <code>SET NX</code></td><td>2 ms</td><td>same AZ</td></tr>
+    <tr><td>SQL UPDATE + synchronous commit</td><td>15 ms</td><td>cross-AZ standby ack ~1&ndash;2 ms RTT plus fsync</td></tr>
+    <tr><td>Cache write-through</td><td>2 ms</td><td></td></tr>
+    <tr><td>Queueing headroom at peak</td><td>20 ms</td><td>pods at &le; 60% utilisation</td></tr>
+    <tr><td><b>Total</b></td><td><b>94 ms</b></td><td>target 160 ms (320 ms in Sample 1)</td></tr>
+  </table></div>
+  <p>FR-1 reads skip the SQL hop: 40 + 5 + 1 + 4 + 3 + 2 = <b>55 ms</b>. Losers of the NX race also return in ~55 ms.</p>
+  <p><b>Availability (assumed component figures).</b> Serial chain: Load Balancer 99.99% &times; API Gateway 99.95% &times; Service pool 99.99% &times; SQL with automatic failover 99.95% = 0.9988, about <b>99.88%</b> vs 99.3%. Redis is not in the serial chain for correctness: if it is down, FR-1 falls back to SQL and FR-2 skips the filter.</p>
+  <p><b>Wave 3 maths (assumed: crash during baseline load, 27,500 req/s; failover takes ~6 s = 5 s lease expiry + 1 s reconnect).</b> One shard of four loses its primary, so 2,500 &times; 25% = 625 writes/s are affected for 6 s = 3,750 requests.</p>
+  <ul>
+    <li><b>Without retries</b> they fail: 3,750 &divide; (27,500 &times; 20 s) = 0.68% of the wave &rarr; 99.32%. Passing, but by a hair.</li>
+    <li><b>With the 8-second retry deadline</b> they succeed late instead of failing. They are 3,750 &divide; 550,000 = 0.68% of the wave&rsquo;s requests, under 1%, so the p99 is still set by healthy requests (~94 ms). Availability stays ~99.88%.</li>
+    <li>Reads never touch SQL, so they do not notice the crash.</li>
+  </ul>
+  <p>This is why sharding into four smaller primaries beats one big one even at equal cost: a crash pauses a quarter of the writes, not all of them.</p>
+
+  <h3>f) Surviving each fault, and FR coverage</h3>
+  <ol class="steps">
+    <li><b>Primary SQL node crashes (Wave 3).</b> Its etcd lease expires; the failover manager promotes the synchronous standby that has every acknowledged commit (RPO = 0) and fences the old primary. The pods&rsquo; circuit breaker for that shard opens, requests wait with exponential backoff, the pool reconnects to the new primary, and retries reuse the idempotency key, so a write that committed just before the crash returns its stored answer instead of running twice.</li>
+    <li><b>One synchronous standby fails.</b> With <code>ANY 1 (s1, s2)</code>, the other keeps confirming commits. If <i>both</i> fail, commits on that shard block: we choose to fail writes rather than give up RPO = 0 (a CP choice; see <a href="#blocks-data">CAP</a>).</li>
+    <li><b>Hot-event surge (Wave 2).</b> Waiting room caps origin admissions; pre-scaled pods; Redis NX turns losers away; the database sees only winners, spread over 4 shards.</li>
+    <li><b>Cache node crashes.</b> Replica promoted; some NX keys may be lost (async). The database still refuses double holds. Seat-map bitmaps are rebuilt from SQL and the stream fills gaps.</li>
+    <li><b>A pod or a whole AZ dies.</b> Health checks remove it; 18 pods over 3 AZs leave 12 pods, which can serve 12 &times; 3,000 = 36,000 reads/s at full load, above the 27,500 req/s baseline.</li>
+  </ol>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>How it is satisfied</th></tr>
+    <tr><td>FR-1 live seats</td><td>Seat-map bitmap per section in Cache, write-through after every commit, repaired from the stream; fallback read from SQL</td></tr>
+    <tr><td>FR-2 atomic 5-min reserve</td><td>Redis NX filter, then a single conditional <code>UPDATE ... RETURNING</code> on the owning SQL shard with <code>held_until = now() + 5 min</code>; idempotency key; version = fencing token</td></tr>
+    <tr><td>FR-3 atomic release</td><td>Holder-checked conditional UPDATE + owner-checked Redis script; sweeper releases expired holds every second; lazy expiry in the reserve WHERE clause</td></tr>
+    <tr><td>FR-4 no loss on primary crash</td><td>Synchronous quorum replication (ANY 1 of 2) per shard, etcd-fenced failover, retries with backoff and the same idempotency key, WAL archive in Object Store</td></tr>
+  </table></div>
+
+  <h3>g) Cost table (Sample 3 budget gate)</h3>
+  <p>HLD Arena prices a design with its own published formula (<a href="https://www.hldarena.com/rules">rules page</a>): <b>total = sum of component costs + network egress</b>. Each box has a Small / Medium / Large monthly unit price. A database costs unit &times; shards &times; (1 + replicas); a queue costs unit &times; max(instances, &lceil;partitions &divide; 8&rceil;) &times; (1 + min(2, replicas)); a cache costs (unit &times; nodes + $3 per GB above 8 GB per node) &times; (1 + replicas); autoscaling adds a 25% burst pool; multi-AZ boxes with redundancy cost 1.05&times; and a single-instance multi-AZ box 1.30&times; (DNS and Edge CDN are flat); egress is $32 per 10K average RPS behind an Edge CDN ($55 without). There is no charge for cross-AZ traffic. Two inputs are <b>assumptions</b>: the tier of each box (Small &asymp; 2 vCPU, Medium &asymp; 4 vCPU / 16&ndash;32 GB, Large &asymp; 8 vCPU / 64 GB, so the 2-vCPU pods are Small and the 4-vCPU / 32 GB Postgres nodes Medium), and the average RPS for egress. For that we use the duration-weighted 60-second test, (27,500 &times; 18 s + 73,000 &times; 22 s + 27,500 &times; 20 s) &divide; 60 s &asymp; 44,200 RPS, which is safer than the 27,500 RPS baseline alone.</p>
+  <div class="tbl"><table>
+    <tr><th>Box (tier, assumed)</th><th>Arena formula</th><th>Monthly</th></tr>
+    <tr><td>DNS (small)</td><td>$25 flat</td><td>$25</td></tr>
+    <tr><td>Edge CDN + waiting room (medium)</td><td>$160 &times; 1 (global edge, no AZ multiplier)</td><td>$160</td></tr>
+    <tr><td>Load Balancer (small &times; 2)</td><td>$35 &times; 2</td><td>$70</td></tr>
+    <tr><td>API Gateway (small &times; 3)</td><td>$50 &times; 3</td><td>$150</td></tr>
+    <tr><td>Service: Reservation API (small &times; 18, autoscaling to 57 for drops)</td><td>$45 &times; 18 &times; 1.25 burst pool</td><td>$1,013</td></tr>
+    <tr><td>Service: sweeper + cache updater (small &times; 2)</td><td>$45 &times; 2</td><td>$90</td></tr>
+    <tr><td>Cache (small, 3 nodes of 13 GB, 1 replica each)</td><td>($65 &times; 3 + 15 GB extra &times; $3) &times; (1 + 1)</td><td>$480</td></tr>
+    <tr><td>SQL DB (medium, 4 shards, 2 sync standbys each)</td><td>$245 &times; 4 &times; (1 + 2)</td><td>$2,940</td></tr>
+    <tr><td>Lock / Consensus (small &times; 3)</td><td>$55 &times; 3</td><td>$165</td></tr>
+    <tr><td>Queue / Stream (small, 12 partitions, RF 3)</td><td>$60 &times; max(1, &lceil;12 &divide; 8&rceil; = 2) &times; (1 + 2)</td><td>$360</td></tr>
+    <tr><td><b>Redundant boxes</b> (LB to Queue)</td><td>$5,267.50 &times; 1.05 multi-AZ</td><td><b>$5,531</b></td></tr>
+    <tr><td>Object Store (small, 1 instance)</td><td>$35 &times; 1.30 (standalone, multi-AZ)</td><td>$46</td></tr>
+    <tr><td>Egress (with Edge CDN)</td><td>44,200 &divide; 10,000 &times; $32</td><td>$141</td></tr>
+    <tr><td><b>Total</b></td><td>$25 + $160 + $5,531 + $46 + $141</td><td><b>$5,903</b> &le; $8,250 ✓ ($2,347 spare)</td></tr>
+  </table></div>
+  <ul>
+    <li><b>Biggest line:</b> the 12 SQL nodes, $2,940 &times; 1.05 = $3,087, more than half the bill. Do not cut the second synchronous standby: with one, a single standby failure blocks all writes on that shard.</li>
+    <li><b>Egress:</b> Arena charges per average RPS, not per byte, so the Edge CDN is what saves money here ($32 instead of $55 per 10K RPS). In a real cloud bytes count too: keep FR-1 responses tiny (a compact bitmap per section, compressed) and let clients ask &ldquo;changed since version N?&rdquo; to get empty 304 replies.</li>
+    <li><b>Right-size:</b> Arena prices autoscaling as a 25% burst pool on the declared count (18 &times; $45 &times; 1.25 = $1,013). Declaring 57 static pods instead would cost 57 &times; $45 &times; 1.05 = $2,693, about $1,630 more; the total (~$7,530) would still fit under the cap, so that is a safe fallback if the simulator&rsquo;s burst pool proves too small for Wave 2.</li>
+    <li><b>If the budget were tighter:</b> 3 shards instead of 4 saves $245 &times; 3 &times; 1.05 = $772 (each primary then takes 5,000 &divide; 3 &asymp; 1,670 tx/s at peak, 69% of plan), or replace the Queue / Stream ($378 after the multiplier) by a sweeper polling the outbox table.</li>
+  </ul>
+
+  <h3>h) Ready-to-paste write-up</h3>
+<pre><code>### Architecture
+Client -&gt; DNS -&gt; Edge CDN (static assets + waiting room that caps origin admissions at ~30K
+reserve/s during the drop) -&gt; Load Balancer -&gt; API Gateway (auth, waiting-room token, per-user/IP
+rate limits, Idempotency-Key required on writes, pooled connections) -&gt; Service "Reservation API"
+(18 stateless pods over 3 AZs; pre-scaled to 57 before announced drops; per-shard connection pools
+and circuit breakers).
+SQL DB (PostgreSQL) is the single source of truth: seat(event_id, seat_id, state, holder_id,
+held_until, version), sharded by (event_id, section) into 4 shards so one hot event spans 4 primaries.
+Each shard: primary + 2 synchronous standbys in other AZs, synchronous_standby_names='ANY 1 (s1,s2)',
+synchronous_commit=on (RPO = 0). Lock / Consensus (etcd + failover manager) elects one primary per
+shard and fences the old one. Cache (Redis, 3 shards x primary+replica) holds per-section seat-map
+bitmaps and a SET NX PX fast-fail filter. Queue / Stream carries transactional-outbox events keyed by
+event_id; a sweeper Service repairs the cache and expires holds. Object Store keeps WAL and backups.
+
+### FR-1 GET /events/{event_id}/seats
+Per-section bitmaps from Redis, updated write-through after each commit, repaired from the stream;
+misses rebuild from SQL. Compact, compressed, version-tagged responses. Never decides a booking.
+
+### FR-2 POST /events/{event_id}/reserve
+1) Idempotency check. 2) Redis SET seat:{e}:{s} token NX PX 300000; nil -&gt; 409 in ~1 ms (losers never
+reach SQL). 3) On the owning shard, one transaction: UPDATE seat SET state='held',
+held_until=now()+5 min, version=version+1 WHERE ... AND (state='available' OR held_until &lt; now())
+RETURNING version; 0 rows -&gt; release Redis key, 409. Outbox + idempotency record; synchronous commit.
+4) Write-through bitmap. version is the fencing token for checkout. The DB, not the cache, decides.
+
+### FR-3 DELETE /events/{event_id}/reservations/{seat_id}
+Holder-checked conditional UPDATE back to 'available' (version+1), owner-checked Redis release,
+outbox event, bitmap refresh. Sweeper releases expired holds every second; lazy expiry in reserve.
+
+### FR-4 Durability on primary crash
+Commits are acknowledged only after a synchronous standby has the WAL, so promoting it loses nothing.
+etcd failover (~6 s) fences the old primary; services retry with backoff (0.1-1.6 s, 8 s deadline)
+and the same Idempotency-Key. If both standbys of a shard are lost, its writes fail rather than risk RPO &gt; 0.
+
+### Sizing
+Sample 1 (2K R / 250 W): floor of 6 pods. Samples 2-3 (25K R / 2.5K W): 18 pods, Redis 30K ops/s
+over 3 shards, SQL 625 tx/s per shard (26%). Wave 2 peak (45K R / 28K W on one event): 57 pre-scaled
+pods, Redis 78K ops/s (43% per shard); SQL sees only winners (&lt;= seats: 70K / 22 s = ~3.2K/s, plan 5K)
+= 1,250 tx/s per shard (52%). Working set 12 GB = 4 GB per Redis shard. RF 3.
+
+### Latency and availability
+Reserve p99 ~94 ms (net 40, edge 5, LB 1, gw 4, svc 5, NX 2, sync commit 15, write-through 2,
+queueing 20) vs 160 ms; reads ~55 ms. Availability ~ 0.9999 x 0.9995 x 0.9999 x 0.9995 = 99.88%.
+Wave 3: 25% of writes delayed ~6 s = 0.68% of requests, retried not failed; p99 unaffected.
+
+### Cost (Sample 3)
+HLD Arena formula, tiers assumed: DNS 25 + Edge CDN (medium) 160 + [LB 2x35 + gateway 3x50
++ pods 18x45x1.25 burst pool + sweeper 2x45 + Redis (3x65 + 15 GB x $3) x 2 + SQL (medium) 245x4x3
++ etcd 3x55 + stream 60 x max(1, 12/8 -&gt; 2) x 3] = 5,267.50 x 1.05 multi-AZ = 5,531 + object store
+35 x 1.30 = 46 + egress 44.2K avg RPS / 10K x $32 = 141. Total ~$5,903/month &lt;= $8,250.</code></pre>
+</section>
+
+
+<section class="chapter" id="ticketing-system--ch16" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">16</div><div class="ch-label">Interview</div><h2>Interview playbook</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>A 45-minute plan and what to draw first</li><li>Twelve likely follow-up questions with model answers</li><li>The handbook&rsquo;s hold-expiry exercise, solved</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/ticketing-system/#follow-up-questions">Read · HLD 8.18 Follow-ups</a><a class="watch" href="#how-to-approach">Foundations · the 45-minute framework</a></div>
+
+  <div class="tbl"><table>
+    <tr><th>Minutes</th><th>Do this</th><th>Say this</th></tr>
+    <tr><td>0&ndash;5</td><td>Clarify: assigned seats? hold length? own payments? peak? bots? regions?</td><td>&ldquo;I&rsquo;ll treat seat state as the one strongly consistent thing.&rdquo;</td></tr>
+    <tr><td>5&ndash;10</td><td>Estimates: 16 tickets/s average vs 100K/s burst; 14 MB per hot seat map</td><td>&ldquo;The problem is a spike on a few thousand rows.&rdquo;</td></tr>
+    <tr><td>10&ndash;15</td><td>API (hold, confirm, release, map) and the <code>seat</code> table with <code>version</code></td><td>&ldquo;The version is my fencing token.&rdquo;</td></tr>
+    <tr><td>15&ndash;25</td><td>Draw the architecture; walk the write and read paths</td><td>&ldquo;Waiting room shapes the spike; Redis decides fast; Postgres decides correctly.&rdquo;</td></tr>
+    <tr><td>25&ndash;40</td><td>Deep dives: atomic hold + TTL, lock choice + Kleppmann, saga + idempotency, waiting room</td><td>&ldquo;2PC is impossible with Stripe, so: saga with compensations.&rdquo;</td></tr>
+    <tr><td>40&ndash;45</td><td>Failures (Redis crash, PSP timeout, cookie replay), scaling, trade-offs</td><td>&ldquo;Linearize only the seat transition; everything else is cached and async.&rdquo;</td></tr>
+  </table></div>
+  <p><b>What to draw first:</b> the hold path as one line of boxes: Client &rarr; Waiting room &rarr; Gateway &rarr; Inventory &rarr; Redis + Postgres. Then add the saga and payment to the right, Kafka and its consumers below, and the seat-map cache beside the inventory service.</p>
+
+  <h3>Follow-up questions and model answers</h3>
+  <details class="q"><summary>1. How do you handle general admission (no assigned seats)?</summary><div><p>Replace per-seat locks with an atomic counter. Redis <code>DECRBY</code> returns the new value; if it is &ge; 0 the buyer got a place; if it went below 0, add it back (compensation) and say sold out. Simpler than per-seat locking, but you lose the seat map. Persist the count in the database the same way (a conditional <code>UPDATE ... SET remaining = remaining - n WHERE remaining &gt;= n</code>).</p></div></details>
+  <details class="q"><summary>2. How do you stop one user holding seats on two devices?</summary><div><p>Key holds on <code>(event_id, user_id)</code> as well as <code>(event_id, seat_id)</code>. Before a new hold, check for an active hold for this user and event; if there is one, release it first. A partial unique index on active holds enforces it in the database.</p></div></details>
+  <details class="q"><summary>3. What if prices change with demand (dynamic pricing)?</summary><div><p>Compute the price at hold time from live signals (queue depth, time since the sale opened, section fill rate) and store it in the hold record. The saga charges the locked price, not the current one, so the price never changes mid-checkout.</p></div></details>
+  <details class="q"><summary>4. How do you handle partial failures in multi-seat bookings?</summary><div><p>All-or-nothing. A Redis Lua script tries every seat key; if any is taken it releases the ones it took in the same script and returns failure. In SQL, update all rows in one transaction and roll back if the row count is short. Never allow partial holds.</p></div></details>
+  <details class="q"><summary>5. How would you add a resale marketplace (like StubHub)?</summary><div><p>The owner lists a sold ticket, creating an <code>available_resale</code> state. A purchase runs a saga: charge the buyer, transfer ownership, notify and pay the seller, issue a new rotating barcode and invalidate the old one. It mirrors the primary-sale saga plus price discovery and seller payouts.</p></div></details>
+  <details class="q"><summary>6. How do you audit for regulation (BOTS Act, GDPR, antitrust)?</summary><div><p>An event-sourced audit log (Kafka into an immutable store) records every state change with actor, time, IP and device fingerprint, which is evidence for BOTS Act enforcement. GDPR erasure tombstones personal data and keeps anonymised transactions. After the 2026 antitrust verdict, expect possible interoperability or data-portability rules, so design APIs that could open up.</p></div></details>
+  <details class="q"><summary>7. Redis crashes mid-sale. What do buyers see?</summary><div><p>Holds in flight may be lost. The Postgres version check prevents any double sale. Some buyers see &ldquo;hold expired, pick again&rdquo;. Blast radius: one event&rsquo;s holds from the last second or so.</p></div></details>
+  <details class="q"><summary>8. Why not use 2PC between inventory and payment?</summary><div><p>Stripe and Adyen cannot act as 2PC participants; you cannot PREPARE a card authorisation. Use a saga: reserve, charge with an idempotency key, confirm with a version check, and compensate (release, refund) on failure.</p></div></details>
+  <details class="q"><summary>9. The payment provider times out. Did we charge the customer?</summary><div><p>Unknown, so retry with the same idempotency key: Stripe returns the original result if it happened. After three retries, release the hold and tell the user. Reconciliation later matches charges to tickets.</p></div></details>
+  <details class="q"><summary>10. How do you keep the seat map fresh for 500K viewers?</summary><div><p>Serve it from a Redis cache refreshed every 1&ndash;2 s by a Kafka consumer, push deltas over SSE, and cache the static venue drawing on the CDN. Accept that a click may get a 409; the hold call is the only authority.</p></div></details>
+  <details class="q"><summary>11. How do you scale to 10&times; (1M lock requests/s)?</summary><div><p>Shard inventory by <code>event_id</code>, one Redis node per hot event, and split the hottest event by section. The edge waiting room scales with the CDN. Watch the saga store and PSP limits next.</p></div></details>
+  <details class="q"><summary>12. HLD-301 demands RPO = 0. Does Redis still have a role?</summary><div><p>Yes, as an efficiency filter and read cache. The hold itself is committed to a synchronously replicated SQL database before we reply. Redis decides fast who may <i>try</i>; the database decides who <i>wins</i>.</p></div></details>
+
+  <h3>Exercise: hold-expiry edge cases</h3>
+  <p><b>Question (from the handbook).</b> A buyer&rsquo;s card is declined at 9:55 inside a 10-minute hold. Should you extend the hold? What if they retry with another card at 10:02? What if the Redis TTL and the saga&rsquo;s clock disagree about whether the hold is still valid?</p>
+  <details class="q"><summary>Hint</summary><div><p>Who is the authority on hold validity: Redis (timer-based, local clock) or PostgreSQL (version-based fence)? What does extending the TTL on every retry allow? What does confirm check?</p></div></details>
+  <details class="q"><summary>Solution</summary><div><p><b>Do not extend the hold on decline.</b> Extensions let one person block a seat forever by retrying. On decline at 9:55, release immediately (do not wait for the timer) and tell the buyer. At 10:02 they must hold the seat again from scratch; if someone else took it, they lost it fairly.</p><p><b>Clock drift:</b> confirm never trusts the Redis TTL. It runs <code>UPDATE seat SET state='sold' WHERE event_id=$1 AND seat_id=$2 AND version=$3 AND state='held'</code>. If the version moved on, confirm fails and the saga refunds. Redis is the fast path; PostgreSQL is the truth.</p><p><b>Trade-off accepted:</b> a buyer declined at 9:55 loses the seat. That is better than unbounded holds blocking other buyers.</p></div></details>
+  <div class="note key"><span class="k">Key takeaways</span><ul><li>Double-booking is credibility-ending: optimise for zero double-sales before latency or UX.</li><li>Saga, not 2PC, for reservation plus payment.</li><li>A waiting room is the only path to fair access under a 100&times; spike.</li><li>Idempotency keys on payments are non-negotiable.</li><li>Anti-bot is architecture, not ops.</li><li>Hold TTL must exceed p99 payment time, not p50.</li></ul></div>
+</section>
+
+
+<section class="chapter" id="ticketing-system--timeline" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">A</div><div class="ch-label">Appendix</div><h2>Sources, part by part</h2></div>
+  <p>Every source used for this lesson, section by section, with where each part is covered here.</p>
+  <div class="vtools"><span>1 case study · 1 practice problem · official docs</span></div>
+  <div class="vids">
+
+  <details class="vdet" style="--hue:var(--c6)">
+    <summary><span class="vnum">1</span><span class="vtitle"><b>8.18 Design a Ticketing System (BookMyShow / Ticketmaster)</b><small>HLD Handbook · case study · intermediate · CC BY-SA 4.0</small></span></summary>
+    <div class="vbody">
+      <p>An interview-grade walkthrough of high-concurrency ticketing: a three-state seat lock with Redis <code>SET NX PX</code>, the lock-choice debate, a Temporal saga for payment, a virtual waiting room, anti-bot defences and the 2022 Eras Tour failure, at 500M tickets/year scale.</p>
+      <p class="vk">Key takeaways</p>
+      <ul><li>Linearize only the seat state transition; everything else is cached and eventual</li><li>Efficiency lock (Redis) + correctness fence (version column)</li><li>Saga, not 2PC; idempotency keys on every payment call</li><li>Waiting room at the edge; anti-bot on every critical endpoint</li><li>Hold TTL &gt; p99 payment latency</li></ul>
+      <div class="tbl"><table><tr><th>Section</th><th>What it covers</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/ticketing-system/">TL;DR, objectives</a></td><td>Strong vs eventual split, scale figures, hold-TTL trade-off</td><td><a href="#ticketing-system--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/ticketing-system/#intuition">Intuition</a></td><td>Bakery analogy, three forces</td><td><a href="#ticketing-system--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/ticketing-system/#requirements">Requirements</a></td><td>Six clarifying questions, FRs, NFRs</td><td><a href="#ticketing-system--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/ticketing-system/#capacity-estimation">Capacity estimation</a></td><td>Rates, seat size, storage, Queue-it TPS, ratios</td><td><a href="#ticketing-system--ch4">Ch 4</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/ticketing-system/#api-and-data-model">API and data model</a></td><td>Hold/confirm/release/map endpoints; seat table; atomic UPDATE</td><td><a href="#ticketing-system--ch5">Ch 5</a>, <a href="#ticketing-system--ch6">Ch 6</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/ticketing-system/#high-level-architecture">High-level architecture</a></td><td>Diagram, write/read/async paths</td><td><a href="#ticketing-system--ch7">Ch 7</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/ticketing-system/#deep-dives">Deep dive: seat locking</a></td><td>State machine, SET NX PX, Lua release, 10-min TTL, boundary race</td><td><a href="#ticketing-system--ch8">Ch 8</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/ticketing-system/#deep-dives">Deep dive: lock alternatives</a></td><td>Five mechanisms table, Kleppmann debate, pragmatic choice</td><td><a href="#ticketing-system--ch9">Ch 9</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/ticketing-system/#deep-dives">Deep dive: saga</a></td><td>Why not 2PC, sequence, idempotency, compensation, Temporal</td><td><a href="#ticketing-system--ch10">Ch 10</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/ticketing-system/#deep-dives">Deep dive: waiting room</a></td><td>Flow, Cloudflare Durable Objects, Smart Queue, Queue-it, wait formula</td><td><a href="#ticketing-system--ch11">Ch 11</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/ticketing-system/#real-world-example">Real-world example</a></td><td>Eras Tour numbers, Senate testimony, antitrust timeline</td><td><a href="#ticketing-system--ch12">Ch 12</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/ticketing-system/#trade-offs">Trade-offs</a></td><td>Seven approaches; meta-decision on the linearization boundary</td><td><a href="#ticketing-system--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/ticketing-system/#scaling-and-failure-modes">Scaling and failure modes</a></td><td>10&times;/100&times;/1000&times;; Redis crash, PSP timeout, cookie replay</td><td><a href="#ticketing-system--ch13">Ch 13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/ticketing-system/#common-pitfalls">Common pitfalls</a></td><td>Six warnings</td><td><a href="#ticketing-system--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/ticketing-system/#follow-up-questions">Follow-up questions</a></td><td>GA, two devices, dynamic pricing, multi-seat, resale, compliance</td><td><a href="#ticketing-system--ch16">Ch 16</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/ticketing-system/#exercise">Exercise</a></td><td>Hold expiration edge cases</td><td><a href="#ticketing-system--ch16">Ch 16</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/ticketing-system/#key-takeaways">Key takeaways, flashcards</a></td><td>Six takeaways, ten flashcards</td><td><a href="#ticketing-system--ch16">Ch 16</a>, <a href="#ticketing-system--quiz">Appendix C</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+
+  <details class="vdet" style="--hue:var(--c3)">
+    <summary><span class="vnum">2</span><span class="vtitle"><b>HLD-301 Flash-Sale Concert Ticket Checkout</b><small>HLD Arena · Hard · Transactions &amp; Locking · practice problem</small></span></summary>
+    <div class="vbody">
+      <p>A high-contention seat reservation and checkout backend for stadium concert drops. We used only the public spec; the paid editorial was not used. The solution in <a href="#ticketing-system--ch15">Chapter 15</a> is our own.</p>
+      <p class="vk">Spec items</p>
+      <div class="tbl"><table><tr><th>Item</th><th>Value</th><th>Where on this page</th></tr>
+        <tr><td>Consistency</td><td>Strict linearizable / serializable; RPO = 0; zero oversell; zero stale availability reads during booking</td><td><a href="#ticketing-system--ch15">Ch 15 a</a></td></tr>
+        <tr><td>Companies</td><td>Amazon, Shopify</td><td><a href="#ticketing-system--ch15">Ch 15</a></td></tr>
+        <tr><td>FR-1</td><td>GET seats, live inventory</td><td><a href="#ticketing-system--ch15">Ch 15 f</a></td></tr>
+        <tr><td>FR-2</td><td>POST reserve, 5-minute atomic hold</td><td><a href="#ticketing-system--ch15">Ch 15 c, f</a></td></tr>
+        <tr><td>FR-3</td><td>DELETE reservation, atomic release</td><td><a href="#ticketing-system--ch15">Ch 15 c, f</a></td></tr>
+        <tr><td>FR-4</td><td>No lost reservations on primary crash</td><td><a href="#ticketing-system--ch15">Ch 15 f</a></td></tr>
+        <tr><td>Sample 1</td><td>2,000 R / 250 W RPS, uniform, no fault; p99 &le; 320 ms, availability &ge; 99.3%</td><td><a href="#ticketing-system--ch15">Ch 15 b, d</a></td></tr>
+        <tr><td>Sample 2</td><td>25,000 R / 2,500 W, normal skew; p99 &le; 160 ms, availability &ge; 99.3%</td><td><a href="#ticketing-system--ch15">Ch 15 b, d, e</a></td></tr>
+        <tr><td>Sample 3</td><td>Same load; cost &le; $8,250/month</td><td><a href="#ticketing-system--ch15">Ch 15 g</a></td></tr>
+        <tr><td>Scale specs</td><td>Baseline 25K R / 2.5K W; drop surge 45K R / 28K reserve; 12 GB working set; single hot event_id</td><td><a href="#ticketing-system--ch15">Ch 15 d</a></td></tr>
+        <tr><td>SLO, points, cases</td><td>p99 &le; 160 ms, availability &ge; 99.3%; 1,500 points; 7 test cases</td><td><a href="#ticketing-system--ch15">Ch 15 a, e</a></td></tr>
+        <tr><td>Waves (hidden-case plan)</td><td>0&ndash;18 s browse; 18&ndash;40 s drop surge; 40&ndash;60 s primary DB crash</td><td><a href="#ticketing-system--ch15">Ch 15 b, e, f</a></td></tr>
+        <tr><td>Hints</td><td>Isolate hot event contention with atomic CAS / locks and quorum replicas; circuit breakers, backoff, connection pooling for chaos</td><td><a href="#ticketing-system--ch15">Ch 15 c, f</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+
+  <details class="vdet" style="--hue:var(--c9)">
+    <summary><span class="vnum">3</span><span class="vtitle"><b>Official docs consulted</b><small>Redis, PostgreSQL, Stripe, Cloudflare, Martin Kleppmann</small></span></summary>
+    <div class="vbody">
+      <p>Used to check facts beyond the handbook: the <code>SET</code> options and release script, the async-failover race, PostgreSQL synchronous replication (for HLD-301&rsquo;s RPO = 0), Cloudflare&rsquo;s waiting-room design, and Kleppmann&rsquo;s fencing example.</p>
+      <div class="tbl"><table><tr><th>Doc</th><th>What we took</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://redis.io/docs/latest/commands/set/">Redis SET</a></td><td>NX, PX, return values, lock pattern</td><td><a href="#ticketing-system--ch8">Ch 8</a></td></tr>
+        <tr><td><a href="https://redis.io/docs/latest/develop/clients/patterns/distributed-locks/">Redis distributed locks</a></td><td>Single-instance lock, failover race, DELEX</td><td><a href="#ticketing-system--ch8">Ch 8</a>, <a href="#ticketing-system--ch9">Ch 9</a></td></tr>
+        <tr><td><a href="https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html">Kleppmann</a></td><td>Fencing tokens 33/34; efficiency vs correctness</td><td><a href="#ticketing-system--ch9">Ch 9</a></td></tr>
+        <tr><td><a href="https://www.postgresql.org/docs/current/warm-standby.html">PostgreSQL warm standby</a></td><td>synchronous_commit, ANY/FIRST quorum, locks held until ack</td><td><a href="#ticketing-system--ch15">Ch 15</a></td></tr>
+        <tr><td><a href="https://blog.cloudflare.com/building-waiting-room-on-workers-and-durable-objects/">Cloudflare Waiting Room</a></td><td>Two-tier Durable Objects, buckets, wait formula</td><td><a href="#ticketing-system--ch11">Ch 11</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+  </div>
+</section>
+
+
+<section class="chapter" id="ticketing-system--words" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">B</div><div class="ch-label">Appendix</div><h2>Word list</h2></div>
+  <dl class="glossary">
+    <dt>3-D Secure</dt><dd>An extra bank check during card payment, such as approving in a banking app.</dd>
+    <dt>Admission budget</dt><dd>How many users per minute the waiting room may let into the site.</dd>
+    <dt>Atomic</dt><dd>Done as one indivisible step; nothing can happen in between.</dd>
+    <dt>Audit log (event-sourced)</dt><dd>An append-only record of every state change, used as evidence and history.</dd>
+    <dt>Availability zone (AZ)</dt><dd>A separate data centre within a cloud region, with its own power and network.</dd>
+    <dt>Boundary race</dt><dd>Payment succeeding just as the hold timer runs out.</dd>
+    <dt>BOTS Act</dt><dd>US law (2016) making it illegal to get around ticket-purchase controls.</dd>
+    <dt>Compensation</dt><dd>The &ldquo;undo&rdquo; step of a saga, such as a refund or release; a new action, not a rollback.</dd>
+    <dt>Contention</dt><dd>Many requests trying to change the same data at once.</dd>
+    <dt>Cookie replay</dt><dd>Copying one valid admitted cookie to many clients.</dd>
+    <dt>Dead-letter queue</dt><dd>Where messages go after failing repeatedly, for manual handling.</dd>
+    <dt>Durable Object</dt><dd>Cloudflare&rsquo;s small stateful program running at the edge.</dd>
+    <dt>Efficiency lock</dt><dd>A lock that only prevents wasted work; occasional failure is tolerable.</dd>
+    <dt>Correctness lock</dt><dd>A lock that prevents corruption; must be backed by a fencing token.</dd>
+    <dt>Fencing token</dt><dd>An increasing number checked by storage so that stale lock holders are rejected.</dd>
+    <dt>Hold</dt><dd>A temporary, timed claim on a seat during payment.</dd>
+    <dt>Idempotency key</dt><dd>A request id that makes retries safe: the work happens once.</dd>
+    <dt>Linearizable</dt><dd>Behaves as if there were one copy of the data and one order of operations.</dd>
+    <dt>Outbox (transactional)</dt><dd>An events table written in the same transaction as the data, then published.</dd>
+    <dt>p50 / p99</dt><dd>The time within which 50% / 99% of requests finish.</dd>
+    <dt>Redlock</dt><dd>A lock algorithm using a majority of five independent Redis nodes.</dd>
+    <dt>RPO</dt><dd>Recovery point objective: how much acknowledged data you may lose in a failure. RPO = 0 means none.</dd>
+    <dt>SafeTix</dt><dd>Ticketmaster&rsquo;s rotating encrypted barcode.</dd>
+    <dt>Saga</dt><dd>A multi-step process where each step has a compensation.</dd>
+    <dt>SET NX PX</dt><dd>Redis: set the key only if absent, with a millisecond expiry.</dd>
+    <dt>Synchronous replication</dt><dd>A commit is acknowledged only after a standby has stored it.</dd>
+    <dt>TTL</dt><dd>Time to live: an automatic expiry timer.</dd>
+    <dt>Two-phase commit (2PC)</dt><dd>A protocol where all participants PREPARE, then all COMMIT.</dd>
+    <dt>Verified Fan</dt><dd>Ticketmaster&rsquo;s pre-registration programme that hands codes to likely humans.</dd>
+    <dt>Virtual waiting room</dt><dd>An edge-hosted queue that admits users at a safe rate.</dd>
+    <dt>WAF</dt><dd>Web application firewall: filters malicious requests and scores bots.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="ticketing-system--quiz" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">C</div><div class="ch-label">Appendix</div><h2>Check yourself</h2></div>
+  <details class="q"><summary>What are the three seat states, and which moves are allowed?</summary><div><p>Available, held, sold. Reserve moves available &rarr; held (with a TTL). Payment plus a version check moves held &rarr; sold. TTL expiry or payment failure moves held &rarr; available. Refunds move sold &rarr; refunded &rarr; available when relisted.</p></div></details>
+  <details class="q"><summary>Why is <code>SET NX PX</code> preferred over <code>SELECT FOR UPDATE</code> at scale?</summary><div><p>Redis handles ~100K ops/s with sub-millisecond latency; a row lock caps at a few hundred writes/s per hot row because waiters queue. For 70K seats and 500K buyers, only Redis keeps up, with the database as the fence.</p></div></details>
+  <details class="q"><summary>Why does the release script compare the owner token before deleting?</summary><div><p>So a slow client whose lock already expired (and was re-acquired by someone else) cannot delete the new owner&rsquo;s lock.</p></div></details>
+  <details class="q"><summary>What is Kleppmann&rsquo;s core argument against Redlock for correctness?</summary><div><p>It has no fencing tokens and assumes bounded pauses and clock drift. A paused client can resume after its lease expired and write without detection. The fix is a monotonic token checked by storage.</p></div></details>
+  <details class="q"><summary>Why can&rsquo;t you use 2PC for seat reservation plus payment?</summary><div><p>Payment providers cannot be 2PC participants; you cannot PREPARE a card authorisation. Use a saga with compensations.</p></div></details>
+  <details class="q"><summary>A 10-minute hold, card auth p99 15 s. Arena asks for 5 minutes. Is that safe?</summary><div><p>Yes for cards: 300 s &divide; 15 s = 20&times; the p99 authorisation time. The confirm step still uses the version check for the rare boundary race.</p></div></details>
+  <details class="q"><summary>Work out the estimated wait for position 1,200,000 at 100,000 admissions per minute.</summary><div><p>1,200,000 &divide; 100,000 = 12 minutes, using the actual recent admission rate, not the theoretical maximum.</p></div></details>
+  <details class="q"><summary>How does Cloudflare split the global admission budget without per-request coordination?</summary><div><p>Each data centre gets a share proportional to its recent traffic share (the blog says two minutes earlier). Past data does not change, so delayed updates cannot cause large overshoots. Per-DC Durable Objects report to one global object.</p></div></details>
+  <details class="q"><summary>What caused the 2022 Eras Tour onsale failure?</summary><div><p>Bot traffic at three times the prior peak hit the Verified Fan code-validation service for the first time; about 15% of interactions errored. Inventory was not the failure point.</p></div></details>
+  <details class="q"><summary>What does the payment idempotency key protect against, and how is it built?</summary><div><p>Duplicate charges on retries. It is generated server-side at reservation time, e.g. <code>hash(user_id, seat_ids, attempt_nonce)</code>, stored with the saga, and reused on every retry; Stripe keeps the mapping for 24 hours.</p></div></details>
+  <details class="q"><summary>In HLD-301, why is Redis not enough on its own?</summary><div><p>FR-4 and RPO = 0 forbid losing a committed hold on a crash. Redis replicates asynchronously, so a failover can lose recent keys. The hold must commit to a synchronously replicated SQL database before we reply.</p></div></details>
+  <details class="q"><summary>Without the Redis filter, 1,000 buyers hit one seat in a second and each row lock is held 3 ms. What is the worst wait?</summary><div><p>About 1,000 &times; 3 ms = 3 s for the last waiter, far over the 160 ms p99. The filter turns 999 of them away in ~1 ms.</p></div></details>
+  <details class="q"><summary>What is the availability of LB 99.99% &times; gateway 99.95% &times; service 99.99% &times; DB 99.95%?</summary><div><p>0.9999 &times; 0.9995 &times; 0.9999 &times; 0.9995 &asymp; 0.9988, about 99.88%.</p></div></details>
+</section>
+
+
+<section class="chapter" id="ticketing-system--refs" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">D</div><div class="ch-label">Appendix</div><h2>References</h2></div>
+  <ol class="refs">
+    <li><a href="https://hld.handbook.academy/curriculum/case-studies/ticketing-system/">8.18 Design a Ticketing System (BookMyShow / Ticketmaster)</a><small>HLD Handbook · case study · CC BY-SA 4.0 · main source of chapters 1&ndash;14 and 16</small></li>
+    <li><a href="https://github.com/handbook-academy/engineering-handbook">handbook-academy/engineering-handbook</a><small>GitHub · full source text of the case study (CC BY-SA 4.0)</small></li>
+    <li><a href="https://www.hldarena.com/problems/flash-sale-tickets">HLD-301 Flash-Sale Concert Ticket Checkout</a><small>HLD Arena · practice problem spec · source of chapter 15 (solution is ours)</small></li>
+    <li><a href="https://redis.io/docs/latest/commands/set/">SET command</a><small>Redis · official docs</small></li>
+    <li><a href="https://redis.io/docs/latest/develop/clients/patterns/distributed-locks/">Distributed Locks with Redis</a><small>Redis · official docs · single-instance lock, failover race, Redlock</small></li>
+    <li><a href="https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html">How to do distributed locking</a><small>Martin Kleppmann, 2016 · fencing tokens</small></li>
+    <li><a href="https://www.postgresql.org/docs/current/warm-standby.html">Log-Shipping Standby Servers (synchronous replication)</a><small>PostgreSQL · official docs</small></li>
+    <li><a href="https://blog.cloudflare.com/building-waiting-room-on-workers-and-durable-objects/">Building Waiting Room on Workers and Durable Objects</a><small>Cloudflare blog, 2021</small></li>
+    <li><a href="https://stripe.com/blog/idempotency">Designing robust and predictable APIs with idempotency</a><small>Stripe engineering blog · cited by 8.18</small></li>
+    <li><a href="https://microservices.io/patterns/data/saga.html">Pattern: Saga</a><small>Chris Richardson · cited by 8.18</small></li>
+    <li><a href="https://temporal.io/blog/saga-pattern-made-easy">Saga Design Pattern Explained</a><small>Temporal blog · cited by 8.18</small></li>
+    <li><a href="https://learn.temporal.io/tutorials/python/trip-booking-app/">Build a trip booking application in Python</a><small>Temporal · cited by 8.18</small></li>
+    <li><a href="https://zookeeper.apache.org/doc/current/recipes.html">ZooKeeper Recipes: Locks</a><small>Apache ZooKeeper · cited by 8.18</small></li>
+    <li><a href="https://etcd.io/docs/v3.5/op-guide/performance/">etcd Performance</a><small>etcd docs · cited by 8.18</small></li>
+    <li><a href="https://redis.io/docs/latest/operate/oss_and_stack/management/optimization/benchmarks/">Redis benchmark</a><small>Redis docs · ~100K ops/s figure · cited by 8.18</small></li>
+    <li><a href="https://business.ticketmaster.com/press-release/taylor-swift-the-eras-tour-onsale-explained/">Taylor Swift | The Eras Tour Onsale Explained</a><small>Ticketmaster Business, 2022 · cited by 8.18</small></li>
+    <li><a href="https://www.semafor.com/article/01/24/2023/heres-how-ticketmaster-explained-the-taylor-swift-tour-debacle-to-congress">How Ticketmaster explained the debacle to Congress</a><small>Semafor, 2023 · cited by 8.18</small></li>
+    <li><a href="https://queue-it.com/smooth-scaling-podcast/ep017-virtual-waiting-room-architecture/">Queue-it&rsquo;s Virtual Waiting Room System Design</a><small>Queue-it podcast · cited by 8.18</small></li>
+    <li><a href="https://queue-it.com/blog/virtual-waiting-room/">Everything You Need to Know About Virtual Waiting Rooms</a><small>Queue-it · cited by 8.18</small></li>
+    <li><a href="https://business.ticketmaster.com/smart-queue/">Smart Queue</a><small>Ticketmaster Business · cited by 8.18</small></li>
+    <li><a href="https://business.ticketmaster.com/encrypted-ticketing-for-secure-fan-experiences/">Encrypted Ticketing with SafeTix</a><small>Ticketmaster Business · cited by 8.18</small></li>
+    <li><a href="https://www.congress.gov/114/plaws/publ274/PLAW-114publ274.htm">Better Online Ticket Sales Act of 2016</a><small>US Congress · cited by 8.18</small></li>
+    <li><a href="https://www.justice.gov/opa/pr/justice-department-sues-live-nation-ticketmaster-monopolizing-markets-across-live-concert">Justice Department Sues Live Nation-Ticketmaster</a><small>US DOJ, 2024 · cited by 8.18</small></li>
+  </ol>
+</section>
+<p class="origin">Notes made from the sources listed under References (mainly HLD Handbook case study 8.18, CC BY-SA 4.0, and the public HLD Arena HLD-301 spec), written for complete beginners. The HLD Arena solution is our own, not HLD Arena&rsquo;s official editorial. All credit for the original material goes to its authors. Related lessons: <a href="#rate-limiter">rate limiter</a>, <a href="#distributed-cache">distributed cache</a>, <a href="#payment-system">payment system</a>, <a href="#ecommerce-checkout">e-commerce checkout</a>.</p>
+</main>
+</html>

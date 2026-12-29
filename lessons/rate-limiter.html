@@ -1,0 +1,1421 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Design a distributed rate limiter</title>
+<!-- Loaded into ../index.html. Adapted from https://coderraj07.github.io/system-design-notes/core/rate-limiter.html by coderraj07, CC BY-SA 4.0 -->
+<main>
+
+
+<section class="chapter" id="rate-limiter--ch1" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">01</div><div class="ch-label">The problem</div><h2>The problem in plain words</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What a rate limiter does and who needs one</li><li>Why counting gets hard when there are hundreds of servers</li><li>The one rule that matters most: the limiter must never take the API down</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/rate-limiter/#intuition">Read · HLD 8.2 Intuition</a></div>
+
+  <p>A company offers an <b>API</b>: a web address that programs call to get work done, such as &ldquo;charge this card&rdquo; or &ldquo;send this message&rdquo;. Thousands of customers call it. Most behave. A few do not: one customer&rsquo;s script has a bug and calls 5,000 times a second, a scraper tries to copy the whole catalogue, an attacker tries a million passwords.</p>
+  <p>A <b>rate limiter</b> is the part of the system that counts how many requests each caller made recently and says <b>allow</b> or <b>reject</b>. A rejected request gets the HTTP status <code>429 Too Many Requests</code> and a hint about when to try again. The limit is usually written as &ldquo;N requests per time window&rdquo;, for example <b>100 requests per minute per user</b>.</p>
+  <p>Why bother? Three reasons:</p>
+  <ul>
+    <li><b>Fairness.</b> One noisy customer must not slow down everyone else.</li>
+    <li><b>Protection.</b> Servers and databases have a maximum speed. Past it, they fall over for everyone.</li>
+    <li><b>Business rules.</b> A free plan gets 100 calls a minute, a paid plan 1,000, an enterprise plan 10,000. The limiter enforces what customers pay for. These are called <b>quota tiers</b>.</li>
+  </ul>
+
+  <div class="story"><p>Think of a bakery with a punch card: 10 free coffees a month. With one shop and one cashier, the cashier just looks at the card. Now open 500 shops. A customer can walk into any of them. How does the cashier in shop 347 know the customer already used 8 punches elsewhere today? Phoning head office on every order works, but every coffee now waits for a phone call. Smarter: each shop keeps a small stash of pre-approved punches borrowed from head office, and phones only when the stash runs out. And if head office&rsquo;s phone line dies, you still serve the coffee and sort it out later. That is this whole lesson in one picture (the handbook uses the same bakery idea).</p></div>
+
+  <p>Map the story to computers. The shops are <b>API gateway</b> servers. Head office is a shared, very fast counter store, usually <b>Redis</b>. The punch card is a <b>token bucket</b>. The stash is a <b>local chunk</b> of tokens. &ldquo;Serve the coffee anyway&rdquo; is called <b>fail open</b>.</p>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 270" role="img" aria-label="Clients send requests to a rate limiter at the gateway; well-behaved traffic reaches the API, the noisy client gets 429">
+      <defs><marker id="rl-a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="80" y="24" text-anchor="middle" class="d-th">CALLERS</text>
+      <rect x="15" y="40" width="130" height="46" rx="10" class="d-box"/><text x="80" y="62" text-anchor="middle" class="d-tb">Shop app</text><text x="80" y="78" text-anchor="middle" class="d-ts">20 req/min</text>
+      <rect x="15" y="110" width="130" height="46" rx="10" class="d-box"/><text x="80" y="132" text-anchor="middle" class="d-tb">Mobile app</text><text x="80" y="148" text-anchor="middle" class="d-ts">60 req/min</text>
+      <rect x="15" y="180" width="130" height="56" rx="10" class="d-soft"/><text x="80" y="202" text-anchor="middle" class="d-tb">Buggy script</text><text x="80" y="220" text-anchor="middle" class="d-ts">5,000 req/s</text>
+      <line x1="145" y1="63" x2="256" y2="115" class="d-line" marker-end="url(#rl-a1)"/>
+      <line x1="145" y1="133" x2="256" y2="133" class="d-line" marker-end="url(#rl-a1)"/>
+      <line x1="145" y1="205" x2="256" y2="152" class="d-hue" marker-end="url(#rl-a1)"/>
+      <rect x="260" y="80" width="170" height="110" rx="14" class="d-soft"/>
+      <text x="345" y="110" text-anchor="middle" class="d-tb">Rate limiter</text>
+      <text x="345" y="132" text-anchor="middle" class="d-ts">count per caller</text>
+      <text x="345" y="150" text-anchor="middle" class="d-ts">compare with limit</text>
+      <text x="345" y="168" text-anchor="middle" class="d-ts">allow or 429</text>
+      <line x1="430" y1="120" x2="526" y2="120" class="d-good" marker-end="url(#rl-a1)"/>
+      <text x="478" y="110" text-anchor="middle" class="d-tm">allowed</text>
+      <rect x="530" y="90" width="135" height="60" rx="10" class="d-box"/><text x="597" y="116" text-anchor="middle" class="d-tb">Your API</text><text x="597" y="134" text-anchor="middle" class="d-ts">stays healthy</text>
+      <path d="M345,190 L345,240 L150,240" class="d-bad" marker-end="url(#rl-a1)"/>
+      <text x="250" y="232" text-anchor="middle" class="d-tm">429 + Retry-After</text>
+    </svg>
+    <figcaption>The limiter sits in front of the API. Normal callers pass. The caller over its limit gets 429 and a &ldquo;try again in N seconds&rdquo; hint, so the API never sees the flood.</figcaption>
+  </figure>
+
+  <h3>Why it is hard</h3>
+  <p>On one server, a rate limiter is ten lines of code: a dictionary from user to counter. Real APIs run on many servers behind a <a href="#blocks-traffic">load balancer</a>, and any request can land on any server. The handbook&rsquo;s example fleet is <b>500 gateway nodes</b> taking <b>1 million decisions per second</b>. Three forces pull against each other:</p>
+  <ol class="steps">
+    <li><b>One logical limit, many servers.</b> &ldquo;100 per minute&rdquo; must mean 100 across all 500 servers, not 100 on each (that would be 50,000).</li>
+    <li><b>Speed.</b> The check runs on every request. If it adds 20 ms, every API call gets 20 ms slower. The handbook&rsquo;s target is under 10 ms at p99, and under 1 ms for cached decisions at the edge.</li>
+    <li><b>Safety.</b> If the shared counter store breaks, the limiter must not reject everything. A protective system that causes an outage has failed at its only job.</li>
+  </ol>
+  <div class="note key"><span class="k">Remember this</span><p>The handbook&rsquo;s headline: <b>the algorithm is the easy part</b>. Token bucket, sliding window counter and GCRA all count in constant memory. The hard parts are keeping one limit across a fleet without a network call per request, and behaving well when things fail. That is what interviewers probe.</p></div>
+  <p>Related lessons: the limiter usually lives inside an <a href="#api-gateway">API gateway</a>, stores counters in a <a href="#distributed-cache">distributed cache</a>, and the same ideas reappear in an <a href="#llm-gateway">LLM gateway</a> (token budgets per team) and a <a href="#multi-tenant-saas">multi-tenant SaaS platform</a> (noisy neighbours).</p>
+</section>
+
+
+<section class="chapter" id="rate-limiter--ch2" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">02</div><div class="ch-label">Vocabulary</div><h2>Words you need first</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>A small glossary of every term this lesson leans on</li><li>Where to learn each building block in the foundations lessons</li></ul></div>
+  <p>Read this once now; come back when a word feels fuzzy. Every term is also in the <a href="#rate-limiter--words">word list</a> at the end.</p>
+  <div class="tbl"><table>
+    <tr><th>Word</th><th>Plain meaning</th><th>Learn more</th></tr>
+    <tr><td><b>Gateway</b></td><td>The server every request passes through first. It checks who you are, applies limits, and forwards the request to the right service.</td><td><a href="#blocks-traffic">Traffic and caching</a>, <a href="#api-gateway">API gateway</a></td></tr>
+    <tr><td><b>Load balancer</b></td><td>Spreads incoming requests across many identical servers.</td><td><a href="#blocks-traffic">Traffic and caching</a></td></tr>
+    <tr><td><b>Cache / Redis</b></td><td>A store kept in memory (RAM), so reads and writes take well under a millisecond. Redis is the most common one, and it can run small scripts on the server.</td><td><a href="#blocks-traffic">Traffic and caching</a></td></tr>
+    <tr><td><b>Shard</b></td><td>One slice of the data. Many shards spread the load over many machines.</td><td><a href="#blocks-data">Storing data</a></td></tr>
+    <tr><td><b>Replica</b></td><td>A copy of a shard on another machine, ready to take over if the main one dies.</td><td><a href="#blocks-data">Storing data</a></td></tr>
+    <tr><td><b>Atomic</b></td><td>Done as one indivisible step: no other request can sneak in halfway.</td><td><a href="#blocks-data">Storing data</a></td></tr>
+    <tr><td><b>Window</b></td><td>The time span a limit counts over: one second, one minute, one day.</td><td><a href="#blocks-async">Async, real-time and files</a> (rate limiting)</td></tr>
+    <tr><td><b>Burst</b></td><td>A short spike of requests close together, such as a batch import.</td><td>Chapter 8</td></tr>
+    <tr><td><b>p99 latency</b></td><td>99 out of 100 requests finish faster than this. It shows the slow tail, not the average.</td><td><a href="#numbers-and-estimation">Numbers and estimation</a></td></tr>
+    <tr><td><b>Idempotency key</b></td><td>A unique id the client attaches to a request so a retry of the same request is recognised and not counted twice.</td><td><a href="#blocks-async">Async, real-time and files</a></td></tr>
+    <tr><td><b>Fail open / fail closed</b></td><td>When the limiter itself is broken: fail open lets requests through; fail closed blocks them.</td><td>Chapter 11</td></tr>
+    <tr><td><b>Circuit breaker</b></td><td>A switch in code that stops calling a broken dependency for a while, so errors do not pile up.</td><td>Chapter 11</td></tr>
+    <tr><td><b>Consistent hashing</b></td><td>A way to map keys to servers so adding a server moves only a few keys.</td><td><a href="#blocks-data">Storing data</a></td></tr>
+    <tr><td><b>etcd / Consul</b></td><td>Small, very reliable stores for configuration. Servers can &ldquo;watch&rdquo; a key and get told the moment it changes.</td><td><a href="#unique-id-generator">Unique ID generator</a> (leases)</td></tr>
+    <tr><td><b>Anycast / PoP</b></td><td>A PoP (point of presence) is a data centre near users. Anycast sends each user to the nearest PoP using one shared IP address.</td><td><a href="#blocks-traffic">Traffic and caching</a> (CDNs)</td></tr>
+  </table></div>
+  <div class="note tip"><span class="k">Tip</span><p>If &ldquo;p99&rdquo;, &ldquo;QPS&rdquo; or &ldquo;nines of availability&rdquo; are new to you, read <a href="#numbers-and-estimation">Numbers, latency and estimation</a> first. This lesson uses them on every page.</p></div>
+</section>
+
+
+<section class="chapter" id="rate-limiter--ch3" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">03</div><div class="ch-label">Requirements</div><h2>What exactly are we building?</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The six clarifying questions to ask before drawing anything</li><li>Functional and non-functional requirements, with numbers</li><li>What HLD Arena&rsquo;s version adds, and what is out of scope</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/rate-limiter/#requirements">Read · HLD 8.2 Requirements</a></div>
+  <p>In an interview, the first five minutes are questions. Each answer changes the design. Here are the handbook&rsquo;s six, with the assumption we will use:</p>
+  <div class="tbl"><table>
+    <tr><th>Ask</th><th>Assume</th><th>Why it matters</th></tr>
+    <tr><td>What kinds of limits?</td><td>Per-user limits (for example 100/min), per-endpoint caps, and fleet-wide load shedding. Several limits checked on each request, like GitHub&rsquo;s primary and secondary limits.</td><td>Multiple dimensions means several counters per request.</td></tr>
+    <tr><td>Latency budget for the check?</td><td>p99 under 10 ms at the origin; under 1 ms at the edge for cached decisions.</td><td>Rules out a database round trip per request.</td></tr>
+    <tr><td>Fail open or fail closed?</td><td>Fail open by default. Fail closed only on security endpoints: login, one-time passwords (OTP), account creation.</td><td>Decides behaviour during outages.</td></tr>
+    <tr><td>Multi-region?</td><td>Yes. Each region has its own Redis cluster. Per-IP limits stay local to a PoP (anycast keeps an IP on the same PoP). Per-user limits use the regional Redis.</td><td>Avoids slow cross-region coordination.</td></tr>
+    <tr><td>Do retries use up quota?</td><td>No. Idempotency keys stop double counting.</td><td>Adds an idempotency cache.</td></tr>
+    <tr><td>Which response headers?</td><td><code>X-RateLimit-Limit</code>, <code>X-RateLimit-Remaining</code>, <code>X-RateLimit-Reset</code>, <code>Retry-After</code> (seconds to wait, with random jitter), following the IETF draft on rate-limit headers.</td><td>Lets good clients slow themselves down.</td></tr>
+  </table></div>
+
+  <h3>Functional requirements (what it must do)</h3>
+  <ol>
+    <li>Accept or reject each request based on the caller&rsquo;s remaining quota in the current window.</li>
+    <li>Return the remaining quota and reset time in response headers.</li>
+    <li>Support several limit dimensions per request: per user, per endpoint, per IP address.</li>
+    <li>Change rules (new limits, plan upgrades) without restarting anything. AWS API Gateway&rsquo;s usage plans work this way: per-key throttles and quotas you can adjust at runtime.</li>
+    <li><b>Shadow mode</b>: a new rule logs what it <i>would</i> block without blocking, so you can test it on real traffic (a &ldquo;dark launch&rdquo;).</li>
+  </ol>
+  <h3>Non-functional requirements (how well it must do it)</h3>
+  <div class="tbl"><table>
+    <tr><th>Quality</th><th>Target</th><th>In plain words</th></tr>
+    <tr><td>Load</td><td>1M+ decisions/s across the fleet; 100K+ RPS on a single key for hot tenants</td><td>Huge totals, and some single customers are huge too</td></tr>
+    <tr><td>Latency</td><td>p99 &lt; 10 ms (origin); &lt; 1 ms for cached over-limit decisions (edge)</td><td>The check must be nearly invisible</td></tr>
+    <tr><td>Availability</td><td>99.99%</td><td>The limiter must never be why the API is down</td></tr>
+    <tr><td>Accuracy</td><td>Within 6% of the true rate with two tiers; exact with single-tier Redis Lua</td><td>Small overshoot is fine</td></tr>
+    <tr><td>Consistency</td><td>Approximate; a user may briefly exceed the limit by one chunk</td><td>We trade exactness for speed</td></tr>
+  </table></div>
+
+  <h3>What HLD Arena adds</h3>
+  <p>Arena problem HLD-101 phrases the same system as a service with four requirements (chapter 14 solves it): <code>POST /v1/check</code> to test and use quota, <code>GET /v1/quota/{api_key}</code> to read what is left, <code>PATCH</code>/<code>DELETE</code> on an api_key with bounded TTL or explicit cache invalidation, and <b>counters and rules must survive one state node crashing</b>. Its consistency model allows <b>under 1 second of window drift</b> across gateway PoPs, but rule configs must be durably stored. HLD-132 (chapter 15) is the sister problem: an IP blocklist and reputation lookup that gateways call on every connection.</p>
+  <div class="note careful"><span class="k">Out of scope</span><ul><li>Full bot detection and machine-learning abuse scoring (we only consume its verdicts; see chapter 15).</li><li>Billing and invoicing (we count requests; a metering system bills them).</li><li>DDoS scrubbing at the network layer (packets, not API calls).</li><li>Authentication itself: we assume the gateway already knows the user or api_key.</li></ul></div>
+</section>
+
+
+<section class="chapter" id="rate-limiter--ch4" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">04</div><div class="ch-label">Estimates</div><h2>Back-of-the-envelope estimates</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Decisions per second, Redis operations, memory and shard count, worked step by step</li><li>Why the chunk trick cuts Redis load by 10&times;</li><li>The hidden big item: the idempotency cache</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/rate-limiter/#capacity-estimation">Read · HLD 8.2 Capacity estimation</a></div>
+  <p>Estimates tell you which part will break first. Do them out loud, with round numbers. (How to do this kind of maths is taught in <a href="#numbers-and-estimation">Numbers, latency and estimation</a>.)</p>
+
+  <h3>Traffic</h3>
+  <ol class="steps">
+    <li><b>Fleet decisions.</b> 500 gateway nodes &times; 2,000 requests per second per node = <b>1,000,000 decisions/s</b> at peak. Every request needs a decision.</li>
+    <li><b>Redis load without local caching.</b> One Lua call (<code>EVALSHA</code>) per decision = <b>1,000,000 Redis ops/s</b>.</li>
+    <li><b>Redis load with 10-token chunks.</b> Each gateway borrows 10 tokens per call, so one Redis call serves 10 requests: 1,000,000 &divide; 10 = <b>100,000 Redis ops/s</b>. A 10&times; cut.</li>
+    <li><b>Average versus peak.</b> If 1M/s is the peak and peak is about 2&times; average (an assumption), the daily average is ~500K/s, which is 500,000 &times; 86,400 s &asymp; <b>43 billion decisions per day</b>.</li>
+  </ol>
+
+  <h3>Memory for counters</h3>
+  <ol class="steps">
+    <li><b>Active keys.</b> 5 million users active within any 1-minute window = <b>5M keys</b>.</li>
+    <li><b>Bytes per key.</b> A token bucket is a Redis hash with two numbers: <code>tokens</code> (8 bytes) and <code>last</code> refill time (8 bytes), plus about 64 bytes of Redis key overhead &asymp; <b>80 bytes</b>.</li>
+    <li><b>Total.</b> 5,000,000 &times; 80 B = 400,000,000 B &asymp; <b>400 MB</b>. That fits in the RAM of one small server. Memory is <i>not</i> the problem; operations per second are.</li>
+  </ol>
+
+  <h3>How many Redis shards?</h3>
+  <p>A single Redis instance handles about <b>100,000+ simple INCR operations per second</b> in the official <code>redis-benchmark</code> tool without pipelining. A vendor test reached 1.2M ops/s on one cluster with heavy pipelining (75 commands per batch). Lua scripts do more work than one INCR, so the handbook plans conservatively at <b>~6,000 Lua ops/s per shard</b>:</p>
+  <p><b>100,000 ops/s &divide; 6,000 ops/s per shard &asymp; 17 shards</b>, so plan <b>16&ndash;30 shards</b> (the upper end leaves room for hot keys and failover). Each shard gets one replica, so 32&ndash;60 Redis processes in total.</p>
+
+  <h3>Bandwidth</h3>
+  <p>A check call carries a key, a cost and a timestamp, and returns allowed/remaining: call it ~300 bytes round trip (assumption). 100,000 Redis calls/s &times; 300 B = <b>30 MB/s</b> into the Redis tier, about 240 Mbit/s. Fine for 16+ servers.</p>
+
+  <h3>The idempotency cache: the item people forget</h3>
+  <p>The design caches <code>(idempotency_key &rarr; decision)</code> for 24 hours so retries are free. Only mutating requests carry these keys. Assume 1% of the 500K/s average carries one (assumption): 5,000/s &times; 86,400 s = 432M keys a day. At ~100 bytes each, that is <b>~43 GB</b> of Redis memory, about 100&times; the counter memory. So keep it in its own Redis cluster, with a TTL, and only for mutating endpoints.</p>
+
+  <div class="tbl"><table>
+    <tr><th>Metric</th><th>Value</th><th>How we got it</th></tr>
+    <tr><td>Gateway nodes</td><td>500</td><td>Fleet size for a large API platform (given)</td></tr>
+    <tr><td>Peak decisions/s</td><td>1M</td><td>500 &times; 2,000</td></tr>
+    <tr><td>Redis ops/s, no local cache</td><td>1M</td><td>1 EVALSHA per decision</td></tr>
+    <tr><td>Redis ops/s, 10-token chunks</td><td>100K</td><td>1M &divide; 10</td></tr>
+    <tr><td>Active keys</td><td>5M</td><td>5M users per minute (given)</td></tr>
+    <tr><td>Memory per key</td><td>~80 B</td><td>8 + 8 + ~64 overhead</td></tr>
+    <tr><td>Counter memory</td><td>~400 MB</td><td>5M &times; 80 B</td></tr>
+    <tr><td>Redis shards</td><td>16&ndash;30</td><td>100K &divide; ~6K per shard, plus headroom</td></tr>
+    <tr><td>Idempotency cache</td><td>~43 GB</td><td>1% of 500K/s for 24 h at 100 B (our assumption)</td></tr>
+  </table></div>
+  <div class="note interview"><span class="k">Interview angle</span><p>Say the punchline: &ldquo;Memory is tiny, 400 MB. The pressure is operations per second. One Redis call per request would be 1M ops/s; borrowing tokens in chunks of 10 cuts that to 100K, which ~16 shards handle comfortably.&rdquo;</p></div>
+</section>
+
+
+<section class="chapter" id="rate-limiter--ch5" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">05</div><div class="ch-label">API</div><h2>API design</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The three endpoints of the rate-limit service: check, status, config</li><li>The headers every API response carries, and why</li><li>How the cost field enables weighted limits</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/rate-limiter/#api-and-data-model">Read · HLD 8.2 API and data model</a></div>
+  <p>The rate limiter is usually an internal service that the gateway calls. Users never call it directly; they only see its effect in headers and 429s. Three endpoints cover everything (shapes from the handbook, explained here):</p>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Asks &ldquo;may user u_42 make one more call to <code>/v1/charges</code>?&rdquo; and, if yes, uses up quota in the same step.</p>
+    <div class="code"><pre><code>POST /v1/ratelimit/check
+X-Idempotency-Key: 9f1c2e7a-4b1d-4f0e-9a51-2c8d7e3b6a10
+{ "user_id": "u_42", "endpoint": "/v1/charges", "cost": 1 }
+
+200 { "allowed": true,  "remaining": 87, "reset_at": 1714473660 }
+429 { "allowed": false, "remaining": 0,  "retry_after": 27 }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>X-Idempotency-Key</dt><dd>a unique id per logical request. If the gateway retries after a network blip, the same key returns the cached decision and does not burn another token</dd>
+      <dt>user_id, endpoint</dt><dd>the <b>dimensions</b>: which counters to check. More can be added (IP, region, plan)</dd>
+      <dt>cost</dt><dd>how many tokens this request uses. Normally 1; an expensive query might cost 5&ndash;50 (chapter 11, Shopify-style cost limits)</dd>
+      <dt>remaining, reset_at</dt><dd>tokens left, and the Unix time (seconds) when the quota is full again</dd>
+      <dt>retry_after</dt><dd>seconds the client should wait before trying again</dd>
+    </dl>
+    <p class="result"><b>So:</b> one call both checks and spends. Splitting it into &ldquo;check&rdquo; then &ldquo;spend&rdquo; would let two requests both see the last token (chapter 9).</p>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Reads every limit that applies to a user, without spending anything. Dashboards and support tools use it.</p>
+    <div class="code"><pre><code>GET /v1/ratelimit/status/u_42
+
+200 { "limits": [
+  { "name": "api_rate", "limit": 100, "remaining": 87, "reset_at": 1714473660 }
+] }</code></pre><button class="copy" type="button">Copy</button></div>
+    <p class="result"><b>So:</b> a read-only view. It may be a fraction of a second stale, which is fine.</p>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Creates or changes a rule: &ldquo;each user gets 100 per minute, bursts up to 150, using token bucket&rdquo;. Takes effect without a restart.</p>
+    <div class="code"><pre><code>PUT /v1/ratelimit/config/r_abc
+{ "key_pattern": "user:{user_id}", "algorithm": "token_bucket",
+  "rate": 100, "burst": 150, "window": "1m" }
+
+200 { "rule_id": "r_abc", "status": "active" }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>key_pattern</dt><dd>how to build the counter&rsquo;s key from request fields; <code>{user_id}</code> is filled in per request</dd>
+      <dt>algorithm</dt><dd>token_bucket, sliding_window or gcra (chapter 8)</dd>
+      <dt>rate, burst, window</dt><dd>refill speed (100 per minute), bucket size (150), and the time unit</dd>
+      <dt>status</dt><dd>could also be <code>shadow</code>: log decisions, do not enforce</dd>
+    </dl>
+  </div>
+
+  <h3>Headers on every API response</h3>
+  <p>After the check, the gateway adds these headers to the real API response. X (Twitter) API v2 returns per-endpoint <code>x-rate-limit-*</code> headers the same way, so clients can slow down <i>before</i> they hit 429:</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Tells the client its limit, what is left, when it resets, and (on a 429) how long to wait.</p>
+    <div class="code"><pre><code>X-RateLimit-Limit: 100
+X-RateLimit-Remaining: 87
+X-RateLimit-Reset: 1714473660
+Retry-After: 27</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>Retry-After</dt><dd>given as <b>delay-seconds with jitter</b> (a small random extra), not an exact clock time. If every blocked client got &ldquo;retry at 12:00:00&rdquo;, they would all come back in the same second (the thundering herd, chapter 11)</dd>
+      <dt>RateLimit / RateLimit-Policy</dt><dd>the newer IETF draft (draft-ietf-httpapi-ratelimit-headers-10, September 2025) defines these structured headers. Send both old and new during a transition</dd>
+    </dl>
+  </div>
+</section>
+
+
+<section class="chapter" id="rate-limiter--ch6" style="--hue:var(--c6)">
+  <div class="ch-head"><div class="ch-num">06</div><div class="ch-label">Data</div><h2>Data model: where every number lives</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The Redis hash for a token bucket, the idempotency cache, and the rule store</li><li>Why there is no relational database on the hot path</li><li>How keys spread over Redis Cluster shards, and why hash tags matter</li></ul></div>
+  <p>Three kinds of data, three stores, each chosen for one reason:</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Shows the three kinds of state the limiter keeps, in Redis and etcd syntax.</p>
+    <div class="code"><pre><code><span class="c">-- 1. Token bucket per limit key (Redis hash)</span>
+HSET ratelimit:user:u_42:api_rate  tokens 87.0  last 1714473633000
+PEXPIRE ratelimit:user:u_42:api_rate 120000      <span class="c">-- 2 x window, then vanish</span>
+
+<span class="c">-- 2. Idempotency cache (Redis string, 24 h)</span>
+SETEX idem:9f1c2e7a-... 86400 '{"allowed":true,"remaining":87}'
+
+<span class="c">-- 3. Rule configuration (etcd / Consul, watched by gateways)</span>
+/ratelimit/rules/r_abc -&gt; { "key_pattern": "user:{user_id}", "algorithm": "token_bucket",
+                           "rate": 100, "burst": 150, "unit": "minute" }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>tokens</dt><dd>how many requests the user may still make right now. A float, because refill adds fractions (100 per minute = 1.667 per second)</dd>
+      <dt>last</dt><dd>when we last refilled, in milliseconds. Next time, refill = time passed &times; rate</dd>
+      <dt>PEXPIRE</dt><dd>idle buckets delete themselves. A user who stops calling costs zero memory after 2 minutes</dd>
+      <dt>SETEX idem:</dt><dd>stores the decision under the idempotency key for 86,400 s (24 h)</dd>
+      <dt>/ratelimit/rules/</dt><dd>rules live in a config store that pushes changes to every gateway (hot reload)</dd>
+    </dl>
+    <p class="result"><b>So:</b> counters are short-lived and fast (Redis), rules are small and must be durable (etcd/Consul), and nothing touches a relational database per request.</p>
+  </div>
+
+  <h3>Why not Postgres for counters?</h3>
+  <p>The handbook is blunt: a relational database adds <b>10&ndash;50 ms per check</b> and collapses under contention. Every request for user u_42 updates the same row, so that row becomes the hottest row in the database and requests queue behind its lock. Redis keeps everything in RAM and runs each command one at a time on a single thread, so there is no lock to fight over. (SQL vs in-memory stores are compared in <a href="#blocks-data">Storing data</a>.)</p>
+  <div class="note careful"><span class="k">Watch out</span><p>The simple fixed-window recipe is <code>INCR key</code> then <code>EXPIRE key 60</code>. Redis&rsquo;s own docs point out the race: if the client crashes between the two commands, the key never expires and the user is blocked forever. Do both inside one Lua script, or use <code>SET key 0 EX 60 NX</code> first.</p></div>
+
+  <h3>Partition key and sharding</h3>
+  <p>Redis Cluster splits the key space into <b>16,384 hash slots</b>. Each key goes to slot <code>CRC16(key) mod 16384</code>, and each shard owns a range of slots. So <code>ratelimit:user:u_42:api_rate</code> lands on one shard, and all its requests hit that shard. That is the <b>partition key</b>: the user (or api_key). Learn the general idea in <a href="#blocks-data">Storing data</a> (sharding and consistent hashing).</p>
+  <p>One catch: a Lua script that touches several keys only works if they are in the <b>same slot</b>. To check &ldquo;per-user&rdquo; and &ldquo;per-user-per-endpoint&rdquo; in one atomic call, wrap the shared part in braces, a <b>hash tag</b>: <code>rl:{u_42}:api_rate</code> and <code>rl:{u_42}:charges</code>. Redis hashes only the text inside <code>{}</code>, so both land together.</p>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 300" role="img" aria-label="Keys are hashed with CRC16 mod 16384 into slots; slot ranges belong to shards, each with a replica">
+      <defs><marker id="rl-a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="100" y="24" text-anchor="middle" class="d-th">KEYS</text>
+      <rect x="10" y="40" width="185" height="36" rx="8" class="d-box"/><text x="102" y="63" text-anchor="middle" class="d-tm">rl:{u_42}:api_rate</text>
+      <rect x="10" y="86" width="185" height="36" rx="8" class="d-box"/><text x="102" y="109" text-anchor="middle" class="d-tm">rl:{u_42}:charges</text>
+      <rect x="10" y="132" width="185" height="36" rx="8" class="d-box"/><text x="102" y="155" text-anchor="middle" class="d-tm">rl:{u_77}:api_rate</text>
+      <rect x="10" y="178" width="185" height="36" rx="8" class="d-box"/><text x="102" y="201" text-anchor="middle" class="d-tm">rl:{ip_9.8.7.6}</text>
+      <rect x="235" y="90" width="150" height="70" rx="12" class="d-soft"/>
+      <text x="310" y="118" text-anchor="middle" class="d-tb">CRC16(tag)</text>
+      <text x="310" y="140" text-anchor="middle" class="d-tm">mod 16384</text>
+      <line x1="195" y1="58" x2="233" y2="105" class="d-line" marker-end="url(#rl-a2)"/>
+      <line x1="195" y1="104" x2="233" y2="118" class="d-line" marker-end="url(#rl-a2)"/>
+      <line x1="195" y1="150" x2="233" y2="138" class="d-line" marker-end="url(#rl-a2)"/>
+      <line x1="195" y1="196" x2="233" y2="150" class="d-line" marker-end="url(#rl-a2)"/>
+      <text x="575" y="24" text-anchor="middle" class="d-th">SHARDS (PRIMARY + REPLICA)</text>
+      <rect x="450" y="40" width="120" height="50" rx="10" class="d-box"/><text x="510" y="62" text-anchor="middle" class="d-tb">Shard 1</text><text x="510" y="80" text-anchor="middle" class="d-ts">slots 0&ndash;5460</text>
+      <rect x="585" y="45" width="85" height="40" rx="8" class="d-box d-dash"/><text x="627" y="70" text-anchor="middle" class="d-ts">replica</text>
+      <rect x="450" y="115" width="120" height="50" rx="10" class="d-soft"/><text x="510" y="137" text-anchor="middle" class="d-tb">Shard 2</text><text x="510" y="155" text-anchor="middle" class="d-ts">slots 5461&ndash;10922</text>
+      <rect x="585" y="120" width="85" height="40" rx="8" class="d-box d-dash"/><text x="627" y="145" text-anchor="middle" class="d-ts">replica</text>
+      <rect x="450" y="190" width="120" height="50" rx="10" class="d-box"/><text x="510" y="212" text-anchor="middle" class="d-tb">Shard 3</text><text x="510" y="230" text-anchor="middle" class="d-ts">slots 10923&ndash;16383</text>
+      <rect x="585" y="195" width="85" height="40" rx="8" class="d-box d-dash"/><text x="627" y="220" text-anchor="middle" class="d-ts">replica</text>
+      <line x1="385" y1="115" x2="448" y2="70" class="d-line" marker-end="url(#rl-a2)"/>
+      <line x1="385" y1="125" x2="448" y2="140" class="d-hue" marker-end="url(#rl-a2)"/>
+      <line x1="385" y1="140" x2="448" y2="210" class="d-line" marker-end="url(#rl-a2)"/>
+      <text x="340" y="270" text-anchor="middle" class="d-ts">Both u_42 keys share the tag {u_42}, so they land in the same slot and one Lua script can update both atomically.</text>
+    </svg>
+    <figcaption>Redis Cluster places each key by hashing it into one of 16,384 slots. With 30 shards, each owns about 546 slots, so one shard failing touches about 1 in 30 users (3.3%).</figcaption>
+  </figure>
+</section>
+
+
+<section class="chapter" id="rate-limiter--ch7" style="--hue:var(--c7)">
+  <div class="ch-head"><div class="ch-num">07</div><div class="ch-label">Architecture</div><h2>High-level architecture and the life of a request</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The six boxes: load balancer, gateway fleet, rate-limit service, Redis Cluster, replicas, config store</li><li>The check path, the config path and the failure path, step by step</li><li>A sequence diagram of one request that borrows a chunk</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/rate-limiter/#high-level-architecture">Read · HLD 8.2 High-level architecture</a></div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 370" role="img" aria-label="Clients, load balancer, gateway fleet with local bucket cache, upstream API, rate-limit service, Redis cluster with replicas, and etcd or Consul config store">
+      <defs><marker id="rl-a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <path d="M325,40 L325,26 L55,26 L55,68" class="d-bad" marker-end="url(#rl-a3)"/>
+      <text x="190" y="20" text-anchor="middle" class="d-tm">429 + X-RateLimit headers</text>
+      <rect x="10" y="70" width="90" height="50" rx="10" class="d-box"/><text x="55" y="100" text-anchor="middle" class="d-tb">Clients</text>
+      <line x1="100" y1="95" x2="123" y2="95" class="d-line" marker-end="url(#rl-a3)"/>
+      <rect x="125" y="70" width="95" height="50" rx="10" class="d-box"/><text x="172" y="92" text-anchor="middle" class="d-tb">Load</text><text x="172" y="110" text-anchor="middle" class="d-tb">balancer</text>
+      <line x1="220" y1="95" x2="243" y2="95" class="d-line" marker-end="url(#rl-a3)"/>
+      <rect x="245" y="40" width="160" height="110" rx="14" class="d-soft"/>
+      <text x="325" y="66" text-anchor="middle" class="d-tb">API gateway fleet</text>
+      <text x="325" y="88" text-anchor="middle" class="d-ts">500 Envoy nodes</text>
+      <text x="325" y="108" text-anchor="middle" class="d-ts">local bucket cache</text>
+      <text x="325" y="128" text-anchor="middle" class="d-ts">over-limit cache</text>
+      <line x1="405" y1="88" x2="553" y2="88" class="d-good" marker-end="url(#rl-a3)"/>
+      <text x="480" y="78" text-anchor="middle" class="d-tm">fast path</text>
+      <rect x="555" y="60" width="130" height="56" rx="10" class="d-box"/><text x="620" y="84" text-anchor="middle" class="d-tb">Upstream API</text><text x="620" y="102" text-anchor="middle" class="d-ts">real services</text>
+      <line x1="325" y1="150" x2="325" y2="213" class="d-line" marker-end="url(#rl-a3)"/>
+      <text x="335" y="178" class="d-tm">local empty:</text><text x="335" y="194" class="d-tm">gRPC Check</text>
+      <rect x="245" y="215" width="160" height="56" rx="10" class="d-box"/><text x="325" y="239" text-anchor="middle" class="d-tb">Rate-limit service</text><text x="325" y="257" text-anchor="middle" class="d-ts">stateless Go / gRPC</text>
+      <line x1="405" y1="243" x2="468" y2="243" class="d-line" marker-end="url(#rl-a3)"/>
+      <text x="436" y="234" text-anchor="middle" class="d-tm">EVALSHA</text>
+      <rect x="470" y="205" width="150" height="76" rx="12" class="d-soft"/><text x="545" y="231" text-anchor="middle" class="d-tb">Redis Cluster</text><text x="545" y="251" text-anchor="middle" class="d-ts">16&ndash;30 shards</text><text x="545" y="269" text-anchor="middle" class="d-ts">atomic Lua scripts</text>
+      <line x1="545" y1="281" x2="545" y2="308" class="d-line" marker-end="url(#rl-a3)"/>
+      <rect x="470" y="310" width="150" height="44" rx="10" class="d-box d-dash"/><text x="545" y="337" text-anchor="middle" class="d-ts">replicas (async copy)</text>
+      <rect x="30" y="215" width="160" height="56" rx="10" class="d-box"/><text x="110" y="239" text-anchor="middle" class="d-tb">etcd / Consul</text><text x="110" y="257" text-anchor="middle" class="d-ts">rules, hot reload</text>
+      <line x1="110" y1="215" x2="243" y2="140" class="d-line d-dash" marker-end="url(#rl-a3)"/>
+      <line x1="190" y1="243" x2="243" y2="243" class="d-line d-dash" marker-end="url(#rl-a3)"/>
+      <text x="110" y="300" text-anchor="middle" class="d-ts">dashed = watch (push on change)</text>
+    </svg>
+    <figcaption>The gateway checks its own local tokens first and only calls the rate-limit service (and Redis) when they run out. Rules flow out-of-band from etcd or Consul.</figcaption>
+  </figure>
+
+  <h3>The boxes, one by one</h3>
+  <ul>
+    <li><b>Load balancer</b>: spreads client connections over the gateways (<a href="#blocks-traffic">how load balancers work</a>).</li>
+    <li><b>API gateway fleet</b>: 500 <b>Envoy</b> (a popular open-source proxy) nodes. Each keeps a small in-memory cache of borrowed tokens and of keys already known to be over the limit.</li>
+    <li><b>Rate-limit service</b>: stateless (keeps nothing on disk), so you can add copies freely. It knows the rules and talks to Redis. Envoy&rsquo;s open-source <code>ratelimit</code> service is exactly this, written in Go with gRPC.</li>
+    <li><b>Redis Cluster</b>: the store of record for counters, 16&ndash;30 shards, each with an asynchronously updated replica.</li>
+    <li><b>etcd / Consul</b>: holds rules; gateways and the service <i>watch</i> it and reload on change.</li>
+  </ul>
+
+  <h3>Check path (every request)</h3>
+  <ol class="steps">
+    <li>A request arrives at a gateway. It works out the limit keys: user, endpoint, IP.</li>
+    <li>If the key is in the local <b>over-limit cache</b>, reject at once with 429. No network call.</li>
+    <li>If the gateway holds local tokens for this key, take one and forward the request upstream. This <b>fast path</b> costs well under a microsecond.</li>
+    <li>If local tokens are gone, call the rate-limit service with gRPC <code>Check</code>.</li>
+    <li>The service runs an atomic Lua script on the right Redis shard: refill, try to take a chunk, save, return <code>{allowed, remaining, reset_at}</code>.</li>
+    <li>The gateway stores the granted chunk, forwards the request, and adds the <code>X-RateLimit-*</code> headers to the response. If nothing was granted, it caches &ldquo;over limit&rdquo; and returns 429.</li>
+  </ol>
+  <h3>Config path (rare)</h3>
+  <ol class="steps">
+    <li>An operator writes a rule to etcd/Consul, often first with <code>status: shadow</code>.</li>
+    <li>Gateways and services get a watch event and reload the rule. No restart.</li>
+    <li>In shadow mode, the limiter logs &ldquo;would have blocked&rdquo;. After a few days of clean logs, the operator flips it to enforce.</li>
+  </ol>
+  <h3>Failure path</h3>
+  <ol class="steps">
+    <li>Redis stops answering. After 3 errors in a row, the gateway&rsquo;s <b>circuit breaker</b> opens.</li>
+    <li>The gateway <b>fails open</b>: requests pass unmetered. An alert fires and on-call is paged.</li>
+    <li>Keys already cached as over-limit stay blocked, so known abusers do not get a free pass during recovery.</li>
+  </ol>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 380" role="img" aria-label="Sequence diagram: client request, gateway local tokens empty, check to rate-limit service, Lua on Redis grants 10 tokens, request forwarded, response with headers">
+      <defs><marker id="rl-a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="15" width="100" height="34" rx="8" class="d-box"/><text x="70" y="37" text-anchor="middle" class="d-tb">Client</text>
+      <rect x="160" y="15" width="100" height="34" rx="8" class="d-soft"/><text x="210" y="37" text-anchor="middle" class="d-tb">Gateway</text>
+      <rect x="300" y="15" width="100" height="34" rx="8" class="d-box"/><text x="350" y="37" text-anchor="middle" class="d-tb">RL service</text>
+      <rect x="440" y="15" width="100" height="34" rx="8" class="d-box"/><text x="490" y="37" text-anchor="middle" class="d-tb">Redis</text>
+      <rect x="570" y="15" width="100" height="34" rx="8" class="d-box"/><text x="620" y="37" text-anchor="middle" class="d-tb">Upstream</text>
+      <line x1="70" y1="49" x2="70" y2="335" class="d-line d-dash"/>
+      <line x1="210" y1="49" x2="210" y2="335" class="d-line d-dash"/>
+      <line x1="350" y1="49" x2="350" y2="335" class="d-line d-dash"/>
+      <line x1="490" y1="49" x2="490" y2="335" class="d-line d-dash"/>
+      <line x1="620" y1="49" x2="620" y2="335" class="d-line d-dash"/>
+      <line x1="70" y1="80" x2="207" y2="80" class="d-line" marker-end="url(#rl-a4)"/><text x="140" y="72" text-anchor="middle" class="d-tm">POST /v1/charges</text>
+      <rect x="215" y="92" width="120" height="26" rx="6" class="d-box"/><text x="275" y="110" text-anchor="middle" class="d-ts">local tokens = 0</text>
+      <line x1="210" y1="140" x2="347" y2="140" class="d-line" marker-end="url(#rl-a4)"/><text x="280" y="132" text-anchor="middle" class="d-tm">Check(u_42, 1)</text>
+      <line x1="350" y1="170" x2="487" y2="170" class="d-line" marker-end="url(#rl-a4)"/><text x="420" y="162" text-anchor="middle" class="d-tm">EVALSHA borrow 10</text>
+      <line x1="490" y1="200" x2="353" y2="200" class="d-line d-dash" marker-end="url(#rl-a4)"/><text x="420" y="192" text-anchor="middle" class="d-tm">granted 10</text>
+      <line x1="350" y1="230" x2="213" y2="230" class="d-line d-dash" marker-end="url(#rl-a4)"/><text x="280" y="222" text-anchor="middle" class="d-tm">allowed, chunk 10</text>
+      <line x1="210" y1="260" x2="617" y2="260" class="d-good" marker-end="url(#rl-a4)"/><rect x="320" y="239" width="190" height="18" rx="4" class="d-box"/><text x="415" y="252" text-anchor="middle" class="d-tm">forward (9 tokens left)</text>
+      <line x1="620" y1="290" x2="213" y2="290" class="d-line d-dash" marker-end="url(#rl-a4)"/><text x="415" y="282" text-anchor="middle" class="d-tm">200 OK</text>
+      <line x1="210" y1="320" x2="73" y2="320" class="d-line d-dash" marker-end="url(#rl-a4)"/><text x="140" y="312" text-anchor="middle" class="d-tm">200 + headers</text>
+      <text x="340" y="362" text-anchor="middle" class="d-ts">The next 9 requests from u_42 on this gateway skip Redis entirely.</text>
+    </svg>
+    <figcaption>One request that has to borrow. Only 1 in 10 requests pays the extra two network hops (about 1 ms each); the other 9 are decided in memory.</figcaption>
+  </figure>
+  <div class="note interview"><span class="k">Interview angle</span><p>Draw the gateway, Redis and the config store first, then add the local cache as an optimisation. Interviewers want to see that you know the naive version (one Redis call per request) and <i>why</i> you improve it.</p></div>
+</section>
+
+
+<section class="chapter" id="rate-limiter--ch8" style="--hue:var(--c8)">
+  <div class="ch-head"><div class="ch-num">08</div><div class="ch-label">Deep dive 1</div><h2>Counting algorithms: six ways to say &ldquo;too many&rdquo;</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Fixed window, sliding window log, sliding window counter, token bucket, leaky bucket and GCRA, each with worked numbers</li><li>The boundary-burst bug and how the sliding counter fixes it</li><li>Which one to pick, and why: the handbook&rsquo;s decision tree</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/rate-limiter/#deep-dives">Read · HLD 8.2 Deep dive 1</a></div>
+  <p>All six answer the same question: &ldquo;has this key made too many requests lately?&rdquo; They differ in memory per key, accuracy, and how they treat bursts.</p>
+
+  <h3>1. Fixed window</h3>
+  <p>Cut time into blocks (say, minutes). Keep one counter per key per block: <code>rl:u_42:202604301200</code>. Each request adds 1; if the counter passes 100, reject. When the minute ends, a new key starts at 0.</p>
+  <p>The flaw is the <b>boundary burst</b>. A user sends 100 requests at 12:00:59 (allowed, window 1) and 100 more at 12:01:00 (allowed, window 2). That is 200 requests in about 2 seconds against a limit of 100 per minute: <b>2&times;</b> the limit. Figma documented exactly this.</p>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 300" role="img" aria-label="Top: fixed windows allow 100 requests at the end of one window and 100 at the start of the next. Bottom: sliding window counter weights the previous window by its overlap">
+      <text x="20" y="22" class="d-tb">Fixed window: the boundary burst</text>
+      <rect x="40" y="60" width="300" height="50" class="d-box"/><text x="170" y="90" text-anchor="middle" class="d-ts">window 1: limit 100</text>
+      <rect x="340" y="60" width="300" height="50" class="d-box"/><text x="510" y="90" text-anchor="middle" class="d-ts">window 2: limit 100</text>
+      <rect x="318" y="63" width="20" height="44" class="d-fill"/>
+      <rect x="342" y="63" width="20" height="44" class="d-fill"/>
+      <path d="M316,52 L316,46 L364,46 L364,52" class="d-bad"/>
+      <text x="340" y="40" text-anchor="middle" class="d-tm">100 + 100 = 200 in ~2 s</text>
+      <line x1="40" y1="110" x2="640" y2="110" class="d-line"/>
+      <text x="40" y="128" text-anchor="middle" class="d-tm">12:00</text><text x="340" y="128" text-anchor="middle" class="d-tm">12:01</text><text x="640" y="128" text-anchor="middle" class="d-tm">12:02</text>
+      <text x="20" y="168" class="d-tb">Sliding window counter: blend two counters</text>
+      <rect x="40" y="190" width="300" height="50" class="d-box"/><text x="48" y="220" class="d-ts">prev: 84</text>
+      <rect x="340" y="190" width="300" height="50" class="d-box"/><text x="350" y="220" class="d-ts">curr: 36</text>
+      <rect x="115" y="185" width="300" height="60" rx="4" class="d-hue"/>
+      <line x1="415" y1="180" x2="415" y2="250" class="d-bad d-dash"/>
+      <text x="425" y="200" class="d-tm">now = 15 s</text>
+      <text x="265" y="235" text-anchor="middle" class="d-th">last 60 s</text>
+      <line x1="40" y1="250" x2="640" y2="250" class="d-line"/>
+      <text x="40" y="266" text-anchor="middle" class="d-tm">12:00</text><text x="340" y="266" text-anchor="middle" class="d-tm">12:01</text><text x="640" y="266" text-anchor="middle" class="d-tm">12:02</text>
+      <text x="340" y="292" text-anchor="middle" class="d-t">estimate = 84 &times; 45/60 + 36 = 63 + 36 = 99 &lt; 100, allow</text>
+    </svg>
+    <figcaption>Top: fixed windows reset hard, so a burst straddling the reset gets twice the limit. Bottom: the sliding counter assumes the previous minute&rsquo;s requests were spread evenly and counts only the overlapping share.</figcaption>
+  </figure>
+
+  <h3>2. Sliding window log</h3>
+  <p>Store the exact timestamp of every allowed request in a Redis sorted set. On each request, delete entries older than 60 s (<code>ZREMRANGEBYSCORE</code>), count what is left, and add the new one (<code>ZADD</code>). It is <b>exact</b>, with no boundary burst. But memory grows with traffic: one entry per allowed request per key per window. Figma calculated about 20 MB of sorted-set overhead for just 10,000 users at 500 requests a day each. At millions of users and high limits, it does not scale. Use it only for low-rate, must-be-precise limits.</p>
+
+  <h3>3. Sliding window counter</h3>
+  <p>Keep only two fixed-window counters, the previous minute and the current one, and blend them. Cloudflare&rsquo;s formula:</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Estimates how many requests happened in the last 60 seconds using only two numbers.</p>
+    <div class="code"><pre><code>estimated = prev_count * ((60 - elapsed_in_current) / 60) + curr_count
+allowed   = estimated &lt; limit</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>prev_count</dt><dd>requests in the previous full minute</dd>
+      <dt>elapsed_in_current</dt><dd>seconds since the current minute started</dd>
+      <dt>(60 &minus; elapsed) / 60</dt><dd>the share of the previous minute still inside the sliding 60-second view</dd>
+    </dl>
+    <p class="result"><b>Worked:</b> limit 100, prev 84, curr 36, 15 s into the minute: 84 &times; 45/60 = 63; 63 + 36 = 99, allowed. One more request makes curr 37 and the estimate 100, rejected.</p>
+  </div>
+  <p>The estimate assumes last minute&rsquo;s traffic was spread evenly. Cloudflare tested it on <b>400 million requests from 270,000 distinct sources</b>: only <b>0.003%</b> were wrongly allowed or wrongly limited, with zero false positives. Two integers per key, no sorted set. That is why it beats the log at scale: about the same accuracy for roughly 1/100th of the memory.</p>
+
+  <h3>4. Token bucket</h3>
+  <p>Each key has a bucket that holds up to <b>burst</b> tokens. Tokens drip in at <b>rate</b>. Each request takes one (or <code>cost</code>) token. No token, no entry. Stripe describes it in one line: every request removes a token from the bucket.</p>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 260" role="img" aria-label="Token bucket: a tap refills tokens at 100 per minute into a bucket of capacity 150; each request takes a token; an empty bucket means 429">
+      <defs><marker id="rl-a5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="270" y="14" width="140" height="34" rx="8" class="d-soft"/><text x="340" y="36" text-anchor="middle" class="d-tb">refill 100/min</text>
+      <line x1="340" y1="48" x2="340" y2="86" class="d-hue" marker-end="url(#rl-a5)"/>
+      <text x="350" y="72" class="d-tm">1.667 tokens/s</text>
+      <path d="M250,90 L270,225 L410,225 L430,90" class="d-hue"/>
+      <circle cx="295" cy="208" r="8" class="d-fill"/><circle cx="320" cy="208" r="8" class="d-fill"/><circle cx="345" cy="208" r="8" class="d-fill"/><circle cx="370" cy="208" r="8" class="d-fill"/><circle cx="395" cy="208" r="8" class="d-fill"/>
+      <circle cx="300" cy="188" r="8" class="d-fill"/><circle cx="325" cy="188" r="8" class="d-fill"/><circle cx="350" cy="188" r="8" class="d-fill"/><circle cx="375" cy="188" r="8" class="d-fill"/>
+      <circle cx="312" cy="168" r="8" class="d-fill"/><circle cx="337" cy="168" r="8" class="d-fill"/><circle cx="362" cy="168" r="8" class="d-fill"/>
+      <line x1="248" y1="90" x2="432" y2="90" class="d-line d-dash"/>
+      <text x="445" y="95" class="d-ts">full = burst = 150 tokens</text>
+      <rect x="20" y="130" width="130" height="44" rx="10" class="d-box"/><text x="85" y="157" text-anchor="middle" class="d-tb">request</text>
+      <line x1="150" y1="152" x2="262" y2="175" class="d-line" marker-end="url(#rl-a5)"/>
+      <text x="200" y="150" text-anchor="middle" class="d-tm">take 1</text>
+      <line x1="420" y1="180" x2="518" y2="160" class="d-good" marker-end="url(#rl-a5)"/>
+      <rect x="520" y="138" width="140" height="40" rx="10" class="d-box"/><text x="590" y="163" text-anchor="middle" class="d-tb">allowed</text>
+      <text x="590" y="205" text-anchor="middle" class="d-ts">bucket empty?</text>
+      <text x="590" y="224" text-anchor="middle" class="d-tm">429, retry in 0.6 s</text>
+    </svg>
+    <figcaption>A token bucket allows short bursts (up to the bucket size) while holding the long-run average to the refill rate.</figcaption>
+  </figure>
+  <p><b>Worked numbers.</b> Rule: 100 per minute, burst 150. Refill = 100 &divide; 60 = 1.667 tokens per second. A user who has been quiet starts with a full bucket of 150 and can fire 150 requests at once. Then the bucket is empty: the next token arrives 1 &divide; 1.667 = <b>0.6 s</b> later. If the user goes quiet for 30 s, the bucket refills 30 &times; 1.667 = <b>50</b> tokens. Over any long stretch, the user averages 100 per minute. The <code>burst</code> setting maps neatly to real behaviour: clients spike briefly (a batch import, a webhook replay), then calm down. That is why the token bucket is the <b>industry default for user-facing APIs</b>.</p>
+
+  <h3>5. Leaky bucket</h3>
+  <p>Picture a bucket with a hole: requests pour in at any speed, but leave through the hole at a fixed rate. Requests wait in a queue; if the queue is full, they are dropped. The output is perfectly smooth, which is good for protecting a fragile backend, but every request may wait, and it needs a queue and a background &ldquo;drip&rdquo;. Nginx&rsquo;s <code>limit_req</code> module is a well-known leaky-bucket implementation.</p>
+
+  <h3>6. GCRA (Generic Cell Rate Algorithm)</h3>
+  <p>GCRA comes from ATM telephone networks. It stores <b>one number</b> per key: the <b>TAT</b>, theoretical arrival time, meaning &ldquo;when this key would next be allowed if it sent at exactly the steady rate&rdquo;. The decision is a few lines of arithmetic. It behaves like a leaky bucket with a burst allowance, without the queue. Brandur Leach&rsquo;s write-up made it popular; the Rust <code>governor</code> crate and the Go <code>throttled</code> library (used at Stripe) implement it.</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Decides allow or reject from one stored timestamp (TAT).</p>
+    <div class="code"><pre><code>T   = period / limit            <span class="c"># emission interval: 60 s / 100 = 0.6 s</span>
+tau = (burst - 1) * T           <span class="c"># burst tolerance: (5 - 1) * 0.6 = 2.4 s</span>
+
+def allow(now, tat):
+    tat = max(tat, now)
+    if tat - now &gt; tau:         <span class="c"># too far ahead of schedule</span>
+        return False, tat, (tat - tau) - now   <span class="c"># retry_after</span>
+    return True, tat + T, 0</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>T</dt><dd>the spacing between requests at the steady rate</dd>
+      <dt>tau</dt><dd>how far ahead of schedule a key may run: the burst</dd>
+      <dt>tat</dt><dd>the one stored value. Each allowed request pushes it forward by T</dd>
+    </dl>
+    <p class="result"><b>Worked:</b> limit 100/min, burst 5. A fresh key at now = 10.0 s: tat = 10.0, allowed, new tat 10.6. Four more requests at 10.0 push tat to 11.2, 11.8, 12.4, 13.0; each time tat &minus; now &le; 2.4, so all pass (5 in total = the burst). A sixth at 10.0: tat &minus; now = 3.0 &gt; 2.4, rejected, retry after (13.0 &minus; 2.4) &minus; 10.0 = <b>0.6 s</b>.</p>
+  </div>
+
+  <h3>The comparison</h3>
+  <div class="tbl"><table>
+    <tr><th>Algorithm</th><th>State per key</th><th>Accuracy</th><th>Bursts</th><th>Atomic cost in Redis</th></tr>
+    <tr><td>Fixed window</td><td>1 counter</td><td>Up to 2&times; at the boundary</td><td>Uncontrolled</td><td>INCR + EXPIRE</td></tr>
+    <tr><td>Sliding window log</td><td>Sorted set (grows)</td><td>Exact</td><td>None</td><td>ZADD + ZRANGEBYSCORE</td></tr>
+    <tr><td>Sliding window counter</td><td>2 integers</td><td>~0.003% error</td><td>None</td><td>INCR + GET</td></tr>
+    <tr><td>Token bucket</td><td>2 fields</td><td>Exact (with Lua)</td><td>Configurable</td><td>EVALSHA (Lua)</td></tr>
+    <tr><td>Leaky bucket</td><td>Queue + drain</td><td>Smooth output</td><td>Queued</td><td>Background drip</td></tr>
+    <tr><td>GCRA</td><td>1 number (TAT)</td><td>Exact</td><td>Configurable</td><td>EVALSHA (Lua)</td></tr>
+  </table></div>
+
+  <h3>Which one to pick</h3>
+  <ol class="steps">
+    <li><b>Bursts are fine</b> (user-facing APIs)? Memory tight, as on an edge node: <b>GCRA</b>. Otherwise: <b>token bucket with Lua</b>.</li>
+    <li><b>No bursts allowed</b> and the boundary matters (a strict per-endpoint cap)? <b>Sliding window counter</b>. Boundary does not matter (internal, low stakes)? <b>Fixed window</b>.</li>
+    <li><b>High rate over a long window</b>? Sliding window counter. <b>Low rate, must be precise</b>? Sliding window log is fine.</li>
+  </ol>
+  <div class="note key"><span class="k">Our pick</span><p>Token bucket (Lua) for per-user limits. Sliding window counter for per-endpoint caps. GCRA as a niche choice for edge nodes under heavy memory pressure. Never the sliding window log at scale.</p></div>
+</section>
+
+
+<section class="chapter" id="rate-limiter--ch9" style="--hue:var(--c9)">
+  <div class="ch-head"><div class="ch-num">09</div><div class="ch-label">Deep dive 2</div><h2>Atomic Redis Lua: no double spending</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The read-then-write race, drawn</li><li>A token-bucket Lua script, line by line</li><li>Why not WATCH/MULTI/EXEC; why Redis should be the clock; what happens to cached scripts on failover</li></ul></div>
+  <p>The single most important implementation detail is <b>atomicity</b>. Without it, two gateways can both read <code>tokens = 1</code>, both subtract 1, and both let a request through. Figma wrote it plainly: if a single token remains and two servers&rsquo; Redis operations interleave, both requests are let through.</p>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 250" role="img" aria-label="Race: gateway A and B both read tokens equals 1, both write 0, both allow; with Lua the second sees 0 and rejects">
+      <rect x="20" y="15" width="120" height="34" rx="8" class="d-box"/><text x="80" y="37" text-anchor="middle" class="d-tb">Gateway A</text>
+      <rect x="280" y="15" width="120" height="34" rx="8" class="d-soft"/><text x="340" y="37" text-anchor="middle" class="d-tb">Redis</text>
+      <rect x="540" y="15" width="120" height="34" rx="8" class="d-box"/><text x="600" y="37" text-anchor="middle" class="d-tb">Gateway B</text>
+      <line x1="80" y1="49" x2="80" y2="172" class="d-line d-dash"/><line x1="340" y1="49" x2="340" y2="172" class="d-line d-dash"/><line x1="600" y1="49" x2="600" y2="172" class="d-line d-dash"/>
+      <text x="210" y="74" text-anchor="middle" class="d-tm">GET tokens &rarr; 1</text><line x1="90" y1="82" x2="330" y2="82" class="d-line"/>
+      <text x="470" y="100" text-anchor="middle" class="d-tm">GET tokens &rarr; 1</text><line x1="350" y1="108" x2="590" y2="108" class="d-line"/>
+      <text x="210" y="130" text-anchor="middle" class="d-tm">SET tokens 0</text><line x1="90" y1="138" x2="330" y2="138" class="d-line"/>
+      <text x="470" y="156" text-anchor="middle" class="d-tm">SET tokens 0</text><line x1="350" y1="164" x2="590" y2="164" class="d-line"/>
+      <text x="80" y="192" text-anchor="middle" class="d-th">allow</text><text x="600" y="192" text-anchor="middle" class="d-th">allow</text>
+      <text x="340" y="222" text-anchor="middle" class="d-t">2 requests passed on 1 token. A Lua script runs as one step, so B would see 0.</text>
+    </svg>
+    <figcaption>Separate GET and SET calls leave a gap. Any request landing in the gap sees stale data. A server-side script closes the gap.</figcaption>
+  </figure>
+
+  <p>Redis documents that it <b>guarantees a script&rsquo;s atomic execution</b>: while a script runs, everything else on that server waits. So one Lua script that reads, refills, decides and writes is race-free by construction. Here is a token-bucket script in the style the handbook shows (Stripe published the original idea; this version is adapted for these notes, and uses Redis&rsquo;s own clock):</p>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Refills a user&rsquo;s bucket for the time that passed, takes <code>cost</code> tokens if there are enough, saves the bucket, and returns allowed plus tokens left. All in one atomic step.</p>
+    <div class="code"><pre><code>-- KEYS[1]: bucket key   ARGV: rate (tokens/s), burst, cost
+local rate  = tonumber(ARGV[1])
+local burst = tonumber(ARGV[2])
+local cost  = tonumber(ARGV[3])
+
+local t   = redis.call('TIME')                  -- Redis is the clock
+local now = t[1] * 1000 + math.floor(t[2] / 1000)  -- milliseconds
+
+local s      = redis.call('HMGET', KEYS[1], 'tokens', 'last')
+local tokens = tonumber(s[1]) or burst          -- new key starts full
+local last   = tonumber(s[2]) or now
+
+local elapsed = math.max(0, now - last)
+tokens = math.min(burst, tokens + elapsed * rate / 1000.0)
+
+local allowed = 0
+if tokens &gt;= cost then
+  tokens  = tokens - cost
+  allowed = 1
+end
+
+redis.call('HSET', KEYS[1], 'tokens', tokens, 'last', now)
+redis.call('PEXPIRE', KEYS[1], 2 * math.ceil(burst * 1000 / rate))
+return { allowed, math.floor(tokens) }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>KEYS[1]</dt><dd>the bucket&rsquo;s key, passed in so Redis Cluster can route the script to the right shard (Redis requires every key a script touches to be passed this way)</dd>
+      <dt>redis.call('TIME')</dt><dd>returns seconds and microseconds from the Redis server. Using it means gateways with skewed clocks cannot corrupt the refill maths. Since Redis 5, scripts replicate their <i>effects</i>, so calling TIME before a write is allowed</dd>
+      <dt>or burst</dt><dd>a key seen for the first time starts with a full bucket</dd>
+      <dt>elapsed * rate / 1000</dt><dd>tokens earned since last time; capped at <code>burst</code></dd>
+      <dt>tokens &gt;= cost</dt><dd>the decision. <code>cost</code> lets heavy calls take more tokens</dd>
+      <dt>PEXPIRE</dt><dd>an idle bucket refills completely in burst &divide; rate seconds; after twice that, it is safe to delete (a missing key means &ldquo;full&rdquo; anyway)</dd>
+      <dt>math.floor</dt><dd>Redis turns Lua numbers into integers on the way out, so we round explicitly</dd>
+    </dl>
+    <p class="result"><b>So:</b> one network round trip, one atomic execution, zero retries. Load it once with <code>SCRIPT LOAD</code>, then call <code>EVALSHA &lt;sha1&gt; 1 rl:{u_42}:api_rate 1.667 150 1</code>.</p>
+  </div>
+
+  <h3>Why not WATCH / MULTI / EXEC?</h3>
+  <p>Redis also offers optimistic transactions: <code>WATCH</code> a key, read it, then <code>MULTI ... EXEC</code> the writes; if anyone changed the key in between, EXEC fails and you retry. On a hot key with hundreds of gateways, most attempts fail and retry, and the retries become the bottleneck: a <b>retry storm</b>. Lua needs no retries, because nothing can interleave.</p>
+
+  <h3>Clock skew</h3>
+  <p>Refill depends on elapsed time. If each gateway sent its own <code>now</code>, a gateway whose clock is 2 seconds fast would hand out 2 seconds of free tokens, and one 2 seconds slow would make <code>elapsed</code> negative. The fix is above: read the time inside the script with <code>redis.call('TIME')</code>, so the shard&rsquo;s clock is the only clock. (Clock problems get a full chapter in the <a href="#unique-id-generator">unique ID generator</a> lesson.)</p>
+
+  <h3>Script cache after failover</h3>
+  <p>Redis keeps loaded scripts in a cache keyed by their SHA1, and its docs say this cache is <b>volatile</b>: it can be emptied by a restart or when a replica is promoted. An <code>EVALSHA</code> then returns <code>NOSCRIPT</code>. Good client libraries catch that, re-run <code>SCRIPT LOAD</code> (or send <code>EVAL</code> with the full source) and retry once. Make sure yours does, or every check fails right after a failover.</p>
+
+  <h3>When a shard dies</h3>
+  <p>With 30 shards, one failure affects 1 &divide; 30 = <b>3.3%</b> of keys. Redis Cluster promotes that shard&rsquo;s replica in about 10 seconds (the handbook&rsquo;s figure; the exact time depends on the cluster&rsquo;s node-timeout setting). During the gap, a <b>per-shard</b> circuit breaker opens for that shard only: its keys fail open; the other 29 shards keep enforcing normally. Because replication is asynchronous, the promoted replica may have counters a few milliseconds old. For a rate limiter, losing a handful of counted requests is harmless.</p>
+</section>
+
+
+<section class="chapter" id="rate-limiter--ch10" style="--hue:var(--c10)">
+  <div class="ch-head"><div class="ch-num">10</div><div class="ch-label">Deep dive 3</div><h2>Two tiers: local stash, global bank</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Chunk borrowing, step by step, and the 10&times; maths</li><li>What accuracy you give up (about 6%), and how to tune chunks for hot keys</li><li>Anycast per-PoP counting, CRDT counters, and multi-dimensional limits</li><li>The handbook&rsquo;s exercise: an enterprise customer throttled at 8,500 instead of 10,000</li></ul></div>
+  <p>Calling Redis on every request means 1M calls a second. Cloudflare and Envoy&rsquo;s ratelimit service both use a <b>two-tier</b> scheme instead:</p>
+  <ol class="steps">
+    <li>Each gateway <b>borrows a chunk</b> of tokens from the global Redis bucket, for example 10 at a time.</li>
+    <li>It spends them locally, in memory, until the chunk is used up or <b>expires</b> (a 5-second TTL, so unused tokens do not sit around forever).</li>
+    <li>When the chunk is gone, it borrows another. If the global bucket is empty, the borrow returns 0 and the gateway rejects locally (and caches that).</li>
+  </ol>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 285" role="img" aria-label="Inside a gateway node: if local tokens greater than zero, allow and decrement; otherwise borrow a chunk from the Redis global bucket; granted N refills the local cache, granted 0 means reject">
+      <defs><marker id="rl-a6" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="20" width="430" height="250" rx="14" class="d-box d-dash"/>
+      <text x="22" y="42" class="d-th">ONE GATEWAY NODE</text>
+      <rect x="30" y="60" width="120" height="44" rx="10" class="d-box"/><text x="90" y="87" text-anchor="middle" class="d-tb">request</text>
+      <line x1="150" y1="82" x2="188" y2="82" class="d-line" marker-end="url(#rl-a6)"/>
+      <rect x="190" y="58" width="130" height="48" rx="10" class="d-soft"/><text x="255" y="80" text-anchor="middle" class="d-tb">local tokens</text><text x="255" y="97" text-anchor="middle" class="d-tb">&gt; 0 ?</text>
+      <line x1="320" y1="82" x2="338" y2="82" class="d-good" marker-end="url(#rl-a6)"/>
+      <rect x="340" y="60" width="80" height="44" rx="10" class="d-box"/><text x="380" y="80" text-anchor="middle" class="d-tb">allow</text><text x="380" y="96" text-anchor="middle" class="d-ts">tokens&minus;1</text>
+      <text x="329" y="52" text-anchor="middle" class="d-tm">yes</text>
+      <line x1="255" y1="106" x2="255" y2="148" class="d-line" marker-end="url(#rl-a6)"/>
+      <text x="265" y="132" class="d-tm">no</text>
+      <rect x="190" y="150" width="130" height="44" rx="10" class="d-box"/><text x="255" y="177" text-anchor="middle" class="d-tb">borrow chunk</text>
+      <rect x="290" y="205" width="130" height="44" rx="10" class="d-box"/><text x="355" y="232" text-anchor="middle" class="d-tb">refill local</text>
+      <line x1="400" y1="205" x2="400" y2="106" class="d-good" marker-end="url(#rl-a6)"/>
+      <rect x="30" y="205" width="140" height="44" rx="10" class="d-box"/><text x="100" y="227" text-anchor="middle" class="d-tb">reject 429</text><text x="100" y="243" text-anchor="middle" class="d-ts">cache over-limit</text>
+      <rect x="500" y="130" width="165" height="80" rx="14" class="d-soft"/><text x="582" y="160" text-anchor="middle" class="d-tb">Redis</text><text x="582" y="180" text-anchor="middle" class="d-ts">global bucket</text><text x="582" y="198" text-anchor="middle" class="d-tm">EVALSHA borrow N</text>
+      <line x1="320" y1="166" x2="498" y2="160" class="d-line" marker-end="url(#rl-a6)"/>
+      <line x1="498" y1="186" x2="422" y2="222" class="d-good" marker-end="url(#rl-a6)"/>
+      <text x="478" y="228" text-anchor="middle" class="d-tm">granted N</text>
+      <path d="M582,210 L582,258 L100,258 L100,251" class="d-bad" marker-end="url(#rl-a6)"/>
+      <text x="470" y="252" text-anchor="middle" class="d-tm">granted 0</text>
+    </svg>
+    <figcaption>Each gateway spends a borrowed stash locally and only calls Redis to top up. With chunks of 10, nine out of ten decisions never leave the machine.</figcaption>
+  </figure>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Borrows up to <code>want</code> tokens from the global bucket in one atomic step and returns how many were granted.</p>
+    <div class="code"><pre><code>-- KEYS[1]: global bucket   ARGV: rate (tokens/s), burst, want
+local rate, burst, want = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3])
+local t   = redis.call('TIME')
+local now = t[1] * 1000 + math.floor(t[2] / 1000)
+local s   = redis.call('HMGET', KEYS[1], 'tokens', 'last')
+local tokens = math.min(burst, (tonumber(s[1]) or burst)
+               + math.max(0, now - (tonumber(s[2]) or now)) * rate / 1000.0)
+local grant = math.min(want, math.floor(tokens))  -- may be 0..want
+tokens = tokens - grant
+redis.call('HSET', KEYS[1], 'tokens', tokens, 'last', now)
+redis.call('PEXPIRE', KEYS[1], 2 * math.ceil(burst * 1000 / rate))
+return { grant, math.floor(tokens) }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>want</dt><dd>the chunk size the gateway asks for: 10 normally, 50&ndash;100 for big tenants</dd>
+      <dt>grant</dt><dd>a partial grant is fine: if 4 tokens remain, the gateway gets 4</dd>
+    </dl>
+    <p class="result"><b>So:</b> the same refill maths as before, but it hands out a stash instead of a single yes/no. The gateway keeps <code>{key: (tokens, expires_at)}</code> in memory.</p>
+  </div>
+
+  <h3>The traffic maths</h3>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Shows why chunking matters at 1M requests per second.</p>
+    <div class="code"><pre><code>Without local cache:  1,000,000 QPS x 1 Redis call  = 1,000,000 Redis ops/s
+With 10-token chunks: 1,000,000 QPS / 10            =   100,000 Redis ops/s
+Reduction: 10x</code></pre><button class="copy" type="button">Copy</button></div>
+  </div>
+
+  <h3>What you give up: accuracy</h3>
+  <p>Tokens sitting in 500 stashes are &ldquo;spent&rdquo; from Redis&rsquo;s point of view but not yet used. Timing and expiry mean a user with a 100/min limit may briefly get about 110/min. Cloudflare measured average drift of <b>about 6%</b> on production traffic, with <b>zero false positives</b>: no legitimate user was ever wrongly throttled. The handbook&rsquo;s consistency requirement says it directly: a user may briefly exceed the limit by one chunk.</p>
+
+  <h3>Hot keys: dynamic chunk sizing</h3>
+  <p>An enterprise customer with 10,000/min sends traffic through every gateway. Ten-token chunks mean many tiny borrows and many stranded tokens. Give big limits big chunks (50&ndash;100 tokens). Envoy&rsquo;s ratelimit also caches <b>confirmed over-limit keys</b> locally (its <code>LocalCacheSizeInBytes</code> setting), so an abusive key&rsquo;s rejects are served from memory until the TTL ends instead of hammering Redis.</p>
+
+  <h3>Cloudflare&rsquo;s anycast trick</h3>
+  <p>With <b>anycast</b>, a given client IP is routed to the same PoP (nearest data centre) every time. So for <b>per-IP</b> limits, each PoP can count on its own, in its own memcache cluster, with no cross-PoP coordination at all. The distributed counting problem disappears for IP rules.</p>
+
+  <h3>Alternative: CRDT counters</h3>
+  <p>For geo-replicated edges where even a regional Redis is too far, each node keeps a <b>grow-only counter</b> (a <b>CRDT g-counter</b>: a data type whose copies can be merged in any order and still agree). Every 1&ndash;5 seconds nodes gossip their deltas; the global count is the sum of all copies. No central store at all. The cost: during a network partition each side counts alone, so the effective limit becomes <code>limit &times; number_of_partitions</code>. Fine for soft limits, wrong for billing caps.</p>
+
+  <h3>Several limits on one request</h3>
+  <p>Envoy uses <b>descriptors</b>: the gateway sends a list of <code>(key, value)</code> pairs, such as <code>[(user, u_42), (endpoint, /v1/charges), (ip, 9.8.7.6)]</code>. The service matches them against a tree of rules, checks each dimension&rsquo;s own bucket, and returns the <b>most restrictive</b> result, all in one gRPC call. Kubernetes&rsquo; API Priority and Fairness goes further: it classifies requests into flow schemas and priority levels and does weighted fair queuing between them.</p>
+
+  <h3>Exercise: the throttled enterprise customer</h3>
+  <p>The handbook&rsquo;s exercise. Plans: free 100/min, paid 1,000/min, enterprise 10,000/min. 200 gateways borrow 10-token chunks. An enterprise customer is throttled at about 8,500/min instead of 10,000. Why?</p>
+  <details class="q"><summary>Think first, then open: diagnosis and fix</summary><div>
+    <p><b>Diagnosis.</b> 200 gateways &times; 10 tokens = up to <b>2,000 tokens in flight</b>, borrowed but not yet used. If the customer&rsquo;s traffic is bursty and lands on a few gateways, the other gateways hold tokens that quietly expire after 5 seconds. Those tokens left the global bucket but were never used, so the usable limit drops to roughly 10,000 minus the expired tokens, about 8,500.</p>
+    <p><b>Fix: dynamic chunk sizing.</b> (1) Track which gateways hold chunks for each key (a small counter in Redis). (2) For enterprise keys use chunks of 50&ndash;100: with the gateways that actually serve this customer, outstanding chunks drop from 200 to 20&ndash;40 and less is stranded. (3) Shorten the chunk TTL from 5 s to 2 s for high-limit keys, so unused tokens return sooner. (4) Or add <b>credit-back</b>: when a chunk expires with tokens left, the gateway writes the remainder back to Redis.</p>
+    <p><b>Trade-off accepted.</b> Bigger chunks mean slightly less accuracy: the customer might exceed 10,000 by one chunk (50 tokens) for a few seconds. At that size, nobody minds.</p>
+  </div></details>
+</section>
+
+
+<section class="chapter" id="rate-limiter--ch11" style="--hue:var(--c11)">
+  <div class="ch-head"><div class="ch-num">11</div><div class="ch-label">Operations</div><h2>Scaling, failures and abuse</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Fail open versus fail closed, and the circuit breaker that makes fail-open safe</li><li>What changes at 10&times;, 100&times; and 1000&times; load</li><li>Three failure modes: regional Redis loss, hot-key shards, thundering herd</li><li>Abuse: idempotency, ban versus throttle, cost-based limits, edge and WASM limiters</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/rate-limiter/#scaling-and-failure-modes">Read · HLD 8.2 Scaling and failure modes</a></div>
+
+  <h3>The biggest decision: fail open or fail closed</h3>
+  <p>When Redis is unreachable, the limiter cannot count. It must pick a side:</p>
+  <div class="compare">
+    <div style="--hue:var(--c6)"><h4>Fail open (default)</h4><p>Let traffic through unmetered, alert, page on-call. The API keeps working. Stripe&rsquo;s stance is unambiguous: bugs in the limiter, or Redis going down, must not affect requests.</p></div>
+    <div style="--hue:var(--c1)"><h4>Fail closed (rare)</h4><p>Reject everything. Only where the limit <i>is</i> the security boundary and its absence means instant abuse: login attempts, OTP checks, account creation.</p></div>
+  </div>
+  <div class="story"><p>A smoke alarm with a dead battery should not lock every door in the house. It should beep, so someone fixes it, while people keep walking in and out. The rate limiter is protective equipment, not the house.</p></div>
+
+  <h3>The circuit breaker</h3>
+  <p>Failing open on every single Redis timeout would still make each request wait for the timeout. A <b>circuit breaker</b> remembers that Redis is broken and skips it entirely for a while:</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 260" role="img" aria-label="Circuit breaker: Closed goes to Open after 3 consecutive Redis errors; Open goes to Half-open after a 30 second cooldown; Half-open goes to Closed if the probe succeeds or back to Open if it fails">
+      <defs><marker id="rl-a7" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="30" y="40" width="180" height="80" rx="16" class="d-box"/><text x="120" y="72" text-anchor="middle" class="d-tb">Closed</text><text x="120" y="94" text-anchor="middle" class="d-ts">all checks hit Redis</text>
+      <rect x="470" y="40" width="180" height="80" rx="16" class="d-soft"/><text x="560" y="68" text-anchor="middle" class="d-tb">Open</text><text x="560" y="88" text-anchor="middle" class="d-ts">fail open, alert,</text><text x="560" y="106" text-anchor="middle" class="d-ts">page on-call</text>
+      <rect x="250" y="170" width="180" height="70" rx="16" class="d-box"/><text x="340" y="198" text-anchor="middle" class="d-tb">Half-open</text><text x="340" y="220" text-anchor="middle" class="d-ts">1 probe every 5 s</text>
+      <line x1="210" y1="70" x2="468" y2="70" class="d-bad" marker-end="url(#rl-a7)"/>
+      <text x="340" y="60" text-anchor="middle" class="d-tm">3 consecutive Redis errors</text>
+      <line x1="490" y1="120" x2="412" y2="168" class="d-line" marker-end="url(#rl-a7)"/>
+      <text x="400" y="135" text-anchor="end" class="d-tm">cooldown 30 s</text>
+      <line x1="430" y1="200" x2="558" y2="122" class="d-bad" marker-end="url(#rl-a7)"/>
+      <text x="575" y="165" class="d-tm">probe fails</text>
+      <line x1="250" y1="205" x2="132" y2="122" class="d-good" marker-end="url(#rl-a7)"/>
+      <text x="140" y="205" text-anchor="end" class="d-tm">probe succeeds</text>
+    </svg>
+    <figcaption>The handbook&rsquo;s breaker: three errors in a row open it; after 30 s it lets one probe through every 5 s; one success closes it again. Keep one breaker per Redis shard, so one bad shard does not switch off limits for everyone.</figcaption>
+  </figure>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Wraps every Redis call so a broken Redis costs nothing and the request fails open.</p>
+    <div class="code"><pre><code>def check(key, cost):
+    br = breakers[shard_of(key)]
+    if key in over_limit_cache:              <span class="c"># known abuser stays blocked</span>
+        return DENY
+    if br.state == "open" and not br.probe_due():
+        metrics.inc("ratelimit.fail_open")
+        return ALLOW                         <span class="c"># fail open, no waiting</span>
+    try:
+        allowed, left = redis.evalsha(SHA, 1, key, rate, burst, cost, timeout_ms=5)
+        br.success()
+        return ALLOW if allowed else DENY
+    except (Timeout, ConnectionError):
+        br.failure()                         <span class="c"># 3 in a row opens it</span>
+        return ALLOW if not key.security_critical else DENY</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>breakers[shard_of(key)]</dt><dd>one breaker per shard: blast radius stays 1/30 of keys</dd>
+      <dt>timeout_ms=5</dt><dd>a tight timeout so a slow Redis cannot blow the latency budget</dd>
+      <dt>security_critical</dt><dd>login/OTP/signup rules fail closed; everything else fails open</dd>
+    </dl>
+  </div>
+
+  <h3>Growing the system</h3>
+  <div class="tbl"><table>
+    <tr><th>Load</th><th>What breaks</th><th>What you do</th></tr>
+    <tr><td>10&times; (10M decisions/s)</td><td>Redis ops grow</td><td>Local cache absorbs most growth. Raise chunk size from 10 to 50. Grow Redis from 16 to 60 shards. Turn on Envoy&rsquo;s <code>REDIS_PIPELINE_WINDOW</code> (150&ndash;500 microseconds) to batch concurrent writes into fewer round trips.</td></tr>
+    <tr><td>100&times; (100M/s)</td><td>One Redis cluster saturates</td><td>One cluster per region. Per-IP limits use Cloudflare&rsquo;s anycast-per-PoP model (no cross-region talk). Per-user limits route to the user&rsquo;s home region.</td></tr>
+    <tr><td>1000&times;</td><td>Even regional round trips are too slow</td><td>Edge-native limiting (Cloudflare Workers, Fastly Compute). Counters live in edge key-value stores with eventual consistency. Accept 10&ndash;15% drift for sub-millisecond decisions at 330+ PoPs.</td></tr>
+  </table></div>
+
+  <h3>Failure modes</h3>
+  <ol class="steps">
+    <li><b>A whole regional Redis cluster is down.</b> Breakers open; every gateway in the region fails open; alerts fire. Traffic is unmetered for 10&ndash;30 seconds until replicas are promoted. Blast radius: one region&rsquo;s limits are not enforced for that time. Over-limit caches keep known abusers out.</li>
+    <li><b>Hot-key shard saturation.</b> One huge tenant sends all 500 gateways to one shard. That shard&rsquo;s p99 climbs from 0.5 ms to 50 ms. Fixes: bigger chunks for hot keys, local over-limit caching, or a dedicated Redis for top tenants.</li>
+    <li><b>Thundering herd on reset.</b> With fixed windows, everyone blocked at 12:00:30 learns &ldquo;resets at 12:01:00&rdquo; and retries in that exact second. Fixes: the token bucket refills continuously, so there is no hard reset; and <code>Retry-After</code> is sent as delay-seconds with jitter (for example 27 s plus a random 0&ndash;3 s).</li>
+  </ol>
+
+  <h3>Abuse and security</h3>
+  <ul>
+    <li><b>Retries must not burn quota.</b> A network blip makes a client retry; without idempotency, the retry costs a token. Cache <code>(idempotency_key, decision)</code> for 24 hours and return it on retry. (Idempotency is taught in <a href="#blocks-async">Async, real-time and files</a>, and used heavily in the <a href="#payment-system">payment system</a>.)</li>
+    <li><b>Ban versus throttle.</b> Throttle (429 + Retry-After) legitimate clients over quota. Ban (403 for N minutes) confirmed abuse such as credential stuffing or scraping, via a separate abuse-detection layer that feeds a blocklist (chapter 15 designs one). Figma used <b>shadow bans</b>: return 200 but silently drop the action, so attackers cannot tell they were caught and rotate accounts.</li>
+    <li><b>Cost-based throttling.</b> Not every call is equal. Shopify&rsquo;s GraphQL Admin API gives each query a point cost (a simple read about 1, a complex mutation 5&ndash;50) and restores points per second by plan: 100 on Standard, 200 on Advanced, 1,000 on Shopify Plus, 2,000 on Shopify for Enterprise. Our Lua script already supports this through <code>cost</code>.</li>
+    <li><b>Edge and WASM.</b> The limiter logic can run as a WebAssembly module inside Envoy or Cloudflare Workers: no separate gRPC hop, sub-microsecond local decisions, still calling Redis for global state.</li>
+    <li><b>Headers standard.</b> Move to the IETF <code>RateLimit-Policy</code> and <code>RateLimit</code> structured headers (draft 10 adds partition keys for multi-dimensional limits) while still sending the old <code>X-RateLimit-*</code> ones.</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="rate-limiter--ch12" style="--hue:var(--c12)">
+  <div class="ch-head"><div class="ch-num">12</div><div class="ch-label">Real world</div><h2>How real companies do it</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Stripe&rsquo;s four limiters and its operating rules</li><li>Cloudflare at the edge, Discord&rsquo;s per-route buckets, GitHub and AWS</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/rate-limiter/#real-world-example">Read · HLD 8.2 Real-world example</a></div>
+
+  <h3>Stripe: four limiters on every request</h3>
+  <ol class="steps">
+    <li><b>Request rate limiter</b>: a token bucket per user, stored as a Redis hash and updated by Lua. The main user-facing limit.</li>
+    <li><b>Concurrent request limiter</b>: caps how many requests a user has <i>in flight</i> at once, so one client cannot hog worker threads with slow calls.</li>
+    <li><b>Fleet usage load shedder</b>: when the whole fleet is busy past a threshold, drop low-priority traffic (batch jobs, webhooks) to protect interactive requests.</li>
+    <li><b>Worker utilisation load shedder</b>: each worker sheds locally when it alone is overloaded.</li>
+  </ol>
+  <p>Stripe&rsquo;s operating rules are as important as the code: <b>dark launch</b> every new limiter and watch what it would block; keep <b>kill switches</b> to turn limiters off if they misfire; <b>fail open</b>; and integrate <b>idempotency keys</b> so retries return the cached decision. The results show how rarely the last-resort shedders fire: the fleet shedder triggered for a very small fraction of requests in a month, and the worker shedder rejected only about 100 requests that month.</p>
+
+  <h3>Cloudflare: identity by IP, at the edge</h3>
+  <p>Stripe works at the application layer and knows the user. Cloudflare works at the edge and mostly knows the IP. Its sliding window counter handles several billion requests a day across millions of domains, and in 2017 it absorbed attacks of up to 400,000 requests per second against a single domain without hurting legitimate users. Anycast makes each PoP its own counting domain (chapter 10).</p>
+
+  <h3>Discord, GitHub, AWS</h3>
+  <ul>
+    <li><b>Discord</b> exposes per-route limits and returns an <code>X-RateLimit-Bucket</code> id in headers, so bot authors can track separate buckets per resource without hard-coding which route maps to which limit.</li>
+    <li><b>GitHub</b> documents a <b>primary</b> limit (requests per hour) plus <b>secondary</b> limits (for example on concurrency and on expensive endpoints, with point costs): the best-documented real example of multi-dimensional limits.</li>
+    <li><b>AWS API Gateway</b> usage plans attach throttle and quota settings to API keys and let you change them at runtime: our &ldquo;no restart&rdquo; requirement in a product.</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="rate-limiter--ch13" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">13</div><div class="ch-label">Judgement</div><h2>Trade-offs and common mistakes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Every major choice: why, what it costs, and the alternative</li><li>The six mistakes the handbook warns about</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/rate-limiter/#trade-offs">Read · HLD 8.2 Trade-offs</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/rate-limiter/#common-pitfalls">Read · HLD 8.2 Common pitfalls</a></div>
+
+  <div class="tbl"><table>
+    <tr><th>Choice</th><th>Why</th><th>What we give up</th><th>Alternative</th></tr>
+    <tr><td>Token bucket + Lua for per-user limits</td><td>Allows bursts; clean semantics; atomic</td><td>Two fields per key; needs Lua</td><td>GCRA (one field) on memory-tight edges</td></tr>
+    <tr><td>Sliding window counter for endpoint caps</td><td>O(1) state; 0.003% error; no Lua needed</td><td>Slight under-count near the boundary</td><td>Sliding window log when rates are low and precision matters</td></tr>
+    <tr><td>Fixed window for internal limits</td><td>Simplest: one INCR</td><td>2&times; boundary burst</td><td>Sliding window counter</td></tr>
+    <tr><td>Local + global chunks</td><td>10&times; fewer Redis ops</td><td>5&ndash;10% over-limit drift</td><td>Centralised Redis per request: exact, ~1 ms per call, fine for small fleets or billing-critical limits</td></tr>
+    <tr><td>Redis as the counter store</td><td>In-memory, single-threaded, atomic scripts</td><td>Data is volatile; async replicas may lose a few counts</td><td>Postgres (10&ndash;50 ms, hot rows) &mdash; avoid</td></tr>
+    <tr><td>Fail open by default</td><td>The limiter never causes an outage</td><td>Unmetered traffic during failures</td><td>Fail closed, only for login/OTP/signup</td></tr>
+    <tr><td>Per-region clusters, per-PoP IP counting</td><td>No cross-region round trips</td><td>A user hitting two regions gets two budgets</td><td>Global store (slow) or CRDT gossip</td></tr>
+    <tr><td>CRDT g-counters at the geo edge</td><td>No central store at all</td><td>Unbounded drift during a partition</td><td>Regional Redis</td></tr>
+    <tr><td>Rules in etcd/Consul with watch</td><td>Hot reload, durable, small</td><td>Another system to run</td><td>Rules in SQL + change events (our Arena design)</td></tr>
+  </table></div>
+
+  <h3>Common mistakes</h3>
+  <div class="note careful"><span class="k">Mistake 1 · Fail closed by default</span><p>A broken limiter should never take down the API it protects. Fail open, log, alert. Fail closed only where the limit is the only abuse defence.</p></div>
+  <div class="note careful"><span class="k">Mistake 2 · GET then SET without atomicity</span><p>Two requests both see <code>tokens = 1</code> and both pass. Use a Lua script. Figma documented this exact bug.</p></div>
+  <div class="note careful"><span class="k">Mistake 3 · Retries burn quota</span><p>Without idempotency keys, every network blip costs the customer a token. Cache <code>(idempotency_key, decision)</code> for 24 hours.</p></div>
+  <div class="note careful"><span class="k">Mistake 4 · Sliding window log at scale</span><p>One sorted-set entry per request per key. Figma estimated ~20 MB for only 10,000 users at 500 requests a day. The sliding counter gives the same accuracy at about 1/100th of the memory.</p></div>
+  <div class="note careful"><span class="k">Mistake 5 · Ignoring hot keys</span><p>One big tenant pins every gateway to one shard. Use dynamic chunk sizes, local over-limit caching (Envoy&rsquo;s <code>LocalCacheSizeInBytes</code>), or dedicated Redis for the largest tenants.</p></div>
+  <div class="note careful"><span class="k">Mistake 6 · A relational database as the counter store</span><p>10&ndash;50 ms per check, and one row per user becomes the hottest row in the database. Use Redis.</p></div>
+  <div class="note key"><span class="k">Key takeaways (from the handbook)</span><ul><li>The algorithm is the easy part; coordination across the fleet and failure behaviour are the differentiators.</li><li>Token bucket for user-facing APIs; sliding window counter for strict endpoint caps.</li><li>Redis with atomic Lua is the industry standard for correctness under concurrency.</li><li>Local + global tiers cut Redis traffic 10&times; while staying within about 6%.</li><li>Fail open by default.</li><li>Idempotency keys stop retries burning quota.</li></ul></div>
+</section>
+
+
+<section class="chapter" id="rate-limiter--ch14" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">14</div><div class="ch-label">HLD Arena</div><h2>Solve it on HLD Arena: HLD-101</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The HLD-101 spec in plain words: FRs, scale, SLO, budget, waves</li><li>All three sample test cases and the hidden-case plan</li><li>Our solution with Arena&rsquo;s whiteboard components, sized for every case and the 67,000 RPS peak</li><li>Latency budget, availability maths, chaos survival, FR mapping, a cost table under $4,900/month, and a write-up</li></ul></div>
+  <div class="arena">
+    <span class="k">HLD Arena · HLD-101 · Easy · 500 points</span>
+    <p><b>Distributed API Rate Limiter &amp; Quota Gateway.</b> Design a low-latency ingress rate-limiting tier that enforces per-tenant sliding-window and token-bucket quotas across stateless API gateways without adding tail latency. <a href="https://www.hldarena.com/problems/distributed-rate-limiter">Open the problem</a>.</p>
+    <p><b>Our solution &mdash; written for these notes, not HLD Arena&rsquo;s official editorial.</b></p>
+  </div>
+
+  <h3>a) The spec, restated plainly</h3>
+  <ul>
+    <li><b>Category:</b> Rate Limiting. <b>Difficulty:</b> Easy. <b>Points:</b> 500. <b>Relevant practice for:</b> Amazon, Stripe, OpenAI.</li>
+    <li><b>Consistency model:</b> bounded eventual consistency. Counters in different gateway PoPs may disagree for <b>under 1 second</b>; rule configs must be <b>durably stored</b>.</li>
+    <li><b>Scale:</b> baseline <b>18,000 check RPS + 4,000 counter-write RPS</b>; a bot-surge peak of <b>55,000 check + 12,000 write RPS</b> (67,000 in total). Active working set: <b>4 GB of hot sliding-window counters</b>, plus 40 GB of rules and audit data. Traffic is <b>skewed</b>: bursts concentrate on abusive api_key tenants.</li>
+    <li><b>SLO:</b> p99 &le; <b>25 ms</b>, availability &ge; <b>99.5%</b>. <b>Budget:</b> &le; <b>$4,900 per month</b>.</li>
+    <li><b>FR-1</b> <code>POST /v1/check</code>: does this api_key have quota left in the current window? If yes, use it up (increment).</li>
+    <li><b>FR-2</b> <code>GET /v1/quota/{api_key}</code>: return remaining allowance and the reset time.</li>
+    <li><b>FR-3</b> <code>PATCH</code> and <code>DELETE /v1/check/{api_key}</code>: update, revoke or delete an api_key&rsquo;s entry, with a bounded TTL or explicit cache/index invalidation (so stale copies cannot live forever).</li>
+    <li><b>FR-4</b> Quota rules and counter state must stay available if <b>one state node crashes</b>.</li>
+    <li>The public hints suggest the shape Client &rarr; Load Balancer &rarr; Service &rarr; Message Queue &rarr; SQL/NoSQL DB plus a Cache of at least 4 GB, the database partitioned on <code>api_key</code>, and Multi-AZ with one synchronous replica. Our design follows that shape and explains <i>why</i> each piece is there.</li>
+    <li>Related Arena problems: HLD-414 (Anycast L7 WAF, Expert), HLD-132 (IP blocklist, next chapter), HLD-102 (Pastebin, see the <a href="#pastebin">Pastebin lesson</a>).</li>
+  </ul>
+
+  <h3>b) Test cases</h3>
+  <p>7 cases in total: the 3 samples below, plus 4 hidden cases that run on Submit.</p>
+  <div class="tbl"><table>
+    <tr><th>Case</th><th>Read RPS</th><th>Write RPS</th><th>Key skew</th><th>Chaos fault</th><th>Pass criteria</th></tr>
+    <tr><td>Sample 1 · Smoke &amp; API contract</td><td>1,800</td><td>400</td><td>Uniform (low)</td><td>None</td><td>p99 &le; 50 ms; &ge; 99.5%; valid Client &rarr; Compute &rarr; Storage path</td></tr>
+    <tr><td>Sample 2 · Baseline steady state</td><td>18,000</td><td>4,000</td><td>Normal production skew</td><td>None</td><td>p99 &le; 25 ms; &ge; 99.5%</td></tr>
+    <tr><td>Sample 3 · Monthly budget gate</td><td>18,000</td><td>4,000</td><td>Baseline provisioned cost</td><td>None (cost audit)</td><td>p99 &le; 25 ms; &ge; 99.5%; cost &le; $4,900/month</td></tr>
+  </table></div>
+  <p>The spec describes the load as three 20-second <b>waves</b>, and our <i>inferred</i> reading is that the hidden cases replay them, probably with variations:</p>
+  <div class="tbl"><table>
+    <tr><th>Wave</th><th>Time</th><th>What happens</th><th>What it tests (inferred)</th></tr>
+    <tr><td>1 · Normal API gateway checks</td><td>0&ndash;20 s</td><td>Baseline ~22,000 RPS</td><td>Steady p99 and availability</td></tr>
+    <tr><td>2 · Scraping bot &amp; burst traffic</td><td>20&ndash;40 s</td><td>67,000 RPS (55,000 R / 12,000 W), skewed onto abusive keys</td><td>Capacity headroom and hot-key handling</td></tr>
+    <tr><td>3 · Primary state node crash</td><td>40&ndash;60 s</td><td>A primary counter/rule store node dies</td><td>FR-4: failover without breaking p99 or availability</td></tr>
+  </table></div>
+  <p>We read <b>read RPS</b> as checks and quota reads (<code>POST /v1/check</code> mostly answered from memory, <code>GET /v1/quota</code>), and <b>write RPS</b> as counter increments plus PATCH/DELETE.</p>
+
+  <h3>c) Our solution: components and connections</h3>
+  <figure class="figure">
+    <svg viewBox="0 0 700 400" role="img" aria-label="HLD-101 topology: Client, DNS, Load Balancer, a rate-limit Service tier with local token chunks, a Redis cache with three shards and replicas, a queue for usage deltas and rule events, and a Postgres SQL database for rules and audit">
+      <defs><marker id="rl-a8" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="60" width="85" height="44" rx="10" class="d-box"/><text x="52" y="87" text-anchor="middle" class="d-tb">DNS</text>
+      <line x1="52" y1="168" x2="52" y2="106" class="d-line d-dash" marker-end="url(#rl-a8)"/>
+      <rect x="10" y="170" width="85" height="50" rx="10" class="d-box"/><text x="52" y="200" text-anchor="middle" class="d-tb">Client</text>
+      <line x1="95" y1="195" x2="113" y2="195" class="d-line" marker-end="url(#rl-a8)"/>
+      <rect x="115" y="170" width="100" height="50" rx="10" class="d-box"/><text x="165" y="192" text-anchor="middle" class="d-tb">Load</text><text x="165" y="210" text-anchor="middle" class="d-tb">Balancer</text>
+      <line x1="215" y1="195" x2="233" y2="195" class="d-line" marker-end="url(#rl-a8)"/>
+      <rect x="235" y="130" width="150" height="130" rx="14" class="d-soft"/>
+      <text x="310" y="156" text-anchor="middle" class="d-tb">Service &times;6&ndash;10</text>
+      <text x="310" y="178" text-anchor="middle" class="d-ts">rate-limit tier</text>
+      <text x="310" y="198" text-anchor="middle" class="d-ts">local token chunks</text>
+      <text x="310" y="218" text-anchor="middle" class="d-ts">rule + over-limit cache</text>
+      <text x="310" y="238" text-anchor="middle" class="d-ts">2+ per AZ</text>
+      <line x1="385" y1="150" x2="448" y2="102" class="d-line" marker-end="url(#rl-a8)"/>
+      <text x="408" y="112" text-anchor="end" class="d-tm">Lua</text>
+      <rect x="450" y="45" width="210" height="80" rx="12" class="d-soft"/><text x="555" y="70" text-anchor="middle" class="d-tb">Cache (Redis)</text><text x="555" y="90" text-anchor="middle" class="d-ts">3 shards by api_key, each</text><text x="555" y="108" text-anchor="middle" class="d-ts">with a replica in another AZ</text>
+      <line x1="385" y1="190" x2="448" y2="190" class="d-line" marker-end="url(#rl-a8)"/>
+      <text x="417" y="183" text-anchor="middle" class="d-tm">deltas</text>
+      <line x1="448" y1="218" x2="387" y2="218" class="d-hue d-dash" marker-end="url(#rl-a8)"/>
+      <text x="417" y="238" text-anchor="middle" class="d-tm">evict</text>
+      <rect x="450" y="170" width="210" height="62" rx="12" class="d-box"/><text x="555" y="196" text-anchor="middle" class="d-tb">Queue / Stream</text><text x="555" y="216" text-anchor="middle" class="d-ts">usage deltas, rule events</text>
+      <line x1="555" y1="232" x2="555" y2="283" class="d-line" marker-end="url(#rl-a8)"/>
+      <text x="565" y="262" class="d-tm">consumer</text>
+      <line x1="385" y1="250" x2="448" y2="312" class="d-line" marker-end="url(#rl-a8)"/>
+      <text x="420" y="320" text-anchor="end" class="d-tm">rules</text>
+      <rect x="450" y="285" width="210" height="76" rx="12" class="d-box"/><text x="555" y="310" text-anchor="middle" class="d-tb">SQL DB (Postgres)</text><text x="555" y="330" text-anchor="middle" class="d-ts">rules + audit, by api_key</text><text x="555" y="348" text-anchor="middle" class="d-ts">Multi-AZ, sync standby</text>
+      <text x="350" y="390" text-anchor="middle" class="d-ts">Most checks are decided inside a Service node; Redis sees chunk borrows and quota reads only.</text>
+    </svg>
+    <figcaption>HLD-101 topology with Arena&rsquo;s whiteboard names. Hot path: Client &rarr; Load Balancer &rarr; Service (&rarr; Cache). Durable paths: Service &rarr; SQL DB for rule changes; Service &rarr; Queue &rarr; SQL DB for usage and audit.</figcaption>
+  </figure>
+  <ul>
+    <li><b>Client &rarr; DNS &rarr; Load Balancer.</b> DNS resolves the API name; the Load Balancer health-checks Service nodes in three AZs.</li>
+    <li><b>Service (the rate-limit tier, stateless).</b> This <i>is</i> the gateway check tier from chapter 7, merged into one tier to save a hop and money. Each node keeps borrowed token chunks, a rule cache and an over-limit cache in memory, runs the borrow Lua script (chapter 10) on Redis when a chunk runs out, and serves <code>GET /v1/quota</code>.</li>
+    <li><b>Cache = Redis, 3 shards</b>, each a primary plus a replica in another AZ, partitioned by <code>api_key</code> with hash tags. It holds the 4 GB of hot counters: token buckets for burst-friendly tenants and sliding-window counters for strict caps (both named in the spec).</li>
+    <li><b>Queue / Stream.</b> Two topics. <code>usage</code>: each node flushes per-key counter deltas once a second for the audit and billing history (off the hot path). <code>rules</code>: rule-change events from the outbox, which every node consumes to drop cached rules within a second.</li>
+    <li><b>SQL DB = Postgres</b>, hash-partitioned on <code>api_key</code>, Multi-AZ with one synchronous standby. The durable home of api_keys, quota rules (the consistency model demands durable rules) and the 40 GB audit history. PATCH/DELETE write the rule and an <b>outbox</b> row in one transaction (the pattern is taught in the <a href="#message-queue">message queue lesson</a>).</li>
+  </ul>
+
+  <h3>d) Sizing for every case and the peak</h3>
+  <p>Assumptions (all labelled, none measured by us): a 4-vCPU Service node handles <b>8,000 RPS</b> at about 60% CPU, because most checks are answered from memory; a Redis shard comfortably runs <b>6,000 Lua ops/s</b> (the handbook&rsquo;s conservative figure) or tens of thousands of plain reads (redis-benchmark measures ~100K simple ops/s); chunk size 10 for normal keys, 100 for hot keys; 10% of reads are <code>GET /v1/quota</code>. We keep enough Service nodes that losing a whole AZ (a third of the fleet) still leaves enough capacity at baseline.</p>
+  <div class="tbl"><table>
+    <tr><th>Item</th><th>Sample 1 (2,200 RPS)</th><th>Samples 2&ndash;3 / wave 1 (22,000 RPS)</th><th>Wave 2 peak (67,000 RPS)</th></tr>
+    <tr><td>Service nodes</td><td>2,200 &divide; 8,000 &rarr; 1; run <b>3</b> (one per AZ)</td><td>22,000 &divide; 8,000 = 2.75; AZ-safe: 2 AZs &times; 2 &times; 8,000 = 32,000 &ge; 22,000 &rarr; <b>6</b> (2 per AZ)</td><td>67,000 &divide; 8,000 = 8.4 &rarr; 9, +1 spare = <b>10</b> (autoscale)</td></tr>
+    <tr><td>Redis Lua ops/s (borrows)</td><td>400 &divide; 10 = 40</td><td>4,000 &divide; 10 = 400</td><td>12,000 &divide; 10 = 1,200 (hot keys use chunks of 100, so fewer)</td></tr>
+    <tr><td>Redis reads/s (quota)</td><td>180</td><td>1,800</td><td>5,500</td></tr>
+    <tr><td>Redis shards</td><td colspan="3"><b>3</b> primaries + 3 replicas. Load is far below capacity even at peak (~2,300 ops/s per shard); the third shard and the headroom are for the skewed abusive keys, and memory: 4 GB &divide; 3 &asymp; 1.3 GB per shard on 6 GB nodes.</td></tr>
+    <tr><td>Without local chunks (for comparison)</td><td colspan="3">Every request would hit Redis: 67,000 ops/s &divide; 6,000 = 11+ shards. The local tier is what keeps Redis small and the bill under budget.</td></tr>
+    <tr><td>Queue</td><td colspan="3">Per-key deltas flushed each second: at most ~4,000&ndash;12,000 messages/s &times; ~200 B = 0.8&ndash;2.4 MB/s. 6 partitions keyed by api_key, replication factor 3.</td></tr>
+    <tr><td>SQL DB</td><td colspan="3">40 GB rules + audit; rules are read from Service caches, so the DB sees PATCH/DELETE, cache misses and batched audit inserts (a few hundred statements/s). One primary + one synchronous standby, 16 GB RAM.</td></tr>
+  </table></div>
+  <p><b>Hot abusive tenant (wave 2).</b> Suppose one api_key sends 30% of 67,000 = 20,100 RPS. It is far over its limit, so after the first rejected borrow every Service node caches &ldquo;over limit until reset&rdquo; and rejects it in memory. Its load on Redis drops to roughly one borrow attempt per node per window: about 10 calls, not 20,100 per second. The cache hit rate needed for this to work is simply &ldquo;the over-limit cache answers repeat offenders&rdquo;, which it does by construction.</p>
+
+  <h3>e) Latency budget and availability</h3>
+  <div class="tbl"><table>
+    <tr><th>Hop</th><th>p99 (assumed)</th><th>Notes</th></tr>
+    <tr><td>Client &harr; Load Balancer (round trip, in region)</td><td>10 ms</td><td></td></tr>
+    <tr><td>Load Balancer &harr; Service</td><td>2 ms</td><td>Same AZ</td></tr>
+    <tr><td>Service processing (auth, local chunk)</td><td>1 ms</td><td>In memory; most requests stop here</td></tr>
+    <tr><td>Service &harr; Redis (Lua or HMGET)</td><td>3 ms</td><td>Only on borrow or quota read; 5 ms timeout + breaker</td></tr>
+    <tr><td><b>Total, slowest path</b></td><td><b>16 ms</b></td><td>&le; 25 ms (samples 2&ndash;3, all waves); &le; 50 ms (sample 1)</td></tr>
+    <tr><td><b>Total, local fast path</b></td><td><b>13 ms</b></td><td></td></tr>
+    <tr><td>During a Redis failover</td><td>&le; 18 ms</td><td>10 + 2 + 1 + 5 ms timeout, then the breaker skips Redis</td></tr>
+  </table></div>
+  <p>Adding p99s hop by hop over-states the real p99 (slow tails rarely line up), so this is a safe upper bound.</p>
+  <p><b>Availability.</b> 99.5% allows 0.5% &times; 30 days &times; 24 h &times; 60 min = <b>216 minutes of failure a month</b>. Assume each node alone is up 99.5% and the managed Load Balancer 99.99%. Service: 6 nodes, any 3 carry the baseline, so it fails only if 4+ fail together: about 15 &times; 0.005<sup>4</sup> &asymp; 10<sup>&minus;8</sup>, effectively 100%. Redis: thanks to <b>fail-open</b>, a Redis outage degrades accuracy, not availability. Series: 0.9999 &times; ~1.0 &asymp; <b>99.99%</b>, far above 99.5%.</p>
+
+  <h3>f) Surviving each chaos fault, and every FR</h3>
+  <ol class="steps">
+    <li><b>Wave 3: a Redis primary crashes (FR-4).</b> The replica in another AZ is promoted automatically (seconds). During the gap, that shard&rsquo;s breaker opens: Service nodes keep spending chunks they hold and fail open when they run out; keys in the over-limit cache stay blocked. Replicas plus AOF persistence lose at most about a second of counts, inside the &lt; 1 s drift the spec allows. Clients reload the Lua script on <code>NOSCRIPT</code>. Only 1 of 3 shards is affected.</li>
+    <li><b>Wave 3 variant: the Postgres primary crashes.</b> The synchronous standby already has every committed rule and is promoted. Rules are cached in every Service node, so checks never stop. PATCH/DELETE get a retryable error for the failover window; usage deltas wait in the Queue and are written afterwards.</li>
+    <li><b>Wave 2: bot surge on abusive keys.</b> Autoscale 6 &rarr; 10 Service nodes; over-limit caching and big chunks keep Redis load flat (sized above).</li>
+    <li><b>A Service node dies.</b> The Load Balancer drops it. Its stranded chunk tokens (at most one chunk per key) are lost, within the accepted drift. Retried checks carry the same idempotency key, so nothing is counted twice.</li>
+    <li><b>An AZ is lost.</b> Every tier has copies in other AZs; the baseline fleet is sized to survive losing a third.</li>
+  </ol>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>How it is met</th></tr>
+    <tr><td>FR-1 <code>POST /v1/check</code></td><td>Service spends a local token; on empty, it runs the atomic borrow Lua on Redis (token bucket or sliding-window counter per rule). Returns allowed, remaining, reset; 429 + Retry-After with jitter otherwise.</td></tr>
+    <tr><td>FR-2 <code>GET /v1/quota/{api_key}</code></td><td>Service reads the bucket with <code>HMGET</code> (replica allowed) and computes remaining and reset; at most ~1 s stale, within the consistency model.</td></tr>
+    <tr><td>FR-3 <code>PATCH</code>/<code>DELETE /v1/check/{api_key}</code></td><td>One SQL transaction (rule + outbox row) &rarr; relay &rarr; Queue <code>rules</code> topic &rarr; every Service node invalidates in &lt; 1 s; cached rules also expire after 30 s (bounded TTL). DELETE also removes the Redis counter keys and adds the key to the deny cache.</td></tr>
+    <tr><td>FR-4 survive one state node crash</td><td>Redis primary + replica per shard with automatic failover and AOF; Postgres primary + synchronous standby (Multi-AZ); rules cached in Service nodes; per-shard fail-open breaker.</td></tr>
+  </table></div>
+
+  <h3>g) Cost table and budget</h3>
+  <p><b>How HLD Arena grades this problem.</b> Every question splits its marks 60/40 (<a href="https://www.hldarena.com/rules">HLD Arena rules page</a>, section 1). <b>Part A, 60%, grades the write-up</b>: A1 coverage of every FR (22.5%), A2 plain-English explanation quality (10.5%), A3 data model, keys and partitioning (10.5%), A4 consistency and failure handling (9%), and A5 one-to-one alignment between diagram and write-up, with sizing stated for every box (7.5%). <b>Part B, 40%, is the simulation</b>: B1 p50/p99 latency against the SLO (11%), B2 throughput and burst goodput (11%), B3 resilience and availability (9%), B4 monthly cloud cost efficiency (6%) and B5 topology clarity (3%). For this Easy problem that is 300 + 200 of the 500 points. The verdict is <b>AC</b> only if all 7 waves pass; a monthly total above the cap returns <b>MLE_OVER_BUDGET</b>, and each opt-in hint you reveal costs 5% of the maximum marks.</p>
+  <p><b>The cost formula.</b> HLD Arena prices a design with one published formula: monthly total = the sum of every drawn box&rsquo;s cost + network egress (<a href="https://www.hldarena.com/rules">HLD Arena rules page</a>, section 2). Each box has a Small, Medium or Large unit price and its own scaling rule: compute, load balancers, locks and object stores cost unit &times; instances; a queue costs unit &times; max(instances, &lceil;partitions &divide; 8&rceil;) &times; (1 + min(2, replicas)); a cache costs (unit &times; nodes + $3 per GB above 8 GB per node) &times; (1 + replicas); a database costs unit &times; shards &times; (1 + replicas) &times; instances. Multi-AZ multiplies a box by 1.05 when it has redundancy (more than one instance, or a replica) and by 1.30 when it stands alone. Egress is $55 per 10,000 average RPS ($32 behind an Edge CDN).</p>
+  <p><b>Our assumptions</b> (the only inputs the rules leave open). <i>Tier mapping:</i> a 2 vCPU box is Small, 4 vCPU Medium, 8 vCPU / 64 GB Large; a database with 8 GB RAM is Small and 16&ndash;32 GB Medium; a cache node is Small up to about 25,000 ops/s and Medium above; a load-balancer pair is Medium up to 100,000 RPS at peak and Large above; DNS and Object Store are Small. <i>Average RPS for egress:</i> the budget-gate load, 22,000 RPS (18,000 checks + 4,000 counter writes). We also read the Multi-AZ multiplier as per box and not applied to egress, and we price the fleet sized for the wave-2 peak running all month, since a 20-second wave is too short to add machines.</p>
+  <div class="tbl"><table>
+    <tr><th>Arena box and our sizing</th><th>Tier (assumed)</th><th>Rules formula, worked</th><th>$/month</th></tr>
+    <tr><td>DNS &times;1</td><td>Small</td><td>$25 &times; 1 = $25; &times; 1.30 standalone = $32.50</td><td>$32.50</td></tr>
+    <tr><td>Load Balancer &times;2 (redundant pair, 67K RPS peak)</td><td>Medium</td><td>$80 &times; 2 = $160; &times; 1.05 Multi-AZ = $168</td><td>$168</td></tr>
+    <tr><td>Service (rate-limit tier) &times;10, 4 vCPU / 8 GB</td><td>Medium</td><td>$95 &times; 10 = $950; &times; 1.05 Multi-AZ = $997.50</td><td>$997.50</td></tr>
+    <tr><td>Cache (Redis) 3 shards &times; 6 GB, 1 replica each</td><td>Small</td><td>($65 &times; 3 + $0 extra RAM) &times; (1 + 1) = $390; &times; 1.05 Multi-AZ = $409.50</td><td>$409.50</td></tr>
+    <tr><td>Queue / Stream, 1 cluster, 6 partitions, 2 replicas (RF 3)</td><td>Small</td><td>$60 &times; max(1, &lceil;6/8&rceil;) &times; (1 + 2) = $60 &times; 1 &times; 3 = $180; &times; 1.05 Multi-AZ = $189</td><td>$189</td></tr>
+    <tr><td>SQL DB (Postgres) 1 shard, 16 GB RAM, 1 sync standby</td><td>Medium</td><td>$245 &times; 1 shard &times; (1 + 1) &times; 1 = $490; &times; 1.05 Multi-AZ = $514.50</td><td>$514.50</td></tr>
+    <tr><td colspan="3"><b>Components subtotal</b></td><td><b>$2,311</b></td></tr>
+    <tr><td>Network egress</td><td>no Edge CDN</td><td>22,000 average RPS (assumed) &divide; 10,000 &times; $55 = $121</td><td>$121</td></tr>
+    <tr><td colspan="3"><b>Total per month</b></td><td><b>$2,432</b></td></tr>
+    <tr><td colspan="3"><b>Budget cap</b></td><td><b>$4,900</b>: 50% used, $2,468 spare</td></tr>
+  </table></div>
+  <p><b>Sensitivity.</b> If the judge averaged all three waves instead (about 37,000 RPS), egress would be $203.50 and the total $2,514.50: still under the $4,900 cap. Lines from a real cloud bill such as cross-AZ transfer and monitoring are not in Arena&rsquo;s formula (the Multi-AZ multiplier stands in for cross-AZ traffic), so they no longer appear.</p>
+  <ul>
+    <li>The single biggest saving is the <b>local chunk tier</b>: without it, Redis would need 11+ shards at peak.</li>
+    <li>Merging the gateway check tier and the rate-limit service into one Service tier removes a whole fleet and a hop.</li>
+    <li>Arena&rsquo;s auto-scaling option prices a box at +25%: 6 nodes would cost $95 &times; 6 &times; 1.25 &times; 1.05 = $748.13 instead of $997.50 for a fixed 10, but if that burst pool means 25% more capacity, 6 nodes stretch only to 7.5 nodes&rsquo; worth (60,000 RPS), short of the 67,000 RPS wave. So for the judge we draw a fixed 10; on a real cloud, autoscale between 6 and 10 on CPU.</li>
+    <li>If the budget were tighter: replace the Queue with Redis pub/sub for invalidations (keeping the 30 s TTL as the guarantee) and write audit deltas straight to Postgres in batches; saves $189.</li>
+    <li>For sample 1 alone, 3 Service nodes, one Redis shard pair and a small Postgres pair would do.</li>
+  </ul>
+
+  <h3>h) Ready-to-paste write-up</h3>
+<pre><code>### Architecture
+Client -&gt; DNS -&gt; Load Balancer -&gt; Service (rate-limit tier, stateless, 6 baseline /
+  10 peak, 2+ per AZ; local token chunks, rule cache, over-limit cache in memory)
+Service -&gt; Cache (Redis, 3 shards by api_key, each primary + replica in another AZ;
+  4 GB hot token-bucket / sliding-window counters, atomic Lua)
+Service -&gt; SQL DB (Postgres, partitioned on api_key, Multi-AZ + 1 sync standby:
+  api_keys, quota rules, outbox, 40 GB audit)
+Service -&gt; Queue / Stream (usage deltas every 1 s; rule_changed events from the outbox)
+Queue -&gt; SQL DB (audit consumer) and Queue -&gt; Service (rule invalidation)
+
+### Functional requirements
+FR-1 POST /v1/check: spend a locally borrowed token; when empty, one atomic Lua call on
+  Redis refills and borrows up to N tokens (N=10, 100 for hot keys) and returns
+  {granted, remaining, reset}. Over limit -&gt; 429 + Retry-After with jitter; the
+  over-limit decision is cached in the node until reset.
+FR-2 GET /v1/quota/{api_key}: HMGET on Redis (replica OK) -&gt; remaining + reset timestamp;
+  staleness &lt; 1 s, within the consistency model.
+FR-3 PATCH/DELETE /v1/check/{api_key}: one SQL transaction writes the rule and an outbox
+  row; relay -&gt; Queue -&gt; all Service nodes invalidate in &lt; 1 s; cached rules expire after
+  30 s (bounded TTL). DELETE also removes Redis counters and adds a deny-cache entry.
+FR-4 single state node crash: Redis replica auto-promoted (AOF everysec), Postgres sync
+  standby promoted, rules cached in every node, per-shard breaker fails open
+  (fail closed only for login/OTP rules).
+
+### Sizing, latency, availability, cost
+8k RPS per Service node: 22k baseline -&gt; 6 nodes (AZ-safe), 67k peak -&gt; 10 nodes.
+Redis ~1,200 Lua + 5,500 reads/s at peak -&gt; 3 shards with headroom for abusive keys.
+p99 slowest path ~16 ms (LB 10 + Service 3 + Redis 3) &lt;= 25 ms; ~99.99% &gt;= 99.5%.
+Cost (HLD Arena formula, Multi-AZ): DNS small x1, LB medium x2, Service medium x10, Redis
+  small 3 shards + 3 replicas, Queue small 6 partitions RF 3, Postgres medium 1 shard + 1
+  sync standby = $2,311 + egress $121 (22k avg RPS) = ~$2,432/month &lt;= $4,900 budget.</code></pre>
+</section>
+
+
+<section class="chapter" id="rate-limiter--ch15" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">15</div><div class="ch-label">HLD Arena</div><h2>Solve it on HLD Arena: HLD-132</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The IP blocklist and reputation spec, and how it relates to rate limiting</li><li>CIDR lookups with an in-memory prefix tree</li><li>Our solution, sized for all three sample cases and the 84,600 RPS botnet wave, under $3,250/month</li></ul></div>
+  <div class="arena">
+    <span class="k">HLD Arena · HLD-132 · Easy · 500 points</span>
+    <p><b>Global Malicious IP Blocklist &amp; Threat Reputation API.</b> Design an ultra-low-latency IP reputation and CIDR blocklist lookup service that API gateways query on every inbound connection, fed by automated threat-feed ingestion. <a href="https://www.hldarena.com/problems/ip-blocklist-reputation-edge">Open the problem</a>.</p>
+    <p><b>Our solution &mdash; written for these notes, not HLD Arena&rsquo;s official editorial.</b></p>
+  </div>
+
+  <h3>a) The spec, restated plainly</h3>
+  <p>Where the rate limiter <i>throttles</i> callers who ask too often, this service <i>bans</i> callers known to be bad: the &ldquo;ban versus throttle&rdquo; split from chapter 11. Gateways ask it &ldquo;is this IP safe?&rdquo; before doing anything else.</p>
+  <ul>
+    <li><b>Category:</b> Rate Limiting. <b>Difficulty:</b> Easy. <b>Points:</b> 500. <b>Relevant practice for:</b> Cloudflare, Stripe.</li>
+    <li><b>Consistency model:</b> bounded eventual propagation: a new ban must reach the edge / in-memory lookup tiers in <b>under 5 seconds</b>; during origin outages, reads <b>fail open</b> or come from cache.</li>
+    <li><b>Scale:</b> steady <b>32,000 lookup RPS + 900 threat-feed write RPS</b>; a botnet credential-stuffing wave of <b>82,000 lookups + 2,600 ban writes per second</b> (84,600 in total). Working set: <b>8 GB</b> of compact IPv4/IPv6 reputation radix tree plus the hot ban set. Traffic is <b>heavily Zipfian</b>: a few botnet ASNs (network operators) and proxy IPs get most lookups.</li>
+    <li><b>SLO:</b> p99 &le; <b>25 ms</b>, availability &ge; <b>99.5%</b>. <b>Budget:</b> &le; <b>$3,250 per month</b>.</li>
+    <li><b>FR-1</b> <code>GET /v1/reputation/ip/{ip_addr}</code>: return a risk score, a bot classification and a block/allow verdict in <b>single-digit milliseconds</b>.</li>
+    <li><b>FR-2</b> <code>POST /v1/reputation/blocks</code>: add newly detected abusive IPs or <b>CIDR prefixes</b> (whole address ranges like <code>203.0.113.0/24</code>) with bans that expire on their own (TTL).</li>
+    <li><b>FR-3</b> <code>DELETE /v1/reputation/ip/{ip_addr}</code>: remove a false-positive block and invalidate cached verdicts <b>within seconds</b>.</li>
+    <li><b>FR-4</b> Gateway lookups keep <b>&ge; 99.5% availability and p99 &le; 25 ms even when the origin threat storage crashes</b>.</li>
+    <li>Public hints: Client &rarr; Load Balancer &rarr; Service &rarr; Cache &rarr; SQL/NoSQL DB, Cache RAM of at least 8 GB, DB partitioned on <code>ip_addr</code>, Multi-AZ plus one synchronous replica.</li>
+  </ul>
+
+  <h3>b) Test cases</h3>
+  <div class="tbl"><table>
+    <tr><th>Case</th><th>Read RPS</th><th>Write RPS</th><th>Key skew</th><th>Chaos fault</th><th>Pass criteria</th></tr>
+    <tr><td>Sample 1 · Smoke &amp; API contract</td><td>2,000</td><td>100</td><td>Uniform (low)</td><td>None</td><td>p99 &le; 50 ms; &ge; 99.5%; valid Client &rarr; Compute &rarr; Storage path</td></tr>
+    <tr><td>Sample 2 · Baseline steady state</td><td>32,000</td><td>900</td><td>Normal production skew</td><td>None</td><td>p99 &le; 25 ms; &ge; 99.5%</td></tr>
+    <tr><td>Sample 3 · Monthly budget gate</td><td>32,000</td><td>900</td><td>Baseline provisioned cost</td><td>None (cost audit)</td><td>p99 &le; 25 ms; &ge; 99.5%; cost &le; $3,250/month</td></tr>
+  </table></div>
+  <p>7 cases in total. The 4 hidden ones most likely replay the three waves (our inference):</p>
+  <div class="tbl"><table>
+    <tr><th>Wave</th><th>Time</th><th>What happens</th><th>What it tests (inferred)</th></tr>
+    <tr><td>1 · Perimeter reputation checks</td><td>0&ndash;20 s</td><td>~32,900 RPS</td><td>Steady p99</td></tr>
+    <tr><td>2 · Distributed botnet probe</td><td>20&ndash;40 s</td><td>84,600 RPS, Zipfian on botnet ASNs</td><td>Capacity, hot keys, ban-write bursts</td></tr>
+    <tr><td>3 · Origin reputation DB crash</td><td>40&ndash;60 s</td><td>The origin store dies</td><td>FR-4: reads unaffected, writes still propagate</td></tr>
+  </table></div>
+
+  <h3>c) Our solution: components and connections</h3>
+  <p>The key idea: <b>every active ban lives in the memory of every lookup node</b>, and the full 8 GB reputation tree lives in a Redis cache next to them. A verdict never needs the origin database. Changes reach every node through a <b>stream</b>, which also keeps bans propagating while the origin is down.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 395" role="img" aria-label="HLD-132 topology: gateways as clients, DNS, Load Balancer, Reputation API service with in-memory CIDR trie, Redis cache, NoSQL origin store, a stream of ban events, a writer service and an object store for snapshots">
+      <defs><marker id="rl-a9" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="60" width="100" height="44" rx="10" class="d-box"/><text x="60" y="87" text-anchor="middle" class="d-tb">DNS (geo)</text>
+      <line x1="60" y1="148" x2="60" y2="106" class="d-line d-dash" marker-end="url(#rl-a9)"/>
+      <rect x="10" y="150" width="100" height="60" rx="10" class="d-box"/><text x="60" y="175" text-anchor="middle" class="d-tb">Client</text><text x="60" y="194" text-anchor="middle" class="d-ts">API gateways</text>
+      <line x1="110" y1="180" x2="133" y2="180" class="d-line" marker-end="url(#rl-a9)"/>
+      <rect x="135" y="155" width="95" height="50" rx="10" class="d-box"/><text x="182" y="177" text-anchor="middle" class="d-tb">Load</text><text x="182" y="195" text-anchor="middle" class="d-tb">Balancer</text>
+      <line x1="230" y1="180" x2="253" y2="180" class="d-line" marker-end="url(#rl-a9)"/>
+      <rect x="255" y="135" width="140" height="95" rx="14" class="d-soft"/><text x="325" y="160" text-anchor="middle" class="d-tb">Service &times;6&ndash;9</text><text x="325" y="180" text-anchor="middle" class="d-ts">reputation API</text><text x="325" y="198" text-anchor="middle" class="d-ts">in-memory ban trie</text><text x="325" y="216" text-anchor="middle" class="d-ts">+ score LRU</text>
+      <line x1="395" y1="155" x2="438" y2="102" class="d-line" marker-end="url(#rl-a9)"/>
+      <rect x="440" y="62" width="120" height="56" rx="10" class="d-box"/><text x="500" y="86" text-anchor="middle" class="d-tb">Cache</text><text x="500" y="104" text-anchor="middle" class="d-ts">Redis 8 GB tree</text>
+      <line x1="395" y1="185" x2="438" y2="185" class="d-line d-dash" marker-end="url(#rl-a9)"/>
+      <rect x="440" y="158" width="120" height="56" rx="10" class="d-box"/><text x="500" y="182" text-anchor="middle" class="d-tb">NoSQL / KV</text><text x="500" y="200" text-anchor="middle" class="d-ts">origin, by ip prefix</text>
+      <rect x="440" y="262" width="120" height="56" rx="10" class="d-soft"/><text x="500" y="286" text-anchor="middle" class="d-tb">Queue / Stream</text><text x="500" y="304" text-anchor="middle" class="d-ts">ban events</text>
+      <line x1="440" y1="285" x2="345" y2="232" class="d-hue" marker-end="url(#rl-a9)"/>
+      <text x="335" y="252" text-anchor="end" class="d-tm">consume &lt; 1 s</text>
+      <rect x="590" y="262" width="100" height="56" rx="10" class="d-box"/><text x="640" y="286" text-anchor="middle" class="d-tb">Service</text><text x="640" y="304" text-anchor="middle" class="d-ts">writer, feeds</text>
+      <line x1="590" y1="290" x2="562" y2="290" class="d-line" marker-end="url(#rl-a9)"/>
+      <line x1="610" y1="262" x2="562" y2="208" class="d-line" marker-end="url(#rl-a9)"/>
+      <rect x="590" y="150" width="100" height="56" rx="10" class="d-box"/><text x="640" y="174" text-anchor="middle" class="d-tb">Object Store</text><text x="640" y="192" text-anchor="middle" class="d-ts">snapshots</text>
+      <line x1="660" y1="262" x2="660" y2="208" class="d-line" marker-end="url(#rl-a9)"/>
+      <path d="M640,150 L640,30 L325,30 L325,133" class="d-line d-dash" marker-end="url(#rl-a9)"/>
+      <text x="480" y="24" text-anchor="middle" class="d-tm">boot from snapshot + replay stream</text>
+      <path d="M182,205 L182,365 L640,365 L640,320" class="d-line" marker-end="url(#rl-a9)"/>
+      <text x="410" y="358" text-anchor="middle" class="d-tm">POST blocks / DELETE ip (writes)</text>
+    </svg>
+    <figcaption>Ban verdicts come from Service memory; scores from the LRU or Redis. Writes go to the writer, which appends to the stream (the change log) and then updates the origin; every lookup node consumes the stream.</figcaption>
+  </figure>
+  <ul>
+    <li><b>Client</b> = the API gateways, calling on every connection. A tiny client library caches verdicts for 2 s and <b>fails open</b> (allow) if the service is unreachable, except for IPs it already knows are banned.</li>
+    <li><b>DNS</b> with geo routing sends each gateway to the nearest region; the <b>Load Balancer</b> spreads over three AZs with zonal affinity (a gateway talks to a node in its own AZ, which avoids cross-AZ traffic charges).</li>
+    <li><b>Service (reputation API), 6&ndash;9 nodes.</b> Holds every active ban in a <b>CIDR prefix tree</b> (a trie: walk the IP&rsquo;s bits from the left; the deepest banned prefix you pass is the match), plus an LRU of recently used scores. Assume 5M active bans &times; ~64 B = ~320 MB per node.</li>
+    <li><b>Cache = Redis</b>, 2 shards &times; (primary + replica), holding the full <b>8 GB</b> reputation tree as per-IP and per-prefix score records (risk score, bot class). Thanks to the Zipfian skew, the per-node LRU answers most score lookups.</li>
+    <li><b>NoSQL / KV</b> is the origin threat store, partitioned on the IP prefix key, replicated across three AZs (each write acknowledged by more than one replica), with a native TTL that deletes expired bans.</li>
+    <li><b>Service (writer)</b>, 2 nodes, takes <code>POST</code>/<code>DELETE</code> and threat-feed batches, appends each change to the <b>Queue / Stream</b> first, then upserts the origin.</li>
+    <li><b>Object Store</b> keeps a compressed snapshot of the ban set every 5 minutes with its stream offset, so a new node boots without touching the origin.</li>
+  </ul>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Finds the most specific live ban covering an IP, then adds the score.</p>
+    <div class="code"><pre><code>def lookup(ip, now):
+    node, match = trie.root, None
+    for bit in bits(ip):                <span class="c"># 32 steps for IPv4; IPv6 stored at /64</span>
+        if node.ban and node.ban.expires_at &gt; now:
+            match = node.ban            <span class="c"># remember deepest live ban so far</span>
+        node = node.child[bit]
+        if node is None:
+            break
+    if node and node.ban and node.ban.expires_at &gt; now:
+        match = node.ban
+    score = lru.get(ip) or redis_get(ip, timeout_ms=3) or default_score(ip)
+    return ("block" if match else verdict(score)), score</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>trie</dt><dd>each level is one bit; a ban on <code>203.0.113.0/24</code> sits 24 levels down and covers all 256 addresses below it</dd>
+      <dt>expires_at</dt><dd>auto-expiring bans (FR-2) are ignored once past; a sweeper removes them later</dd>
+      <dt>redis_get(..., timeout_ms=3)</dt><dd>if the cache is slow or gone, skip it: FR-4&rsquo;s latency matters more than a perfect score</dd>
+      <dt>default_score</dt><dd>a fallback from in-memory ASN/prefix data, so there is always an instant answer</dd>
+    </dl>
+    <p class="result"><b>Worked:</b> bans on <code>203.0.113.0/24</code> and <code>203.0.113.128/25</code>. A lookup of 203.0.113.200 passes the /24 node, then the /25 node (200 &ge; 128), so the /25 ban is the deepest match.</p>
+  </div>
+
+  <h3>d) Sizing for every case and the peak</h3>
+  <p>Assumptions (labelled): a 4-vCPU / 16 GB lookup node serves <b>12,000 RPS</b> from memory; the per-node score LRU hits <b>80%</b> under the Zipfian skew; a Redis node serves tens of thousands of simple GETs per second (redis-benchmark: ~100K simple ops/s); baseline fleets survive the loss of one AZ.</p>
+  <div class="tbl"><table>
+    <tr><th>Item</th><th>Sample 1 (2,100 RPS)</th><th>Samples 2&ndash;3 / wave 1 (32,900 RPS)</th><th>Wave 2 peak (84,600 RPS)</th></tr>
+    <tr><td>Lookup nodes</td><td>2,000 &divide; 12,000 &rarr; 1; run <b>3</b> (one per AZ)</td><td>32,000 &divide; 12,000 = 2.7; AZ-safe: 2 AZs &times; 2 &times; 12,000 = 48,000 &ge; 32,000 &rarr; <b>6</b></td><td>82,000 &divide; 12,000 = 6.8 &rarr; 7, +2 spare = <b>9</b> (autoscale)</td></tr>
+    <tr><td>Redis reads/s (20% LRU misses)</td><td>400</td><td>6,400</td><td>16,400 (over 2 shards + replicas)</td></tr>
+    <tr><td>Redis memory</td><td colspan="3">8 GB working set &divide; 2 shards = 4 GB per shard, on 6 GB nodes, each with a replica: 4 nodes.</td></tr>
+    <tr><td>Ban writes/s</td><td>100</td><td>900</td><td>2,600</td></tr>
+    <tr><td>Writer nodes</td><td>2</td><td>2</td><td>2 (batching ~500 bans per stream record and per origin write)</td></tr>
+    <tr><td>Stream</td><td colspan="3">2,600 events/s &times; ~200 B = 0.5 MB/s at peak; 6 partitions, replication factor 3, 2-day retention.</td></tr>
+    <tr><td>Origin NoSQL</td><td colspan="3">Provisioned for ~900 writes/s steady (bursts are batched by the writer); reads only on boot and repair; ~50 GB.</td></tr>
+  </table></div>
+  <p><b>Hot keys help here.</b> A botnet range hammering us is a hot <i>read</i> of one trie path that is already in the CPU cache. Skew makes this design faster, not slower.</p>
+
+  <h3>e) Latency budget and availability</h3>
+  <div class="tbl"><table>
+    <tr><th>Hop</th><th>p99 (assumed)</th><th>Notes</th></tr>
+    <tr><td>Gateway &harr; Load Balancer (round trip, same region and AZ)</td><td>5 ms</td><td>Geo DNS + zonal affinity</td></tr>
+    <tr><td>Load Balancer &harr; Service</td><td>1 ms</td><td></td></tr>
+    <tr><td>Trie lookup + LRU</td><td>0.5 ms</td><td>In memory</td></tr>
+    <tr><td>Redis on LRU miss (20% of calls)</td><td>3 ms max</td><td>Hard 3 ms timeout</td></tr>
+    <tr><td><b>Total, healthy</b></td><td><b>~9.5 ms</b></td><td>&le; 25 ms; single-digit typical (FR-1)</td></tr>
+    <tr><td><b>Total, origin crashed (wave 3)</b></td><td><b>~9.5 ms</b></td><td>The origin is never on the read path: &le; 25 ms (FR-4)</td></tr>
+  </table></div>
+  <p><b>Availability.</b> Six lookup nodes, any three enough for baseline: failure needs 4+ down together, about 10<sup>&minus;8</sup>. With the Load Balancer at 99.99%, the read path is about <b>99.99%</b>. Redis and the origin are optional on the read path (timeouts and defaults), so their outages do not count against it, and the gateway-side fail-open cache adds one more layer.</p>
+  <p><b>Propagation.</b> POST &rarr; writer appends to the stream (acknowledged by all replicas, ~10 ms) &rarr; every node&rsquo;s consumer polls (~100 ms) &rarr; trie insert (microseconds) &rarr; gateway caches expire within 2 s. Worst case about <b>2.2 s</b>, under the 5 s bound.</p>
+
+  <h3>f) Surviving each chaos fault, and every FR</h3>
+  <ol class="steps">
+    <li><b>Wave 3: origin reputation DB crashes (FR-4).</b> Reads are unaffected: bans are in node memory, scores in the LRU and Redis. Writes: the writer still appends to the durable stream and returns success, so new bans and removals <i>still reach every node</i> in seconds. When the origin returns, the writer replays the stream from its last committed offset (upserts keyed by IP/prefix, so replays are idempotent).</li>
+    <li><b>Wave 2: botnet probe.</b> Autoscale 6 &rarr; 9 nodes; the writer batches the 2,600 bans/s; the Zipfian skew raises LRU hit rates.</li>
+    <li><b>A Redis node crashes.</b> Its replica is promoted; meanwhile score misses fall back to the default score after the 3 ms timeout. Ban verdicts come from the trie, so blocking still works.</li>
+    <li><b>A lookup node crashes.</b> The Load Balancer drops it. A replacement loads the latest snapshot from the Object Store, replays the stream from the snapshot&rsquo;s offset, and joins when caught up, without touching the origin.</li>
+    <li><b>An AZ or region is lost.</b> The baseline fleet survives losing an AZ; geo DNS fails gateways over to another region, whose nodes consume a mirrored stream.</li>
+  </ol>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>How it is met</th></tr>
+    <tr><td>FR-1 GET reputation</td><td>In-memory CIDR trie for the ban verdict + LRU / Redis / default for score and bot class; ~9.5 ms p99.</td></tr>
+    <tr><td>FR-2 POST blocks</td><td>Writer appends to the stream, upserts the origin with <code>expires_at</code> (native TTL); nodes insert into the trie in &lt; 1 s; expired bans ignored at lookup and swept.</td></tr>
+    <tr><td>FR-3 DELETE false positive</td><td>Tombstone event on the stream; nodes remove the entry and drop the LRU key; writer deletes the Redis record; gateway caches expire in 2 s.</td></tr>
+    <tr><td>FR-4 origin crash</td><td>Origin never on the read path; stream keeps writes flowing; snapshot boot; 3 AZs.</td></tr>
+  </table></div>
+
+  <h3>g) Cost table and budget</h3>
+  <p><b>How HLD Arena grades this problem.</b> The same 60/40 split as HLD-101 (<a href="#rate-limiter--ch14">chapter 14</a> g, <a href="https://www.hldarena.com/rules">HLD Arena rules page</a>): 60% for the write-up (A1 FR coverage, A2 plain-English quality, A3 data model and partitioning, A4 consistency and failure handling, A5 diagram&harr;write-up alignment and sizing) and 40% for the simulation (B1 latency, B2 throughput, B3 resilience, B4 cost efficiency, B5 topology clarity): 300 + 200 of this Easy problem&rsquo;s 500 points. A total above the cap returns MLE_OVER_BUDGET; each revealed opt-in hint costs 5%.</p>
+  <p><b>The cost formula.</b> HLD Arena prices a design with one published formula: monthly total = the sum of every drawn box&rsquo;s cost + network egress (<a href="https://www.hldarena.com/rules">HLD Arena rules page</a>, section 2). Each box has a Small, Medium or Large unit price and its own scaling rule: compute, load balancers, locks and object stores cost unit &times; instances; a queue costs unit &times; max(instances, &lceil;partitions &divide; 8&rceil;) &times; (1 + min(2, replicas)); a cache costs (unit &times; nodes + $3 per GB above 8 GB per node) &times; (1 + replicas); a database costs unit &times; shards &times; (1 + replicas) &times; instances. Multi-AZ multiplies a box by 1.05 when it has redundancy (more than one instance, or a replica) and by 1.30 when it stands alone. Egress is $55 per 10,000 average RPS ($32 behind an Edge CDN).</p>
+  <p><b>Our assumptions</b> (the only inputs the rules leave open). <i>Tier mapping:</i> a 2 vCPU box is Small, 4 vCPU Medium, 8 vCPU / 64 GB Large; a database with 8 GB RAM is Small and 16&ndash;32 GB Medium; a cache node is Small up to about 25,000 ops/s and Medium above; a load-balancer pair is Medium up to 100,000 RPS at peak and Large above; DNS and Object Store are Small. <i>Average RPS for egress:</i> the budget-gate load, 32,900 RPS (32,000 lookups + 900 threat-feed writes). We also read the Multi-AZ multiplier as per box and not applied to egress, and we price the fleet sized for the wave-2 peak running all month, since a 20-second wave is too short to add machines.</p>
+  <div class="tbl"><table>
+    <tr><th>Arena box and our sizing</th><th>Tier (assumed)</th><th>Rules formula, worked</th><th>$/month</th></tr>
+    <tr><td>DNS (geo) &times;1</td><td>Small</td><td>$25 &times; 1 = $25; &times; 1.30 standalone = $32.50</td><td>$32.50</td></tr>
+    <tr><td>Load Balancer &times;2 (84.6K RPS peak)</td><td>Medium</td><td>$80 &times; 2 = $160; &times; 1.05 Multi-AZ = $168</td><td>$168</td></tr>
+    <tr><td>Service: reputation API &times;9, 4 vCPU / 16 GB</td><td>Medium</td><td>$95 &times; 9 = $855; &times; 1.05 Multi-AZ = $897.75</td><td>$897.75</td></tr>
+    <tr><td>Service: writer &times;2, 2 vCPU</td><td>Small</td><td>$45 &times; 2 = $90; &times; 1.05 Multi-AZ = $94.50</td><td>$94.50</td></tr>
+    <tr><td>Cache (Redis) 2 shards &times; 6 GB, 1 replica each</td><td>Small</td><td>($65 &times; 2 + $0 extra RAM) &times; (1 + 1) = $260; &times; 1.05 Multi-AZ = $273</td><td>$273</td></tr>
+    <tr><td>Queue / Stream, 1 cluster, 6 partitions, 2 replicas (RF 3)</td><td>Small</td><td>$60 &times; max(1, &lceil;6/8&rceil;) &times; (1 + 2) = $60 &times; 1 &times; 3 = $180; &times; 1.05 Multi-AZ = $189</td><td>$189</td></tr>
+    <tr><td>NoSQL / KV origin, 1 shard, 3-AZ (2 replicas), ~50 GB</td><td>Small</td><td>$95 &times; 1 shard &times; (1 + 2) &times; 1 = $285; &times; 1.05 Multi-AZ = $299.25</td><td>$299.25</td></tr>
+    <tr><td>Object Store &times;1 (snapshots)</td><td>Small</td><td>$35 &times; 1 = $35; &times; 1.30 standalone = $45.50</td><td>$45.50</td></tr>
+    <tr><td colspan="3"><b>Components subtotal</b></td><td><b>$1,999.50</b></td></tr>
+    <tr><td>Network egress</td><td>no Edge CDN</td><td>32,900 average RPS (assumed) &divide; 10,000 &times; $55 = $180.95</td><td>$180.95</td></tr>
+    <tr><td colspan="3"><b>Total per month</b></td><td><b>$2,180.45</b></td></tr>
+    <tr><td colspan="3"><b>Budget cap</b></td><td><b>$3,250</b>: 67% used, $1,069.55 spare</td></tr>
+  </table></div>
+  <p><b>Sensitivity.</b> If the judge averaged all three waves instead (about 50,133 RPS), egress would be $275.73 and the total $2,275.23: still under the $3,250 cap. Lines from a real cloud bill such as cross-AZ transfer and monitoring are not in Arena&rsquo;s formula (the Multi-AZ multiplier stands in for cross-AZ traffic), so they no longer appear.</p>
+  <ul>
+    <li>This budget is tight, so we picked the cheapest piece for each job: memory-heavy nodes instead of a large Redis fleet for bans, 6 GB Redis nodes instead of big ones (inside the 8 GB each cache node includes, so no RAM surcharge), and zonal affinity, which on a real cloud avoids paying for cross-AZ traffic on 33,000 responses a second (Arena folds that into its 1.05&times; Multi-AZ multiplier).</li>
+    <li>The table already runs all 9 lookup nodes all month ($897.75). Arena&rsquo;s auto-scaling option (+25% on 6 nodes: $748.13) would save about $150, but we keep the fixed fleet because a 20-second wave is too short to count on new machines.</li>
+    <li>If the cost model were stricter, drop the separate Queue and use the origin database&rsquo;s own change stream (if it has one) for propagation ($189 saved), keeping snapshots for fast boot.</li>
+    <li>An <b>Edge CDN</b> could cache GET verdicts for a few seconds, but FR-3 would then need CDN purges; for an internal API called by our own gateways, skip it. In Arena&rsquo;s formula it would not even pay for itself: a Small standalone CDN adds $75 &times; 1.30 = $97.50 and cuts egress by only 3.29 &times; ($55 &minus; $32) = $75.67.</li>
+  </ul>
+
+  <h3>h) Ready-to-paste write-up</h3>
+<pre><code>### Architecture
+Client (API gateways, 2 s verdict cache, fail open) -&gt; DNS (geo) -&gt; Load Balancer (zonal)
+  -&gt; Service: reputation API (6 baseline / 9 peak, 2+ per AZ)
+     each node holds ALL active bans in an in-memory CIDR trie (~320 MB) + score LRU
+Service -&gt; Cache (Redis, 2 shards x primary+replica, full 8 GB reputation tree), 3 ms timeout
+Writes -&gt; Service: writer (x2) -&gt; Queue / Stream (ban events, RF=3)
+       -&gt; NoSQL / KV origin (partitioned on ip prefix, 3-AZ replication, native TTL)
+Queue / Stream -&gt; every reputation node ; Object Store: 5-min snapshots + stream offset
+
+### Functional requirements
+FR-1 GET /v1/reputation/ip/{ip}: longest-prefix match in the in-memory trie gives the
+  verdict; score/bot class from LRU -&gt; Redis -&gt; default. p99 ~9.5 ms.
+FR-2 POST /v1/reputation/blocks: writer appends to the stream, upserts origin with
+  expires_at; nodes apply in &lt; 1 s; expired bans ignored and swept (auto-expiring TTL).
+FR-3 DELETE /v1/reputation/ip/{ip}: tombstone event; nodes remove entry and LRU key;
+  Redis record deleted; gateway cache TTL 2 s -&gt; invalidated within seconds.
+FR-4 origin crash: origin is not on the read path; writes still flow via the stream and
+  replay into origin later; new nodes boot from snapshot + stream.
+
+### Sizing, latency, availability, cost
+12k RPS per node: 32.9k baseline -&gt; 6 nodes (AZ-safe), 84.6k peak -&gt; 9 nodes.
+Propagation &lt;= ~2.2 s (&lt; 5 s). p99 ~9.5 ms &lt;= 25 ms, also with origin down. ~99.99%.
+Cost (HLD Arena formula, Multi-AZ): DNS small x1, LB medium x2, lookup Service medium x9,
+writer small x2, Redis small 2 shards + 2 replicas, Queue small 6 partitions RF 3, NoSQL small
+1 shard + 2 replicas, Object Store small x1 = $1,999.50 + egress $180.95 (32.9k avg RPS)
+= ~$2,180/month &lt;= $3,250 budget.</code></pre>
+</section>
+
+
+<section class="chapter" id="rate-limiter--ch16" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">16</div><div class="ch-label">Interview</div><h2>Interview playbook</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>A minute-by-minute plan for 45 minutes</li><li>What to draw first</li><li>Twelve likely follow-up questions with model answers</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/rate-limiter/#follow-up-questions">Read · HLD 8.2 Follow-up questions</a></div>
+  <p>The general method is in <a href="#how-to-approach">How to approach a design question</a>. Applied to this problem:</p>
+  <div class="tbl"><table>
+    <tr><th>Minutes</th><th>Do</th><th>Say</th></tr>
+    <tr><td>0&ndash;5</td><td>Clarify: limit types, latency budget, fail open/closed, regions, retries, headers</td><td>&ldquo;I&rsquo;ll assume per-user and per-endpoint limits, p99 under 10 ms, fail open except login/OTP.&rdquo;</td></tr>
+    <tr><td>5&ndash;10</td><td>Estimate: 1M decisions/s, 5M keys &times; 80 B = 400 MB, Redis ops with and without chunks</td><td>&ldquo;Memory is tiny; ops per second is the pressure.&rdquo;</td></tr>
+    <tr><td>10&ndash;15</td><td>API: check, status, config; response headers</td><td>&ldquo;Check and spend are one call, to avoid races.&rdquo;</td></tr>
+    <tr><td>15&ndash;25</td><td>Draw: LB &rarr; gateway &rarr; rate-limit service &rarr; Redis Cluster; config store with watch</td><td>Walk the check path, then the config path.</td></tr>
+    <tr><td>25&ndash;35</td><td>Deep dive: algorithm choice + Lua atomicity, then the two-tier chunk scheme</td><td>&ldquo;Token bucket for users, sliding counter for endpoints; Lua so two gateways can&rsquo;t spend the same token.&rdquo;</td></tr>
+    <tr><td>35&ndash;42</td><td>Failures: circuit breaker, fail open, shard loss, hot keys, thundering herd</td><td>&ldquo;The limiter must never become the outage.&rdquo;</td></tr>
+    <tr><td>42&ndash;45</td><td>Trade-offs and what you&rsquo;d do at 10&times; / 100&times;</td><td>Name what you gave up: ~6% accuracy for 10&times; less Redis traffic.</td></tr>
+  </table></div>
+  <div class="note tip"><span class="k">What to draw first</span><p>Three boxes and an arrow: <b>Gateway &rarr; Redis</b>, plus <b>config store</b> off to the side. Then say &ldquo;this is correct but costs one Redis call per request&rdquo; and add the local chunk cache inside the gateway box. Showing the naive version and improving it scores better than jumping to the final picture.</p></div>
+
+  <h3>Likely follow-ups</h3>
+  <details class="q"><summary>How do you enforce per-user, per-endpoint and per-IP limits at once?</summary><div><p>Envoy-style descriptors: the gateway sends a list of (key, value) pairs; the service matches them against a rule tree, each dimension has its own bucket, and one gRPC call returns the most restrictive result. Use hash tags so one user&rsquo;s buckets share a slot and one Lua call can check them together.</p></div></details>
+  <details class="q"><summary>How would CRDT counters work for a geo-replicated edge?</summary><div><p>Each PoP keeps a grow-only counter and gossips deltas every 1&ndash;5 s; the global count is the sum. During a partition each side counts alone, so the effective limit becomes limit &times; partitions. Fine for soft limits, not for billing.</p></div></details>
+  <details class="q"><summary>How do you do cost-based throttling, like Shopify&rsquo;s GraphQL?</summary><div><p>Give each request a cost (simple read 1, complex mutation 5&ndash;50 from query analysis) and pass it as <code>cost</code> to the token-bucket script. Restore rate is per plan: Shopify uses 100/200/1,000/2,000 points per second across its tiers.</p></div></details>
+  <details class="q"><summary>When do you ban instead of throttle?</summary><div><p>Throttle (429 + Retry-After) legitimate clients over quota. Ban (403 for N minutes) confirmed abuse such as credential stuffing, via a separate abuse layer feeding a blocklist. Shadow bans (200 but silently dropped) stop attackers noticing and rotating accounts, as Figma did.</p></div></details>
+  <details class="q"><summary>How would you adopt the IETF RateLimit headers?</summary><div><p>Send the new <code>RateLimit-Policy</code> and <code>RateLimit</code> structured fields alongside the legacy <code>X-RateLimit-*</code> headers during a transition. Draft 10 adds partition keys for multi-dimensional limits.</p></div></details>
+  <details class="q"><summary>What changes if the limiter runs as WASM at the edge?</summary><div><p>The logic runs inside the proxy (Envoy or Workers): no gRPC hop, sub-microsecond local decisions, local cache embedded in the proxy. It still calls Redis for global state when chunks run out.</p></div></details>
+  <details class="q"><summary>Why not keep counters in Postgres?</summary><div><p>10&ndash;50 ms per check, and the per-user row becomes the hottest row, serialising requests on its lock. Redis is in memory, single-threaded and runs atomic scripts in well under a millisecond.</p></div></details>
+  <details class="q"><summary>Redis is slow but not down. What happens?</summary><div><p>A tight timeout (a few ms) bounds the cost per request; repeated timeouts open the per-shard circuit breaker, after which requests skip Redis and fail open until a probe succeeds. Local chunks keep most decisions accurate meanwhile.</p></div></details>
+  <details class="q"><summary>How do retries interact with the limiter?</summary><div><p>Clients send an idempotency key; the first decision is cached for 24 h under that key; retries return the cached decision and do not touch the bucket. The cache is the biggest memory item, so scope it to mutating endpoints.</p></div></details>
+  <details class="q"><summary>Why GCRA rather than token bucket?</summary><div><p>Same behaviour (a leaky bucket with burst tolerance) but one stored number (the theoretical arrival time) instead of two, and fewer CPU cycles. Pick it for memory-constrained edge paths.</p></div></details>
+  <details class="q"><summary>A user has 100/min across 500 gateways. How far over can they go?</summary><div><p>With single-tier Lua: not at all. With chunks: roughly one chunk per active gateway in the worst case; in practice Cloudflare measured about 6% average drift. Bound it with smaller chunks for small limits and short chunk TTLs.</p></div></details>
+  <details class="q"><summary>How do you ship a new limit safely?</summary><div><p>Shadow mode first (log &ldquo;would block&rdquo;), compare against expectations, then enforce, with a kill switch ready. Stripe dark-launches every limiter this way.</p></div></details>
+</section>
+
+
+<section class="chapter" id="rate-limiter--timeline" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">A</div><div class="ch-label">Appendix</div><h2>Sources, part by part</h2></div>
+  <p>Every source used for this page, section by section, with where each part is covered here.</p>
+  <div class="vtools"><span>1 case study · 2 Arena problems · 2 official docs</span></div>
+  <div class="vids">
+
+  <details class="vdet" style="--hue:var(--c2)">
+    <summary><span class="vnum">1</span><span class="vtitle"><b>8.2 Design a Distributed Rate Limiter</b><small>HLD Handbook · case study · CC BY-SA 4.0 · reading</small></span></summary>
+    <div class="vbody">
+      <p>An interview-grade walkthrough: algorithm choice, Redis Lua atomicity, the two-tier local + global scheme, and fail-open failure behaviour, with Stripe, Cloudflare, Envoy and Figma as anchors.</p>
+      <p class="vk">Key takeaways</p>
+      <ul><li>The algorithm is the easy part; fleet coordination and failure behaviour are the signal</li><li>Token bucket for users, sliding window counter for endpoint caps, GCRA for tight edges</li><li>Atomic Lua on Redis; local chunks cut Redis ops 10&times; at ~6% drift</li><li>Fail open by default; idempotency keys stop retries burning quota</li></ul>
+      <div class="tbl"><table><tr><th>Section</th><th>What it covers</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/rate-limiter/">TL;DR, objectives</a></td><td>Two-tier scheme, 500 nodes, 10&times;, 6%, fail open</td><td><a href="#rate-limiter--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/rate-limiter/#intuition">Intuition</a></td><td>Bakery punch card across 500 shops</td><td><a href="#rate-limiter--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/rate-limiter/#requirements">Requirements</a></td><td>Six clarifying questions, functional and non-functional</td><td><a href="#rate-limiter--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/rate-limiter/#capacity-estimation">Capacity estimation</a></td><td>1M decisions/s, 100K ops with chunks, 400 MB, 16&ndash;30 shards, benchmarks</td><td><a href="#rate-limiter--ch4">Ch 4</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/rate-limiter/#api-and-data-model">API and data model</a></td><td>check/status/config, headers, Redis hash, idempotency, etcd rules, INCR+EXPIRE race</td><td><a href="#rate-limiter--ch5">Ch 5</a>, <a href="#rate-limiter--ch6">Ch 6</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/rate-limiter/#high-level-architecture">High-level architecture</a></td><td>Diagram; write, config and failure paths</td><td><a href="#rate-limiter--ch7">Ch 7</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/rate-limiter/#deep-dives">Deep dive 1: algorithms</a></td><td>Six-algorithm table, Cloudflare formula, GCRA, decision tree, our pick</td><td><a href="#rate-limiter--ch8">Ch 8</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/rate-limiter/#deep-dives">Deep dive 2: Redis Lua</a></td><td>Lua script, WATCH/MULTI, clock skew, circuit breaker diagram, shard failure</td><td><a href="#rate-limiter--ch9">Ch 9</a>, <a href="#rate-limiter--ch11">Ch 11</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/rate-limiter/#deep-dives">Deep dive 3: two tiers</a></td><td>Chunk borrowing, 10&times; maths, 6% accuracy, dynamic chunks, anycast, CRDT</td><td><a href="#rate-limiter--ch10">Ch 10</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/rate-limiter/#real-world-example">Real-world example</a></td><td>Stripe&rsquo;s four limiters, dark launch, kill switches; Cloudflare; Discord</td><td><a href="#rate-limiter--ch12">Ch 12</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/rate-limiter/#trade-offs">Trade-offs</a></td><td>Seven-approach table; fail open vs closed</td><td><a href="#rate-limiter--ch13">Ch 13</a>, <a href="#rate-limiter--ch11">Ch 11</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/rate-limiter/#scaling-and-failure-modes">Scaling and failure modes</a></td><td>10&times;/100&times;/1000&times;; regional Redis loss, hot shards, thundering herd</td><td><a href="#rate-limiter--ch11">Ch 11</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/rate-limiter/#common-pitfalls">Common pitfalls</a></td><td>Six warnings</td><td><a href="#rate-limiter--ch13">Ch 13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/rate-limiter/#follow-up-questions">Follow-up questions</a></td><td>Multi-dimension, CRDT, cost-based, ban vs throttle, IETF headers, WASM</td><td><a href="#rate-limiter--ch16">Ch 16</a>, <a href="#rate-limiter--ch10">Ch 10</a>, <a href="#rate-limiter--ch11">Ch 11</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/rate-limiter/#exercise">Exercise</a></td><td>Enterprise customer throttled at 8,500</td><td><a href="#rate-limiter--ch10">Ch 10</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/rate-limiter/#key-takeaways">Key takeaways</a></td><td>Six bullets</td><td><a href="#rate-limiter--ch13">Ch 13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/rate-limiter/#flashcards">Flashcards</a></td><td>Ten cards</td><td><a href="#rate-limiter--quiz">Appendix C</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+
+  <details class="vdet" style="--hue:var(--c3)">
+    <summary><span class="vnum">2</span><span class="vtitle"><b>HLD-101 Distributed API Rate Limiter &amp; Quota Gateway</b><small>HLD Arena · Easy · Rate Limiting · 500 points · problem spec</small></span></summary>
+    <div class="vbody">
+      <p>Low-latency ingress rate limiting with per-tenant sliding-window and token-bucket quotas across stateless gateways. Relevant practice for Amazon, Stripe and OpenAI.</p>
+      <p class="vk">Spec items</p>
+      <div class="tbl"><table><tr><th>Item</th><th>What it says</th><th>Where on this page</th></tr>
+        <tr><td>Summary</td><td>Per-tenant sliding-window and token-bucket quotas, no added tail latency</td><td><a href="#rate-limiter--ch14">Ch 14 a</a></td></tr>
+        <tr><td>Consistency</td><td>&lt; 1 s window drift across POPs; rule configs durable</td><td><a href="#rate-limiter--ch14">Ch 14 a, c</a></td></tr>
+        <tr><td>FR-1 &hellip; FR-4</td><td>check, quota, PATCH/DELETE with TTL or invalidation, survive state node crash</td><td><a href="#rate-limiter--ch14">Ch 14 f</a></td></tr>
+        <tr><td>Scale specs</td><td>18,000 check + 4,000 write RPS baseline; 55,000 + 12,000 peak; 4 GB hot counters (40 GB rules/audit); skew on abusive keys</td><td><a href="#rate-limiter--ch14">Ch 14 a, d</a></td></tr>
+        <tr><td>SLO and budget</td><td>p99 &le; 25 ms, &ge; 99.5%, &le; $4,900/month</td><td><a href="#rate-limiter--ch14">Ch 14 e, g</a></td></tr>
+        <tr><td>Sample cases 1&ndash;3</td><td>Smoke (1,800/400, p99 &le; 50 ms); baseline (18,000/4,000, p99 &le; 25 ms); budget gate (same load, &le; $4,900)</td><td><a href="#rate-limiter--ch14">Ch 14 b, d, e, g</a></td></tr>
+        <tr><td>Waves (hidden cases)</td><td>Baseline; 67k RPS bot burst with skew; primary state node crash. 7 cases in total</td><td><a href="#rate-limiter--ch14">Ch 14 b, f</a></td></tr>
+        <tr><td>Hints</td><td>Client &rarr; LB &rarr; Service &rarr; Queue &rarr; DB + Cache &ge; 4 GB; partition on api_key; Multi-AZ + sync replica</td><td><a href="#rate-limiter--ch14">Ch 14 a, c</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+
+  <details class="vdet" style="--hue:var(--c4)">
+    <summary><span class="vnum">3</span><span class="vtitle"><b>HLD-132 Global Malicious IP Blocklist &amp; Threat Reputation API</b><small>HLD Arena · Easy · Rate Limiting · 500 points · problem spec</small></span></summary>
+    <div class="vbody">
+      <p>An ultra-low-latency IP reputation and CIDR blocklist lookup called by gateways on every connection, with automated threat-feed ingestion. Relevant practice for Cloudflare and Stripe.</p>
+      <p class="vk">Spec items</p>
+      <div class="tbl"><table><tr><th>Item</th><th>What it says</th><th>Where on this page</th></tr>
+        <tr><td>Consistency</td><td>New bans reach edge/in-memory tiers in &lt; 5 s; fail open or cached reads during origin outages</td><td><a href="#rate-limiter--ch15">Ch 15 a, e</a></td></tr>
+        <tr><td>FR-1 &hellip; FR-4</td><td>Lookup in single-digit ms, add bans with TTL, delete false positives in seconds, &ge; 99.5% and p99 &le; 25 ms when origin crashes</td><td><a href="#rate-limiter--ch15">Ch 15 f</a></td></tr>
+        <tr><td>Scale specs</td><td>32,000 lookups + 900 feed writes/s steady; 82,000 + 2,600 botnet wave; 8 GB radix + hot ban set; heavy Zipf on botnet ASNs</td><td><a href="#rate-limiter--ch15">Ch 15 a, d</a></td></tr>
+        <tr><td>SLO and budget</td><td>p99 &le; 25 ms, &ge; 99.5%, &le; $3,250/month</td><td><a href="#rate-limiter--ch15">Ch 15 e, g</a></td></tr>
+        <tr><td>Sample cases 1&ndash;3</td><td>Smoke (2,000/100, p99 &le; 50 ms); baseline (32,000/900, p99 &le; 25 ms); budget gate (same load, &le; $3,250)</td><td><a href="#rate-limiter--ch15">Ch 15 b, d, e, g</a></td></tr>
+        <tr><td>Waves (hidden cases)</td><td>Perimeter checks; 84.6k RPS botnet probe; origin reputation DB crash. 7 cases in total</td><td><a href="#rate-limiter--ch15">Ch 15 b, f</a></td></tr>
+        <tr><td>Hints</td><td>Client &rarr; LB &rarr; Service &rarr; Cache &rarr; DB; Cache &ge; 8 GB; partition on ip_addr; Multi-AZ + sync replica</td><td><a href="#rate-limiter--ch15">Ch 15 a, c</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+
+  <details class="vdet" style="--hue:var(--c5)">
+    <summary><span class="vnum">4</span><span class="vtitle"><b>Redis docs: Scripting with Lua; Redis cluster specification</b><small>Redis · official docs · reading</small></span></summary>
+    <div class="vbody">
+      <p>Used to check facts about script atomicity, the script cache, effects replication and hash slots.</p>
+      <div class="tbl"><table><tr><th>Section</th><th>What it covers</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://redis.io/docs/latest/develop/programmability/eval-intro/">Scripting with Lua</a></td><td>Atomic execution; keys passed as KEYS; EVALSHA and the volatile script cache; effects replication allowing TIME</td><td><a href="#rate-limiter--ch9">Ch 9</a></td></tr>
+        <tr><td><a href="https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/">Cluster specification</a></td><td>16,384 hash slots, CRC16, hash tags, replica failover</td><td><a href="#rate-limiter--ch6">Ch 6</a>, <a href="#rate-limiter--ch9">Ch 9</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+  </div>
+</section>
+
+
+<section class="chapter" id="rate-limiter--words" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">B</div><div class="ch-label">Appendix</div><h2>Word list</h2></div>
+  <dl class="glossary">
+    <dt>429 Too Many Requests</dt><dd>The HTTP status a rate limiter returns when a caller is over its limit.</dd>
+    <dt>Anycast</dt><dd>One IP address announced from many PoPs; each user reaches the nearest one, and keeps reaching the same one.</dd>
+    <dt>Atomic</dt><dd>Done as one indivisible step; nothing can happen in the middle.</dd>
+    <dt>Ban vs throttle</dt><dd>Ban: block a known abuser outright (403). Throttle: slow down a legitimate caller (429).</dd>
+    <dt>Burst</dt><dd>A short spike of requests; in a token bucket, the bucket size.</dd>
+    <dt>Chunk (token chunk)</dt><dd>A batch of tokens a gateway borrows from the global bucket to spend locally.</dd>
+    <dt>CIDR prefix</dt><dd>A block of IP addresses written as address/length, such as 203.0.113.0/24 (256 addresses).</dd>
+    <dt>Circuit breaker</dt><dd>Code that stops calling a failing dependency for a while and probes it now and then.</dd>
+    <dt>CRDT g-counter</dt><dd>A counter whose copies on many nodes only grow and can be merged in any order; the total is the sum.</dd>
+    <dt>Dark launch / shadow mode</dt><dd>Running a new rule in log-only mode to see what it would block.</dd>
+    <dt>Descriptor</dt><dd>Envoy&rsquo;s list of (key, value) pairs describing which limits apply to a request.</dd>
+    <dt>EVALSHA</dt><dd>The Redis command that runs a cached Lua script by its SHA1 id.</dd>
+    <dt>Fail open / fail closed</dt><dd>When the limiter is broken: let traffic through / block it.</dd>
+    <dt>Fixed window</dt><dd>Counting per clock block (per minute); simple but allows 2&times; at the boundary.</dd>
+    <dt>GCRA</dt><dd>Generic Cell Rate Algorithm: one stored timestamp (TAT) decides allow/deny with a burst tolerance.</dd>
+    <dt>Hash slot / hash tag</dt><dd>Redis Cluster&rsquo;s 16,384 buckets for keys; braces in a key choose which part is hashed.</dd>
+    <dt>Hot key</dt><dd>One key getting a huge share of traffic, overloading its shard.</dd>
+    <dt>Idempotency key</dt><dd>A client-chosen id that makes retries of the same request recognisable.</dd>
+    <dt>Leaky bucket</dt><dd>Requests queue and leave at a fixed rate; smooth output.</dd>
+    <dt>Load shedding</dt><dd>Dropping low-priority work on purpose when the system is overloaded.</dd>
+    <dt>Lua script</dt><dd>A small program Redis runs on the server, atomically.</dd>
+    <dt>PoP</dt><dd>Point of presence: a data centre close to users.</dd>
+    <dt>Quota tier</dt><dd>A limit level tied to a plan: free, paid, enterprise.</dd>
+    <dt>Retry-After</dt><dd>Header telling a blocked client how many seconds to wait.</dd>
+    <dt>Sliding window counter</dt><dd>Blends the previous and current window counts by overlap; two integers, ~0.003% error.</dd>
+    <dt>Sliding window log</dt><dd>Stores every request timestamp; exact but memory grows with traffic.</dd>
+    <dt>Thundering herd</dt><dd>Many clients retrying at the same instant.</dd>
+    <dt>Token bucket</dt><dd>A bucket of up to <i>burst</i> tokens refilled at <i>rate</i>; each request takes one.</dd>
+    <dt>Trie</dt><dd>A tree where each level is one bit or character; used for longest-prefix IP matching.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="rate-limiter--quiz" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">C</div><div class="ch-label">Appendix</div><h2>Check yourself</h2></div>
+  <details class="q"><summary>Why is the sliding window counter preferred over the sliding window log at scale?</summary><div><p>The log keeps one entry per allowed request per key per window (memory grows with traffic). The counter keeps two integers and, blending previous and current windows, was within 0.003% on Cloudflare&rsquo;s production test. Same accuracy, about 100&times; less memory.</p></div></details>
+  <details class="q"><summary>Limit 100/min. Previous minute 60, current minute 70, 30 s elapsed. Allow the next request?</summary><div><p>60 &times; 30/60 + 70 = 30 + 70 = 100. Not below 100, so reject.</p></div></details>
+  <details class="q"><summary>A token bucket has rate 100/min and burst 150. The user has been idle for a long time, then sends 200 requests in one second. How many pass?</summary><div><p>About 150 (the full bucket) plus 1.667 refilled during that second, so 151. The other 49 get 429.</p></div></details>
+  <details class="q"><summary>What problem does the local + global two-tier pattern solve, and what does it cost?</summary><div><p>It cuts Redis calls from one per request to one per chunk (10&times; with 10-token chunks: 1M to 100K ops/s). It costs accuracy: about 6% average drift in Cloudflare&rsquo;s measurements, at most a chunk over the limit briefly.</p></div></details>
+  <details class="q"><summary>Why should a rate limiter fail open by default, and when not?</summary><div><p>It is protective infrastructure; if it breaks, the API should keep serving. Fail closed only where the limit is the real security boundary: login attempts, OTP, account creation.</p></div></details>
+  <details class="q"><summary>How do idempotency keys interact with rate limiting?</summary><div><p>A retry with the same key must not take another token. Cache the decision under the key for 24 hours and return it on retry without touching the bucket.</p></div></details>
+  <details class="q"><summary>Why use a Lua script instead of WATCH/MULTI/EXEC?</summary><div><p>Lua runs atomically with zero retries in one round trip. WATCH-based optimistic transactions fail and retry under contention, which turns hot keys into retry storms.</p></div></details>
+  <details class="q"><summary>What is GCRA and when would you use it over a token bucket?</summary><div><p>It stores one number, the theoretical arrival time, and decides with a little arithmetic; it behaves like a leaky bucket with burst tolerance. Use it on memory-constrained edge nodes or very high-throughput gateways.</p></div></details>
+  <details class="q"><summary>How does Cloudflare avoid a global counter for per-IP limits?</summary><div><p>Anycast keeps each client IP on the same PoP, so each PoP counts independently in its own memcache cluster. No cross-PoP coordination.</p></div></details>
+  <details class="q"><summary>What is the thundering herd on reset and how do you avoid it?</summary><div><p>With fixed windows, all throttled clients retry at the reset second. Use a token bucket (continuous refill) and send Retry-After as delay-seconds with jitter.</p></div></details>
+  <details class="q"><summary>How do Envoy descriptors enable multi-dimensional limits?</summary><div><p>The gateway sends (key, value) pairs; the service matches them against a rule tree and applies the most specific/restrictive limits, all in one gRPC call.</p></div></details>
+  <details class="q"><summary>Why read the time with redis.call('TIME') inside the script?</summary><div><p>Gateways&rsquo; clocks drift; a fast clock would grant free tokens and a slow one would produce negative elapsed time. Using the Redis server&rsquo;s clock gives one authority per key.</p></div></details>
+  <details class="q"><summary>200 gateways borrow 10-token chunks for a 10,000/min customer. How many tokens can be in flight?</summary><div><p>200 &times; 10 = 2,000. If many expire unused, the customer is effectively throttled below 10,000 (about 8,500 in the handbook exercise). Fix with larger chunks, shorter chunk TTLs or credit-back.</p></div></details>
+  <details class="q"><summary>In HLD-132, why can bans keep propagating while the origin database is down?</summary><div><p>Changes are appended to a durable stream first; every lookup node consumes the stream directly. The origin database is a materialised copy that is replayed later, not the propagation path.</p></div></details>
+</section>
+
+
+<section class="chapter" id="rate-limiter--refs" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">D</div><div class="ch-label">Appendix</div><h2>References</h2></div>
+  <ol class="refs">
+    <li><a href="https://hld.handbook.academy/curriculum/case-studies/rate-limiter/">8.2 Design a Distributed Rate Limiter</a><small>HLD Handbook · case study (CC BY-SA 4.0) · source of chapters 1&ndash;13 and 16</small></li>
+    <li><a href="https://www.hldarena.com/problems/distributed-rate-limiter">HLD-101 Distributed API Rate Limiter &amp; Quota Gateway</a><small>HLD Arena · problem spec · chapter 14 (our own solution)</small></li>
+    <li><a href="https://www.hldarena.com/problems/ip-blocklist-reputation-edge">HLD-132 Global Malicious IP Blocklist &amp; Threat Reputation API</a><small>HLD Arena · problem spec · chapter 15 (our own solution)</small></li>
+    <li><a href="https://redis.io/docs/latest/develop/programmability/eval-intro/">Redis: Scripting with Lua</a><small>Redis · official docs</small></li>
+    <li><a href="https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/">Redis: Cluster specification</a><small>Redis · official docs</small></li>
+    <li><a href="https://stripe.com/blog/rate-limiters">Scaling your API with rate limiters</a><small>Paul Tarjan, Stripe blog, 2017 · cited by HLD 8.2</small></li>
+    <li><a href="https://blog.cloudflare.com/counting-things-a-lot-of-different-things/">How we built rate limiting capable of scaling to millions of domains</a><small>Julien Desgats, Cloudflare blog, 2017 · cited by HLD 8.2</small></li>
+    <li><a href="https://github.com/envoyproxy/ratelimit">envoyproxy/ratelimit</a><small>Envoy · GitHub · cited by HLD 8.2</small></li>
+    <li><a href="https://www.figma.com/blog/an-alternative-approach-to-rate-limiting/">An alternative approach to rate limiting</a><small>Nikrad Mahdi, Figma blog, 2017 · cited by HLD 8.2</small></li>
+    <li><a href="https://brandur.org/rate-limiting">Rate Limiting, Cells, and GCRA</a><small>Brandur Leach, 2015 · cited by HLD 8.2</small></li>
+    <li><a href="https://stripe.com/blog/idempotency">Designing robust and predictable APIs with idempotency</a><small>Brandur Leach, Stripe blog · cited by HLD 8.2</small></li>
+    <li><a href="https://datatracker.ietf.org/doc/html/draft-ietf-httpapi-ratelimit-headers">RateLimit header fields for HTTP (draft 10)</a><small>IETF · cited by HLD 8.2</small></li>
+    <li><a href="https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api">Rate limits for the REST API</a><small>GitHub Docs · cited by HLD 8.2</small></li>
+    <li><a href="https://shopify.dev/docs/api/usage/limits">Shopify API limits</a><small>Shopify · cited by HLD 8.2</small></li>
+    <li><a href="https://docs.aws.amazon.com/apigateway/latest/developerguide/api-gateway-api-usage-plans.html">Usage plans and rate limits for API keys</a><small>AWS API Gateway Developer Guide · cited by HLD 8.2</small></li>
+    <li><a href="https://kubernetes.io/docs/concepts/cluster-administration/flow-control/">API Priority and Fairness</a><small>Kubernetes docs · cited by HLD 8.2</small></li>
+    <li><a href="http://nginx.org/en/docs/http/ngx_http_limit_req_module.html">Module ngx_http_limit_req_module</a><small>nginx.org · cited by HLD 8.2</small></li>
+    <li><a href="https://redis.io/commands/incr/">Redis INCR command (INCR + EXPIRE race)</a><small>Redis docs · cited by HLD 8.2</small></li>
+    <li><a href="https://discord.com/developers/docs/topics/rate-limits">Discord: Rate Limits</a><small>Discord Developer Docs · cited by HLD 8.2</small></li>
+    <li><a href="https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/">Cloudflare Workers: Rate Limit binding</a><small>Cloudflare docs · cited by HLD 8.2</small></li>
+    <li><a href="https://arxiv.org/abs/1307.3207v1">Scalable Eventually Consistent Counters over Unreliable Networks</a><small>arXiv 1307.3207 · CRDT counters · cited by HLD 8.2</small></li>
+    <li><a href="https://redis.io/docs/latest/operate/oss_and_stack/management/optimization/benchmarks/">Redis benchmark</a><small>Redis docs · cited by HLD 8.2</small></li>
+    <li><a href="https://highscalability.com/the-12m-opssec-redis-cloud-cluster-single-server-unbenchmark/">The 1.2M Ops/Sec Redis Cloud Cluster Single Server Unbenchmark</a><small>High Scalability, 2014 · cited by HLD 8.2</small></li>
+    <li><a href="https://developer.x.com/en/docs/x-api/rate-limits">X API v2: Rate limits</a><small>X developer docs · cited by HLD 8.2</small></li>
+    <li><a href="https://lib.rs/crates/governor">governor (Rust GCRA crate)</a><small>lib.rs · cited by HLD 8.2</small></li>
+  </ol>
+</section>
+<p class="origin">Notes made from the HLD Handbook case study 8.2 (CC BY-SA 4.0), the HLD Arena problem specs HLD-101 and HLD-132 (solutions written for these notes, not HLD Arena&rsquo;s editorial), and the official docs listed under References, written for complete beginners. All credit for the original material goes to its authors.</p>
+</main>
+</html>

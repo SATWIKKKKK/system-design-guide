@@ -1,0 +1,1079 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Design Pastebin</title>
+<!-- Loaded into ../index.html. Adapted from https://coderraj07.github.io/system-design-notes/core/pastebin.html by coderraj07, CC BY-SA 4.0 -->
+<main>
+
+
+<section class="chapter" id="pastebin--ch1" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">01</div><div class="ch-label">The problem</div><h2>What Pastebin does, and why size changes everything</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What the product does and who uses it</li><li>Why it is not &ldquo;a URL shortener with text&rdquo;</li><li>The one idea that unlocks the design</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/pastebin/#intuition">Read · HLD 8.1 Intuition</a></div>
+
+  <p>A <b>paste</b> is a piece of text someone wants to share: a stack trace from a crashed server, a config file, a code snippet, an incident log. A <b>pastebin</b> (pastebin.com, dpaste, GitHub Gist, PrivateBin) stores the text and returns a link, like <code>https://pb.io/abc123xyz0</code>. Anyone with the link can read it. Many pastes are meant to vanish after a while: ten minutes, a day, a week.</p>
+  <p>Who uses it? Developers sharing errors in chat, support teams collecting logs, people posting code on forums. And, as with every open text box on the internet, people leaking stolen passwords and spammers posting junk.</p>
+  <p>A single Postgres table works for 100 users. At <b>10 million pastes a day</b> it collapses, and the reason is <b>payload size</b>. A shortener stores a ~500-byte row. A paste averages <b>10 KB</b>, is <b>1 MB</b> at the 99th percentile, and can be up to <b>10 MB</b> for paying (PRO) users.</p>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 250" role="img" aria-label="Log-scale bars: URL row 500 bytes, average paste 10 KB, p99 paste 1 MB, max paste 10 MB, with the DynamoDB 400 KB item limit marked">
+      <text x="20" y="22" class="d-th">SIZE (LOG SCALE)</text>
+      <text x="170" y="62" text-anchor="end" class="d-t">URL row</text><rect x="180" y="46" width="20" height="24" rx="4" class="d-soft"/><text x="208" y="63" class="d-tm">500 B</text>
+      <text x="170" y="102" text-anchor="end" class="d-t">Average paste</text><rect x="180" y="86" width="153" height="24" rx="4" class="d-soft"/><text x="341" y="103" class="d-tm">10 KB</text>
+      <text x="170" y="142" text-anchor="end" class="d-t">p99 paste</text><rect x="180" y="126" width="357" height="24" rx="4" class="d-soft"/><text x="545" y="143" class="d-tm">1 MB</text>
+      <text x="170" y="182" text-anchor="end" class="d-t">PRO hard cap</text><rect x="180" y="166" width="460" height="24" rx="4" class="d-fill"/><text x="630" y="183" text-anchor="end" class="d-tw">10 MB</text>
+      <line x1="497" y1="36" x2="497" y2="200" class="d-bad d-dash"/>
+      <text x="497" y="222" text-anchor="middle" class="d-tm">DynamoDB item limit 400 KB</text>
+      <text x="350" y="242" text-anchor="middle" class="d-ts">Anything right of the red line cannot be stored as one DynamoDB item.</text>
+    </svg>
+    <figcaption>Three to five orders of magnitude bigger than a shortener&rsquo;s row. Every design choice in this lesson follows from this picture.</figcaption>
+  </figure>
+
+  <p>That size jump breaks three things at once:</p>
+  <ol class="steps">
+    <li><b>It does not fit.</b> DynamoDB caps an item at 400 KB, so a 1 MB paste physically cannot be one row.</li>
+    <li><b>Cleanup cannot scan.</b> At 3.65 billion pastes a year, a nightly &ldquo;find expired rows&rdquo; scan is impossible.</li>
+    <li><b>Work per paste adds up.</b> Running a syntax highlighter on every new paste at ~100 ms each burns about 12 CPU cores around the clock (worked out in Chapter 4).</li>
+  </ol>
+
+  <div class="story"><p>Think of a left-luggage office at a railway station. The clerk keeps a small ledger: ticket number, owner, shelf location, &ldquo;collect by&rdquo; date. The suitcases themselves go to a big cheap warehouse out back, sorted onto shelves by collect-by week. Nobody puts suitcases inside the ledger. When a week ends, the cleaners empty that whole shelf without reading each tag. And if someone shows up with an expired ticket, the clerk says &ldquo;sorry, gone&rdquo; even if the suitcase is still on the shelf waiting for the cleaners.</p></div>
+  <div class="note key"><span class="k">The one insight</span><p>Split the system: a cheap, endlessly scalable <b>blob store</b> (S3 or Cloudflare R2) for the text, and a fast, indexed <b>metadata store</b> (DynamoDB) for lookups. Then treat expiry as a <b>data pipeline</b>, not a database feature. The ledger is DynamoDB, the warehouse is S3/R2, the shelves are TTL prefixes, and the clerk&rsquo;s &ldquo;sorry, gone&rdquo; is the read-time expiry check.</p></div>
+  <p>Read <a href="#url-shortener">Design a URL shortener</a> first if you have not: many ideas (caching hot keys, base62, singleflight) carry over. This lesson focuses on what is different.</p>
+</section>
+
+
+<section class="chapter" id="pastebin--ch2" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">02</div><div class="ch-label">Vocabulary</div><h2>Words you need first</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Every building block this design uses, in plain words</li><li>Links to the foundations lessons</li></ul></div>
+  <dl class="glossary">
+    <dt>Blob / object storage</dt><dd>A store for files of any size, addressed by a key, like a giant hard drive in the cloud (Amazon S3, Cloudflare R2). Cheap per GB, slower per request than a database. See <a href="#blocks-async">Building blocks 3</a>.</dd>
+    <dt>Metadata</dt><dd>Data about the data: who owns a paste, when it expires, where its text is stored, how big it is.</dd>
+    <dt>Key-value store</dt><dd>A database that fetches a value by exact key very fast (DynamoDB). See <a href="#blocks-data">Building blocks 2</a>.</dd>
+    <dt>Secondary index (GSI)</dt><dd>A second way to look rows up, by something other than the main key. DynamoDB calls it a global secondary index.</dd>
+    <dt>CDN / cache</dt><dd>Copies of popular responses kept close to users (CDN) or in memory (Redis). See <a href="#blocks-traffic">Building blocks 1</a>.</dd>
+    <dt>TTL</dt><dd>Time to live: how long something exists before it expires.</dd>
+    <dt>Lifecycle rule</dt><dd>An S3 setting like &ldquo;delete objects under prefix <code>7d/</code> after 7 days&rdquo;. S3 does it in the background.</dd>
+    <dt>Prefix</dt><dd>The start of an object key, like a folder name: in <code>7d/abc123xyz0</code> the prefix is <code>7d/</code>.</dd>
+    <dt>Egress</dt><dd>Data sent out of a cloud provider to the internet. Usually billed per GB.</dd>
+    <dt>Queue / event bus</dt><dd>A buffer where one service drops a message (&ldquo;paste created&rdquo;) and workers pick it up later (SQS, Kafka). See <a href="#blocks-async">Building blocks 3</a>.</dd>
+    <dt>Syntax highlighting</dt><dd>Colouring code by its grammar (keywords, strings, comments). A <b>lexer</b> is the program that splits code into those pieces for one language.</dd>
+    <dt>Enumeration</dt><dd>Walking through IDs in order (abc1, abc2, &hellip;) to find content you were not given.</dd>
+    <dt>URL fragment</dt><dd>The part of a URL after <code>#</code>. Browsers never send it to the server.</dd>
+    <dt>Streaming</dt><dd>Sending a response in chunks as you read it, instead of loading it all into memory first.</dd>
+    <dt>Idempotency key</dt><dd>A unique id a client sends so a retried request is not done twice. See <a href="#blocks-async">Building blocks 3</a>.</dd>
+    <dt>Rate limiting</dt><dd>Capping how many requests one user or IP can make. See <a href="#rate-limiter">Design a distributed rate limiter</a>.</dd>
+    <dt>p99, QPS, availability</dt><dd>Tail latency, requests per second, share of time working. See <a href="#numbers-and-estimation">Numbers, latency and estimation</a>.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="pastebin--ch3" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">03</div><div class="ch-label">Scope</div><h2>Requirements</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Clarifying questions and the handbook&rsquo;s assumed answers</li><li>Functional and non-functional requirements</li><li>How HLD Arena&rsquo;s HLD-102 differs</li><li>What is out of scope</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/pastebin/#requirements">Read · HLD 8.1 Requirements</a></div>
+
+  <h3>Clarifying questions</h3>
+  <div class="tbl"><table>
+    <tr><th>Question</th><th>Assumed answer</th><th>Why it matters</th></tr>
+    <tr><td>Maximum paste size?</td><td>10 KB average, 1 MB p99, 10 MB hard cap (PRO). Standard accounts: 512 KB.</td><td>Decides whether text can live in a database row.</td></tr>
+    <tr><td>TTL options?</td><td>10 min, 1 hour, 1 day, 7 days (default), 30 days, never.</td><td>A small fixed set lets us group blobs by expiry.</td></tr>
+    <tr><td>Anonymous or logged in?</td><td>Both. Guests 10 pastes per 24 h; free accounts 20; PRO 250.</td><td>Guests are the main abuse vector.</td></tr>
+    <tr><td>Visibility?</td><td>Public (indexed, searchable), unlisted (only with the link), private (needs auth).</td><td>Unlisted means the ID itself must be unguessable.</td></tr>
+    <tr><td>Syntax highlighting?</td><td>Yes, server-rendered with caching; 100+ languages.</td><td>CPU cost; where it runs is a deep dive.</td></tr>
+    <tr><td>Multi-region?</td><td>Single region at launch; design for expansion.</td><td>Keeps the first version simple.</td></tr>
+  </table></div>
+  <h3>Functional requirements</h3>
+  <ul>
+    <li><b>Create</b> a paste (text, language hint, TTL, visibility) and return a short URL.</li>
+    <li><b>Retrieve</b> a paste by ID, optionally syntax-highlighted.</li>
+    <li><b>Delete</b> a paste (owner or admin).</li>
+    <li><b>List</b> a user&rsquo;s pastes with cursor-based pagination.</li>
+    <li><b>Auto-expire</b> pastes when their TTL ends.</li>
+  </ul>
+  <h3>Non-functional requirements</h3>
+  <div class="tbl"><table>
+    <tr><th>Quality</th><th>Target</th></tr>
+    <tr><td>Load</td><td>10M writes/day (~116 QPS average, ~1,000 peak); 100M reads/day (~1,160 average, ~10,000 peak)</td></tr>
+    <tr><td>Latency</td><td>Read p99 &lt; 200 ms; write p99 &lt; 500 ms</td></tr>
+    <tr><td>Availability</td><td>99.99% read, 99.9% write</td></tr>
+    <tr><td>Consistency</td><td>Eventual for read-after-write (CDN lag is fine); <b>strong for delete</b></td></tr>
+    <tr><td>Durability</td><td>11 nines (S3 Standard)</td></tr>
+  </table></div>
+  <div class="note tip"><span class="k">Why delete is strong</span><p>If someone accidentally pastes a password and deletes it, it must stop being served now, not in a few minutes. Reads of new pastes can lag; deletes cannot.</p></div>
+
+  <h3>What HLD Arena&rsquo;s HLD-102 changes</h3>
+  <p>HLD-102 keeps the core and adds two twists. <b>FR-1</b> <code>POST /pastes</code> stores UTF-8 text <b>up to 512 KB</b> with optional TTL and returns a unique <code>paste_id</code>. <b>FR-2</b> <code>GET /pastes/{paste_id}</code> returns raw content with low latency <i>under viral skew</i>. <b>FR-3</b> <code>PUT</code> and <code>DELETE</code> by <b>owner token</b>, and cached copies must be invalidated. <b>FR-4</b>: the service must stay responsive when blob or database storage becomes <b>5&times; slower</b>. Updates (PUT) and the 5&times; slowdown are new; we design for them in <a href="#pastebin--ch14">Chapter 14</a>.</p>
+  <h3>Out of scope</h3>
+  <ul><li>Comments and forks on pastes.</li><li>Full-text search across public pastes (a search index, mentioned only as a follow-up).</li><li>Billing for PRO accounts.</li><li>Real-time collaborative editing (see <a href="#collaborative-editing">Design collaborative editing</a>).</li></ul>
+</section>
+
+
+<section class="chapter" id="pastebin--ch4" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">04</div><div class="ch-label">Numbers</div><h2>Estimates and cost</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>QPS, daily ingest and live storage</li><li>Why egress, not storage, dominates the bill</li><li>The CPU cost of highlighting everything</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/pastebin/#capacity-estimation">Read · HLD 8.1 Capacity Estimation</a></div>
+
+  <div class="tbl"><table>
+    <tr><th>Metric</th><th>Value</th><th>Worked out</th></tr>
+    <tr><td>Write QPS (avg)</td><td>~116/s</td><td>10,000,000 &divide; 86,400</td></tr>
+    <tr><td>Write QPS (peak)</td><td>~1,000/s</td><td>~10&times; average (116 &times; 10 &asymp; 1,160, round to 1,000)</td></tr>
+    <tr><td>Read QPS (avg)</td><td>~1,160/s</td><td>100,000,000 &divide; 86,400</td></tr>
+    <tr><td>Read QPS (peak)</td><td>~10,000/s</td><td>~10&times; average</td></tr>
+    <tr><td>Daily ingest</td><td>~100 GB</td><td>10M &times; 10 KB</td></tr>
+    <tr><td>Live storage (7-day default)</td><td>~700 GB</td><td>7 &times; 100 GB</td></tr>
+    <tr><td>Annual growth from &ldquo;never&rdquo; pastes</td><td>~10 TB (handbook)</td><td>~10% of pastes never expire: 10 GB/day &times; 365 = 3.65 TB raw; the handbook plans ~10 TB, which leaves room for bigger pastes and stored HTML copies</td></tr>
+    <tr><td>S3 storage cost (700 GB)</td><td>~$16/month</td><td>700 &times; $0.023/GB-month</td></tr>
+    <tr><td>R2 storage cost (700 GB)</td><td>~$10.50/month</td><td>700 &times; $0.015/GB-month, zero egress</td></tr>
+    <tr><td>Metadata</td><td>~200 B/row</td><td>10M rows/day = 2 GB/day; DynamoDB on-demand needs no capacity planning</td></tr>
+  </table></div>
+  <ul>
+    <li><b>Read:write = 10:1.</b> Far less skewed than a shortener&rsquo;s 100:1, but popular pastes are very hot. The CDN absorbs 95%+ of reads on popular pastes, so the origin sees about 10,000 &times; 5% = <b>~500 read QPS</b> at steady peak.</li>
+    <li><b>Egress dominates cost.</b> 100M reads/day &times; 10 KB = <b>1 TB/day</b> leaving the cloud. On S3 at $0.09/GB (US East) that is 1,000 GB &times; $0.09 = <b>$90/day</b>, about $2,700/month, versus $16/month for storage. On R2, origin egress is $0. This one number is why the handbook picks R2.</li>
+  </ul>
+  <div class="note interview"><span class="k">A senior follow-up</span><p>&ldquo;Doesn&rsquo;t the CDN already cut egress?&rdquo; Yes: if the CDN serves 95%, S3 egress drops to about $4.50/day, but you now pay CDN egress instead. R2 removes origin egress either way. Also count <b>request</b> fees: R2 charges $4.50 per million writes (Class A). 10M PUTs/day &times; 30 days = 300M writes = <b>~$1,350/month</b>, far more than storage. At this scale, per-request pricing matters more than per-GB pricing.</p></div>
+  <h3>Highlighting every paste on write</h3>
+  <p>10,000,000 pastes &times; 0.1 s of CPU each = 1,000,000 CPU-seconds per day. Divide by 86,400 s: <b>~11.6, so about 12 cores busy all day</b>, just colouring text. Most pastes are read once by their author or never. Chapter 10 avoids this waste.</p>
+</section>
+
+
+<section class="chapter" id="pastebin--ch5" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">05</div><div class="ch-label">Interface</div><h2>API design</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Create, read (JSON and raw), delete and list endpoints</li><li>Cursor pagination</li><li>Rate limits per tier</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/pastebin/#api-design">Read · HLD 8.1 API Design</a></div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Create</span>Store a paste. The idempotency key makes retries safe.</p>
+    <div class="code"><pre><code>POST /v1/pastes
+Idempotency-Key: 0b9d6c1e-77aa-4e0f-9a43-5d2f1c8b7e10
+Content-Type: application/json
+
+{ "content": "Traceback (most recent call last): ...",
+  "language": "python", "ttl": "7d",
+  "visibility": "unlisted", "password": null }
+
+201 Created
+{ "paste_id": "abc123xyz0",
+  "url": "https://pb.io/abc123xyz0",
+  "expires_at": "2026-12-12T10:00:00Z" }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>ttl</dt><dd>one of 10m, 1h, 1d, 7d, 30d, never. A fixed menu, so blobs can be grouped by expiry</dd>
+      <dt>visibility</dt><dd>public, unlisted or private</dd>
+      <dt>password</dt><dd>optional; turns on password-based encryption (Chapter 11)</dd>
+      <dt>paste_id</dt><dd>random 10-character base62: unguessable</dd>
+    </dl>
+    <p class="result"><b>Errors:</b> <code>413</code> payload too large, <code>429</code> rate limited.</p>
+  </div>
+  <div class="term">
+    <p class="does"><span class="tag">Read</span>JSON with metadata, or raw text that streams for big pastes.</p>
+    <div class="code"><pre><code>GET /v1/pastes/abc123xyz0?format=highlighted&amp;theme=monokai
+200 OK
+{ "content": "...", "language": "python",
+  "created_at": "2026-12-05T10:00:00Z",
+  "expires_at": "2026-12-12T10:00:00Z", "view_count": 42 }
+
+GET /v1/pastes/abc123xyz0/raw
+200 OK
+Content-Type: text/plain; charset=utf-8
+Cache-Control: public, max-age=604800      (remaining TTL in seconds)</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>format=raw|highlighted</dt><dd>plain text or pre-coloured HTML; <code>theme</code> picks the colour scheme</dd>
+      <dt>/raw</dt><dd>plain text body; pastes over 1 MB are streamed</dd>
+      <dt>max-age = remaining TTL</dt><dd>the CDN may keep it exactly until the paste expires, never longer</dd>
+    </dl>
+    <p class="result"><b>Errors:</b> <code>404</code> not found or expired, <code>403</code> private paste.</p>
+  </div>
+  <div class="term">
+    <p class="does"><span class="tag">Delete and list</span>Remove a paste; page through your own pastes.</p>
+    <div class="code"><pre><code>DELETE /v1/pastes/abc123xyz0
+204 No Content
+
+GET /v1/users/u_42/pastes?cursor=eyJjIjoxNzMzNDAwMDAwfQ&amp;limit=20
+200 OK
+{ "pastes": [ { "paste_id": "abc123xyz0", "created_at": "..." } ],
+  "next_cursor": "eyJjIjoxNzMzMzEwMDAwfQ" }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>cursor</dt><dd>an opaque token (here base64 of the last <code>created_at</code> seen). The next page starts after it. Unlike <code>?page=5</code>, it does not skip or repeat rows when new pastes arrive</dd>
+    </dl>
+  </div>
+  <h3>Rate limits</h3>
+  <p>Two layers: a per-IP <b>token bucket</b> at the edge (Cloudflare WAF), and per-account counters in Redis. Guests: 10 per 24 h. Free: 20 per 24 h. PRO: 250 per 24 h. How token buckets work: <a href="#rate-limiter">Design a distributed rate limiter</a>.</p>
+</section>
+
+
+<section class="chapter" id="pastebin--ch6" style="--hue:var(--c6)">
+  <div class="ch-head"><div class="ch-num">06</div><div class="ch-label">Storage</div><h2>Data model: one row, one blob, maybe one HTML copy</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The metadata table and its secondary index</li><li>Blob keys with TTL prefixes</li><li>How the three pieces of a paste relate</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/pastebin/#data-model">Read · HLD 8.1 Data Model</a></div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Schema</span>Metadata in DynamoDB. Adapted from the HLD Handbook, CC BY-SA 4.0.</p>
+    <div class="code"><pre><code>table paste_metadata (
+  paste_id       String   -- partition key, random 10-char base62
+  owner_id       String   -- null for guest pastes
+  created_at     Number   -- epoch seconds
+  expires_at     Number   -- DynamoDB TTL attribute (epoch seconds)
+  blob_key       String   -- S3/R2 object key, e.g. "7d/abc123xyz0"
+  content_hash   String   -- SHA-256, for integrity and optional dedup
+  size_bytes     Number   -- decides whether to stream
+  language_hint  String   -- lexer name, e.g. "python"
+  visibility     String   -- public | unlisted | private
+  scan_status    String   -- pending | clean | flagged
+)
+GSI owner_index: owner_id -&gt; [paste_id, created_at]   -- "list my pastes"</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>paste_id key</dt><dd>every read is &ldquo;fetch by id&rdquo;; random ids spread evenly across partitions</dd>
+      <dt>expires_at</dt><dd>doubles as DynamoDB&rsquo;s TTL attribute; it must be a Number in epoch <i>seconds</i>, or TTL ignores it</dd>
+      <dt>blob_key</dt><dd>a pointer to the text, not the text itself</dd>
+      <dt>content_hash</dt><dd>detects corruption; could let identical pastes share one blob</dd>
+      <dt>scan_status</dt><dd>set by the abuse scanner (Chapter 11)</dd>
+      <dt>owner_index</dt><dd>a second index keyed by owner, sorted by time, for the list endpoint</dd>
+    </dl>
+    <p class="result"><b>So:</b> the row is ~200 bytes whatever the paste size.</p>
+  </div>
+  <p>The <b>blob</b> lives in S3 or R2 under <code>&lt;ttl-bucket&gt;/&lt;paste_id&gt;</code>: <code>10m/</code>, <code>1h/</code>, <code>1d/</code>, <code>7d/</code>, <code>30d/</code>, <code>never/</code>. Grouping by TTL lets one lifecycle rule expire a whole cohort (Chapter 9). An optional third piece is the <b>highlighted HTML</b>, cached as another blob under <code>highlighted/&lt;paste_id&gt;/&lt;theme&gt;</code> (Chapter 10).</p>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 330" role="img" aria-label="A metadata row in DynamoDB points to a raw blob in a TTL-prefixed bucket, and optionally to a highlighted HTML blob">
+      <defs><marker id="pb-a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="130" y="22" text-anchor="middle" class="d-th">DYNAMODB · paste_metadata</text>
+      <rect x="20" y="36" width="220" height="190" rx="12" class="d-soft"/>
+      <text x="36" y="62" class="d-tm">paste_id   abc123xyz0</text>
+      <text x="36" y="86" class="d-tm">owner_id   u_42</text>
+      <text x="36" y="110" class="d-tm">expires_at 1765533600</text>
+      <text x="36" y="134" class="d-tm">blob_key   7d/abc123xyz0</text>
+      <text x="36" y="158" class="d-tm">size_bytes 10240</text>
+      <text x="36" y="182" class="d-tm">visibility unlisted</text>
+      <text x="36" y="206" class="d-tm">scan       clean</text>
+      <text x="500" y="22" text-anchor="middle" class="d-th">S3 / R2 BUCKET</text>
+      <rect x="320" y="36" width="360" height="190" rx="12" class="d-box"/>
+      <rect x="336" y="50" width="100" height="30" rx="6" class="d-box"/><text x="386" y="70" text-anchor="middle" class="d-tm">10m/</text>
+      <rect x="448" y="50" width="100" height="30" rx="6" class="d-box"/><text x="498" y="70" text-anchor="middle" class="d-tm">1h/</text>
+      <rect x="560" y="50" width="100" height="30" rx="6" class="d-box"/><text x="610" y="70" text-anchor="middle" class="d-tm">1d/</text>
+      <rect x="336" y="92" width="100" height="30" rx="6" class="d-fill"/><text x="386" y="112" text-anchor="middle" class="d-tw">7d/</text>
+      <rect x="448" y="92" width="100" height="30" rx="6" class="d-box"/><text x="498" y="112" text-anchor="middle" class="d-tm">30d/</text>
+      <rect x="560" y="92" width="100" height="30" rx="6" class="d-box"/><text x="610" y="112" text-anchor="middle" class="d-tm">never/</text>
+      <rect x="336" y="140" width="324" height="30" rx="6" class="d-soft"/><text x="498" y="160" text-anchor="middle" class="d-tm">7d/abc123xyz0 · raw text, 10 KB</text>
+      <rect x="336" y="182" width="324" height="30" rx="6" class="d-box"/><text x="498" y="202" text-anchor="middle" class="d-tm">highlighted/abc123xyz0/monokai · HTML</text>
+      <line x1="240" y1="130" x2="333" y2="152" class="d-hue" marker-end="url(#pb-a1)"/><text x="250" y="122" class="d-ts">1 : 1</text>
+      <path d="M200,226 L200,262 L498,262 L498,215" class="d-line d-dash" marker-end="url(#pb-a1)"/><text x="300" y="282" class="d-ts">0 or 1 per theme (paste_id + theme → cache key)</text>
+      <text x="350" y="314" text-anchor="middle" class="d-ts">The lifecycle rule on prefix 7d/ deletes the raw blob in bulk; no per-object bookkeeping.</text>
+    </svg>
+    <figcaption>Each paste = one metadata row, one raw blob, and zero or one cached highlighted blob per theme. (Redrawn from the handbook&rsquo;s ER diagram.)</figcaption>
+  </figure>
+</section>
+
+
+<section class="chapter" id="pastebin--ch7" style="--hue:var(--c7)">
+  <div class="ch-head"><div class="ch-num">07</div><div class="ch-label">Big picture</div><h2>Architecture and the life of a request</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Every component and its job</li><li>Write path with timings, as a sequence diagram</li><li>Read path and async path</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/pastebin/#high-level-architecture">Read · HLD 8.1 High-Level Architecture</a></div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 420" role="img" aria-label="Architecture: client, CDN, API gateway, paste service, Redis, DynamoDB, R2 or S3, SQS, highlight worker, abuse scanner, expiration reconciler">
+      <defs><marker id="pb-a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="30" width="100" height="40" rx="10" class="d-box"/><text x="70" y="55" text-anchor="middle" class="d-tb">Client</text>
+      <rect x="150" y="30" width="110" height="40" rx="10" class="d-soft"/><text x="205" y="48" text-anchor="middle" class="d-tb">CDN</text><text x="205" y="63" text-anchor="middle" class="d-ts">Cloudflare</text>
+      <rect x="290" y="30" width="120" height="40" rx="10" class="d-box"/><text x="350" y="55" text-anchor="middle" class="d-tb">API gateway</text>
+      <rect x="440" y="24" width="130" height="52" rx="10" class="d-soft"/><text x="505" y="46" text-anchor="middle" class="d-tb">Paste service</text><text x="505" y="64" text-anchor="middle" class="d-ts">stateless</text>
+      <line x1="120" y1="50" x2="147" y2="50" class="d-hue" marker-end="url(#pb-a2)"/>
+      <line x1="260" y1="50" x2="287" y2="50" class="d-hue" marker-end="url(#pb-a2)"/>
+      <line x1="410" y1="50" x2="437" y2="50" class="d-hue" marker-end="url(#pb-a2)"/>
+      <rect x="300" y="130" width="130" height="44" rx="10" class="d-box"/><text x="365" y="150" text-anchor="middle" class="d-tb">Redis</text><text x="365" y="166" text-anchor="middle" class="d-ts">metadata cache</text>
+      <rect x="450" y="130" width="110" height="44" rx="10" class="d-box"/><text x="505" y="150" text-anchor="middle" class="d-tb">DynamoDB</text><text x="505" y="166" text-anchor="middle" class="d-ts">metadata</text>
+      <rect x="580" y="130" width="110" height="44" rx="10" class="d-box"/><text x="635" y="150" text-anchor="middle" class="d-tb">R2 / S3</text><text x="635" y="166" text-anchor="middle" class="d-ts">paste blobs</text>
+      <line x1="470" y1="76" x2="400" y2="127" class="d-hue" marker-end="url(#pb-a2)"/>
+      <line x1="505" y1="76" x2="505" y2="127" class="d-hue" marker-end="url(#pb-a2)"/>
+      <line x1="545" y1="76" x2="615" y2="127" class="d-hue" marker-end="url(#pb-a2)"/>
+      <rect x="150" y="230" width="120" height="40" rx="10" class="d-box"/><text x="210" y="255" text-anchor="middle" class="d-tb">SQS</text>
+      <path d="M440,72 L425,72 L425,100 L130,100 L130,250 L147,250" class="d-line d-dash" marker-end="url(#pb-a2)"/><text x="136" y="160" class="d-ts">event</text>
+      <rect x="320" y="220" width="140" height="40" rx="10" class="d-box"/><text x="390" y="245" text-anchor="middle" class="d-tb">Highlight worker</text>
+      <rect x="320" y="290" width="140" height="40" rx="10" class="d-box"/><text x="390" y="315" text-anchor="middle" class="d-tb">Abuse scanner</text>
+      <line x1="270" y1="245" x2="317" y2="240" class="d-line" marker-end="url(#pb-a2)"/>
+      <line x1="270" y1="258" x2="317" y2="305" class="d-line" marker-end="url(#pb-a2)"/>
+      <line x1="460" y1="236" x2="620" y2="177" class="d-line" marker-end="url(#pb-a2)"/><text x="555" y="222" class="d-ts">HTML blob</text>
+      <line x1="460" y1="306" x2="500" y2="177" class="d-line d-dash" marker-end="url(#pb-a2)"/><text x="486" y="290" class="d-ts">flag</text>
+      <rect x="530" y="330" width="160" height="56" rx="10" class="d-soft"/><text x="610" y="352" text-anchor="middle" class="d-tb">Expiration</text><text x="610" y="370" text-anchor="middle" class="d-tb">reconciler (daily)</text>
+      <line x1="560" y1="330" x2="515" y2="177" class="d-line" marker-end="url(#pb-a2)"/>
+      <line x1="640" y1="330" x2="640" y2="177" class="d-line" marker-end="url(#pb-a2)"/>
+      <text x="20" y="408" class="d-ts">Coloured = request path. Dashed = asynchronous.</text>
+    </svg>
+    <figcaption>The write path stores a blob, then metadata, then emits an event. The read path tries the CDN, then Redis, then DynamoDB and the blob store. Background workers highlight, scan and clean up. (Redrawn from HLD Handbook 8.1.)</figcaption>
+  </figure>
+
+  <h3>Write path</h3>
+  <ol class="steps">
+    <li>The client POSTs the content. The gateway checks rate limits and size (<code>413</code> if too big).</li>
+    <li>The Paste service generates a random 10-character base62 ID.</li>
+    <li>It PUTs the blob to S3/R2 under the right TTL prefix (~40 ms).</li>
+    <li>It PUTs the metadata row to DynamoDB (~10 ms).</li>
+    <li>It emits a <code>PasteCreated</code> event to SQS and returns the URL. Total: <b>~100&ndash;200 ms</b>.</li>
+  </ol>
+  <figure class="figure">
+    <svg viewBox="0 0 700 320" role="img" aria-label="Sequence: client posts, service generates id, puts blob to S3, puts metadata to DynamoDB, emits event, returns 201">
+      <defs><marker id="pb-a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="12" width="100" height="30" rx="8" class="d-box"/><text x="70" y="32" text-anchor="middle" class="d-tb">Client</text>
+      <rect x="160" y="12" width="120" height="30" rx="8" class="d-soft"/><text x="220" y="32" text-anchor="middle" class="d-tb">Paste service</text>
+      <rect x="320" y="12" width="100" height="30" rx="8" class="d-box"/><text x="370" y="32" text-anchor="middle" class="d-tb">S3 / R2</text>
+      <rect x="455" y="12" width="100" height="30" rx="8" class="d-box"/><text x="505" y="32" text-anchor="middle" class="d-tb">DynamoDB</text>
+      <rect x="590" y="12" width="90" height="30" rx="8" class="d-box"/><text x="635" y="32" text-anchor="middle" class="d-tb">SQS</text>
+      <line x1="70" y1="42" x2="70" y2="310" class="d-line d-dash"/><line x1="220" y1="42" x2="220" y2="310" class="d-line d-dash"/><line x1="370" y1="42" x2="370" y2="310" class="d-line d-dash"/><line x1="505" y1="42" x2="505" y2="310" class="d-line d-dash"/><line x1="635" y1="42" x2="635" y2="310" class="d-line d-dash"/>
+      <line x1="70" y1="70" x2="216" y2="70" class="d-hue" marker-end="url(#pb-a3)"/><text x="80" y="63" class="d-tm">POST (10 KB)</text>
+      <text x="230" y="98" class="d-ts">generate random 10-char id</text>
+      <line x1="220" y1="125" x2="366" y2="125" class="d-hue" marker-end="url(#pb-a3)"/><text x="228" y="118" class="d-tm">1 PUT 7d/abc…</text>
+      <line x1="370" y1="150" x2="224" y2="150" class="d-line d-dash" marker-end="url(#pb-a3)"/><text x="268" y="144" class="d-tm">200 OK</text>
+      <line x1="220" y1="182" x2="501" y2="182" class="d-hue" marker-end="url(#pb-a3)"/><text x="300" y="175" class="d-tm">2 PutItem(metadata)</text>
+      <line x1="505" y1="207" x2="224" y2="207" class="d-line d-dash" marker-end="url(#pb-a3)"/><text x="340" y="201" class="d-tm">200 OK</text>
+      <line x1="220" y1="240" x2="631" y2="240" class="d-line" marker-end="url(#pb-a3)"/><text x="400" y="233" class="d-tm">3 PasteCreated</text>
+      <line x1="220" y1="280" x2="74" y2="280" class="d-good" marker-end="url(#pb-a3)"/><text x="84" y="273" class="d-tm">201 {url}</text>
+    </svg>
+    <figcaption>Blob first, then metadata. A failure between steps 1 and 2 leaves an orphan blob (cheap, cleaned later), never a row pointing at nothing.</figcaption>
+  </figure>
+
+  <h3>Read path</h3>
+  <ol class="steps">
+    <li>The CDN serves cached public and unlisted pastes directly.</li>
+    <li>On a miss, the service checks Redis for metadata (~5 ms), then DynamoDB on a Redis miss.</li>
+    <li>It checks expiry: if <code>expires_at &le; now</code>, return 404 at once, even if the data still physically exists.</li>
+    <li>It streams the blob from S3/R2 and sets <code>Cache-Control: public, max-age=&lt;remaining_ttl&gt;</code>.</li>
+  </ol>
+  <h3>Async path</h3>
+  <p>The <b>Highlight worker</b> renders coloured HTML and stores it as a second blob. The <b>Abuse scanner</b> looks for leaked credentials (AWS keys starting with <code>AKIA</code>, Stripe <code>sk_live_</code> keys, SSH private keys) and sets <code>scan_status: flagged</code> on a match. The <b>reconciler</b> cleans orphans daily.</p>
+</section>
+
+
+<section class="chapter" id="pastebin--ch8" style="--hue:var(--c8)">
+  <div class="ch-head"><div class="ch-num">08</div><div class="ch-label">Deep dive 1</div><h2>The storage split: metadata in DynamoDB, text in S3</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The 400 KB limit and AWS&rsquo;s own advice</li><li>Why write order matters</li><li>Deduplication, and why to skip it at first</li><li>Streaming large reads, with code</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/pastebin/#deep-dive-1-storage-split-metadata-in-dynamodb-blob-in-s3">Read · HLD 8.1 Deep dive 1</a></div>
+
+  <p>DynamoDB caps each item at <b>400 KB</b>, counting attribute names and values. A 1 MB paste cannot fit; even a 512 KB paste (pastebin.com&rsquo;s standard cap) cannot. Writing one fails with a <code>ValidationException</code>. AWS&rsquo;s own guidance offers compression, splitting an item across several rows, or storing the large value in S3 with a pointer in DynamoDB. For pastes, the S3 pointer is the clean answer. (General blob storage: <a href="#blocks-async">Building blocks 3</a> and <a href="#photo-sharing">Design a photo-sharing app</a>.)</p>
+
+  <h3>Write order: blob first, metadata second</h3>
+  <p>DynamoDB and S3 cannot share a transaction. AWS notes your application must handle failures, including cleaning up orphaned S3 objects. So pick the order whose failure is harmless:</p>
+  <div class="compare">
+    <div><h4>Blob first (correct)</h4><p>Blob succeeds, metadata fails → an <b>orphan blob</b>: nobody can see it, it costs a fraction of a cent, the reconciler deletes it.</p></div>
+    <div><h4>Metadata first (wrong)</h4><p>Metadata succeeds, blob fails → a <b>dangling pointer</b>: the paste &ldquo;exists&rdquo; but every read is a 404. Users see errors.</p></div>
+  </div>
+  <div class="story"><p>When moving house, you carry the box into the new flat before you write its location on the inventory list. If you get interrupted, the worst case is a box nobody listed, not a list entry for a box that is still on the old doorstep.</p></div>
+
+  <h3>Deduplication via content hash</h3>
+  <p>With <code>content_hash</code> (SHA-256), two identical pastes could share one blob. It saves space but complicates expiry: the shared blob must outlive the <i>longest-lived</i> row pointing at it, so you need reference counting. Skip dedup at launch; revisit if storage cost grows.</p>
+
+  <h3>Streaming large reads</h3>
+  <p>A 10 MB paste must not be loaded fully into memory. 100 concurrent reads of 10 MB pastes = 100 &times; 10 MB = <b>1 GB</b> of process memory. Stream instead: read a chunk from S3, send it, repeat. Memory stays constant.</p>
+  <div class="term">
+    <p class="does"><span class="tag">Python</span>Pipe the S3 body straight into the HTTP response, 64 KB at a time.</p>
+    <div class="code"><pre><code>from fastapi import FastAPI, HTTPException
+from fastapi.responses import StreamingResponse
+import boto3, time
+
+app, s3 = FastAPI(), boto3.client("s3")
+
+@app.get("/v1/pastes/{paste_id}/raw")
+def raw(paste_id: str):
+    meta = get_metadata(paste_id)                     # Redis, then DynamoDB
+    if meta is None or meta["expires_at"] &lt;= time.time():
+        raise HTTPException(404)                      # expired = gone, now
+    obj = s3.get_object(Bucket="pastes", Key=meta["blob_key"])
+    remaining = int(meta["expires_at"] - time.time())
+    return StreamingResponse(
+        obj["Body"].iter_chunks(chunk_size=64 * 1024),
+        media_type="text/plain; charset=utf-8",
+        headers={"Cache-Control": f"public, max-age={remaining}"})</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>expires_at &lt;= time.time()</dt><dd>the read-time expiry check; correctness never waits for physical deletion</dd>
+      <dt>iter_chunks(64 KB)</dt><dd>a generator: only one 64 KB chunk is in memory at a time</dd>
+      <dt>max-age = remaining</dt><dd>the CDN cannot keep the paste past its expiry</dd>
+    </dl>
+    <p class="result"><b>So:</b> memory per request is ~64 KB whether the paste is 10 KB or 10 MB. 100 concurrent large reads use ~6.4 MB, not 1 GB.</p>
+  </div>
+  <div class="note careful"><span class="k">Pitfall</span><p><b>Storing blobs in DynamoDB.</b> The most common mistake when copying a URL-shortener design without adjusting for payload size. Anything over 400 KB fails.</p></div>
+</section>
+
+
+<section class="chapter" id="pastebin--ch9" style="--hue:var(--c9)">
+  <div class="ch-head"><div class="ch-num">09</div><div class="ch-label">Deep dive 2</div><h2>TTL and the expiry pipeline</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Three layers: S3 lifecycle, DynamoDB TTL, a reconciler</li><li>Why none of them is on time, and why that is fine</li><li>Why a nightly cron does not scale</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/pastebin/#deep-dive-2-ttl-and-the-expiration-pipeline">Read · HLD 8.1 Deep dive 2</a></div>
+
+  <p>Expiry is a <b>data pipeline problem</b>, not a database feature. Three layers run side by side, each cleaning its own domain.</p>
+
+  <h3>Layer 1: S3 lifecycle rules</h3>
+  <p>Blobs are written under a TTL prefix. One lifecycle rule per prefix deletes objects after that duration: this handles 90%+ of blob cleanup with zero code. The catch: for a normal (unversioned) bucket, AWS says S3 queues the object for removal and removes it <b>asynchronously</b>. There may be a delay of a day or more. You are not billed for storage after the expiry time, though.</p>
+  <div class="term">
+    <p class="does"><span class="tag">S3 config</span>One expiration rule per TTL prefix.</p>
+    <div class="code"><pre><code>{ "Rules": [
+  { "ID": "expire-1d",  "Status": "Enabled", "Filter": { "Prefix": "1d/"  }, "Expiration": { "Days": 1 } },
+  { "ID": "expire-7d",  "Status": "Enabled", "Filter": { "Prefix": "7d/"  }, "Expiration": { "Days": 7 } },
+  { "ID": "expire-30d", "Status": "Enabled", "Filter": { "Prefix": "30d/" }, "Expiration": { "Days": 30 } }
+] }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>Filter.Prefix</dt><dd>which objects the rule applies to</dd>
+      <dt>Expiration.Days</dt><dd>whole days after creation. Lifecycle works in days, so <code>10m/</code> and <code>1h/</code> blobs are cleaned no sooner than a day; the read-time check hides them long before that</dd>
+      <dt>never/</dt><dd>has no rule</dd>
+    </dl>
+  </div>
+  <h3>Layer 2: DynamoDB TTL</h3>
+  <p>Mark <code>expires_at</code> as the table&rsquo;s TTL attribute. DynamoDB deletes expired items automatically, typically <b>within a few days</b> of expiry, and these deletes consume <b>no write throughput</b>. Until then, expired items still show up in queries, so filter them out (for example on the &ldquo;list my pastes&rdquo; index).</p>
+  <h3>Layer 3: the reconciler</h3>
+  <p>A daily job catches what the other two miss: rows whose blob is gone, and blobs whose row is gone (orphans from failed writes).</p>
+  <div class="term">
+    <p class="does"><span class="tag">Pseudocode</span>Daily orphan sweep, sharded by prefix so it never lists the whole bucket at once.</p>
+    <div class="code"><pre><code>def reconcile(prefix):                      # run in parallel, one per prefix
+    # 1. rows pointing at missing blobs -&gt; delete the row
+    for row in metadata.scan_segment(prefix=prefix):
+        if not blobstore.head(row.blob_key):
+            metadata.delete(row.paste_id)
+    # 2. blobs with no row, older than a grace period -&gt; delete the blob
+    for obj in blobstore.list(prefix=prefix, older_than=hours(24)):
+        if not metadata.exists(paste_id_from(obj.key)):
+            blobstore.delete(obj.key)</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>older_than 24 h</dt><dd>a grace period: a blob written a second ago may simply not have its row yet</dd>
+      <dt>per prefix</dt><dd>keeps each run small; at 100&times; scale the handbook says to shard this way. An S3 Inventory report is cheaper than LIST calls for huge buckets</dd>
+    </dl>
+  </div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 360" role="img" aria-label="Three expiry pipelines run in parallel; the read path checks expires_at and returns 404 immediately">
+      <defs><marker id="pb-a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="250" y="12" width="200" height="36" rx="10" class="d-box"/><text x="350" y="35" text-anchor="middle" class="d-tb">Create paste</text>
+      <rect x="40" y="80" width="230" height="44" rx="10" class="d-box"/><text x="155" y="100" text-anchor="middle" class="d-tb">PUT blob to S3</text><text x="155" y="116" text-anchor="middle" class="d-ts">with TTL prefix</text>
+      <rect x="430" y="80" width="230" height="44" rx="10" class="d-box"/><text x="545" y="100" text-anchor="middle" class="d-tb">PutItem metadata</text><text x="545" y="116" text-anchor="middle" class="d-ts">with TTL attribute</text>
+      <line x1="300" y1="48" x2="200" y2="77" class="d-line" marker-end="url(#pb-a4)"/><line x1="400" y1="48" x2="500" y2="77" class="d-line" marker-end="url(#pb-a4)"/>
+      <rect x="30" y="150" width="640" height="80" rx="12" class="d-soft"/>
+      <text x="350" y="168" text-anchor="middle" class="d-th">EXPIRATION PIPELINES</text>
+      <rect x="50" y="178" width="190" height="40" rx="8" class="d-box"/><text x="145" y="196" text-anchor="middle" class="d-tb">S3 lifecycle rule</text><text x="145" y="211" text-anchor="middle" class="d-ts">deletes by prefix</text>
+      <rect x="255" y="178" width="190" height="40" rx="8" class="d-box"/><text x="350" y="196" text-anchor="middle" class="d-tb">Reconciler</text><text x="350" y="211" text-anchor="middle" class="d-ts">daily orphan sweep</text>
+      <rect x="460" y="178" width="190" height="40" rx="8" class="d-box"/><text x="555" y="196" text-anchor="middle" class="d-tb">DynamoDB TTL</text><text x="555" y="211" text-anchor="middle" class="d-ts">deletes within days</text>
+      <line x1="145" y1="124" x2="145" y2="175" class="d-line d-dash" marker-end="url(#pb-a4)"/><line x1="555" y1="124" x2="555" y2="175" class="d-line d-dash" marker-end="url(#pb-a4)"/>
+      <rect x="60" y="262" width="170" height="36" rx="10" class="d-box"/><text x="145" y="285" text-anchor="middle" class="d-t">Blob deleted</text>
+      <rect x="470" y="262" width="170" height="36" rx="10" class="d-box"/><text x="555" y="285" text-anchor="middle" class="d-t">Row deleted</text>
+      <line x1="145" y1="218" x2="145" y2="259" class="d-line" marker-end="url(#pb-a4)"/><text x="152" y="246" class="d-ts">a day or more</text>
+      <line x1="555" y1="218" x2="555" y2="259" class="d-line" marker-end="url(#pb-a4)"/><text x="562" y="246" class="d-ts">up to days</text>
+      <line x1="300" y1="218" x2="232" y2="270" class="d-line" marker-end="url(#pb-a4)"/><line x1="400" y1="218" x2="468" y2="270" class="d-line" marker-end="url(#pb-a4)"/>
+      <rect x="250" y="310" width="200" height="40" rx="10" class="d-soft"/><text x="350" y="327" text-anchor="middle" class="d-tb">Read: expires_at ≤ now?</text><text x="350" y="343" text-anchor="middle" class="d-ts">yes → 404 now · no → serve</text>
+    </svg>
+    <figcaption>Physical deletion lags by days; the observable behaviour is correct from the second of expiry because every read checks <code>expires_at</code>.</figcaption>
+  </figure>
+  <div class="note key"><span class="k">The critical insight</span><p>The service checks <code>expires_at</code> on every read and returns 404 immediately, even if the blob and row still exist. Correctness comes from the read check; the pipelines only reclaim space.</p></div>
+  <h3>Why not a nightly cron?</h3>
+  <p>dpaste runs a <code>cleanup_snippets</code> Django command on a cron. At dpaste&rsquo;s small volume that works. At 10M pastes a day you accumulate 3.65 billion a year; scanning every row nightly is not feasible. Lifecycle + TTL + reconciler scales because no layer ever needs a full table scan.</p>
+  <div class="note careful"><span class="k">Pitfall</span><p><b>Trusting S3 lifecycle for immediate expiry.</b> If the service assumes &ldquo;expired means physically gone&rdquo; and skips the read-time check, users will see expired pastes for a day or more.</p></div>
+</section>
+
+
+<section class="chapter" id="pastebin--ch10" style="--hue:var(--c10)">
+  <div class="ch-head"><div class="ch-num">10</div><div class="ch-label">Deep dive 3</div><h2>Where syntax highlighting runs</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Write-time, render-time with cache, and client-side highlighting</li><li>Their costs in CPU and latency</li><li>The handbook&rsquo;s pick and the pre-render trick</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/pastebin/#deep-dive-3-syntax-highlighting-placement">Read · HLD 8.1 Deep dive 3</a></div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 270" role="img" aria-label="Three options for highlighting: at write time on the server, at first read with a cache, or in the browser">
+      <rect x="20" y="20" width="210" height="200" rx="12" class="d-box"/>
+      <text x="125" y="46" text-anchor="middle" class="d-tb">A · Write-time</text>
+      <text x="125" y="72" text-anchor="middle" class="d-ts">Pygments on every create</text>
+      <text x="125" y="100" text-anchor="middle" class="d-tm">CPU: every paste</text>
+      <text x="125" y="122" text-anchor="middle" class="d-tm">≈ 12 cores all day</text>
+      <text x="125" y="150" text-anchor="middle" class="d-ts">+ reads serve ready HTML</text>
+      <text x="125" y="172" text-anchor="middle" class="d-ts">− most pastes never read</text>
+      <text x="125" y="200" text-anchor="middle" class="d-th">used by dpaste</text>
+      <rect x="245" y="20" width="210" height="200" rx="12" class="d-soft"/>
+      <text x="350" y="46" text-anchor="middle" class="d-tb">B · Render-time + cache</text>
+      <text x="350" y="72" text-anchor="middle" class="d-ts">render on first read, store</text>
+      <text x="350" y="100" text-anchor="middle" class="d-tm">CPU: only read pastes</text>
+      <text x="350" y="122" text-anchor="middle" class="d-tm">first read 50–200 ms</text>
+      <text x="350" y="150" text-anchor="middle" class="d-ts">+ unread pastes cost 0</text>
+      <text x="350" y="172" text-anchor="middle" class="d-ts">− 1 MB paste: 2–5 s once</text>
+      <text x="350" y="200" text-anchor="middle" class="d-th">our pick</text>
+      <rect x="470" y="20" width="210" height="200" rx="12" class="d-box"/>
+      <text x="575" y="46" text-anchor="middle" class="d-tb">C · Client-side</text>
+      <text x="575" y="72" text-anchor="middle" class="d-ts">highlight.js in browser</text>
+      <text x="575" y="100" text-anchor="middle" class="d-tm">CPU: user's device</text>
+      <text x="575" y="122" text-anchor="middle" class="d-tm">server cost 0</text>
+      <text x="575" y="150" text-anchor="middle" class="d-ts">+ works with encryption</text>
+      <text x="575" y="172" text-anchor="middle" class="d-ts">− needs JS; weak SEO</text>
+      <text x="575" y="200" text-anchor="middle" class="d-th">used by PrivateBin</text>
+      <text x="350" y="252" text-anchor="middle" class="d-ts">B plus an async pre-render worker gets the speed of A for pastes that are read, without paying for the ones that are not.</text>
+    </svg>
+    <figcaption>Each option has a clear best fit. The general-purpose answer is B.</figcaption>
+  </figure>
+  <h3>Option A: write-time on the server</h3>
+  <p>Run <b>Pygments</b> (550+ lexers) when the paste is created and store the HTML next to the raw blob. dpaste does this. Reads serve ready HTML and the CDN can cache it. But every paste pays: 10M &times; ~100 ms &asymp; 12 continuous cores, mostly wasted on pastes nobody opens again.</p>
+  <h3>Option B: render-time with cache (our pick)</h3>
+  <p>On the first read that asks for highlighting, render the HTML, store it as a second blob <code>highlighted/&lt;paste_id&gt;/&lt;theme&gt;</code>, and serve that copy afterwards. Unread pastes cost zero CPU. The first reader pays 50&ndash;200 ms for a 10 KB paste, up to 2&ndash;5 s for 1 MB. Mitigation: the <code>PasteCreated</code> event also triggers a Highlight worker that pre-renders in the background. If it finishes before the first read, the HTML is already there; if not, the page shows plain text and highlights it in the browser as a progressive enhancement.</p>
+  <div class="term">
+    <p class="does"><span class="tag">Worker</span>The Highlight worker: consume the event, render, store.</p>
+    <div class="code"><pre><code>from pygments import highlight
+from pygments.lexers import get_lexer_by_name, TextLexer
+from pygments.formatters import HtmlFormatter
+
+def on_paste_created(evt, theme="monokai"):
+    meta = metadata.get(evt["paste_id"])
+    if meta is None or meta["size_bytes"] &gt; 1_000_000:
+        return                                  # huge pastes: render on demand / client-side
+    text = blobstore.get(meta["blob_key"]).decode("utf-8")
+    try:
+        lexer = get_lexer_by_name(meta["language_hint"])
+    except Exception:
+        lexer = TextLexer()
+    html = highlight(text, lexer, HtmlFormatter(style=theme))
+    blobstore.put(f"highlighted/{evt['paste_id']}/{theme}", html.encode())</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>get_lexer_by_name</dt><dd>picks the grammar for the language hint; fall back to plain text if unknown</dd>
+      <dt>size guard</dt><dd>keeps a 10 MB paste from tying up a worker for seconds</dd>
+      <dt>HtmlFormatter(style)</dt><dd>the colour theme; one cached HTML blob per theme</dd>
+    </dl>
+  </div>
+  <h3>Option C: client-side</h3>
+  <p>Ship <b>highlight.js</b> (192 languages, 512 themes) to the browser. Zero server CPU and privacy-friendly, which is why PrivateBin uses it: its server never sees plaintext. Downsides: depends on JavaScript, poor for search engines and accessibility.</p>
+  <div class="note careful"><span class="k">Pitfall</span><p><b>Synchronous highlighting on write.</b> A 10 MB Python paste takes 2&ndash;5 s to highlight. Do it inside the POST and requests time out and worker threads starve.</p></div>
+</section>
+
+
+<section class="chapter" id="pastebin--ch11" style="--hue:var(--c11)">
+  <div class="ch-head"><div class="ch-num">11</div><div class="ch-label">Deep dive 4</div><h2>IDs, abuse and privacy</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why paste IDs must be random</li><li>Credential scanning and abuse reports</li><li>Zero-knowledge pastes: PrivateBin</li><li>The handbook exercise: scanner backpressure under attack</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/pastebin/#privatebin-zero-knowledge-paste-architecture">Read · HLD 8.1 PrivateBin</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/pastebin/#exercise-1-scanner-backpressure-under-attack">Read · HLD 8.1 Exercise</a></div>
+
+  <h3>Random IDs are a security requirement</h3>
+  <p>A shortener can use sequential codes (Chapter 8 of the <a href="#url-shortener">URL shortener</a> lesson). A pastebin cannot: &ldquo;unlisted&rdquo; pastes are protected only by the secrecy of their ID. With sequential 8-character IDs, an attacker walks through recent IDs and scrapes everything. Tools like <b>PasteHunter</b> exist exactly to fetch pastes looking for leaked credentials.</p>
+  <p>Use random IDs of at least 10 base62 characters: 62<sup>10</sup> &asymp; <b>8.4 &times; 10<sup>17</sup></b> combinations. Even with a billion live pastes, a random guess hits one with probability 10<sup>9</sup> &divide; 8.4 &times; 10<sup>17</sup> &asymp; 1.2 in a billion. Generate them with a cryptographically secure random source and insert with a conditional put (retry on the rare collision).</p>
+  <div class="term">
+    <p class="does"><span class="tag">Python</span>Unguessable paste IDs.</p>
+    <div class="code"><pre><code>import secrets
+ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+def new_paste_id(n=10) -&gt; str:
+    return "".join(secrets.choice(ALPHABET) for _ in range(n))   # CSPRNG, not random.choice</code></pre><button class="copy" type="button">Copy</button></div>
+  </div>
+
+  <h3>Credential scanning</h3>
+  <p>Pastebins are where stolen and leaked secrets end up. The abuse scanner runs asynchronously on <code>PasteCreated</code> and looks for known secret formats. GitHub&rsquo;s secret-scanning pattern list (AWS, Stripe, GitHub tokens and hundreds more) is the reference to build from.</p>
+  <div class="term">
+    <p class="does"><span class="tag">Regex</span>A few fast first-pass patterns.</p>
+    <div class="code"><pre><code>PATTERNS = {
+    "aws_access_key_id": r"\bAKIA[0-9A-Z]{16}\b",
+    "stripe_live_key":   r"\bsk_live_[0-9a-zA-Z]{24,}\b",
+    "ssh_private_key":   r"-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----",
+}</code></pre><button class="copy" type="button">Copy</button></div>
+    <p class="result"><b>On a match:</b> set <code>scan_status: flagged</code> on the row. Regex is the launch choice; at 100&times; scale the handbook says ML classification becomes necessary.</p>
+  </div>
+  <p><b>Abuse reports and takedowns:</b> a &ldquo;report abuse&rdquo; endpoint sets <code>scan_status: flagged</code> and queues the paste for human review. On confirmed abuse, <b>soft-delete</b> (set visibility to deleted, stop serving) and hard-delete after 30 days, which leaves a window for legal holds. Pastebin.com uses this kind of workflow.</p>
+
+  <h3>Exercise: scanner backpressure under attack</h3>
+  <p>The scanner takes 500 ms on a 10 MB paste. An attacker sends 1,000 large pastes per minute from rotating IPs, and the scanner queue reaches 50,000 messages. What happens?</p>
+  <p><b>The numbers first.</b> 1,000 pastes/min &times; 0.5 s = 500 worker-seconds per minute, so you need 500 &divide; 60 &asymp; <b>8.3 workers</b> just to keep pace. Draining a 50,000-message backlog = 50,000 &times; 0.5 s = 25,000 worker-seconds; with 20 workers, 25,000 &divide; 20 = 1,250 s &asymp; <b>21 minutes</b>.</p>
+  <ol class="steps">
+    <li><b>Adaptive rate limiting.</b> When queue depth passes 5,000, tighten guest limits from 10 to 3 per 24 h and add a CAPTCHA. Authenticated users are untouched.</li>
+    <li><b>Size-based routing.</b> Pastes under 100 KB go to a fast regex path (&lt; 50 ms). Larger pastes go to their own queue with more workers, so big pastes cannot starve small ones.</li>
+    <li><b>Fail-open with quarantine.</b> A paste waiting longer than a 5 s scan SLA is published with <code>scan_status: pending</code>; a sweep re-scans it when capacity returns.</li>
+    <li><b>Scanner fully down.</b> Pastes publish with <code>scan_status: failed</code>, an alarm fires, and on-call either restores the scanner or pauses guest writes. Authenticated users are never blocked, because abuse comes overwhelmingly from unauthenticated traffic.</li>
+  </ol>
+  <p><b>Trade-off accepted:</b> fail-open means a credential dump may be visible for seconds to minutes. Fail-closed (block until scanned) would hand attackers a denial-of-service lever. And the right response to a leaked credential is rotating it anyway.</p>
+
+  <h3>PrivateBin: zero-knowledge pastes</h3>
+  <p><b>PrivateBin</b> (~8,300 GitHub stars) is an open-source pastebin where the server never sees plaintext. One constraint, &ldquo;zero-knowledge&rdquo;, ripples through every component.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 260" role="img" aria-label="The browser encrypts the paste with a random key, uploads only ciphertext, and keeps the key in the URL fragment which is never sent to the server">
+      <defs><marker id="pb-a5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="30" width="250" height="150" rx="12" class="d-soft"/>
+      <text x="145" y="54" text-anchor="middle" class="d-tb">Browser</text>
+      <text x="40" y="82" class="d-ts">1 make random 256-bit key</text>
+      <text x="40" y="106" class="d-ts">2 AES-256-GCM encrypt (Web Crypto)</text>
+      <text x="40" y="130" class="d-ts">3 upload ciphertext only</text>
+      <text x="40" y="154" class="d-ts">4 put key after # in the link</text>
+      <rect x="430" y="30" width="250" height="150" rx="12" class="d-box"/>
+      <text x="555" y="54" text-anchor="middle" class="d-tb">Server / S3</text>
+      <text x="450" y="86" class="d-ts">stores opaque ciphertext</text>
+      <text x="450" y="110" class="d-ts">key: &lt;prefix&gt;/&lt;paste_id&gt;</text>
+      <text x="450" y="134" class="d-ts">no highlighting, search, scanning</text>
+      <text x="450" y="158" class="d-ts">cannot read what it stores</text>
+      <line x1="270" y1="100" x2="426" y2="100" class="d-hue" marker-end="url(#pb-a5)"/><text x="348" y="92" text-anchor="middle" class="d-tm">ciphertext</text>
+      <rect x="60" y="205" width="580" height="36" rx="10" class="d-box"/>
+      <text x="350" y="228" text-anchor="middle" class="d-tm">https://paste.example/?a1b2c3d4#Ke7xPq…   ← fragment never sent over HTTP</text>
+    </svg>
+    <figcaption>Because URL fragments are never sent in HTTP requests, not even an HTTPS-terminating proxy or an access log sees the key.</figcaption>
+  </figure>
+  <ul>
+    <li><b>Storage:</b> its S3 backend stores each paste as one object keyed <code>&lt;prefix&gt;/&lt;paste_id&gt;</code>: the encrypted payload as JSON, with selected metadata copied into S3 object metadata for cheap HEAD lookups. Comments live under <code>&lt;prefix&gt;/&lt;paste_id&gt;/discussion/</code><wbr><code>&lt;parent_id&gt;/&lt;comment_id&gt;</code>.</li>
+    <li><b>Expiry:</b> instead of lifecycle rules, a custom <code>_getExpiredPastes</code> lists all objects, reads each <code>expire_date</code> with <code>headObject</code>, and deletes in batches. Listing millions of objects becomes a bottleneck, which is exactly why our design uses TTL prefixes and lifecycle rules.</li>
+    <li><b>What zero-knowledge costs:</b> no server-side highlighting (client-side <code>prettify.js</code> only), no server search, no server abuse scanning, and a residual risk: a compromised server could serve JavaScript that steals the key.</li>
+  </ul>
+  <p><b>Verdict:</b> zero-knowledge suits privacy-focused deployments (healthcare, legal, whistleblowing). A public service that must handle abuse reports and credential leaks should store plaintext and invest in scanning, optionally offering encrypted pastes as an opt-in mode. For <b>password-protected</b> private pastes without full zero-knowledge: derive a key from the password with PBKDF2, encrypt the blob, and require the password on read.</p>
+</section>
+
+
+<section class="chapter" id="pastebin--ch12" style="--hue:var(--c12)">
+  <div class="ch-head"><div class="ch-num">12</div><div class="ch-label">Survival</div><h2>Scaling and failure modes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What changes at 10&times; and 100&times;</li><li>Viral pastes and cache stampedes</li><li>S3 outages, hot partitions, orphan pile-ups</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/pastebin/#scaling-and-failure-modes">Read · HLD 8.1 Scaling and Failure Modes</a></div>
+
+  <div class="tbl"><table>
+    <tr><th>Load</th><th>What happens</th><th>Fix</th></tr>
+    <tr><td><b>10&times;</b>: 100M pastes/day, 1B reads/day</td><td>Peak writes ~10,000/s. S3 supports at least 3,500 PUTs/s <i>per prefix</i>; our 5+ TTL prefixes spread writes. DynamoDB on-demand auto-scales. Scanner queue grows.</td><td>CDN absorbs read amplification (origin &lt; 5% of reads). Add scanner workers.</td></tr>
+    <tr><td><b>100&times;</b>: 1B pastes/day</td><td>~1 TB/day ingest; &ldquo;never&rdquo; pastes reach 100+ TB a year. Reconciler would list billions of objects. Regex scanning is not enough.</td><td>S3 Intelligent-Tiering for cold data; shard the reconciler by prefix; ML-based scanning; go multi-region with DynamoDB Global Tables and S3 Cross-Region Replication.</td></tr>
+  </table></div>
+  <p>Note the 10&times; maths: 3,500 PUTs/s per prefix &times; 5 prefixes = 17,500 PUTs/s of headroom, above the 10,000/s peak. If one TTL (say <code>7d/</code>, the default) takes most writes, add a hash shard into the key (<code>7d/3f/abc123xyz0</code>) so S3 can split it further.</p>
+
+  <h3>A viral paste: stampede and caching</h3>
+  <p>An incident log goes viral and 1,000 requests arrive at once for a paste not yet in any cache. Use <b>singleflight</b> at the origin: one request fetches from S3, the rest wait for that same response (explained with code in the <a href="#url-shortener--ch9">URL shortener</a> lesson). Set <code>Cache-Control: public, max-age=&lt;remaining_ttl&gt;</code> so the CDN absorbs every later read. Redis holds the metadata so DynamoDB does not see repeated reads of the hot key; DynamoDB&rsquo;s adaptive capacity also shifts throughput toward hot partitions automatically. (Cache patterns: <a href="#distributed-cache">Design a distributed cache</a>.)</p>
+
+  <h3>Failure modes</h3>
+  <figure class="figure">
+    <svg viewBox="0 0 700 280" role="img" aria-label="Failure modes: S3 outage served stale by the CDN, DynamoDB hot partition absorbed by Redis, reconciler failure detected by count divergence alarm">
+      <defs><marker id="pb-a6" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="115" y="22" text-anchor="middle" class="d-th">S3 REGIONAL OUTAGE</text>
+      <rect x="45" y="36" width="140" height="36" rx="8" class="d-soft"/><text x="115" y="59" text-anchor="middle" class="d-tb">CDN</text>
+      <rect x="45" y="110" width="140" height="36" rx="8" class="d-box"/><text x="115" y="133" text-anchor="middle" class="d-t">S3 ✕</text>
+      <line x1="115" y1="72" x2="115" y2="107" class="d-bad d-dash"/>
+      <text x="115" y="176" text-anchor="middle" class="d-ts">public pastes: serve stale</text>
+      <text x="115" y="194" text-anchor="middle" class="d-ts">(stale-while-revalidate)</text>
+      <text x="115" y="212" text-anchor="middle" class="d-ts">writes: 503 + Retry-After</text>
+      <text x="350" y="22" text-anchor="middle" class="d-th">HOT PARTITION</text>
+      <rect x="280" y="36" width="140" height="36" rx="8" class="d-soft"/><text x="350" y="59" text-anchor="middle" class="d-tb">Redis</text>
+      <rect x="280" y="110" width="140" height="36" rx="8" class="d-box"/><text x="350" y="133" text-anchor="middle" class="d-t">DynamoDB</text>
+      <line x1="350" y1="72" x2="350" y2="107" class="d-good" marker-end="url(#pb-a6)"/><text x="358" y="94" class="d-ts">rare misses</text>
+      <text x="350" y="176" text-anchor="middle" class="d-ts">Redis absorbs repeat reads</text>
+      <text x="350" y="194" text-anchor="middle" class="d-ts">adaptive capacity shifts</text>
+      <text x="350" y="212" text-anchor="middle" class="d-ts">throughput to the hot key</text>
+      <text x="585" y="22" text-anchor="middle" class="d-th">RECONCILER FAILS</text>
+      <rect x="515" y="36" width="140" height="36" rx="8" class="d-box"/><text x="585" y="59" text-anchor="middle" class="d-t">S3 object count</text>
+      <rect x="515" y="110" width="140" height="36" rx="8" class="d-box"/><text x="585" y="133" text-anchor="middle" class="d-t">DynamoDB items</text>
+      <line x1="585" y1="72" x2="585" y2="107" class="d-line d-dash"/><text x="593" y="94" class="d-ts">diverge?</text>
+      <text x="585" y="176" text-anchor="middle" class="d-ts">orphans inflate the bill</text>
+      <text x="585" y="194" text-anchor="middle" class="d-ts">alarm on count divergence</text>
+      <text x="585" y="212" text-anchor="middle" class="d-ts">recover: manual rerun</text>
+      <text x="350" y="256" text-anchor="middle" class="d-ts">Reads degrade gracefully; writes fail loudly and retryably; cost leaks are caught by an alarm.</text>
+    </svg>
+    <figcaption>The three failure modes the handbook lists, and how each is contained.</figcaption>
+  </figure>
+  <ul>
+    <li><b>S3 regional outage:</b> cache-miss reads fail. The CDN keeps serving stale copies of public pastes (<code>stale-while-revalidate</code>). Writes fail entirely; return <code>503</code> with a <code>Retry-After</code> header.</li>
+    <li><b>DynamoDB throttling on a hot partition:</b> Redis absorbs repeated metadata reads; adaptive capacity helps.</li>
+    <li><b>Orphans pile up after the reconciler fails:</b> blobs without rows inflate storage cost. Detect with a CloudWatch alarm on S3 object count versus DynamoDB item count. Recover with a manual reconciler run.</li>
+  </ul>
+  <h3>Going multi-region</h3>
+  <p>DynamoDB Global Tables replicate metadata with last-writer-wins; S3 Cross-Region Replication copies blobs. Each region writes to its local table and bucket and reads locally. TTL and lifecycle rules fire independently in each region. One wrinkle: a paste read in region B before its blob has replicated there must fall back to region A (or briefly 404).</p>
+</section>
+
+
+<section class="chapter" id="pastebin--ch13" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">13</div><div class="ch-label">Judgement</div><h2>Trade-offs and common mistakes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Seven decisions, with the cost of each</li><li>Five pitfalls from the handbook</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/pastebin/#trade-offs">Read · HLD 8.1 Trade-offs</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/pastebin/#common-pitfalls">Read · HLD 8.1 Pitfalls</a></div>
+
+  <div class="tbl"><table>
+    <tr><th>Choice</th><th>Why</th><th>What we give up</th><th>Alternative</th></tr>
+    <tr><td>Blob store: R2</td><td>Read-heavy; egress dominates at 1 TB/day; $0.015/GB, zero egress</td><td>Smaller ecosystem than S3; request fees still apply</td><td>S3 at $0.023/GB plus egress</td></tr>
+    <tr><td>Metadata: DynamoDB</td><td>Native TTL, no capacity planning, auto-scaling</td><td>No joins or ad-hoc queries; 400 KB item cap</td><td>Managed PostgreSQL</td></tr>
+    <tr><td>Highlighting: render-time + cache</td><td>90%+ of pastes are never read; avoids wasted CPU</td><td>First reader may wait; needs a worker</td><td>Write-time (dpaste) or client-side (PrivateBin)</td></tr>
+    <tr><td>IDs: random 10-char base62</td><td>Prevents enumeration of unlisted pastes</td><td>Collision check on insert; no ordering</td><td>Sequential base62 (enumerable)</td></tr>
+    <tr><td>Expiry: lifecycle + TTL + reconciler</td><td>Scales to billions with no full scans</td><td>Physical deletion lags by days; needs read-time check</td><td>Synchronous cron (dpaste scale only)</td></tr>
+    <tr><td>Trust model: server sees plaintext</td><td>Enables scanning, server highlighting, search</td><td>Operator can read pastes</td><td>Zero-knowledge (PrivateBin) for privacy-first deployments</td></tr>
+    <tr><td>Large reads: stream</td><td>Constant memory; no OOM at 100 concurrent 10 MB reads</td><td>Slightly more complex handlers</td><td>Buffer in memory</td></tr>
+  </table></div>
+  <p>The biggest meta-decision is the <b>trust model</b>. Zero-knowledge gives users real privacy and operators plausible deniability, but removes scanning, highlighting and search. For a public service, plaintext on the server is the pragmatic choice.</p>
+  <h3>Common mistakes</h3>
+  <div class="note careful"><span class="k">1 · Blobs in DynamoDB</span><p>Anything over 400 KB fails with <code>ValidationException</code>.</p></div>
+  <div class="note careful"><span class="k">2 · Synchronous highlighting on write</span><p>A 10 MB paste takes 2&ndash;5 s; POSTs time out and threads starve.</p></div>
+  <div class="note careful"><span class="k">3 · Sequential IDs</span><p>Attackers enumerate and scrape unlisted pastes (PasteHunter does this). Use random IDs of 10+ characters.</p></div>
+  <div class="note careful"><span class="k">4 · Trusting S3 lifecycle for immediate expiry</span><p>Deletion can lag a day or more. Always check <code>expires_at</code> on read.</p></div>
+  <div class="note careful"><span class="k">5 · Not streaming large reads</span><p>10 MB per concurrent request; 100 requests = 1 GB of memory.</p></div>
+</section>
+
+
+<section class="chapter" id="pastebin--ch14" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">14</div><div class="ch-label">Practice</div><h2>Solve it on HLD Arena: HLD-102</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The HLD-102 spec in plain words, and its test cases</li><li>Our solution with HLD Arena&rsquo;s whiteboard components</li><li>Sizing for all three sample cases and the 51.5K RPS surge</li><li>Staying under the 55 ms SLO when storage gets 5&times; slower</li><li>A cost table under the $3,000/month cap</li><li>FR map, cost notes and a paste-ready write-up</li></ul></div>
+
+  <div class="arena">
+    <span class="k">HLD Arena · HLD-102 · Easy · 500 pts · Storage &amp; Caching</span>
+    <p><b>Pastebin &amp; Ephemeral Text Snippet Store.</b> A developer snippet-sharing service where viral incident logs and code pastes see sudden read spikes, while raw snippet payloads must be durably kept. <a href="https://www.hldarena.com/problems/pastebin-snippets">Open the problem</a>.</p>
+    <ul>
+      <li><b>Consistency model:</b> eventual (&lt; 5 s) is fine for CDN and cache edge reads; newly created pastes must be durably persisted.</li>
+      <li><b>Scale:</b> baseline 15,000 read RPS / 1,200 write RPS; viral peak 48,000 read / 3,500 write RPS (51,500 total); hot working set 16 GB of snippets (1.2 TB total archive); Zipfian read skew on shared <code>paste_id</code> links.</li>
+      <li><b>SLO:</b> p99 &le; 55 ms and availability &ge; 99.4%. <b>Budget cap:</b> $3,000 per month (cluster + egress).</li>
+      <li><b>Relevant practice for:</b> no companies are listed. <b>Points:</b> 500 maximum.</li>
+      <li><b>Tests:</b> 3 sample + 4 hidden cases (#4&ndash;#7) on Submit, 7 in total. Each run has three 20-second waves: snippet reads and creates (0&ndash;20 s), a viral incident-log surge at 51.5K RPS (20&ndash;40 s), and a storage latency &ldquo;gray&rdquo; degradation (40&ndash;60 s).</li>
+    </ul>
+  </div>
+  <p class="note key"><span class="k">Label</span>Our solution: written for these notes, not HLD Arena&rsquo;s official editorial.</p>
+
+  <h3>a) The spec, restated</h3>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>Plain words</th></tr>
+    <tr><td>FR-1</td><td><code>POST /pastes</code> stores UTF-8 text up to 512 KB, with an optional TTL, and returns a unique <code>paste_id</code>.</td></tr>
+    <tr><td>FR-2</td><td><code>GET /pastes/{paste_id}</code> returns the raw text fast, even when a few pastes get most of the traffic.</td></tr>
+    <tr><td>FR-3</td><td><code>PUT</code> and <code>DELETE /pastes/{paste_id}</code> update or remove a paste when the owner token matches, and cached copies are invalidated or expired.</td></tr>
+    <tr><td>FR-4</td><td>Stay responsive when the blob store or database becomes 5&times; slower.</td></tr>
+  </table></div>
+  <p><b>The numbers that drive the design.</b> The SLO is <b>p99 &le; 55 ms</b>, half of case 1&rsquo;s 110 ms, and it must hold while storage is 5&times; slower (a <b>gray failure</b>: nothing is down, everything is just slow). Peak traffic is 51,500 &divide; 16,200 &asymp; 3.2&times; the baseline. And the bill must stay under <b>$3,000 a month</b>.</p>
+  <p><b>Hints.</b> All three hints are shown automatically, and the rules say auto-visible hints are free (only opt-in hints cost 5% of the marks). Hint 1 sketches the topology (Client, Load Balancer, Service, Cache, a database, plus Object Store / Edge CDN) and asks you to describe it under &ldquo;### Architecture&rdquo; so the write-up matches the diagram. Hint 2 gives the peak (51,500 RPS) and says to set Cache RAM to at least 16 GB. Hint 3 says to partition the database on <code>paste_id</code> with Multi-AZ and a synchronous replica, so a single-node crash keeps 99.4% and 55 ms. Our design follows all three; the one thing we add is a durable write log, explained below.</p>
+
+  <h3>b) Test cases</h3>
+  <div class="tbl"><table>
+    <tr><th>Case</th><th>Read RPS</th><th>Write RPS</th><th>Key skew</th><th>Chaos fault</th><th>Pass criteria</th></tr>
+    <tr><td>1 · Smoke &amp; API contract (20 s)</td><td>1,500</td><td>120</td><td>Uniform (low skew)</td><td>None (healthy)</td><td>p99 &le; 110 ms; availability &ge; 99.4%; valid Client → Compute → Storage topology</td></tr>
+    <tr><td>2 · Baseline steady-state load (20 s)</td><td>15,000</td><td>1,200</td><td>Normal production skew</td><td>None (healthy)</td><td>p99 &le; 55 ms; availability &ge; 99.4%</td></tr>
+    <tr><td>3 · Monthly cloud budget gate (20 s)</td><td>15,000</td><td>1,200</td><td>Baseline provisioned cost</td><td>None (cost audit)</td><td>p99 &le; 55 ms; availability &ge; 99.4%; estimated cluster + egress cost &le; $3,000/month</td></tr>
+  </table></div>
+  <p><b>Hidden cases #4&ndash;#7.</b> The spec names the three waves but not what each hidden case holds. Our plan, <b>inferred</b> (not confirmed):</p>
+  <div class="tbl"><table>
+    <tr><th>Wave (from the spec)</th><th>Load</th><th>Likely hidden case</th><th>What must hold</th></tr>
+    <tr><td>Wave 1: developer reads and creates, 0&ndash;20 s</td><td>~15,000 R / 1,200 W</td><td>#4: baseline with production skew</td><td>p99 &le; 55 ms, &ge; 99.4%</td></tr>
+    <tr><td>Wave 2: viral incident-log surge, 20&ndash;40 s</td><td>~48,000 R / 3,500 W, Zipf</td><td>#5: burst + skew; tests CDN, cache and Service headroom</td><td>Same SLO during the surge</td></tr>
+    <tr><td>Wave 3: storage latency gray degradation, 40&ndash;60 s</td><td>Probably baseline-level, storage 5&times; slower (FR-4)</td><td>#6: slow DB and Object Store</td><td>p99 &le; 55 ms while storage is slow</td></tr>
+    <tr><td>All three back to back, 0&ndash;60 s</td><td>Mixed; Hint 3 suggests a single-node crash may also appear</td><td>#7: full run, likely with the budget check</td><td>SLO + $3,000 cap together</td></tr>
+  </table></div>
+
+  <h3>c) Our solution</h3>
+  <p>Two moves make FR-4 pass at 55 ms. Both come from one question: <i>which requests touch storage, and are there more than 1 in 100 of them?</i></p>
+  <ul>
+    <li><b>Writes go to a durable write log, not straight to storage.</b> A POST appends the paste to a <b>Queue / Stream</b> replicated on 3 brokers in 3 AZs and returns 201 once 2 brokers have it on disk. That is durable. A worker then applies the log to the database and Object Store. Why: writes are 1,200 of 16,200 requests, 7.4%. If each POST waited for the database, then at 5&times; a write would take about 68 ms (worked out in (e)), and 7.4% of requests over 55 ms means p99 fails.</li>
+    <li><b>Reads must almost never miss the cache.</b> The cache gets 32 GB, twice the 16 GB hot set, so (assumed) 98% of origin reads hit it. Cache misses then stay under 1% of all requests, and the p99 never lands on a slow storage read.</li>
+  </ul>
+  <p>Pastes up to 16 KB (assumed ~80% of pastes) are stored <i>inline</i> in the NoSQL/KV row, well under a 400 KB item limit. Larger pastes go to the Object Store, written blob-first by the worker as in Chapter 8. This departs from the handbook&rsquo;s &ldquo;always S3&rdquo; rule on purpose: one storage read instead of two for most misses.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 430" role="img" aria-label="HLD-102 topology: Client, DNS, Edge CDN, Load Balancer, Service pool, two-shard Cache, NoSQL KV for metadata and small pastes, Object Store for large pastes, Queue Stream write log with an apply worker">
+      <defs><marker id="pb-a7" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="20" width="110" height="40" rx="10" class="d-box"/><text x="75" y="45" text-anchor="middle" class="d-tb">Client</text>
+      <rect x="20" y="100" width="110" height="40" rx="10" class="d-box"/><text x="75" y="125" text-anchor="middle" class="d-tb">DNS</text>
+      <line x1="75" y1="60" x2="75" y2="97" class="d-line" marker-end="url(#pb-a7)"/>
+      <rect x="190" y="18" width="170" height="54" rx="10" class="d-soft"/><text x="275" y="40" text-anchor="middle" class="d-tb">Edge CDN</text><text x="275" y="58" text-anchor="middle" class="d-ts">GET cached s-maxage=5</text>
+      <line x1="130" y1="40" x2="187" y2="44" class="d-hue" marker-end="url(#pb-a7)"/>
+      <rect x="190" y="108" width="170" height="44" rx="10" class="d-box"/><text x="275" y="128" text-anchor="middle" class="d-tb">Load Balancer</text><text x="275" y="144" text-anchor="middle" class="d-ts">health checks, TLS</text>
+      <line x1="275" y1="72" x2="275" y2="105" class="d-hue" marker-end="url(#pb-a7)"/>
+      <rect x="150" y="186" width="250" height="84" rx="12" class="d-soft"/><text x="275" y="208" text-anchor="middle" class="d-tb">Service × 6 (2 per AZ)</text><text x="275" y="228" text-anchor="middle" class="d-ts">timeouts + hedged reads + bulkheads</text><text x="275" y="246" text-anchor="middle" class="d-ts">singleflight, serve-stale, breaker</text><text x="275" y="262" text-anchor="middle" class="d-ts">owner-token check (hash)</text>
+      <line x1="275" y1="152" x2="275" y2="183" class="d-hue" marker-end="url(#pb-a7)"/>
+      <rect x="460" y="20" width="220" height="60" rx="10" class="d-box"/><text x="570" y="42" text-anchor="middle" class="d-tb">Cache · 2 shards × 2</text><text x="570" y="62" text-anchor="middle" class="d-ts">32 GB: metadata + text ≤ 16 KB</text>
+      <rect x="460" y="120" width="220" height="70" rx="10" class="d-box"/><text x="570" y="142" text-anchor="middle" class="d-tb">NoSQL / KV · RF = 3</text><text x="570" y="162" text-anchor="middle" class="d-ts">metadata + inline text ≤ 16 KB</text><text x="570" y="180" text-anchor="middle" class="d-ts">key paste_id, R = 1 + hedge</text>
+      <rect x="460" y="230" width="220" height="60" rx="10" class="d-box"/><text x="570" y="252" text-anchor="middle" class="d-tb">Object Store</text><text x="570" y="272" text-anchor="middle" class="d-ts">pastes &gt; 16 KB, TTL prefixes</text>
+      <line x1="400" y1="200" x2="470" y2="82" class="d-hue" marker-end="url(#pb-a7)"/>
+      <line x1="400" y1="222" x2="457" y2="165" class="d-line" marker-end="url(#pb-a7)"/><text x="404" y="186" class="d-ts">miss</text>
+      <line x1="400" y1="250" x2="457" y2="258" class="d-line" marker-end="url(#pb-a7)"/><text x="404" y="304" class="d-ts">large miss</text>
+      <rect x="150" y="320" width="250" height="56" rx="10" class="d-box"/><text x="275" y="342" text-anchor="middle" class="d-tb">Queue / Stream (RF 3)</text><text x="275" y="362" text-anchor="middle" class="d-ts">write log · CDN purge jobs</text>
+      <line x1="275" y1="270" x2="275" y2="317" class="d-line" marker-end="url(#pb-a7)"/><text x="283" y="298" class="d-ts">append, ack 2 of 3</text>
+      <rect x="460" y="320" width="220" height="56" rx="10" class="d-box"/><text x="570" y="342" text-anchor="middle" class="d-tb">Apply worker</text><text x="570" y="362" text-anchor="middle" class="d-ts">writes KV + Object Store</text>
+      <line x1="400" y1="348" x2="457" y2="348" class="d-line d-dash" marker-end="url(#pb-a7)"/>
+      <line x1="570" y1="320" x2="570" y2="293" class="d-line d-dash" marker-end="url(#pb-a7)"/>
+      <text x="350" y="410" text-anchor="middle" class="d-ts">Coloured = hot read path: CDN → LB → Service → Cache. Storage is touched only by misses and by the worker.</text>
+    </svg>
+    <figcaption>HLD-102 topology. A POST waits only for the replicated write log; the apply worker does the slow storage writes in the background. Reads come from the CDN or cache, rarely from storage.</figcaption>
+  </figure>
+  <div class="tbl"><table>
+    <tr><th>Component</th><th>Role</th><th>Connects to</th></tr>
+    <tr><td>Client, DNS</td><td>Callers; DNS points at the CDN</td><td>Edge CDN</td></tr>
+    <tr><td>Edge CDN</td><td>Caches GET responses for 5 s (<code>Cache-Control: public, max-age=0, s-maxage=5</code>), gzip-compressed; passes POST/PUT/DELETE through</td><td>Load Balancer</td></tr>
+    <tr><td>Load Balancer</td><td>Spreads load; ejects failed nodes in ~4 s</td><td>Service</td></tr>
+    <tr><td>Service</td><td>Stateless API. Validates UTF-8 and the 512 KB cap, makes random 10-char IDs, owner-token checks, appends writes to the log, fills the cache, resilience patterns</td><td>Cache, NoSQL/KV, Object Store, Queue/Stream</td></tr>
+    <tr><td>Cache</td><td>2 shards &times; (primary + replica), 32 GB usable. Metadata and content for pastes &le; 16 KB; entries live until the paste expires; updated or deleted explicitly on PUT/DELETE</td><td>Service</td></tr>
+    <tr><td>Queue / Stream</td><td>The durable write log: 3 brokers in 3 AZs, partitioned by <code>paste_id</code> so edits to one paste stay in order; also CDN-purge and cleanup jobs</td><td>Service, apply worker</td></tr>
+    <tr><td>Apply worker</td><td>Reads the log; writes KV rows (W=2) and large blobs (blob first, then the row); deletes orphans</td><td>Queue/Stream, NoSQL/KV, Object Store</td></tr>
+    <tr><td>NoSQL / KV</td><td>Source of truth for metadata and small-paste text; partitioned on <code>paste_id</code>; TTL attribute; RF = 3 across 3 AZs (every write reaches at least one synchronous replica)</td><td>Service, apply worker</td></tr>
+    <tr><td>Object Store</td><td>Text for pastes &gt; 16 KB, under TTL prefixes with lifecycle rules</td><td>Service, apply worker</td></tr>
+  </table></div>
+
+  <h3>d) Sizing per test case and the peak wave</h3>
+  <ul>
+    <li><b>A1 (assumed):</b> one medium Service node (about 4 vCPU) serves 3,000 RPS of cached, gzip-compressed text; at 60% target, <b>1,800 usable RPS</b>.</li>
+    <li><b>A2 (assumed):</b> average paste 10 KB; ~80% of pastes are &le; 16 KB; responses compress about 4&times;, so an average response is <b>2.5 KB</b> on the wire.</li>
+    <li><b>A3 (assumed):</b> CDN hit rate is 0% for uniform keys (case 1), <b>60%</b> under production skew (cases 2&ndash;3, wave 1), <b>85%</b> under viral skew (wave 2).</li>
+    <li><b>A4 (assumed):</b> with 32 GB of cache (2&times; the 16 GB hot set from the spec), <b>98%</b> of origin reads hit the cache under skew. Under uniform keys (case 1) the cache helps little, because reads are spread over the 1.2 TB archive.</li>
+    <li><b>A5 (assumed):</b> healthy p99: cache 3 ms, KV read 10 ms, KV write (W=2) 8 ms, Object Store 60 ms, log append 5 ms. Under FR-4 the DB and Object Store are 5&times;: KV read 50 ms, KV write 40 ms, Object Store 300 ms. The cache and the log are not &ldquo;blob/database storage&rdquo;, so we assume they keep their speed.</li>
+    <li><b>A6 (assumed):</b> one small KV node (log-structured, writes are cheap appends) handles 5,000 replica writes/s (3,000 usable) and 8,000 point reads/s.</li>
+  </ul>
+  <div class="tbl"><table>
+    <tr><th>Case / wave</th><th>Origin RPS</th><th>Service (6 run)</th><th>Cache</th><th>KV and log</th></tr>
+    <tr><td>1: 1,500 R + 120 W, uniform</td><td>1,500 + 120 = <b>1,620</b></td><td>1,620 &divide; 1,800 = 0.9 → 1, +1 spare = 2 minimum; 6 run, 9% busy</td><td>Mostly misses (uniform over 1.2 TB)</td><td>~1,500 KV reads/s on 3 nodes (500 each, 6% of A6); 120 log appends/s</td></tr>
+    <tr><td>2 &amp; 3 (wave 1): 15,000 R + 1,200 W, production skew</td><td>15,000 &times; 40% = 6,000 R + 1,200 W = <b>7,200</b></td><td>7,200 &divide; 1,800 = 4 → 4, +1 spare = 5 minimum; with 6: 1,200 each (40% of max)</td><td>6,000 &times; 98% = 5,880 hits; <b>120 misses/s</b></td><td>Log 1,200 appends/s (12 MB/s); worker writes 1,200 &times; 3 = 3,600 replica writes/s &divide; 3 KV nodes = 1,200 each (40% of usable)</td></tr>
+    <tr><td>Wave 2: 48,000 R + 3,500 W, viral Zipf</td><td>48,000 &times; 15% = 7,200 R + 3,500 W = <b>10,700</b></td><td>10,700 &divide; 1,800 = 5.9 → 6 ✓ (1,783 each, 59% of max)</td><td>7,200 &times; 98% hits; 144 misses/s</td><td>Log 3,500 appends/s; worker 10,500 replica writes/s &divide; 3 = 3,500 per node, above the 3,000 line: the log absorbs the extra and the worker catches up after the 20 s wave</td></tr>
+    <tr><td>Wave 3: storage 5&times; slower (baseline load)</td><td>7,200</td><td>6, unchanged (requests still fast, see (e))</td><td>unchanged: 120 misses/s, now slow</td><td>Worker in flight = 1,200 writes/s &times; 0.04 s = 48; with 128 worker threads it can apply 128 &divide; 0.04 = 3,200/s ≥ 1,200 ✓, so the log does not back up</td></tr>
+  </table></div>
+  <p><b>Why the write log lets KV stay small.</b> In wave 2 the worker needs 3,500 replica writes/s per KV node for 20 s, about 500/s more than its usable line (but only 70% of its maximum). A direct-write design would need 4&ndash;5 KV nodes to protect p99 during those 20 s. With the log, a short burst becomes a short queue: (3,500 &minus; 3,000) &times; 3 nodes &times; 20 s = 30,000 replica writes of backlog (10,000 per node). At baseline each node has 3,000 &minus; 1,200 = 1,800 writes/s spare, so the backlog clears about 10,000 &divide; 1,800 &asymp; 6 s after the wave.</p>
+  <p><b>Concurrency under 5&times; (Little&rsquo;s law:</b> requests in flight = arrival rate &times; time each takes<b>).</b> Small misses: ~96/s &times; 0.05 s &asymp; 5 in flight. Large misses: ~24/s &times; 0.3 s &asymp; 7 in flight. All origin requests: 7,200/s &times; ~0.035 s &asymp; 252 in flight over 6 nodes, about 42 each. We still give the Object Store its own small connection pool (a <b>bulkhead</b>) so slow large reads can never take the connections that fast reads need.</p>
+  <p><b>Storage sizing.</b> If small pastes (80% of pastes) hold ~30% of the bytes (assumed), the KV keeps ~0.4 TB of text and metadata; &times; RF 3 over 3 nodes = 0.4 TB per node on a 600 GB SSD. The Object Store keeps the other ~0.8 TB.</p>
+
+  <h3>e) p99 latency budget and availability</h3>
+  <p>Fixed hops: Client → CDN 10 ms, CDN → LB 15 ms, LB → Service 1 ms, Service logic 2 ms (all assumed). The p99 is the slowest request once the slowest 1% are set aside, so for each path we also count its share of the 16,200 requests per second at baseline.</p>
+  <div class="tbl"><table>
+    <tr><th>Path</th><th>Healthy p99</th><th>Storage 5&times; p99</th><th>Share of requests</th></tr>
+    <tr><td>Read, CDN hit</td><td>10 ms</td><td>10 ms</td><td>55.6% (9,000)</td></tr>
+    <tr><td>Read, cache hit: 10 + 15 + 1 + 2 + cache 3</td><td>31 ms</td><td>31 ms</td><td>36.3% (5,880)</td></tr>
+    <tr><td>Write (any size): 10 + 15 + 1 + 2 + log append 5 + cache SET 2</td><td>35 ms</td><td>35 ms</td><td>7.4% (1,200)</td></tr>
+    <tr><td>Read, miss, small: 10 + 15 + 1 + 2 + cache miss 2 + KV read</td><td>40 ms</td><td>80 ms</td><td>0.59% (~96)</td></tr>
+    <tr><td>Read, miss, large: + Object Store</td><td>100 ms</td><td>380 ms</td><td>0.15% (~24)</td></tr>
+  </table></div>
+  <p><b>Why p99 passes in every wave.</b> Sort the requests from fastest to slowest. Everything above 35 ms is a cache miss, and misses are 0.59% + 0.15% = <b>0.74%</b> of traffic, less than the 1% that p99 sets aside. So p99 is the write path, <b>35 ms &le; 55 ms</b>, healthy or 5&times;. In wave 2, misses are 144 of 51,500 = 0.28%, even safer. (p99.9 would show the 80&ndash;380 ms misses; say so in an interview.)</p>
+  <p class="note careful"><span class="k">The fragile number</span>This only works while misses stay under 1% of requests: 162 per second at baseline, so origin cache hits must stay above 1 &minus; 162 &divide; 6,000 = 97.3%. If they fall lower, p99 jumps to the miss path, 80 ms at 5&times;, and fails. That is why Hint 2&rsquo;s &ldquo;Cache RAM &ge; 16 GB&rdquo; is a floor, and we buy 32 GB. Without the write log, a POST waits for the KV quorum write: 10 + 15 + 1 + 2 + 40 = <b>68 ms</b> at 5&times;. That is 7.4% of requests over 55 ms, a certain fail. If your simulator also slows the log 5&times;, a write becomes 10 + 15 + 1 + 2 + 25 + 2 = 55 ms: right on the line, so this is the assumption to state.</p>
+  <p>Case 1 (uniform keys, almost every read misses the cache): about 80% of misses are small (40 ms) and 20% large (100 ms). Large misses are ~1,500 &times; 20% = 300 of 1,620 requests, 18.5%, so p99 is the large-miss path: <b>100 ms &le; 110 ms</b> ✓. That is why case 1 allows 110 ms.</p>
+  <p>We also keep these guards:</p>
+  <ul>
+    <li><b>Hedged KV reads:</b> if a replica has not answered by 30 ms (about its healthy p95 &times; 2), send the same read to a second replica and take the first answer. It cuts the tail when only some replicas are slow.</li>
+    <li><b>Serve-stale:</b> cache entries are kept until the paste expires and are only replaced by explicit PUT/DELETE, so a cached paste never needs storage at all.</li>
+    <li><b>Timeouts and a circuit breaker:</b> Object Store reads time out at 1 s; after repeated timeouts the breaker opens and large reads return <code>503 Retry-After</code> instead of piling up threads.</li>
+  </ul>
+  <p><b>Availability target 99.4%</b> allows 0.6% &times; 720 h = <b>4.3 hours</b> per 30-day month, or 0.6% &times; 16,200 &times; 20 = <b>1,944 failed requests</b> in a 20-second wave. With each node 99% available (assumed): Service needs 4 of 6 at baseline, and losing 3 at once has probability about C(6,3) &times; 0.01<sup>3</sup> = 0.002%, so the pool is up 99.998%. Log appends need 2 of 3 brokers: 3(0.99)<sup>2</sup>(0.01) + 0.99<sup>3</sup> = 99.97%. KV reads (R=1) = 1 &minus; 0.01<sup>3</sup> = 99.9999%, and only misses need them. LB and CDN 99.99% each. Series: 0.9999 &times; 0.9999 &times; 0.99998 &times; 0.9997 &asymp; <b>99.95%</b> ✓.</p>
+
+  <h3>f) Chaos faults and the FR map</h3>
+  <h4>Wave 3: storage 5&times; slower (FR-4)</h4>
+  <ol class="steps">
+    <li>CDN hits (56%) and cache hits (36%) never touch storage and do not notice.</li>
+    <li>Writes still return in 35 ms: they wait only for the log. The apply worker takes 40 ms per KV write instead of 8 ms, but with 128 threads it still applies 3,200 writes/s, more than the 1,200 arriving.</li>
+    <li>Small-paste misses take ~80 ms and large ones ~380 ms, but together they are 0.74% of requests, so p99 stays at 35 ms. Hedged reads trim the worst replicas.</li>
+    <li>Large-paste reads use their own bulkhead pool; if the Object Store gets worse still, the breaker opens and large reads fail fast while everything else stays green.</li>
+  </ol>
+  <h4>Wave 2: viral surge (FR-2)</h4>
+  <ol class="steps">
+    <li>The CDN caches each hot paste for 5 s per POP; origin load per hot paste is at most (POP count &divide; 5) requests/s.</li>
+    <li>At origin, singleflight collapses concurrent misses into one storage read; the in-process LRU answers repeats.</li>
+    <li>Writes jump to 3,500/s. The log takes them at 5 ms each; the KV store catches up a few seconds after the wave.</li>
+  </ol>
+  <h4>Single-node crash (Hint 3; may appear in a hidden case)</h4>
+  <ol class="steps">
+    <li>Service: the LB ejects the node; five nodes have 9,000 usable RPS &ge; 7,200 at baseline, and 15,000 maximum &ge; 10,700 at peak.</li>
+    <li>Log broker: 2 of 3 brokers still acknowledge; no write fails.</li>
+    <li>KV: W=2 and R=1 still work with one replica down; repair catches up later.</li>
+    <li>Cache: that shard&rsquo;s replica promotes; misses fall through to KV meanwhile.</li>
+  </ol>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>How it is met</th></tr>
+    <tr><td>FR-1 POST /pastes</td><td>Reject non-UTF-8 or &gt; 512 KB (<code>413</code>). Random 10-char base62 id (CSPRNG). Append the paste to the write log (acked by 2 of 3 brokers in different AZs = durable), SET it in the cache, return 201 with <code>paste_id</code> and a random owner token (store only its SHA-256 hash). The worker writes the KV row (W=2) with a conditional put; large pastes go to the Object Store first. p99 35 ms.</td></tr>
+    <tr><td>FR-2 GET /pastes/{id}</td><td>CDN (5 s) → in-process LRU → Cache → KV (+ Object Store if large). Check <code>expires_at</code> on every read; 404 if passed. Singleflight on misses. p99 35 ms overall; a miss is 40 ms healthy.</td></tr>
+    <tr><td>FR-3 PUT / DELETE</td><td>Hash the presented owner token and compare in constant time. Append the change to the log with the expected version number (the worker applies it only if the version still matches, so two edits cannot silently overwrite each other). Then synchronously update/delete the cache entry and enqueue a CDN purge. The log is partitioned by <code>paste_id</code>, so changes to one paste apply in order. CDN TTL 5 s bounds staleness inside the 5 s window even if a purge is lost.</td></tr>
+    <tr><td>FR-4 5&times; storage latency</td><td>No request waits for storage except cache misses (&lt; 1%): writes wait for the log only, the 32 GB cache keeps content until expiry, hedged reads, bulkhead and breaker for the Object Store. p99 35 ms at 5&times;.</td></tr>
+  </table></div>
+  <p class="note careful"><span class="k">The trade-off we accepted</span>For a second or two after a POST, the paste is in the log and the cache but not yet in the KV store. If the cache lost that entry in exactly that window, a read could get a brief 404. The consistency model allows &lt; 5 s staleness at the edge, and the paste itself is never lost, because it is durable in the log.</p>
+
+  <h3>g) Cost table: fitting under $3,000 a month</h3>
+  <p>HLD Arena publishes its cost model on its <a href="https://www.hldarena.com/rules">rules page</a>: <b>total = sum of component costs + network egress</b>. Each box has a small / medium / large unit price; databases multiply by shards &times; (1 + replicas); a queue multiplies by max(instances, partitions &divide; 8) &times; (1 + replicas, at most 2); a cache node includes 8 GB of RAM and extra RAM costs $3/GB; multi-AZ with redundancy multiplies by 1.05; egress is $32 per 10K average goodput RPS behind an Edge CDN. The rules do not publish per-tier capacity, so our <b>tier choices are assumptions</b> (small &asymp; 2 vCPU, medium &asymp; 4 vCPU), and so is the egress load: we use the 60-second run average, (16,200 + 51,500 + 16,200) &divide; 3 &asymp; 28,000 RPS.</p>
+  <div class="tbl"><table>
+    <tr><th>Box (tier, assumed)</th><th>Arena formula</th><th>Per month</th></tr>
+    <tr><td>DNS (small)</td><td>$25 flat</td><td>$25</td></tr>
+    <tr><td>Edge CDN (medium)</td><td>$160 &times; 1</td><td>$160</td></tr>
+    <tr><td>Load Balancer (medium &times; 2)</td><td>$80 &times; 2</td><td>$160</td></tr>
+    <tr><td>Service (medium &times; 6)</td><td>$95 &times; 6</td><td>$570</td></tr>
+    <tr><td>Cache (small, 2 nodes, 32 GB, 1 replica)</td><td>($65 &times; 2 + 16 GB &times; $3) &times; (1 + 1)</td><td>$356</td></tr>
+    <tr><td>NoSQL / KV (small, 1 shard, 2 replicas = RF 3)</td><td>$95 &times; 1 &times; (1 + 2)</td><td>$285</td></tr>
+    <tr><td>Queue / Stream write log (small, 8 partitions, 2 replicas)</td><td>$60 &times; max(1, 8 &divide; 8) &times; (1 + 2)</td><td>$180</td></tr>
+    <tr><td>Object Store (small)</td><td>$35 &times; 1</td><td>$35</td></tr>
+    <tr><td><b>Components</b></td><td>sum &times; 1.05 (multi-AZ with redundancy)</td><td>$1,771 &times; 1.05 = <b>$1,860</b></td></tr>
+    <tr><td>Egress (with Edge CDN)</td><td>28,000 &divide; 10,000 &times; $32</td><td>$90</td></tr>
+    <tr><td><b>Total</b></td><td></td><td><b>$1,950</b> &le; $3,000 ✓ ($1,050 spare)</td></tr>
+  </table></div>
+  <ul>
+    <li><b>Use the spare wisely.</b> A second KV shard (2 shards &times; RF 3, +$285 &times; 1.05 = $299) removes the short write backlog in wave 2 and follows Hint 3&rsquo;s &ldquo;partition on <code>paste_id</code>&rdquo; more literally. It still leaves about $750 spare. The rules also give 6% of the marks (30 of 500 here) to cost efficiency, so do not spend the spare on boxes no test needs.</li>
+    <li><b>The CDN pays for itself.</b> Without it, wave 2 would send all 51,500 RPS to origin: 51,500 &divide; 1,800 &asymp; 29 medium Services ($2,755), and egress would be priced at $55 instead of $32 per 10K RPS.</li>
+    <li><b>The write log is the one &ldquo;extra&rdquo; box,</b> and at $189 (after the multiplier) it is what makes FR-4 pass at 55 ms.</li>
+    <li><b>Skip extras:</b> no API Gateway, no SQL DB, no Search Index. The highlighting worker and abuse scanner are not required by HLD-102&rsquo;s FRs.</li>
+    <li><b>TTL deletes are free</b> in a DynamoDB-style KV (no write capacity used), so expiry does not add cost.</li>
+    <li><b>Real-world note:</b> Arena prices egress per RPS, but a real cloud prices it per GB, and serving text is the product: 15,000 reads/s &times; 2.5 KB (gzip) &asymp; 97 TB a month. Compression, CDN commit pricing and object stores with zero egress fees are how real paste sites keep that bill down. Keeping pastes &le; 16 KB inline also costs database disk (~1.2 TB at RF 3) that an Object Store would hold for a few dollars.</li>
+    <li><b>Large pastes and bandwidth:</b> if a hidden case pushes 512 KB pastes at 1,500 RPS, that is 1,500 &times; 512 KB &asymp; 768 MB/s (~6 Gbit/s). Do not proxy it through Service: serve large pastes from the Object Store through the CDN with short-lived signed URLs.</li>
+  </ul>
+
+  <h3>h) Ready-to-paste design write-up</h3>
+  <pre><code>### Architecture
+Client -&gt; DNS -&gt; Edge CDN -&gt; Load Balancer -&gt; Service (x6, 2 per AZ, stateless)
+Service -&gt; Cache (2 shards x primary+replica, 32 GB): metadata + content of pastes &lt;= 16 KB
+Service -&gt; Queue/Stream write log (3 brokers, 3 AZs, ack from 2, partitioned by paste_id)
+Apply worker: Queue/Stream -&gt; NoSQL/KV (RF=3, 3 AZs, partition key paste_id, W=2): metadata +
+  inline text &lt;= 16 KB, TTL attribute; and -&gt; Object Store: text of pastes &gt; 16 KB (blob first)
+Service reads NoSQL/KV and Object Store only on cache misses.
+
+### FR-1 POST /pastes
+Validate UTF-8 and size &lt;= 512 KB (else 413). paste_id = 10 random base62 chars (CSPRNG, 62^10 ~ 8.4e17).
+Append to the write log; 201 only after 2 of 3 brokers ack (durable). SET content in cache so reads
+see it at once. Worker applies to KV with a conditional put (large: blob first, then row).
+Return paste_id + owner token; store SHA-256(owner token), never the token. p99 35 ms.
+
+### FR-2 GET /pastes/{paste_id}
+Edge CDN (Cache-Control: public, max-age=0, s-maxage=5, gzip) -&gt; in-process LRU -&gt; Cache -&gt; KV
+(-&gt; Object Store if large). expires_at checked on every read (404 when passed). Singleflight on misses;
+viral pastes cost origin &lt;= POPs/5 requests/s each.
+
+### FR-3 PUT / DELETE /pastes/{paste_id}
+Constant-time compare of SHA-256(owner token). Change appended to the log with expected version;
+worker applies only if the version matches. Cache entry updated/deleted synchronously, CDN purge
+enqueued; 5 s CDN TTL bounds staleness inside the 5 s eventual-consistency window.
+
+### FR-4 Responsive under 5x storage latency
+Only cache misses touch storage. Writes wait for the log, not the DB (a direct W=2 write would be
+10+15+1+2+40 = 68 ms at 5x on 7.4% of requests: fails p99). Cache keeps content until expiry.
+Hedged KV reads after 30 ms, bulkhead pool + 1 s timeout + circuit breaker for the Object Store.
+p99 at 5x: CDN hit 10, cache hit 31, write 35 ms; misses (80 / 380 ms) are 0.74% of requests,
+so p99 = 35 ms &lt;= 55 ms.
+
+### Sizing (assumed: 1,800 usable RPS per Service node, CDN hit 60% normal / 85% viral,
+### 98% cache hit with 32 GB, 3,000 usable replica writes/s per KV node)
+Case 1 (1,500R+120W, uniform): 1,620 RPS; mostly cache misses; p99 = large miss 100 ms &lt;= 110.
+Cases 2-3 / wave 1 (15,000R+1,200W): origin 6,000R+1,200W = 7,200 RPS -&gt; 1,200/node; 120 misses/s.
+Wave 2 (48,000R+3,500W): origin 7,200R+3,500W = 10,700 RPS -&gt; 1,783/node (59%). Log absorbs the
+  write burst; KV catches up ~6 s after the wave.
+Wave 3 (5x storage): worker 1,200 writes/s x 40 ms = 48 in flight, 128 threads -&gt; no backlog.
+Availability ~99.95% &gt;= 99.4%.
+
+### Cost (HLD Arena rules formula; tiers assumed) -- $1,950/mo &lt;= $3,000
+DNS $25; Edge CDN medium $160; LB 2 x medium $160; Service 6 x medium $570;
+Cache 2 small nodes + 16 GB extra RAM, 1 replica $356; KV small 1 shard x RF3 $285;
+write log small, 8 partitions, 2 replicas $180; Object Store small $35.
+Components $1,771 x 1.05 multi-AZ = $1,860. Egress with CDN: 28,000 avg RPS / 10k x $32 = $90.
+No API Gateway/SQL/Search. Large pastes served via CDN signed URLs.</code></pre>
+</section>
+
+
+<section class="chapter" id="pastebin--ch15" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">15</div><div class="ch-label">Interview</div><h2>Interview playbook</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>A 45-minute plan</li><li>What to draw first</li><li>Twelve follow-ups with model answers</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/pastebin/#follow-up-questions">Read · HLD 8.1 Follow-up Questions</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/pastebin/#key-takeaways">Read · HLD 8.1 Key Takeaways</a></div>
+
+  <div class="tbl"><table>
+    <tr><th>Minutes</th><th>Do</th><th>Say out loud</th></tr>
+    <tr><td>0&ndash;5</td><td>Clarify size limits, TTL menu, visibility, anonymous use, highlighting</td><td>&ldquo;Average 10 KB, p99 1 MB, cap 10 MB.&rdquo;</td></tr>
+    <tr><td>5&ndash;10</td><td>Estimates: 116/1,000 writes/s, 1,160/10,000 reads/s, 100 GB/day, 1 TB/day egress</td><td>&ldquo;Egress, not storage, drives cost.&rdquo;</td></tr>
+    <tr><td>10&ndash;15</td><td>API and the metadata row; the blob key with TTL prefix</td><td>&ldquo;400 KB item limit, so text goes to object storage.&rdquo;</td></tr>
+    <tr><td>15&ndash;22</td><td>Architecture; write path (blob first) and read path</td><td>&ldquo;Orphans are cheap; dangling pointers are visible.&rdquo;</td></tr>
+    <tr><td>22&ndash;38</td><td>Deep dives: expiry pipeline, highlighting placement, random IDs and scanning</td><td>&ldquo;Correctness from the read check; pipelines reclaim space.&rdquo;</td></tr>
+    <tr><td>38&ndash;45</td><td>Viral pastes, failures, scaling, trust model</td><td>&ldquo;Plaintext for a public service; zero-knowledge as an option.&rdquo;</td></tr>
+  </table></div>
+  <p><b>Draw first:</b> the two stores side by side (DynamoDB row → S3 object) with an arrow labelled <code>blob_key</code>. That one picture shows the interviewer you spotted the core problem.</p>
+
+  <h3>Likely follow-ups</h3>
+  <details class="q"><summary>How would you support end-to-end encrypted pastes?</summary><div><p>Generate an AES-256-GCM key in the browser, encrypt before upload, put the key in the URL fragment. The server stores ciphertext only. You lose server highlighting, search and abuse scanning, so offer it as an opt-in mode.</p></div></details>
+  <details class="q"><summary>A viral paste causes a cache stampede. What do you do?</summary><div><p>Singleflight at the origin so 1,000 concurrent misses become one S3 read, and <code>Cache-Control: public, max-age=&lt;remaining_ttl&gt;</code> so the CDN takes every later read.</p></div></details>
+  <details class="q"><summary>How do private or unlisted pastes work without accounts?</summary><div><p>Unlisted: random IDs with 10+ base62 characters; the URL is the capability. Private: a password; derive a key with PBKDF2, encrypt the blob, require the password on read.</p></div></details>
+  <details class="q"><summary>How do you handle abuse reports and DMCA takedowns?</summary><div><p>A report endpoint sets <code>scan_status: flagged</code> and queues human review. On confirmation, soft-delete (stop serving) with a 30-day hard-delete window for legal holds.</p></div></details>
+  <details class="q"><summary>How would you add Markdown rendering?</summary><div><p>Treat Markdown as another &ldquo;language&rdquo;: the Highlight worker sees <code>language_hint: markdown</code>, renders with a Markdown library instead of Pygments, and caches the HTML blob the same way. Sanitise the HTML to block script injection.</p></div></details>
+  <details class="q"><summary>What changes for multi-region active-active?</summary><div><p>DynamoDB Global Tables (last-writer-wins) for metadata, S3 Cross-Region Replication for blobs; local writes and reads; TTL and lifecycle run independently per region.</p></div></details>
+  <details class="q"><summary>Why not store everything in Postgres?</summary><div><p>Postgres can store large text (TOAST), but you would pay database prices for terabytes of cold text, vacuum churn from constant expiry deletes, and no native TTL. Object storage is cheaper per GB and scales without tuning; keep only metadata in the database.</p></div></details>
+  <details class="q"><summary>Should two identical pastes share one blob?</summary><div><p>Possible via <code>content_hash</code>, but the blob must outlive the longest-lived row, which needs reference counting and breaks prefix-based lifecycle. Skip at launch.</p></div></details>
+  <details class="q"><summary>Why render-time highlighting rather than write-time?</summary><div><p>Write-time burns ~12 cores a day on pastes mostly never read. Render-time + cache only spends CPU on read pastes; an async pre-render worker hides the first-read delay.</p></div></details>
+  <details class="q"><summary>How do deletes stay strongly consistent if a CDN caches pastes?</summary><div><p>Delete the row, delete the cache entry synchronously, and purge the CDN URL before returning 204. Keep CDN TTLs short for mutable or deletable content, and the read path checks the row, so a deleted paste cannot be re-cached.</p></div></details>
+  <details class="q"><summary>The scanner goes down. Do you block new pastes?</summary><div><p>No: fail open with <code>scan_status: failed</code>, alarm, and pause guest writes if abuse spikes. Fail-closed would let an attacker take down creation by overloading the scanner.</p></div></details>
+  <details class="q"><summary>Writes to S3 are throttled with 503 Slow Down. Why, and the fix?</summary><div><p>S3 supports at least 3,500 PUTs/s per prefix. If most pastes use the default <code>7d/</code> prefix, that prefix is hot. Add a hash shard to the key (<code>7d/3f/&lt;id&gt;</code>) so writes spread across more prefixes.</p></div></details>
+</section>
+
+
+<section class="chapter" id="pastebin--timeline" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">A</div><div class="ch-label">Appendix</div><h2>Sources, part by part</h2></div>
+  <p>Every source used, section by section, with where each part is covered on this page.</p>
+  <div class="vtools"><span>1 reading · 1 practice problem</span></div>
+  <div class="vids">
+  <details class="vdet" style="--hue:var(--c2)">
+    <summary><span class="vnum">1</span><span class="vtitle"><b>8.1 Design a Pastebin (Paste Sharing Service)</b><small>HLD Handbook · case study · CC BY-SA 4.0 · reading</small></span></summary>
+    <div class="vbody">
+      <p>An interview-grade walkthrough: the blob/metadata split forced by DynamoDB&rsquo;s 400 KB limit, a three-layer expiry pipeline, where highlighting belongs, R2&rsquo;s zero-egress economics, async abuse scanning, and PrivateBin&rsquo;s zero-knowledge model.</p>
+      <p class="vk">Key takeaways</p>
+      <ul><li>Blobs in object storage, metadata in DynamoDB</li><li>Write blob first, metadata second</li><li>TTL is a pipeline: lifecycle + TTL + reconciler, with a read-time check</li><li>Render-time highlighting with cache</li><li>Random IDs are a security requirement</li><li>Zero-egress storage changes the cost model</li></ul>
+      <div class="tbl"><table><tr><th>Section</th><th>What it covers</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/pastebin/#learning-objectives">Learning Objectives</a></td><td>Split, TTL, highlighting, cost, scanning, zero-knowledge</td><td><a href="#pastebin--ch1">Ch 1</a> (learn boxes throughout)</td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/pastebin/#intuition">Intuition</a></td><td>Payload size breaks the naive design; the split insight</td><td><a href="#pastebin--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/pastebin/#clarifying-questions">Clarifying Questions</a></td><td>Size, TTLs, anonymous limits, visibility, highlighting, regions</td><td><a href="#pastebin--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/pastebin/#functional-requirements">Functional / Non-Functional</a></td><td>Five FRs; load, latency, availability, consistency, durability</td><td><a href="#pastebin--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/pastebin/#capacity-estimation">Capacity Estimation</a></td><td>QPS, 100 GB/day, 700 GB, 10 TB/yr, S3 vs R2, egress</td><td><a href="#pastebin--ch4">Ch 4</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/pastebin/#api-design">API Design</a></td><td>Create, get, raw, delete, list; rate limits</td><td><a href="#pastebin--ch5">Ch 5</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/pastebin/#data-model">Data Model</a></td><td>paste_metadata, GSI, TTL prefixes, ER diagram</td><td><a href="#pastebin--ch6">Ch 6</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/pastebin/#high-level-architecture">High-Level Architecture</a></td><td>Diagram; write, read, async paths</td><td><a href="#pastebin--ch7">Ch 7</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/pastebin/#deep-dive-1-storage-split-metadata-in-dynamodb-blob-in-s3">Deep dive 1</a></td><td>400 KB limit, write order, dedup, streaming</td><td><a href="#pastebin--ch8">Ch 8</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/pastebin/#deep-dive-2-ttl-and-the-expiration-pipeline">Deep dive 2</a></td><td>Lifecycle, DynamoDB TTL, reconciler, read check, why not cron</td><td><a href="#pastebin--ch9">Ch 9</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/pastebin/#deep-dive-3-syntax-highlighting-placement">Deep dive 3</a></td><td>Write-time, render-time + cache, client-side</td><td><a href="#pastebin--ch10">Ch 10</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/pastebin/#privatebin-zero-knowledge-paste-architecture">Real-World Example: PrivateBin</a></td><td>Encryption model, S3 storage, custom expiry, cascading trade-offs</td><td><a href="#pastebin--ch11">Ch 11</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/pastebin/#trade-offs">Trade-offs</a></td><td>Seven decisions; trust model</td><td><a href="#pastebin--ch13">Ch 13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/pastebin/#scaling-and-failure-modes">Scaling and Failure Modes</a></td><td>10&times;, 100&times;; S3 outage, hot partition, orphans</td><td><a href="#pastebin--ch12">Ch 12</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/pastebin/#common-pitfalls">Common Pitfalls</a></td><td>Five warnings</td><td><a href="#pastebin--ch13">Ch 13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/pastebin/#follow-up-questions">Follow-up Questions</a></td><td>Six questions</td><td><a href="#pastebin--ch15">Ch 15</a>, <a href="#pastebin--ch11">Ch 11</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/pastebin/#exercise-1-scanner-backpressure-under-attack">Exercise 1</a></td><td>Scanner backpressure, fail-open, size routing</td><td><a href="#pastebin--ch11">Ch 11</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/pastebin/#key-takeaways">Key Takeaways / Further Reading</a></td><td>Six takeaways; eight readings</td><td><a href="#pastebin--ch15">Ch 15</a>, <a href="#pastebin--refs">References</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/pastebin/#flashcards">Flashcards</a></td><td>Ten cards</td><td><a href="#pastebin--quiz">Check yourself</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+  <details class="vdet" style="--hue:var(--c8)">
+    <summary><span class="vnum">2</span><span class="vtitle"><b>HLD-102 Pastebin &amp; Ephemeral Text Snippet Store</b><small>HLD Arena · Easy · Storage &amp; Caching · practice problem</small></span></summary>
+    <div class="vbody">
+      <p>A smaller pastebin with viral read skew, owner-token updates and deletes, and a requirement to stay responsive when storage slows down 5&times;.</p>
+      <p class="vk">Spec items</p>
+      <ul><li>Consistency: eventual (&lt; 5 s) at the CDN/cache edge; durable creates</li><li>No companies listed; Easy; 500 points; 3 hints, all auto-visible</li><li>Scale: baseline 15,000 read / 1,200 write RPS; peak 48,000 / 3,500; 16 GB hot set (1.2 TB archive); Zipfian skew</li><li>SLO: p99 &le; 55 ms, &ge; 99.4%; budget cap $3,000/month</li><li>FR-1 POST (UTF-8 &le; 512 KB, TTL), FR-2 GET under skew, FR-3 PUT/DELETE + invalidation, FR-4 5&times; storage latency</li><li>Case 1: 1,500 read / 120 write RPS, uniform, no fault, p99 &le; 110 ms, &ge; 99.4%, valid topology</li><li>Case 2: 15,000 read / 1,200 write RPS, production skew, no fault, p99 &le; 55 ms, &ge; 99.4%</li><li>Case 3: same load, cost audit, p99 &le; 55 ms, &ge; 99.4%, cost &le; $3,000/month</li><li>Waves: reads and creates, viral surge (51.5K RPS), storage latency gray degradation; hidden #4&ndash;#7 (7 cases in total)</li></ul>
+      <div class="tbl"><table><tr><th>Spec item</th><th>What it covers</th><th>Where on this page</th></tr>
+        <tr><td>Summary and consistency</td><td>Problem framing</td><td><a href="#pastebin--ch14">Ch 14 (a)</a></td></tr>
+        <tr><td>FR-1 to FR-4</td><td>Functional requirements</td><td><a href="#pastebin--ch3">Ch 3</a>, <a href="#pastebin--ch14">Ch 14 (a, f)</a></td></tr>
+        <tr><td>Scale specs, SLO, hints</td><td>Baseline/peak load, p99 and availability targets, hint themes</td><td><a href="#pastebin--ch14">Ch 14 (a, d, e)</a></td></tr>
+        <tr><td>Sample cases 1&ndash;3, waves</td><td>Workloads, pass criteria, hidden-case plan</td><td><a href="#pastebin--ch14">Ch 14 (b, d, e, f)</a></td></tr>
+        <tr><td>Monthly budget ($3,000)</td><td>Cost cap checked by case 3</td><td><a href="#pastebin--ch14">Ch 14 (g)</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+  </div>
+</section>
+
+
+<section class="chapter" id="pastebin--words" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">B</div><div class="ch-label">Appendix</div><h2>Word list</h2></div>
+  <dl class="glossary">
+    <dt>AES-256-GCM</dt><dd>A standard, fast encryption method with a 256-bit key that also detects tampering.</dd>
+    <dt>Blob</dt><dd>&ldquo;Binary large object&rdquo;: an opaque file stored by key.</dd>
+    <dt>Bulkhead</dt><dd>A separate pool of connections or threads for one dependency, so it cannot exhaust shared resources.</dd>
+    <dt>Circuit breaker</dt><dd>Stops calling a failing dependency for a while and fails fast instead.</dd>
+    <dt>Class A / Class B operations</dt><dd>R2&rsquo;s write-like ($4.50 per million) and read-like ($0.36 per million) requests.</dd>
+    <dt>Cursor pagination</dt><dd>Paging with a token marking where the last page ended.</dd>
+    <dt>Dangling pointer</dt><dd>A metadata row pointing to a blob that does not exist.</dd>
+    <dt>Egress</dt><dd>Data sent out of a cloud to the internet; usually billed per GB.</dd>
+    <dt>Fail-open / fail-closed</dt><dd>On failure, allow the action / block it.</dd>
+    <dt>GSI</dt><dd>Global secondary index: an extra DynamoDB index on another attribute.</dd>
+    <dt>Hedged request</dt><dd>Sending a duplicate request to another replica if the first is slow, and using whichever answers first.</dd>
+    <dt>Lexer</dt><dd>Splits code into tokens for highlighting; one per language.</dd>
+    <dt>Lifecycle rule</dt><dd>An S3 setting that expires or moves objects after a time.</dd>
+    <dt>Little&rsquo;s law</dt><dd>Items in a system = arrival rate &times; time each spends inside.</dd>
+    <dt>Orphan blob</dt><dd>A stored blob with no metadata row pointing at it.</dd>
+    <dt>PBKDF2</dt><dd>A function that turns a password into an encryption key, deliberately slowly.</dd>
+    <dt>Reconciler</dt><dd>A background job that finds and fixes mismatches between two stores.</dd>
+    <dt>Soft delete</dt><dd>Marking data deleted and hiding it, before removing it for real later.</dd>
+    <dt>TTL prefix</dt><dd>A key prefix (<code>7d/</code>) that groups blobs expiring together.</dd>
+    <dt>URL fragment</dt><dd>The part after <code>#</code>; never sent to the server.</dd>
+    <dt>Zero-knowledge</dt><dd>The server stores data it cannot read.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="pastebin--quiz" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">C</div><div class="ch-label">Appendix</div><h2>Check yourself</h2></div>
+  <details class="q"><summary>Why can a 1 MB paste not be one DynamoDB item?</summary><div><p>DynamoDB caps an item at 400 KB including attribute names; larger writes fail with ValidationException.</p></div></details>
+  <details class="q"><summary>What is the recommended storage pattern at scale?</summary><div><p>Text in object storage (S3/R2) keyed by paste_id; metadata (owner, TTL, hash, visibility) in DynamoDB. Blob first, metadata second.</p></div></details>
+  <details class="q"><summary>How long can S3 lifecycle rules take to delete an expired object, and what does that imply?</summary><div><p>A day or more; S3 deletes asynchronously. The service must check <code>expires_at</code> on every read and return 404 immediately.</p></div></details>
+  <details class="q"><summary>Why random paste IDs instead of sequential ones?</summary><div><p>Sequential IDs let attackers enumerate and scrape unlisted pastes. 10 random base62 characters give ~8.4 &times; 10<sup>17</sup> combinations.</p></div></details>
+  <details class="q"><summary>Where should syntax highlighting run?</summary><div><p>At render time with caching (plus optional async pre-render): most pastes are never read, so write-time wastes about 12 cores a day.</p></div></details>
+  <details class="q"><summary>What are the three layers of the expiry pipeline?</summary><div><p>S3 lifecycle rules by TTL prefix, DynamoDB TTL on <code>expires_at</code>, and a daily reconciler for orphans.</p></div></details>
+  <details class="q"><summary>How does PrivateBin achieve zero-knowledge?</summary><div><p>The browser generates an AES-256-GCM key, encrypts client-side, and puts the key in the URL fragment, which is never sent to the server.</p></div></details>
+  <details class="q"><summary>Why does R2 beat S3 on cost for a read-heavy pastebin?</summary><div><p>Zero egress fees. 1 TB/day of reads costs ~$90/day in S3 egress, $0 on R2.</p></div></details>
+  <details class="q"><summary>What happens if the abuse scanner goes down?</summary><div><p>Fail open: pastes publish with <code>scan_status: failed</code> and an alarm fires. Fail-closed would be a denial-of-service lever.</p></div></details>
+  <details class="q"><summary>Why write the blob before the metadata?</summary><div><p>A failure in between leaves an orphan blob (invisible, cheap, reconciled) rather than a dangling pointer (user-visible 404).</p></div></details>
+  <details class="q"><summary>100 concurrent reads of 10 MB pastes: memory with buffering vs streaming?</summary><div><p>Buffering: 100 &times; 10 MB = 1 GB. Streaming in 64 KB chunks: ~6.4 MB.</p></div></details>
+  <details class="q"><summary>In HLD-102, why does p99 stay under 55 ms when storage is 5&times; slower?</summary><div><p>Writes wait only for the replicated write log (35 ms), not the database, and the 32 GB cache keeps origin hits near 98%. Only cache misses touch slow storage (80&ndash;380 ms at 5&times;), and they are ~0.74% of requests, inside the 1% p99 sets aside, so p99 is the 35 ms write path.</p></div></details>
+</section>
+
+
+<section class="chapter" id="pastebin--refs" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">D</div><div class="ch-label">Appendix</div><h2>References</h2></div>
+  <ol class="refs">
+    <li><a href="https://hld.handbook.academy/curriculum/case-studies/pastebin/">8.1 Design a Pastebin (Paste Sharing Service)</a><small>HLD Handbook · case study · CC BY-SA 4.0 · source of chapters 1&ndash;13 and 15</small></li>
+    <li><a href="https://www.hldarena.com/problems/pastebin-snippets">HLD-102 Pastebin &amp; Ephemeral Text Snippet Store</a><small>HLD Arena · practice problem · source of chapter 14 spec (solution is our own)</small></li>
+    <li><a href="https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-use-s3-too.html">DynamoDB: Best practices for storing large items and attributes</a><small>AWS docs · 400 KB limit, S3 pointer pattern, orphan cleanup</small></li>
+    <li><a href="https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/TTL.html">DynamoDB: Using time to live (TTL)</a><small>AWS docs · deletes within a few days, no write throughput, epoch seconds</small></li>
+    <li><a href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/lifecycle-expire-general-considerations.html">Amazon S3: Expiring objects</a><small>AWS docs · asynchronous removal, no charge after expiry</small></li>
+    <li><a href="https://developers.cloudflare.com/r2/pricing/">Cloudflare R2 pricing</a><small>Cloudflare docs · $0.015/GB-month, Class A/B prices, free egress</small></li>
+    <li><a href="https://aws.amazon.com/s3/pricing/">Amazon S3 pricing</a><small>AWS · cited by the handbook</small></li>
+    <li><a href="https://aws.amazon.com/blogs/database/large-object-storage-strategies-for-amazon-dynamodb/">Large object storage strategies for Amazon DynamoDB</a><small>AWS Database Blog · cited by the handbook</small></li>
+    <li><a href="https://aws.amazon.com/premiumsupport/knowledge-center/s3-lifecycle-rule-delay/">Confirm that the lifecycle rule on my S3 bucket is working</a><small>AWS Knowledge Center · cited by the handbook</small></li>
+    <li><a href="https://github.com/PrivateBin/PrivateBin">PrivateBin</a><small>GitHub · zero-knowledge pastebin · cited by the handbook</small></li>
+    <li><a href="https://github.com/PrivateBin/PrivateBin/blob/master/lib/Data/S3Storage.php">PrivateBin S3Storage.php</a><small>GitHub · S3 storage and custom expiry · cited by the handbook</small></li>
+    <li><a href="https://github.com/DarrenOfficial/dpaste">dpaste</a><small>GitHub · Pygments pipeline and cleanup cron · cited by the handbook</small></li>
+    <li><a href="https://pygments.org/languages/">Pygments: supported languages</a><small>cited by the handbook</small></li>
+    <li><a href="https://highlightjs.org/">highlight.js</a><small>cited by the handbook</small></li>
+    <li><a href="https://docs.github.com/en/code-security/secret-scanning/introduction/supported-secret-scanning-patterns">GitHub secret scanning patterns</a><small>GitHub docs · cited by the handbook</small></li>
+    <li><a href="https://github.com/dibsy/pastehunter">pastehunter</a><small>GitHub · paste scraping tool · cited by the handbook</small></li>
+    <li><a href="https://joelgustafson.com/posts/2022-05-31/syntax-highlighting-on-the-web">Syntax Highlighting on the Web</a><small>Joel Gustafson, 2022 · cited by the handbook</small></li>
+    <li><a href="https://pkg.go.dev/golang.org/x/sync/singleflight">Go package singleflight</a><small>Go docs · request coalescing for viral pastes</small></li>
+  </ol>
+</section>
+<p class="origin">Notes made from the HLD Handbook case study 8.1 (CC BY-SA 4.0) and the HLD Arena problem HLD-102 spec, written for complete beginners. The HLD Arena solution is our own, not the official editorial. All credit for the original material goes to its authors.</p>
+</main>
+</html>

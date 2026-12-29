@@ -1,0 +1,1441 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Design an API gateway</title>
+<!-- Loaded into ../index.html. Adapted from https://coderraj07.github.io/system-design-notes/core/api-gateway.html by coderraj07, CC BY-SA 4.0 -->
+<main>
+
+
+<section class="chapter" id="api-gateway--ch1" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">01</div><div class="ch-label">The problem</div><h2>One front door for hundreds of services</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What an API gateway is and why companies put one in front of their services</li><li>The difference between traffic coming in from outside and traffic between your own services</li><li>The three things that make a gateway hard at large scale</li><li>The one idea that unlocks the whole design: a fast pipe plus a slow brain</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/api-gateway/#intuition">Read · HLD 8.50 Intuition</a></div>
+
+  <p>A modern app is not one program. It is many small programs called <b>services</b> (or <b>microservices</b>). One service handles users, another handles payments, another handles search. A big company can have thousands of them.</p>
+  <p>Now picture the phone app. It wants the user profile, the order history and the recommendations. Should it know the address of every one of those services? Should every service check passwords on its own, count requests on its own, and write its own logs? That would be a mess. Each team would do it a little differently, and one forgotten check is a security hole.</p>
+  <p>So companies put one server in front of everything. Every request from the outside world goes to it first. It is called an <b>API gateway</b>. It is a kind of <b>reverse proxy</b>: a server that receives requests on behalf of other servers and passes them on (see <a href="#blocks-traffic">Building blocks 1: traffic and caching</a>).</p>
+
+  <div class="story"><p>Think of a big office building. Visitors do not wander the corridors looking for the right desk. They stop at reception. The receptionist checks their ID badge, says &ldquo;you have already been in five times today, please wait&rdquo; if someone keeps coming back, looks up which floor the person they want sits on, and calls the lift. If one floor is flooded, reception stops sending people there instead of letting the queue in the lobby grow until nobody can get in. The receptionist also writes every visit in a log book. An API gateway is that reception desk, for computer requests.</p></div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 300" role="img" aria-label="Phones, browsers and partner servers send requests to one API gateway, which forwards them to many internal services">
+      <defs><marker id="apigw-a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="85" y="22" text-anchor="middle" class="d-th">OUTSIDE (CLIENTS)</text>
+      <rect x="20" y="45" width="130" height="50" rx="10" class="d-box"/><text x="85" y="75" text-anchor="middle" class="d-tb">Phone app</text>
+      <rect x="20" y="125" width="130" height="50" rx="10" class="d-box"/><text x="85" y="155" text-anchor="middle" class="d-tb">Web browser</text>
+      <rect x="20" y="205" width="130" height="50" rx="10" class="d-box"/><text x="85" y="235" text-anchor="middle" class="d-tb">Partner server</text>
+      <line x1="150" y1="70" x2="246" y2="120" class="d-line" marker-end="url(#apigw-a1)"/>
+      <line x1="150" y1="150" x2="246" y2="150" class="d-line" marker-end="url(#apigw-a1)"/>
+      <line x1="150" y1="230" x2="246" y2="180" class="d-line" marker-end="url(#apigw-a1)"/>
+      <rect x="250" y="35" width="185" height="235" rx="14" class="d-soft"/>
+      <text x="342" y="62" text-anchor="middle" class="d-tb">API gateway</text>
+      <text x="342" y="92" text-anchor="middle" class="d-ts">ends TLS (HTTPS)</text>
+      <text x="342" y="122" text-anchor="middle" class="d-ts">checks identity (auth)</text>
+      <text x="342" y="152" text-anchor="middle" class="d-ts">rate limits</text>
+      <text x="342" y="182" text-anchor="middle" class="d-ts">matches the route</text>
+      <text x="342" y="212" text-anchor="middle" class="d-ts">picks a healthy server</text>
+      <text x="342" y="242" text-anchor="middle" class="d-ts">metrics, logs, traces</text>
+      <line x1="435" y1="110" x2="516" y2="57" class="d-line" marker-end="url(#apigw-a1)"/>
+      <line x1="435" y1="140" x2="516" y2="117" class="d-line" marker-end="url(#apigw-a1)"/>
+      <line x1="435" y1="170" x2="516" y2="177" class="d-line" marker-end="url(#apigw-a1)"/>
+      <line x1="435" y1="200" x2="516" y2="237" class="d-line" marker-end="url(#apigw-a1)"/>
+      <text x="590" y="22" text-anchor="middle" class="d-th">INSIDE (SERVICES)</text>
+      <rect x="520" y="35" width="145" height="45" rx="10" class="d-box"/><text x="592" y="62" text-anchor="middle" class="d-t">User service</text>
+      <rect x="520" y="95" width="145" height="45" rx="10" class="d-box"/><text x="592" y="122" text-anchor="middle" class="d-t">Order service</text>
+      <rect x="520" y="155" width="145" height="45" rx="10" class="d-box"/><text x="592" y="182" text-anchor="middle" class="d-t">Search service</text>
+      <rect x="520" y="215" width="145" height="45" rx="10" class="d-box"/><text x="592" y="242" text-anchor="middle" class="d-t">&hellip; 10,000 more</text>
+    </svg>
+    <figcaption>Clients only know one address. The gateway does the shared jobs once, then forwards each request to the right service.</figcaption>
+  </figure>
+
+  <h3>North-south and east-west</h3>
+  <p>Engineers draw the internet at the top of the whiteboard and the data centre below it. Traffic that comes <b>in from outside</b> flows top to bottom, so it is called <b>north-south</b> traffic. Traffic <b>between your own services</b> flows sideways, so it is called <b>east-west</b> traffic. This lesson designs a <b>north-south ingress gateway</b>. The same building blocks also run inside a <b>service mesh</b> as small <b>sidecar</b> proxies next to every service (east-west), only with a different trust boundary.</p>
+
+  <h3>Why it gets hard</h3>
+  <p>A reverse proxy for ten users is easy: read the request, forward it, done. The handbook case study sets a much harder target: <b>100,000 requests per second (RPS) per gateway machine</b>, <b>10,000 routes</b>, and less than <b>5 milliseconds</b> of added delay for 99 out of 100 requests. At that size three new problems appear <a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/api-gateway/#intuition">HLD 8.50</a>:</p>
+  <ol class="steps">
+    <li><b>Every feature eats the same small time budget.</b> Auth, rate limiting, rewriting, firewall rules, tracing: each one costs CPU time. Chain six slow, waiting calls and the 5 ms budget is gone before the request even leaves the gateway. The fix is one <b>non-blocking event loop</b> per CPU core, with each core keeping its own data, so requests never wait on a lock.</li>
+    <li><b>Config changes are frequent and dangerous.</b> With hundreds of services, routes change many times a minute. One bad config can drop all traffic. So config must be <b>versioned</b> and <b>acknowledged</b>: a gateway can reject a bad push and keep serving with its last good copy.</li>
+    <li><b>The gateway is a single point of failure on purpose.</b> Every outside request passes through it. If one slow backend fills the gateway with waiting requests, the whole front door falls over. <b>Circuit breaking</b> (stop calling a sick backend for a while) is not a nice extra. It keeps the door alive.</li>
+  </ol>
+
+  <div class="note key"><span class="k">The one idea that unlocks the design</span><p>Split the gateway into two parts. The <b>data plane</b> is a dumb, fast pipe: accept, filter, forward, stream. The <b>control plane</b> is a slow, smart brain: it stores routes, compiles them, rotates certificates and collects metrics. They talk through a versioned protocol (Envoy&rsquo;s is called <b>xDS</b>). If the brain goes down, the pipe keeps working with its <b>last-known-good</b> config.</p></div>
+
+  <p>Real numbers to keep in mind: Netflix&rsquo;s gateway, Zuul 2, handles more than 1 million RPS across about 80 clusters, and Google&rsquo;s Maglev software load balancer fills a 10 Gbps network link from a single machine (both quoted by the handbook). The proxy itself is a solved problem. The hard part is the control plane: sending new config to thousands of gateway copies without dropping in-flight requests, while the hot path stays free of locks.</p>
+  <div class="note interview"><span class="k">Interview angle</span><p>&ldquo;Why not let every service handle its own auth and limits?&rdquo; Good answer: one place for cross-cutting rules means one place to audit, one place to fix a security bug, and clients only learn one address. The price: an extra network hop and a component every request depends on, so it must be stateless, horizontally scaled, fast, and able to survive its own control plane going down.</p></div>
+</section>
+
+
+<section class="chapter" id="api-gateway--ch2" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">02</div><div class="ch-label">Vocabulary</div><h2>Words you need first</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>A short glossary of every term this lesson leans on, in plain words</li><li>Links to the foundations lessons where each building block is taught from zero</li></ul></div>
+  <p>Read this once now and come back when a word feels fuzzy. The full word list is in <a href="#api-gateway--words">Appendix B</a>.</p>
+  <div class="tbl"><table>
+    <tr><th>Word</th><th>Plain meaning</th><th>Learn more</th></tr>
+    <tr><td><b>Upstream / downstream</b></td><td>From the gateway&rsquo;s point of view, the service it forwards to is <b>upstream</b>; the client calling it is <b>downstream</b>.</td><td>&mdash;</td></tr>
+    <tr><td><b>Load balancer</b></td><td>Spreads requests across many copies of a server. An <b>L4</b> balancer looks only at IP addresses and ports (fast, simple); an <b>L7</b> balancer reads the HTTP request (path, headers).</td><td><a href="#blocks-traffic">Traffic and caching</a></td></tr>
+    <tr><td><b>Anycast VIP</b></td><td>One virtual IP address announced from many places; the network delivers you to the nearest one.</td><td><a href="#blocks-traffic">Traffic and caching</a></td></tr>
+    <tr><td><b>TLS / mTLS</b></td><td>TLS is the encryption behind HTTPS. <b>Terminating</b> TLS means decrypting it here. <b>mTLS</b> (mutual TLS) means both sides show a certificate, so the server also knows which client it is talking to.</td><td>&mdash;</td></tr>
+    <tr><td><b>JWT</b></td><td>JSON Web Token: a signed piece of text that says &ldquo;this is user 42 with these permissions&rdquo;. Anyone with the public key can check the signature without calling a database.</td><td>&mdash;</td></tr>
+    <tr><td><b>API key</b></td><td>A long secret string a client sends to identify itself; the gateway looks it up.</td><td>&mdash;</td></tr>
+    <tr><td><b>Rate limiting</b></td><td>Refusing requests beyond an allowed speed, e.g. 1,000 per second per key, with HTTP <code>429 Too Many Requests</code>.</td><td><a href="#rate-limiter">Rate limiter lesson</a>, <a href="#blocks-async">Async building blocks</a></td></tr>
+    <tr><td><b>Token bucket</b></td><td>A rate-limit method: a bucket fills with tokens at a steady speed; each request takes one; an empty bucket means &ldquo;wait&rdquo;. The bucket size allows short bursts.</td><td><a href="#rate-limiter">Rate limiter lesson</a></td></tr>
+    <tr><td><b>Circuit breaker</b></td><td>Stops sending requests to a backend that keeps failing, waits, then tries one request to see if it recovered.</td><td><a href="#api-gateway--ch11">Chapter 11</a></td></tr>
+    <tr><td><b>Control plane / data plane</b></td><td>The brain that stores and publishes config / the fast pipe that carries real traffic.</td><td><a href="#api-gateway--ch7">Chapter 7</a></td></tr>
+    <tr><td><b>xDS</b></td><td>Envoy&rsquo;s family of config APIs: LDS (listeners), RDS (routes), CDS (clusters), EDS (endpoints), SDS (secrets/certificates).</td><td><a href="#api-gateway--ch9">Chapter 9</a></td></tr>
+    <tr><td><b>Service discovery</b></td><td>How the gateway learns the current IP:port list of every healthy copy of a service. A <b>service registry</b> holds that list.</td><td><a href="#api-gateway--ch12">Chapter 12</a>, <a href="#api-gateway--ch16">Chapter 16</a></td></tr>
+    <tr><td><b>p99 latency</b></td><td>The time under which 99% of requests finish. The slowest 1% are the &ldquo;tail&rdquo;.</td><td><a href="#numbers-and-estimation">Numbers and estimation</a></td></tr>
+    <tr><td><b>Cache</b></td><td>A fast copy of data kept close, so you do not fetch it again.</td><td><a href="#blocks-traffic">Traffic and caching</a>, <a href="#distributed-cache">Distributed cache</a></td></tr>
+    <tr><td><b>Consistent hashing</b></td><td>A way to map keys to servers so that adding or removing a server moves only a few keys. Maglev is a variant used for load balancing.</td><td><a href="#blocks-data">Storing data</a></td></tr>
+    <tr><td><b>Replication / sharding</b></td><td>Keeping copies of data on several machines / splitting data across machines by key.</td><td><a href="#blocks-data">Storing data</a></td></tr>
+    <tr><td><b>Idempotent</b></td><td>Safe to repeat: doing it twice has the same effect as once. Only idempotent requests are safe to retry blindly.</td><td><a href="#blocks-async">Async building blocks</a></td></tr>
+  </table></div>
+</section>
+
+
+<section class="chapter" id="api-gateway--ch3" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">03</div><div class="ch-label">Requirements</div><h2>What the gateway must do, and how well</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The clarifying questions to ask first, with sensible default answers</li><li>Functional requirements (what it does) and non-functional ones (how fast, how available)</li><li>What we leave out, and the extra requirements from the HLD Arena registry problem</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/api-gateway/#requirements">Read · HLD 8.50 Requirements</a></div>
+
+  <h3>Ask before you draw</h3>
+  <p>An interviewer says &ldquo;design an API gateway&rdquo;. Before drawing anything, ask questions. Each answer removes a whole branch of work. The handbook uses these six, with these assumed answers:</p>
+  <div class="tbl"><table>
+    <tr><th>Question</th><th>Assumed answer</th><th>Why it matters</th></tr>
+    <tr><td>Ingress (north-south) or mesh (east-west)?</td><td>North-south ingress.</td><td>Mesh sidecars use the same parts but trust each other differently.</td></tr>
+    <tr><td>Which functions are in scope?</td><td>All core ones: routing, auth (JWT, OAuth2, mTLS), rate limiting, TLS termination, circuit breaking, request transformation, observability.</td><td>Sets the filter chain, and therefore the latency budget.</td></tr>
+    <tr><td>How fast must config changes spread?</td><td>Visible on every gateway within <b>10 seconds</b>, with no dropped requests.</td><td>Drives the control-plane protocol design.</td></tr>
+    <tr><td>Fail open or fail closed if the control plane dies?</td><td><b>Fail open</b>: keep serving on last-known-good config forever.</td><td>The control plane must not be on the request path.</td></tr>
+    <tr><td>How do people add custom logic?</td><td>Native C++ filters (Envoy), Lua plugins (Kong/OpenResty) or WebAssembly.</td><td>Plugins run on the hot path, so they must be fast and sandboxed.</td></tr>
+    <tr><td>Multi-region?</td><td>Yes. A gateway fleet per region, one global control plane. Each region survives alone.</td><td>No cross-region call on the request path.</td></tr>
+  </table></div>
+
+  <h3>Functional requirements</h3>
+  <ul>
+    <li><b>Route</b> requests by path prefix, method, host and headers to named upstream <b>clusters</b> (a cluster is a group of identical service copies).</li>
+    <li><b>Authenticate</b> callers by JWT validation, API-key lookup, OAuth2 token introspection or mTLS client certificates.</li>
+    <li><b>Rate limit</b> per API key, IP, user or tenant, with a burst size and a steady speed.</li>
+    <li><b>Circuit-break</b> on upstream failure: consecutive 5xx errors, timeouts or a high error rate.</li>
+    <li><b>Transform</b> request and response headers and bodies (add, remove, rewrite).</li>
+    <li><b>Observe</b>: per-route metrics (Prometheus), access logs (Fluentd/Vector), and <b>W3C Trace Context</b> propagation so one request can be followed across services.</li>
+  </ul>
+
+  <h3>Non-functional requirements</h3>
+  <div class="tbl"><table>
+    <tr><th>Quality</th><th>Target</th><th>In plain words</th></tr>
+    <tr><td>Throughput</td><td>100K RPS per instance; tens of instances per region</td><td>One machine handles a small city&rsquo;s worth of clicks every second.</td></tr>
+    <tr><td>Latency</td><td>p99 overhead &lt; 5 ms vs calling the service directly</td><td>The gateway may add at most 5 ms for 99% of requests.</td></tr>
+    <tr><td>Availability</td><td>99.99% on the forward path</td><td>About 52.6 minutes of failure per year: 525,600 min &times; 0.0001 = 52.6 min.</td></tr>
+    <tr><td>Config reload</td><td>Zero dropped requests while config spreads</td><td>Changing a route must never cut a live request.</td></tr>
+    <tr><td>Routes</td><td>10K routes, O(log N) match</td><td>Finding the route must not get slower in step with the number of routes.</td></tr>
+    <tr><td>Observability</td><td>100% trace propagation; head-based sampling for recorded spans</td><td>Every request carries its trace ID; only a sample gets fully recorded.</td></tr>
+  </table></div>
+
+  <h3>Out of scope (say it out loud)</h3>
+  <ul>
+    <li>Response caching (it is a follow-up question; see <a href="#api-gateway--ch17">Chapter 17</a>).</li>
+    <li>Full web-application firewall rules and DDoS scrubbing (they live at the edge, before the gateway).</li>
+    <li>Billing and developer portals (an API-management product sits on top; see <a href="#multi-tenant-saas">multi-tenant SaaS</a> for metering).</li>
+    <li>East-west mesh policy (same primitives, different lesson).</li>
+  </ul>
+
+  <h3>The registry behind the gateway (HLD Arena)</h3>
+  <p>A gateway can only forward to a service if it knows where that service&rsquo;s copies live right now. Copies start and stop all day. The HLD Arena problem for this lesson, <b>HLD-121</b>, asks you to design exactly that address book: a <b>service discovery registry</b> like Consul or Netflix Eureka. Its four requirements join ours:</p>
+  <div class="arena"><span class="k">HLD-121 functional requirements</span>
+    <ul>
+      <li><b>FR-1</b> <code>POST /registry/{service_name}/heartbeat</code> renews a pod&rsquo;s lease TTL and health status.</li>
+      <li><b>FR-2</b> <code>GET /registry/{service_name}/endpoints</code> returns the healthy pod IP:port list to sidecar proxies.</li>
+      <li><b>FR-3</b> <code>DELETE /registry/{service_name}/heartbeat</code> releases cancelled or expired leases atomically and immediately refreshes cached availability.</li>
+      <li><b>FR-4</b> Sidecar discovery reads stay available when a primary registry shard crashes.</li>
+    </ul>
+  </div>
+  <p>We solve it in full in <a href="#api-gateway--ch16">Chapter 16</a>, after the gateway itself is clear.</p>
+</section>
+
+
+<section class="chapter" id="api-gateway--ch4" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">04</div><div class="ch-label">Estimates</div><h2>Back-of-the-envelope numbers, worked</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>How many requests are in flight at once (Little&rsquo;s law)</li><li>Config size, metrics and log volume, TLS handshakes, upstream connections, memory</li><li>How many gateway machines a region needs, and where the 5 ms go</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/api-gateway/#capacity-estimation">Read · HLD 8.50 Capacity estimation</a></div>
+  <p>Estimates tell you which parts are big and which are tiny. Learn the method once in <a href="#numbers-and-estimation">Numbers, latency and estimation</a>. Here every number from the handbook is worked step by step. Numbers marked <i>assumed</i> are ours, for practice.</p>
+
+  <h3>The handbook&rsquo;s table, line by line</h3>
+  <div class="tbl"><table>
+    <tr><th>Metric</th><th>Value</th><th>Working</th></tr>
+    <tr><td>In-flight requests</td><td>5,000</td><td>100,000 RPS &times; 0.050 s average upstream time = 5,000</td></tr>
+    <tr><td>Config size</td><td>10 MB</td><td>10,000 routes &times; 1 KB each = 10,000 KB = 10 MB</td></tr>
+    <tr><td>Metrics egress</td><td>50 MB/s</td><td>100,000 RPS &times; 50 bytes &times; 10 labels = 50,000,000 B/s</td></tr>
+    <tr><td>Access logs</td><td>50 MB/s</td><td>100,000 RPS &times; 500 bytes per log line = 50,000,000 B/s</td></tr>
+    <tr><td>TLS handshakes</td><td>1,000/s</td><td>1% of requests open a new connection: 100,000 &times; 0.01 = 1,000</td></tr>
+    <tr><td>Upstream connections</td><td>12,800</td><td>16 event loops (one per core) &times; 800 upstream hosts = 12,800</td></tr>
+  </table></div>
+  <p><b>Little&rsquo;s law</b> is the first line: <i>things in the system = arrival rate &times; time each spends inside</i>. A supermarket with 100 shoppers arriving per minute, each staying 20 minutes, holds 2,000 shoppers. Our gateway holds 5,000 requests at any moment. That is why it must not use one thread per request: 5,000 threads would waste memory and time switching. An event loop juggles thousands of waiting requests on one thread.</p>
+
+  <h3>What the numbers tell us</h3>
+  <ul>
+    <li><b>Reads vs writes.</b> A gateway is pass-through. Every request is both a &ldquo;read&rdquo; (match the route) and a &ldquo;write&rdquo; (forward upstream). There is no caching by default, so the gateway does not shrink load; it only adds work.</li>
+    <li><b>CPU goes to TLS and JSON.</b> Decrypting and parsing bodies dominate. Above about 50K RPS, <b>TLS session resumption</b> (reuse a past handshake instead of doing the expensive one again) and <b>HTTP/2 multiplexing</b> (many requests share one connection) become mandatory.</li>
+    <li><b>Memory is small.</b> Route table 10 MB compiled + connection pools 12,800 &times; ~1 KB = 12.8 MB + filter state. The handbook puts the total under 256 MB per instance.</li>
+    <li><b>Logs are big.</b> 50 MB/s &times; 86,400 s = 4.32 TB per day <i>per instance</i>. Ten instances make 43 TB a day. So logs go out asynchronously, and teams sample or drop fields. The gateway never writes logs to disk on the request path.</li>
+  </ul>
+
+  <h3>How many gateway machines?</h3>
+  <p><i>Assumed workload:</i> 10 billion requests a day for a large consumer app.</p>
+  <ol class="steps">
+    <li>Average RPS = 10,000,000,000 &divide; 86,400 s &asymp; 115,700 RPS.</li>
+    <li>Peak is often about 3&times; the average (<i>assumed</i>): 115,700 &times; 3 &asymp; 350,000 RPS.</li>
+    <li>Run each instance at 60% of its 100K capacity so a traffic jump has room (<i>assumed</i>): 60,000 RPS each.</li>
+    <li>350,000 &divide; 60,000 = 5.8, round up to 6 instances.</li>
+    <li>Spread over 3 availability zones (AZs) and survive the loss of a whole zone. The 2 zones that are left must still carry 350,000 RPS at 60% each, so they need 6 instances between them: 3 per zone. Three zones &times; 3 = <b>9 instances</b>. On a normal day each runs at 350,000 &divide; 900,000 &asymp; 39% of capacity; after losing a zone the 6 survivors run at 350,000 &divide; 600,000 &asymp; 58%.</li>
+  </ol>
+  <p>Nine machines sounds small. That is the point: the gateway is cheap compared to the services behind it, <i>if</i> the hot path stays fast.</p>
+
+  <h3>Where the 5 ms go (a latency budget)</h3>
+  <p>A <b>latency budget</b> splits the allowed time across steps. These per-step numbers are <i>assumed</i> typical values for a well-built gateway, not measurements:</p>
+  <div class="tbl"><table>
+    <tr><th>Step</th><th>Typical cost</th><th>Note</th></tr>
+    <tr><td>TLS on a resumed / reused connection</td><td>~0.1&ndash;0.3 ms</td><td>a full new handshake costs much more, which is why reuse matters</td></tr>
+    <tr><td>JWT signature check with a cached public key</td><td>~0.05&ndash;0.2 ms</td><td>no network call</td></tr>
+    <tr><td>Local rate-limit check</td><td>nanoseconds</td><td>thread-local counter</td></tr>
+    <tr><td>Global rate-limit check (only ~5% of requests)</td><td>~0.5 ms round trip to nearby Redis</td><td>handbook figure for co-located Redis</td></tr>
+    <tr><td>Route match in a radix tree</td><td>microseconds</td><td><a href="#api-gateway--ch8">Chapter 8</a></td></tr>
+    <tr><td>Pick upstream host (P2C or Maglev)</td><td>microseconds</td><td>pooled connection, no new handshake</td></tr>
+    <tr><td>Metrics and access log</td><td>~0 on the hot path</td><td>handed to a background thread</td></tr>
+    <tr><td><b>Total</b></td><td><b>~1&ndash;2 ms typical</b></td><td>leaves headroom inside the 5 ms p99 target for slow moments</td></tr>
+  </table></div>
+  <div class="note key"><span class="k">Remember this</span><p>The handbook&rsquo;s first takeaway: <b>the gateway is a budget, not a feature list</b>. Every new filter competes for the same 5 ms. Measure before you add.</p></div>
+</section>
+
+
+<section class="chapter" id="api-gateway--ch5" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">05</div><div class="ch-label">API design</div><h2>Two kinds of API: admin and proxy</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The admin API that operators use to change routes (control plane)</li><li>The small set of endpoints on the proxy port itself (data plane)</li><li>The rate-limit headers every proxied response carries</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/api-gateway/#api-and-data-model">Read · HLD 8.50 API and data model</a></div>
+  <p>A gateway has two very different audiences. <b>Operators and deploy pipelines</b> change its config through an <b>admin API</b> on the control plane. <b>Clients</b> never see an API of the gateway&rsquo;s own: they call your product&rsquo;s API, and the gateway passes it through. The proxy port only adds a few health and metrics endpoints.</p>
+
+  <h3>Admin API (control plane)</h3>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Adds one route: &ldquo;send GET and POST on <code>/api/users/*</code> to user-service, after the JWT check and the rate limit.&rdquo;</p>
+    <div class="code"><pre><code>POST /v1/routes
+Content-Type: application/json
+
+{ "path": "/api/users/*",
+  "methods": ["GET", "POST"],
+  "upstream": "user-service",
+  "plugins": ["jwt-auth", "rate-limit"] }
+
+201 Created
+{ "id": "rt_abc", "version": 42 }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>path</dt><dd>a prefix pattern; <code>*</code> means &ldquo;anything after this&rdquo;</dd>
+      <dt>methods</dt><dd>which HTTP verbs this route accepts</dd>
+      <dt>upstream</dt><dd>the name of the cluster (group of service copies) to forward to</dd>
+      <dt>plugins</dt><dd>the filters that run for this route, in order</dd>
+      <dt>version</dt><dd>the new global config version; every change bumps it, so gateways can say &ldquo;I am on version 42&rdquo;</dd>
+    </dl>
+    <p class="result"><b>So:</b> a route is just data. The control plane stores it, compiles it and pushes version 42 to every gateway.</p>
+  </div>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Replaces the whole config bundle at once and reports how many gateways have applied it so far.</p>
+    <div class="code"><pre><code>PUT /v1/config
+Content-Type: application/json
+
+&lt;full config bundle, versioned&gt;
+
+200 OK
+{ "version": 43, "applied_to": 12, "pending": 3 }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>applied_to</dt><dd>gateways that sent an ACK for version 43</dd>
+      <dt>pending</dt><dd>gateways that have not answered yet (or rejected it; see NACK in <a href="#api-gateway--ch9">Chapter 9</a>)</dd>
+    </dl>
+    <p class="result"><b>So:</b> config rollout is observable. An operator can see whether a change has reached the whole fleet.</p>
+  </div>
+
+  <h3>Proxy port (data plane)</h3>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Three endpoints that load balancers and monitoring call on each gateway.</p>
+    <div class="code"><pre><code>GET /health   -&gt; 200 OK
+GET /ready    -&gt; 200 OK   (only after warm-up)
+GET /metrics  -&gt; Prometheus text format</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>/health</dt><dd>&ldquo;the process is alive&rdquo;. If this fails, restart the gateway</dd>
+      <dt>/ready</dt><dd>&ldquo;I have loaded config and certificates and can take traffic&rdquo;. The load balancer sends nothing until this says yes</dd>
+      <dt>/metrics</dt><dd>counters and histograms that Prometheus scrapes every 15 seconds</dd>
+    </dl>
+    <p class="result"><b>So:</b> a fresh gateway never receives traffic with an empty route table.</p>
+  </div>
+
+  <h3>Headers on every proxied response</h3>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Tells the client how much of its rate limit is left.</p>
+    <div class="code"><pre><code>HTTP/1.1 200 OK
+X-RateLimit-Limit: 1000
+X-RateLimit-Remaining: 847
+X-RateLimit-Reset: 1714838400</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>Limit</dt><dd>requests allowed in the current window</dd>
+      <dt>Remaining</dt><dd>requests left in this window: 1,000 &minus; 153 used = 847</dd>
+      <dt>Reset</dt><dd>Unix time (seconds since 1 January 1970) when the window refills</dd>
+    </dl>
+    <p class="result"><b>So:</b> well-behaved clients slow down before they hit <code>429</code>.</p>
+  </div>
+  <p>The gateway also forwards a <code>traceparent</code> header (<a href="#api-gateway--ch12">Chapter 12</a>) and, on mTLS upstream calls, an <code>X-Forwarded-Client-Cert</code> header that tells the service who the original caller was.</p>
+</section>
+
+
+<section class="chapter" id="api-gateway--ch6" style="--hue:var(--c6)">
+  <div class="ch-head"><div class="ch-num">06</div><div class="ch-label">Data model</div><h2>Routes, clusters, plugins and counters</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The control-plane tables and why etcd or PostgreSQL fits</li><li>The read-only in-memory snapshot each gateway holds</li><li>The Redis keys behind the global rate limiter</li></ul></div>
+  <p>A gateway keeps data in three places, each chosen for a different job:</p>
+  <div class="compare">
+    <div style="--hue:var(--c6)"><h4>Control-plane store</h4><p>Source of truth for config. Small (10 MB), changed rarely, must never lose a write and must be strongly consistent. <b>etcd</b> (a replicated key-value store that uses the Raft consensus protocol) or <b>PostgreSQL</b>.</p></div>
+    <div style="--hue:var(--c4)"><h4>Gateway memory</h4><p>A compiled, read-only <b>snapshot</b> of the config inside each gateway. Never written on the request path; replaced as a whole.</p></div>
+    <div style="--hue:var(--c8)"><h4>Rate-limit backend</h4><p>Fast shared counters in a <b>Redis Cluster</b>, updated with small Lua scripts. Losing them for a few seconds is acceptable.</p></div>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>The three control-plane tables (from the handbook) plus the in-memory and Redis structures.</p>
+    <div class="code"><pre><code>-- Control plane (etcd or PostgreSQL)
+routes   (route_id, path_pattern, methods[], upstream_cluster,
+          plugins[], priority, version)
+clusters (cluster_id, endpoints[], lb_policy,
+          health_check_config, circuit_breaker_config)
+plugins  (plugin_id, route_id, type ENUM, config_json, enabled)
+
+-- Data plane (in memory, read-only snapshot)
+route_table   -&gt; compiled radix tree, swapped atomically (RCU)
+cluster_state -&gt; endpoint list + health bits, updated via EDS
+
+-- Rate-limit backend (Redis Cluster)
+rate:{tenant}:{window} -&gt; token-bucket counter (EVAL Lua script)</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>priority</dt><dd>breaks ties when two routes match the same request</dd>
+      <dt>endpoints[]</dt><dd>the IP:port of each service copy; filled by service discovery</dd>
+      <dt>lb_policy</dt><dd>how to pick a copy: round robin, least requests, P2C, Maglev</dd>
+      <dt>RCU</dt><dd>read-copy-update: build a new copy, then flip one pointer (<a href="#api-gateway--ch9">Chapter 9</a>)</dd>
+      <dt>EDS</dt><dd>endpoint discovery service, the xDS stream that carries endpoint lists</dd>
+      <dt>{tenant}</dt><dd>curly braces in a Redis Cluster key form a <b>hash tag</b>: all keys with the same tag land on the same shard</dd>
+    </dl>
+    <p class="result"><b>So:</b> the slow, safe store holds intent; the fast memory holds a compiled copy; Redis holds disposable counters.</p>
+  </div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 270" role="img" aria-label="Entity diagram: a route has many plugins and forwards to one cluster; a cluster contains many endpoints and has one circuit breaker config">
+      <defs><marker id="apigw-a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="250" y="20" width="180" height="80" rx="10" class="d-soft"/>
+      <text x="340" y="45" text-anchor="middle" class="d-tb">ROUTE</text>
+      <text x="340" y="66" text-anchor="middle" class="d-tm">path_pattern, methods</text>
+      <text x="340" y="84" text-anchor="middle" class="d-tm">priority, version</text>
+      <rect x="20" y="20" width="170" height="80" rx="10" class="d-box"/>
+      <text x="105" y="45" text-anchor="middle" class="d-tb">PLUGIN</text>
+      <text x="105" y="66" text-anchor="middle" class="d-tm">type (jwt, rate-limit)</text>
+      <text x="105" y="84" text-anchor="middle" class="d-tm">config json</text>
+      <line x1="250" y1="60" x2="192" y2="60" class="d-line" marker-end="url(#apigw-a2)"/>
+      <text x="221" y="52" text-anchor="middle" class="d-ts">has 0..n</text>
+      <rect x="250" y="160" width="180" height="80" rx="10" class="d-soft"/>
+      <text x="340" y="185" text-anchor="middle" class="d-tb">CLUSTER</text>
+      <text x="340" y="206" text-anchor="middle" class="d-tm">lb_policy</text>
+      <text x="340" y="224" text-anchor="middle" class="d-tm">health_check_config</text>
+      <line x1="340" y1="100" x2="340" y2="157" class="d-line" marker-end="url(#apigw-a2)"/>
+      <text x="350" y="134" class="d-ts">forwards to (many routes, one cluster)</text>
+      <rect x="490" y="160" width="170" height="80" rx="10" class="d-box"/>
+      <text x="575" y="185" text-anchor="middle" class="d-tb">ENDPOINT</text>
+      <text x="575" y="206" text-anchor="middle" class="d-tm">address, port</text>
+      <text x="575" y="224" text-anchor="middle" class="d-tm">healthy (bool)</text>
+      <line x1="430" y1="200" x2="487" y2="200" class="d-line" marker-end="url(#apigw-a2)"/>
+      <text x="459" y="192" text-anchor="middle" class="d-ts">0..n</text>
+      <rect x="20" y="160" width="170" height="80" rx="10" class="d-box"/>
+      <text x="105" y="185" text-anchor="middle" class="d-tb">CIRCUIT BREAKER</text>
+      <text x="105" y="206" text-anchor="middle" class="d-tm">consecutive_5xx</text>
+      <text x="105" y="224" text-anchor="middle" class="d-tm">ejection times</text>
+      <line x1="250" y1="200" x2="192" y2="200" class="d-line" marker-end="url(#apigw-a2)"/>
+      <text x="221" y="192" text-anchor="middle" class="d-ts">0..1</text>
+    </svg>
+    <figcaption>Routes bind to upstream clusters and carry plugins; each cluster tracks its endpoints&rsquo; health and its own circuit-breaker settings (redrawn from the handbook&rsquo;s ER diagram).</figcaption>
+  </figure>
+
+  <h3>Why not shard the config store?</h3>
+  <p>10 MB of config fits in the memory of one small machine many times over. Writes are a few per minute. Nothing here needs <a href="#blocks-data">sharding</a>. What it needs is <b>strong consistency</b> (two operators editing the same route must not both &ldquo;win&rdquo;) and <b>replication</b> so one dead disk loses nothing. etcd gives both with three or five replicas. The heavy traffic never touches this store: gateways read their own in-memory snapshot.</p>
+</section>
+
+
+<section class="chapter" id="api-gateway--ch7" style="--hue:var(--c7)">
+  <div class="ch-head"><div class="ch-num">07</div><div class="ch-label">Architecture</div><h2>The big picture and the life of a request</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The five groups of boxes: clients, edge, control plane, data plane, supporting services</li><li>The config write path, the request path and the async path, step by step</li><li>A sequence diagram of one HTTPS request through the filter chain</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/api-gateway/#high-level-architecture">Read · HLD 8.50 High-level architecture</a></div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 400" role="img" aria-label="Architecture: clients go through an L4 anycast load balancer to a fleet of gateways; the control plane with admin API, etcd and certificate signer pushes config; gateways call Redis for rate limits, send telemetry, and forward to upstream services">
+      <defs><marker id="apigw-a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="15" y="170" width="90" height="50" rx="10" class="d-box"/><text x="60" y="200" text-anchor="middle" class="d-tb">Clients</text>
+      <line x1="105" y1="195" x2="132" y2="195" class="d-line" marker-end="url(#apigw-a3)"/>
+      <rect x="135" y="160" width="100" height="70" rx="10" class="d-box"/><text x="185" y="188" text-anchor="middle" class="d-tb">L4 LB</text><text x="185" y="208" text-anchor="middle" class="d-ts">anycast VIP</text>
+      <rect x="275" y="120" width="150" height="160" rx="14" class="d-soft"/>
+      <text x="350" y="142" text-anchor="middle" class="d-th">DATA PLANE</text>
+      <rect x="290" y="152" width="120" height="32" rx="8" class="d-box"/><text x="350" y="173" text-anchor="middle" class="d-t">Gateway 1</text>
+      <rect x="290" y="192" width="120" height="32" rx="8" class="d-box"/><text x="350" y="213" text-anchor="middle" class="d-t">Gateway 2</text>
+      <rect x="290" y="232" width="120" height="32" rx="8" class="d-box"/><text x="350" y="253" text-anchor="middle" class="d-t">Gateway N</text>
+      <line x1="235" y1="195" x2="272" y2="195" class="d-line" marker-end="url(#apigw-a3)"/>
+      <rect x="250" y="10" width="200" height="85" rx="12" class="d-box"/>
+      <text x="350" y="30" text-anchor="middle" class="d-th">CONTROL PLANE</text>
+      <text x="350" y="52" text-anchor="middle" class="d-t">Admin API &rarr; etcd</text>
+      <text x="350" y="74" text-anchor="middle" class="d-t">Cert signer (SPIFFE)</text>
+      <line x1="330" y1="95" x2="330" y2="117" class="d-hue" marker-end="url(#apigw-a3)"/>
+      <text x="300" y="112" text-anchor="end" class="d-ts">xDS push</text>
+      <line x1="370" y1="95" x2="370" y2="117" class="d-hue" marker-end="url(#apigw-a3)"/>
+      <text x="378" y="112" class="d-ts">SDS certs</text>
+      <rect x="270" y="320" width="75" height="60" rx="10" class="d-box"/><text x="307" y="346" text-anchor="middle" class="d-tb">Redis</text><text x="307" y="364" text-anchor="middle" class="d-ts">rate limit</text>
+      <rect x="355" y="320" width="125" height="60" rx="10" class="d-box"/><text x="417" y="346" text-anchor="middle" class="d-tb">Telemetry</text><text x="417" y="364" text-anchor="middle" class="d-ts">Prometheus, logs</text>
+      <line x1="315" y1="280" x2="308" y2="317" class="d-line" marker-end="url(#apigw-a3)"/>
+      <line x1="385" y1="280" x2="400" y2="317" class="d-line d-dash" marker-end="url(#apigw-a3)"/>
+      <rect x="500" y="110" width="180" height="180" rx="14" class="d-box"/>
+      <text x="590" y="132" text-anchor="middle" class="d-th">UPSTREAM CLUSTERS</text>
+      <rect x="515" y="145" width="150" height="38" rx="8" class="d-soft"/><text x="590" y="169" text-anchor="middle" class="d-t">Service A</text>
+      <rect x="515" y="193" width="150" height="38" rx="8" class="d-soft"/><text x="590" y="217" text-anchor="middle" class="d-t">Service B</text>
+      <rect x="515" y="241" width="150" height="38" rx="8" class="d-soft"/><text x="590" y="265" text-anchor="middle" class="d-t">&hellip;</text>
+      <line x1="425" y1="200" x2="497" y2="200" class="d-line" marker-end="url(#apigw-a3)"/>
+      <text x="461" y="192" text-anchor="middle" class="d-ts">mTLS</text>
+      <rect x="500" y="320" width="180" height="60" rx="10" class="d-box"/><text x="590" y="346" text-anchor="middle" class="d-tb">Service registry</text><text x="590" y="364" text-anchor="middle" class="d-ts">feeds endpoints (EDS)</text>
+      <path d="M680,350 L692,350 L692,60 L453,60" class="d-line d-dash" marker-end="url(#apigw-a3)"/>
+    </svg>
+    <figcaption>The control plane compiles config and pushes it to a stateless gateway fleet. Each gateway ends TLS, runs the filter chain, and forwards upstream; telemetry leaves asynchronously (dashed). The registry (our Arena problem) feeds endpoint lists into the control plane.</figcaption>
+  </figure>
+
+  <h3>Write path: changing config</h3>
+  <ol class="steps">
+    <li>An operator (or a CI pipeline) sends a route change to the Admin API.</li>
+    <li>The control plane saves it in etcd and bumps the global version.</li>
+    <li>It compiles a new route table and pushes a <code>DiscoveryResponse</code> over xDS to every gateway.</li>
+    <li>Each gateway checks the config. Valid: it swaps the table in one atomic step and replies <b>ACK</b>. Invalid: it replies <b>NACK</b> and keeps the old table.</li>
+  </ol>
+
+  <h3>Request path: one call from a phone</h3>
+  <ol class="steps">
+    <li>The client connects to the L4 load balancer&rsquo;s anycast address; it picks one gateway instance.</li>
+    <li>The gateway terminates TLS.</li>
+    <li>It runs the <b>filter chain</b>: authenticate, rate limit, transform.</li>
+    <li>It matches the route in the compiled radix tree.</li>
+    <li>It picks an upstream endpoint with <b>P2C</b> (power of two choices: pick two hosts at random and send to the less busy one) or <b>Maglev</b> (consistent hashing for stickiness).</li>
+    <li>It forwards over a pooled mTLS connection; the response <b>streams</b> straight back to the client without being buffered whole.</li>
+    <li>If any step fails, the chain stops early and returns an error (401, 429, 503&hellip;).</li>
+  </ol>
+
+  <h3>Async path: telemetry off the hot path</h3>
+  <p>Access logs stream to Fluentd or Vector from a background thread. Prometheus scrapes <code>/metrics</code> every 15 seconds. The gateway never writes to disk synchronously while a request waits.</p>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 430" role="img" aria-label="Sequence: client TLS handshake with gateway, HTTPS GET with traceparent, gateway verifies JWT with auth, increments Redis rate limit, forwards over mTLS to upstream, streams 200 back, then emits metric and log">
+      <defs><marker id="apigw-a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="10" width="100" height="34" rx="8" class="d-box"/><text x="70" y="32" text-anchor="middle" class="d-tb">Client</text>
+      <rect x="160" y="10" width="100" height="34" rx="8" class="d-soft"/><text x="210" y="32" text-anchor="middle" class="d-tb">Gateway</text>
+      <rect x="300" y="10" width="110" height="34" rx="8" class="d-box"/><text x="355" y="32" text-anchor="middle" class="d-tb">Auth</text>
+      <rect x="440" y="10" width="100" height="34" rx="8" class="d-box"/><text x="490" y="32" text-anchor="middle" class="d-tb">Redis RL</text>
+      <rect x="580" y="10" width="100" height="34" rx="8" class="d-box"/><text x="630" y="32" text-anchor="middle" class="d-tb">Upstream</text>
+      <line x1="70" y1="44" x2="70" y2="420" class="d-line d-dash"/>
+      <line x1="210" y1="44" x2="210" y2="420" class="d-line d-dash"/>
+      <line x1="355" y1="44" x2="355" y2="420" class="d-line d-dash"/>
+      <line x1="490" y1="44" x2="490" y2="420" class="d-line d-dash"/>
+      <line x1="630" y1="44" x2="630" y2="420" class="d-line d-dash"/>
+      <line x1="70" y1="70" x2="206" y2="70" class="d-line" marker-end="url(#apigw-a4)"/><text x="140" y="64" text-anchor="middle" class="d-ts">TLS ClientHello</text>
+      <line x1="210" y1="100" x2="74" y2="100" class="d-line d-dash" marker-end="url(#apigw-a4)"/><text x="140" y="94" text-anchor="middle" class="d-ts">handshake done</text>
+      <line x1="70" y1="135" x2="206" y2="135" class="d-hue" marker-end="url(#apigw-a4)"/><text x="140" y="129" text-anchor="middle" class="d-ts">GET /v1/users/42</text>
+      <text x="140" y="150" text-anchor="middle" class="d-tm">traceparent: 00-&hellip;</text>
+      <line x1="210" y1="175" x2="351" y2="175" class="d-line" marker-end="url(#apigw-a4)"/><text x="282" y="169" text-anchor="middle" class="d-ts">verify JWT / key</text>
+      <line x1="355" y1="205" x2="214" y2="205" class="d-line d-dash" marker-end="url(#apigw-a4)"/><text x="282" y="199" text-anchor="middle" class="d-ts">identity + scopes</text>
+      <line x1="210" y1="240" x2="486" y2="240" class="d-line" marker-end="url(#apigw-a4)"/><text x="350" y="234" text-anchor="middle" class="d-ts">INCR rate:tenant:42</text>
+      <line x1="490" y1="270" x2="214" y2="270" class="d-line d-dash" marker-end="url(#apigw-a4)"/><text x="350" y="264" text-anchor="middle" class="d-ts">1 of 1000, OK</text>
+      <line x1="210" y1="305" x2="626" y2="305" class="d-hue" marker-end="url(#apigw-a4)"/><text x="420" y="299" text-anchor="middle" class="d-ts">mTLS GET /v1/users/42 (X-Forwarded-Client-Cert)</text>
+      <line x1="630" y1="340" x2="214" y2="340" class="d-line d-dash" marker-end="url(#apigw-a4)"/><text x="420" y="334" text-anchor="middle" class="d-ts">200 OK + body stream</text>
+      <line x1="210" y1="370" x2="74" y2="370" class="d-hue" marker-end="url(#apigw-a4)"/><text x="140" y="364" text-anchor="middle" class="d-ts">200 OK + stream</text>
+      <rect x="160" y="385" width="100" height="28" rx="6" class="d-box"/><text x="210" y="404" text-anchor="middle" class="d-ts">metric + log</text>
+    </svg>
+    <figcaption>Every request walks the filter chain (TLS, auth, rate limit, route, upstream) before streaming back. With JWTs the &ldquo;Auth&rdquo; hop is usually a local signature check, not a network call; API keys and OAuth2 introspection may need a cached lookup.</figcaption>
+  </figure>
+</section>
+
+
+<section class="chapter" id="api-gateway--ch8" style="--hue:var(--c8)">
+  <div class="ch-head"><div class="ch-num">08</div><div class="ch-label">Deep dive 1</div><h2>Routing 10,000 routes without slowing down</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why checking routes one by one blows the budget</li><li>How a radix tree (prefix tree) finds the route in a few steps</li><li>Why one wildcard regex ruins it, and the Kubernetes Gateway API model</li><li>State-of-the-world vs Delta xDS for incremental updates</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/api-gateway/#routing-at-10k-routes-with-olog-n-match">Read · HLD 8.50 Routing</a></div>
+
+  <h3>The naive way and its cost</h3>
+  <p>The simplest router keeps a list of route patterns (often regular expressions) and tests them one by one until one matches. That is <b>O(N)</b>: the work grows in step with the number of routes. With 10,000 routes and 100,000 RPS, the worst case is 10,000 &times; 100,000 = <b>1,000,000,000 regex evaluations per second</b> on one machine. The budget is gone before auth even runs.</p>
+
+  <div class="story"><p>Finding a word in a dictionary: you do not read every page from the start. You open at &ldquo;R&rdquo;, then &ldquo;Ra&rdquo;, then &ldquo;Rad&rdquo;. Each step throws away most of the book. A radix tree does the same with URL paths.</p></div>
+
+  <h3>The radix tree</h3>
+  <p>A <b>radix tree</b> (or compressed prefix tree, or trie) stores routes by their shared beginnings. <code>/api/users</code> and <code>/api/orders</code> share <code>/api/</code>, so that part is stored once. To route a request, walk down the tree one path piece at a time. The number of steps depends on how deep the path is (usually 3&ndash;6 pieces), not on how many routes exist. The handbook describes this as O(log N) match time.</p>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 300" role="img" aria-label="Radix tree: root slash splits into api and health; api splits into users and orders; users has an id child; orders has id then items. The request /api/orders/42/items follows a highlighted path">
+      <defs><marker id="apigw-a5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="300" y="15" width="80" height="34" rx="8" class="d-soft"/><text x="340" y="37" text-anchor="middle" class="d-tb">/</text>
+      <rect x="170" y="85" width="100" height="34" rx="8" class="d-soft"/><text x="220" y="107" text-anchor="middle" class="d-tb">api/</text>
+      <rect x="430" y="85" width="110" height="34" rx="8" class="d-box"/><text x="485" y="107" text-anchor="middle" class="d-t">health</text>
+      <text x="485" y="135" text-anchor="middle" class="d-tm">&rarr; health-svc</text>
+      <line x1="320" y1="49" x2="240" y2="83" class="d-hue" marker-end="url(#apigw-a5)"/>
+      <line x1="360" y1="49" x2="460" y2="83" class="d-line" marker-end="url(#apigw-a5)"/>
+      <rect x="60" y="160" width="100" height="34" rx="8" class="d-box"/><text x="110" y="182" text-anchor="middle" class="d-t">users</text>
+      <rect x="250" y="160" width="100" height="34" rx="8" class="d-soft"/><text x="300" y="182" text-anchor="middle" class="d-tb">orders</text>
+      <line x1="200" y1="119" x2="130" y2="158" class="d-line" marker-end="url(#apigw-a5)"/>
+      <line x1="240" y1="119" x2="285" y2="158" class="d-hue" marker-end="url(#apigw-a5)"/>
+      <rect x="60" y="235" width="100" height="34" rx="8" class="d-box"/><text x="110" y="257" text-anchor="middle" class="d-t">/{id}</text>
+      <text x="110" y="288" text-anchor="middle" class="d-tm">&rarr; user-svc</text>
+      <line x1="110" y1="194" x2="110" y2="232" class="d-line" marker-end="url(#apigw-a5)"/>
+      <rect x="250" y="235" width="140" height="34" rx="8" class="d-soft"/><text x="320" y="257" text-anchor="middle" class="d-tb">/{id}/items</text>
+      <text x="320" y="288" text-anchor="middle" class="d-tm">&rarr; order-svc</text>
+      <line x1="300" y1="194" x2="310" y2="232" class="d-hue" marker-end="url(#apigw-a5)"/>
+      <rect x="440" y="180" width="225" height="95" rx="10" class="d-box"/>
+      <text x="552" y="203" text-anchor="middle" class="d-th">REQUEST</text>
+      <text x="552" y="225" text-anchor="middle" class="d-tm">GET /api/orders/42/items</text>
+      <text x="552" y="247" text-anchor="middle" class="d-ts">4 steps down the tree,</text>
+      <text x="552" y="265" text-anchor="middle" class="d-ts">not 10,000 pattern tests</text>
+    </svg>
+    <figcaption>Shared prefixes are stored once. Matching walks a few nodes; <code>{id}</code> is a captured segment, not a free regex.</figcaption>
+  </figure>
+
+  <p>Envoy compiles the routes it receives over RDS into an in-memory matcher: <b>longest-prefix path match</b> first, then <b>header predicates</b> (e.g. &ldquo;only if header <code>x-beta: 1</code>&rdquo;), then <b>priority</b> to break ties. New tables are swapped in atomically with an RCU-style pointer flip, so worker threads always see one consistent table without locks (<a href="#api-gateway--ch9">Chapter 9</a>).</p>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Pseudocode for matching a path in a radix tree with captured segments.</p>
+    <div class="code"><pre><code>def match(node, segments, i=0, params=None):
+    params = params or {}
+    if i == len(segments):
+        return (node.route, params) if node.route else None
+    seg = segments[i]
+    child = node.static.get(seg)          # exact piece first
+    if child:
+        hit = match(child, segments, i + 1, params)
+        if hit: return hit
+    if node.param_child:                  # then a {param} piece
+        params[node.param_child.name] = seg
+        return match(node.param_child, segments, i + 1, params)
+    return None
+
+# "/api/orders/42/items" -&gt; ["api","orders","42","items"]
+# -&gt; route=order-svc, params={"id": "42"}</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>node.static</dt><dd>a dictionary from exact path piece to child node: one hash lookup per step</dd>
+      <dt>param_child</dt><dd>at most one &ldquo;any value&rdquo; child, which captures the piece as a parameter</dd>
+      <dt>static first</dt><dd><code>/users/me</code> must win over <code>/users/{id}</code>: exact beats wildcard</dd>
+    </dl>
+    <p class="result"><b>So:</b> the cost is one dictionary lookup per path piece, whether there are 10 routes or 10,000.</p>
+  </div>
+
+  <div class="note careful"><span class="k">Why regex routes are dangerous</span><p>One route like <code>/.*</code> anywhere in the table can match <i>anything</i>, so the router can no longer skip branches; it falls back to testing patterns in order, which is O(N) again. Keep regex to captured segments only (<code>/{id:[0-9]+}</code>) and use prefix plus header matchers for everything else.</p></div>
+
+  <h3>Who owns which part: the Kubernetes Gateway API</h3>
+  <p>The <b>Kubernetes Gateway API</b> standardises the routing data model with three roles, replacing the older Ingress resource that mixed them all into one object:</p>
+  <div class="tbl"><table>
+    <tr><th>Resource</th><th>Owned by</th><th>Says what</th></tr>
+    <tr><td><code>GatewayClass</code></td><td>Infrastructure provider</td><td>Which controller implements gateways (the contract)</td></tr>
+    <tr><td><code>Gateway</code></td><td>Cluster operator</td><td>Listeners, ports, TLS certificates</td></tr>
+    <tr><td><code>HTTPRoute</code> / <code>GRPCRoute</code> / <code>TLSRoute</code></td><td>App developers</td><td>Routing rules for their own service</td></tr>
+  </table></div>
+
+  <h3>Sending only what changed: Delta xDS</h3>
+  <p>In <b>state-of-the-world (SotW)</b> xDS, any single change resends <i>all</i> N resources to every gateway. With 10,000 clusters and 1,000 gateways, one endpoint change means 10,000 &times; 1,000 = 10 million resource copies on the wire. <b>Delta xDS</b> sends only the changed resources; each gateway tracks its own state. The handbook calls this the difference between a working 10K-cluster mesh and a melted control plane.</p>
+</section>
+
+
+<section class="chapter" id="api-gateway--ch9" style="--hue:var(--c9)">
+  <div class="ch-head"><div class="ch-num">09</div><div class="ch-label">Deep dive 2</div><h2>Changing config without dropping a request</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The xDS ACK/NACK handshake that stops bad config from ever landing</li><li>RCU: how worker threads switch tables without locks</li><li>Three real approaches: NGINX reload, Envoy xDS, Kong hybrid mode</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/api-gateway/#hitless-config-reload">Read · HLD 8.50 Hitless config reload</a><a class="watch" href="https://www.envoyproxy.io/docs/envoy/latest/api-docs/xds_protocol">Read · Envoy xDS protocol</a></div>
+  <p><b>Hitless</b> reload means applying new config while requests are flowing, without a single one failing. The handbook calls it a data-plane contract, not a nice-to-have: with routes changing many times a minute, any reload that drops even a few requests drops thousands per day.</p>
+
+  <div class="story"><p>Changing the menu in a busy restaurant: you do not tear the menus out of diners&rsquo; hands. New guests get the new menu at the door. People already ordering finish with the old one. And if the new menu came back from the printer with the prices missing, the head waiter refuses it and keeps handing out the old one.</p></div>
+
+  <h3>The xDS handshake: version, nonce, ACK, NACK</h3>
+  <figure class="figure">
+    <svg viewBox="0 0 680 360" role="img" aria-label="Sequence: control plane sends DiscoveryResponse version X+1 with nonce A; data plane parses and validates; if invalid it NACKs with version X and error detail; if valid it builds a read-only snapshot, posts it to worker threads which swap a pointer at a quiescent point, then ACKs X+1; old snapshot drains in-flight requests up to 60 seconds">
+      <defs><marker id="apigw-a6" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="30" y="10" width="140" height="34" rx="8" class="d-box"/><text x="100" y="32" text-anchor="middle" class="d-tb">Control plane</text>
+      <rect x="270" y="10" width="140" height="34" rx="8" class="d-soft"/><text x="340" y="32" text-anchor="middle" class="d-tb">Gateway (main)</text>
+      <rect x="510" y="10" width="140" height="34" rx="8" class="d-box"/><text x="580" y="32" text-anchor="middle" class="d-tb">Worker threads</text>
+      <line x1="100" y1="44" x2="100" y2="350" class="d-line d-dash"/>
+      <line x1="340" y1="44" x2="340" y2="350" class="d-line d-dash"/>
+      <line x1="580" y1="44" x2="580" y2="350" class="d-line d-dash"/>
+      <line x1="100" y1="72" x2="336" y2="72" class="d-hue" marker-end="url(#apigw-a6)"/><text x="220" y="66" text-anchor="middle" class="d-tm">DiscoveryResponse v=X+1, nonce=A</text>
+      <rect x="290" y="84" width="100" height="26" rx="6" class="d-box"/><text x="340" y="102" text-anchor="middle" class="d-ts">parse + validate</text>
+      <rect x="120" y="122" width="200" height="66" rx="8" class="d-box"/>
+      <text x="220" y="140" text-anchor="middle" class="d-th">IF INVALID</text>
+      <line x1="336" y1="168" x2="104" y2="168" class="d-bad" marker-end="url(#apigw-a6)"/><text x="220" y="160" text-anchor="middle" class="d-ts">NACK: v=X + error_detail</text>
+      <text x="220" y="183" text-anchor="middle" class="d-ts">old config keeps serving</text>
+      <rect x="360" y="200" width="300" height="100" rx="8" class="d-box"/>
+      <text x="510" y="216" text-anchor="middle" class="d-th">IF VALID</text>
+      <text x="365" y="234" class="d-ts">build read-only snapshot</text>
+      <line x1="340" y1="262" x2="576" y2="262" class="d-line" marker-end="url(#apigw-a6)"/><text x="470" y="256" text-anchor="middle" class="d-ts">post into each thread&rsquo;s slot</text>
+      <text x="575" y="284" text-anchor="end" class="d-ts">swap pointer when idle</text>
+      <line x1="336" y1="318" x2="104" y2="318" class="d-good" marker-end="url(#apigw-a6)"/><text x="220" y="310" text-anchor="middle" class="d-ts">ACK: v=X+1</text>
+      <text x="460" y="338" text-anchor="middle" class="d-ts">old snapshot drains in-flight requests (up to 60 s)</text>
+    </svg>
+    <figcaption>The gateway validates each push and NACKs a bad one; a good one swaps in by a pointer flip while in-flight requests finish on the old snapshot.</figcaption>
+  </figure>
+  <ol class="steps">
+    <li>The control plane sends a <code>DiscoveryResponse</code> with a <b>version</b> (X+1) and a <b>nonce</b> (a one-time token that ties the reply to this push).</li>
+    <li>The gateway parses and validates it (Envoy uses protoc-gen-validate rules; the handbook writes &ldquo;PGV&rdquo;).</li>
+    <li><b>Invalid?</b> The gateway sends a <b>NACK</b>: a <code>DiscoveryRequest</code> that repeats the <i>previous</i> good version X and fills <code>error_detail</code>. Nothing changes. The control plane logs the reason for an operator.</li>
+    <li><b>Valid?</b> The main thread builds a new read-only snapshot and posts it into each worker thread&rsquo;s <b>thread-local storage (TLS) slot</b>. (Here TLS means thread-local storage, not encryption.)</li>
+    <li>Each worker swaps its pointer at its next <b>quiescent point</b>: a moment between events when it holds no reference to the old table.</li>
+    <li>The gateway sends an <b>ACK</b> with version X+1.</li>
+    <li>Requests that started on the old snapshot finish on it (Envoy drains for up to about 60 seconds), then it is freed.</li>
+  </ol>
+
+  <h3>RCU in one paragraph</h3>
+  <p><b>RCU</b> stands for read-copy-update. Readers never lock. A writer makes a full copy, changes the copy, then publishes it by flipping one pointer, which is a single atomic step. Readers that grabbed the old pointer keep using the old copy safely; new readers get the new one. The old copy is freed only once no reader can still be using it. That is why the hot path stays lock-free even while config changes many times a minute.</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>The RCU idea in a few lines of pseudocode.</p>
+    <div class="code"><pre><code># writer (main thread), rare
+new_table = compile(routes_v43)        # copy + update, off the hot path
+for worker in workers:
+    worker.post(lambda: worker.set_table(new_table))   # flip in its own loop
+
+# reader (each worker), every request
+table = self.table                     # one pointer read, no lock
+route = table.match(request.path)      # uses one consistent snapshot</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>compile</dt><dd>all expensive work happens once, on the main thread</dd>
+      <dt>post</dt><dd>schedule the swap as an event inside the worker&rsquo;s own loop, so it happens between requests</dd>
+      <dt>self.table</dt><dd>a request keeps its local reference until it ends, even if the pointer flips meanwhile</dd>
+    </dl>
+    <p class="result"><b>So:</b> no request ever sees half of an old table and half of a new one.</p>
+  </div>
+
+  <h3>Three ways real gateways reload</h3>
+  <div class="compare">
+    <div style="--hue:var(--c8)"><h4>NGINX: SIGHUP</h4><p>The signal makes NGINX start new worker processes with the new config. Old workers stop accepting new connections and drain. <b>Risk:</b> long streams (WebSocket, SSE) without idle timeouts can outlive the shutdown deadline and get cut. Set <code>worker_shutdown_timeout</code> generously.</p></div>
+    <div style="--hue:var(--c9)"><h4>Envoy: xDS + RCU</h4><p>Versioned pushes with ACK/NACK; tables swap per thread at a quiescent point. Bad config never lands because NACK catches it first. For binary upgrades Envoy also has <b>hot restart</b> with explicit drain periods.</p></div>
+    <div style="--hue:var(--c6)"><h4>Kong: hybrid mode</h4><p>A database-backed control plane publishes config; data planes keep last-known-good in memory and keep serving if the control plane is offline. Bonus: smaller blast radius if one data-plane node is compromised, and regional data-plane groups without a database in every region.</p></div>
+  </div>
+  <div class="note tip"><span class="k">Fail open, by design</span><p>Because each gateway holds a full snapshot, a control-plane outage only freezes <i>changes</i>. Traffic keeps flowing. New route changes queue until the control plane is back. As long as the outage is shorter than your config-staleness tolerance, users notice nothing.</p></div>
+</section>
+
+
+<section class="chapter" id="api-gateway--ch10" style="--hue:var(--c10)">
+  <div class="ch-head"><div class="ch-num">10</div><div class="ch-label">Deep dive 3</div><h2>Two-tier rate limiting: fast and roughly right, then exact</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why a gateway combines a local counter with a shared Redis counter</li><li>A token-bucket Lua script you could deploy</li><li>AWS API Gateway&rsquo;s four throttling layers and the tier-inversion trap</li><li>The handbook exercise: sizing the Redis cluster, fully worked</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/api-gateway/#local-plus-distributed-rate-limiting">Read · HLD 8.50 Rate limiting</a></div>
+  <p>The full design of a rate limiter has its own lesson: <a href="#rate-limiter">Design a distributed rate limiter</a>. Here we care about one question: how does a gateway with 20 copies enforce &ldquo;1,000 requests per second per API key&rdquo; without adding a network call to every request?</p>
+
+  <div class="story"><p>A chain of coffee shops gives each customer 10 free coffees a month. Asking head office before every single cup would be slow. So each shop keeps its own tally and only phones head office when a customer gets close to the limit. Most customers drink two coffees and never trigger a call.</p></div>
+
+  <h3>The two tiers</h3>
+  <div class="compare">
+    <div style="--hue:var(--c6)"><h4>Local tier</h4><p>A token bucket per route/key inside each gateway thread. Costs nanoseconds, no network. <b>Drifts</b>: each gateway only sees its own traffic.</p></div>
+    <div style="--hue:var(--c10)"><h4>Global tier</h4><p>A Redis Lua script that atomically takes tokens from one shared bucket. Accurate across the fleet. About 0.5 ms to co-located Redis (the handbook quotes up to ~10 ms in less ideal setups).</p></div>
+  </div>
+  <p>At 100K RPS, the handbook notes that about 99% of requests are far under their quota and are approved locally in nanoseconds. Only requests near the boundary consult the global tier. One common way to decide &ldquo;near the boundary&rdquo; (<i>our illustration</i>): give each gateway a local share of the limit. With a 1,000 RPS key limit and 20 gateways, each gateway&rsquo;s local share is 1,000 &divide; 20 = 50 RPS. A key using less than its local share on this gateway is allowed straight away; once it goes past, the gateway asks Redis.</p>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 280" role="img" aria-label="Two-tier rate limit flow: request hits local bucket; if well under quota it is allowed in nanoseconds; if near the boundary the gateway runs a Lua script in Redis which allows or returns 429; if Redis is unreachable the gateway fails open">
+      <defs><marker id="apigw-a7" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="15" y="110" width="105" height="50" rx="10" class="d-box"/><text x="67" y="140" text-anchor="middle" class="d-tb">Request</text>
+      <line x1="120" y1="135" x2="157" y2="135" class="d-line" marker-end="url(#apigw-a7)"/>
+      <rect x="160" y="100" width="150" height="70" rx="10" class="d-soft"/><text x="235" y="128" text-anchor="middle" class="d-tb">Local bucket</text><text x="235" y="150" text-anchor="middle" class="d-ts">under local share?</text>
+      <line x1="235" y1="100" x2="235" y2="52" class="d-good" marker-end="url(#apigw-a7)"/>
+      <text x="245" y="80" class="d-ts">yes (~99%)</text>
+      <rect x="170" y="10" width="130" height="40" rx="10" class="d-box"/><text x="235" y="35" text-anchor="middle" class="d-t">allow, ~ns</text>
+      <line x1="310" y1="135" x2="377" y2="135" class="d-line" marker-end="url(#apigw-a7)"/>
+      <text x="343" y="127" text-anchor="middle" class="d-ts">no</text>
+      <rect x="380" y="100" width="150" height="70" rx="10" class="d-soft"/><text x="455" y="128" text-anchor="middle" class="d-tb">Redis Lua</text><text x="455" y="150" text-anchor="middle" class="d-ts">~0.5 ms, atomic</text>
+      <line x1="530" y1="120" x2="567" y2="75" class="d-good" marker-end="url(#apigw-a7)"/>
+      <rect x="560" y="40" width="110" height="40" rx="10" class="d-box"/><text x="615" y="65" text-anchor="middle" class="d-t">allow</text>
+      <line x1="530" y1="150" x2="567" y2="190" class="d-bad" marker-end="url(#apigw-a7)"/>
+      <rect x="560" y="180" width="110" height="40" rx="10" class="d-box"/><text x="615" y="205" text-anchor="middle" class="d-t">429</text>
+      <line x1="455" y1="170" x2="455" y2="222" class="d-line d-dash" marker-end="url(#apigw-a7)"/>
+      <rect x="350" y="225" width="210" height="50" rx="10" class="d-box"/><text x="455" y="244" text-anchor="middle" class="d-ts">Redis down or partitioned:</text><text x="455" y="265" text-anchor="middle" class="d-ts">fail open, alert, reconcile later</text>
+    </svg>
+    <figcaption>Most requests never leave the gateway. Only boundary cases pay the Redis round trip, and a Redis outage degrades accuracy, not availability.</figcaption>
+  </figure>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>A token-bucket check that runs atomically inside Redis (our own sketch; Redis runs a Lua script without interleaving other commands).</p>
+    <div class="code"><pre><code>-- KEYS[1] = "rate:{tenant42}:key_abc"
+-- ARGV: capacity, refill_per_sec, now_ms, cost
+local cap  = tonumber(ARGV[1])
+local rate = tonumber(ARGV[2])
+local now  = tonumber(ARGV[3])
+local cost = tonumber(ARGV[4])
+
+local b      = redis.call('HMGET', KEYS[1], 'tokens', 'ts')
+local tokens = tonumber(b[1]) or cap
+local ts     = tonumber(b[2]) or now
+
+tokens = math.min(cap, tokens + (now - ts) / 1000 * rate)  -- refill
+local allowed = 0
+if tokens &gt;= cost then
+  tokens  = tokens - cost
+  allowed = 1
+end
+redis.call('HSET', KEYS[1], 'tokens', tokens, 'ts', now)
+redis.call('PEXPIRE', KEYS[1], math.ceil(cap / rate * 1000) * 2)
+return { allowed, math.floor(tokens) }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>cap</dt><dd>bucket size, i.e. the biggest burst allowed</dd>
+      <dt>rate</dt><dd>tokens added per second, i.e. the steady limit</dd>
+      <dt>refill line</dt><dd>adds tokens for the time since the last call, never above <code>cap</code></dd>
+      <dt>PEXPIRE</dt><dd>idle buckets delete themselves, so Redis memory stays small</dd>
+      <dt>return</dt><dd>allowed (1/0) and tokens left, which become <code>X-RateLimit-Remaining</code></dd>
+    </dl>
+    <p class="result"><b>So:</b> one round trip, one atomic decision, no race between two gateways reading the same counter.</p>
+  </div>
+  <p>Worked example: cap = 1,000, rate = 1,000/s. A key used its whole bucket at time 0. A request arrives 250 ms later: refill = 0.25 s &times; 1,000 = 250 tokens, so 249 remain after this request.</p>
+
+  <h3>How AWS API Gateway layers its limits</h3>
+  <p>AWS API Gateway applies a token bucket at four layers: <b>AWS regional</b>, <b>per account</b> (default 10,000 RPS steady with a 5,000 burst), <b>per stage/method</b>, and <b>per client/API key</b> (usage plans). Over the limit, the client gets HTTP <code>429</code>. The most specific matching limit is applied, but it can never lift a client above a broader ceiling.</p>
+  <div class="note careful"><span class="k">The tier-inversion pitfall</span><p>A generous per-method limit does not override the account ceiling. And if you forget per-client limits, one API key can burn the entire account burst and starve every other customer. Always keep <b>per-client &lt; per-stage &lt; per-account &lt; regional</b>.</p></div>
+
+  <h3>Handbook exercise: size the Redis cluster</h3>
+  <p><b>Setup:</b> 20 gateway instances, each 50K RPS. Per-API-key limit 1,000 RPS. 10,000 active keys. Each global check is one Redis <code>EVAL</code>. A Redis shard handles 100K ops/s. Assume 5% of requests are near the boundary.</p>
+  <ol class="steps">
+    <li>Total traffic: 20 &times; 50,000 = 1,000,000 RPS.</li>
+    <li>Global-tier traffic: 5% &times; 1,000,000 = 50,000 ops/s.</li>
+    <li>Shards for capacity: 50,000 &divide; 100,000 = 0.5, so one shard with 50% headroom.</li>
+    <li>But one shard is one failure. For availability, use at least a 3-node Redis Cluster (or primary + 2 replicas).</li>
+    <li>Spike check: if the boundary share rises to 20% during a surge, that is 200,000 ops/s, which needs 2 primary shards.</li>
+    <li>Answer: a <b>3-shard Redis Cluster with replicas</b> covers both the spike and a node failure.</li>
+    <li>Without the local tier: all 1,000,000 RPS hit Redis = 1,000,000 &divide; 100,000 = 10+ shards, and Redis becomes a major cost line. The local tier is the real optimisation.</li>
+  </ol>
+</section>
+
+
+<section class="chapter" id="api-gateway--ch11" style="--hue:var(--c11)">
+  <div class="ch-head"><div class="ch-num">11</div><div class="ch-label">Deep dive 4</div><h2>Circuit breakers, outlier detection and retry budgets</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why one slow backend can take down the whole front door</li><li>Envoy&rsquo;s four outlier detectors, ejection times and the 10% cap</li><li>How retries multiply load, and the retry budget that fixes it</li><li>Netflix&rsquo;s connection explosion and deterministic subsetting</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/api-gateway/#per-upstream-circuit-breaking-and-outlier-detection">Read · HLD 8.50 Circuit breaking</a><a class="watch" href="https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/outlier">Read · Envoy outlier detection</a></div>
+  <p>The handbook makes a sharp point: a slow backend that fills the gateway&rsquo;s event loops is a <i>more common</i> outage than a quota breach. Use Little&rsquo;s law from <a href="#api-gateway--ch4">Chapter 4</a>. Normally 100K RPS &times; 0.05 s = 5,000 requests in flight. If one popular backend slows from 50 ms to 5 s and gets 20% of traffic, it alone holds 20,000 &times; 5 = 100,000 requests in flight: twenty times the normal total. Memory and connection limits run out, and healthy routes start failing too.</p>
+
+  <div class="story"><p>A circuit breaker in your house cuts the power when a wire overheats, before the house burns. After a while you flip it back on to test. If it trips again, the fault is still there.</p></div>
+
+  <h3>Three states</h3>
+  <figure class="figure">
+    <svg viewBox="0 0 680 270" role="img" aria-label="State diagram: Closed goes to Open after 5 consecutive 5xx; Open goes to Half-open when the ejection time expires; Half-open goes to Closed if a probe succeeds, or back to Open with the ejection count increased if it fails">
+      <defs><marker id="apigw-a8" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="30" y="100" width="150" height="70" rx="35" class="d-soft"/><text x="105" y="130" text-anchor="middle" class="d-tb">Closed</text><text x="105" y="150" text-anchor="middle" class="d-ts">host gets traffic</text>
+      <rect x="490" y="100" width="160" height="70" rx="35" class="d-box"/><text x="570" y="130" text-anchor="middle" class="d-tb">Open (ejected)</text><text x="570" y="150" text-anchor="middle" class="d-ts">no traffic</text>
+      <rect x="265" y="190" width="150" height="70" rx="35" class="d-box"/><text x="340" y="220" text-anchor="middle" class="d-tb">Half-open</text><text x="340" y="240" text-anchor="middle" class="d-ts">one probe</text>
+      <path d="M180,118 C300,60 380,60 490,118" class="d-bad" marker-end="url(#apigw-a8)"/>
+      <text x="335" y="58" text-anchor="middle" class="d-ts">5 consecutive 5xx</text>
+      <path d="M560,170 C540,215 470,228 418,226" class="d-line" marker-end="url(#apigw-a8)"/>
+      <text x="600" y="252" text-anchor="middle" class="d-ts">ejection time expires</text>
+      <path d="M265,226 C200,226 130,210 110,172" class="d-good" marker-end="url(#apigw-a8)"/>
+      <text x="60" y="252" class="d-ts">probe succeeds</text>
+      <path d="M380,190 C420,160 460,150 492,146" class="d-bad" marker-end="url(#apigw-a8)"/>
+      <text x="300" y="182" text-anchor="middle" class="d-ts">probe fails, count+1</text>
+      <text x="340" y="22" text-anchor="middle" class="d-th">CAP: never eject more than max_ejection_percent (10%) of hosts</text>
+    </svg>
+    <figcaption>Closed is healthy, open is ejected, half-open tests recovery. If the cap is reached, further failing hosts stay in rotation rather than emptying the cluster.</figcaption>
+  </figure>
+
+  <h3>Envoy outlier detection</h3>
+  <p>Envoy watches real responses (passive health checking) with four detectors: <b>consecutive 5xx</b>, <b>consecutive gateway failures</b> (502/503/504), <b>success rate</b> (a host much worse than its peers) and <b>failure percentage</b> (a host above a fixed failure share). An ejected host sits out for <code>base_ejection_time &times; ejection_count</code>, capped at <code>max_ejection_time</code>.</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Ejects a host after 5 straight 5xx errors, for longer each time, but never more than 10% of the cluster (config from the handbook).</p>
+    <div class="code"><pre><code>outlier_detection:
+  consecutive_5xx: 5
+  base_ejection_time: 30s
+  max_ejection_time: 300s
+  max_ejection_percent: 10
+  interval: 10s</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>consecutive_5xx</dt><dd>5 server errors in a row trip the breaker for that host</dd>
+      <dt>base_ejection_time</dt><dd>1st ejection 30 s, 2nd 60 s, 3rd 90 s &hellip;</dd>
+      <dt>max_ejection_time</dt><dd>&hellip; but never longer than 300 s (reached at the 10th ejection: 30 &times; 10)</dd>
+      <dt>max_ejection_percent</dt><dd>with 50 hosts, at most 5 can be ejected at once</dd>
+      <dt>interval</dt><dd>how often the analysis runs</dd>
+    </dl>
+    <p class="result"><b>So:</b> a flapping host is benched for longer and longer, and a cluster-wide problem cannot black out the whole cluster.</p>
+  </div>
+  <p><b>Why the 10% cap?</b> In a <b>correlated failure</b> (say, a shared database is slow, so <i>every</i> host returns errors), an uncapped breaker would eject everything and turn a partial outage into a total one. With the cap, at least 90% of hosts stay in rotation and some requests still succeed.</p>
+
+  <h3>Retries: helpful, until they multiply</h3>
+  <p>Retrying a failed request on another host often fixes a one-off error. But retries stack. If the client SDK tries 3 times and the gateway tries 3 times per client attempt, one user click can become 3 &times; 3 = 9 requests to a backend that is already sick. Netflix saw gateway plus client retries cause traffic amplification commonly of 2&ndash;4&times; during incidents.</p>
+  <p>The fixes from the handbook:</p>
+  <ul>
+    <li><b>Retry budget:</b> retries may be at most ~10% of successful requests. At 10,000 successful RPS, at most 1,000 retries per second, no matter how many requests fail.</li>
+    <li><b>Exponential backoff</b> with jitter: wait 100 ms, 200 ms, 400 ms&hellip; plus randomness, so retries do not arrive in waves.</li>
+    <li><b>Circuit-break on sustained errors</b>, so retries stop entirely while a backend is down.</li>
+    <li>Only retry <a href="#blocks-async">idempotent</a> requests (GET, or POST with an idempotency key).</li>
+  </ul>
+
+  <h3>Connections are not free: the mTLS explosion</h3>
+  <p>Each event loop keeps its own connection pool to every upstream host. A 16-core gateway in front of an 800-host service holds 16 &times; 800 = <b>12,800 connections per instance</b>. A fleet of 100 gateways: 12,800 &times; 100 = <b>1.28 million connections</b>. With mTLS each connection costs a handshake and memory on both sides.</p>
+  <p>Netflix fixed this with HTTP/2 multiplexing plus <b>deterministic subsetting</b>: each event loop talks to only a fixed slice of the upstream hosts, chosen with a well-spread number sequence (the van der Corput sequence, used by Google&rsquo;s Ringsteady algorithm) so every host still gets an even share. The result was a 10&times; drop in peak connections and 13 million fewer connections on one shard. <i>Illustration:</i> if each loop talked to 80 of the 800 hosts, one instance would hold 16 &times; 80 = 1,280 connections, ten times fewer.</p>
+</section>
+
+
+<section class="chapter" id="api-gateway--ch12" style="--hue:var(--c12)">
+  <div class="ch-head"><div class="ch-num">12</div><div class="ch-label">Deep dive 5</div><h2>Auth, TLS, tracing and service discovery</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Four ways to prove who a caller is, and what each costs on the hot path</li><li>TLS termination, mTLS upstream and certificate rotation over SDS</li><li>W3C trace context: the 55-character <code>traceparent</code> header</li><li>How gateways learn where services live: discovery, health checks, EDS</li></ul></div>
+
+  <h3>Authentication options</h3>
+  <div class="tbl"><table>
+    <tr><th>Method</th><th>How it works</th><th>Hot-path cost</th></tr>
+    <tr><td><b>JWT validation</b></td><td>Check the token&rsquo;s signature with the issuer&rsquo;s public key; read user ID and scopes from inside it; check expiry.</td><td>Local CPU only. Public keys (a JWKS document) are fetched and cached in the background.</td></tr>
+    <tr><td><b>API key lookup</b></td><td>Hash the key and look it up to find the client and its plan.</td><td>An in-memory cache in front of a key store; a miss costs one network call.</td></tr>
+    <tr><td><b>OAuth2 introspection</b></td><td>Ask the authorisation server &ldquo;is this opaque token valid?&rdquo;</td><td>A network call; cache results for a short TTL to keep it off most requests.</td></tr>
+    <tr><td><b>mTLS client certificate</b></td><td>The client proves identity during the TLS handshake. Identities can follow the SPIFFE standard.</td><td>Paid once per connection, not per request.</td></tr>
+  </table></div>
+  <p>Once the caller is known, the gateway passes identity upstream in trusted headers and strips any such headers the client tried to send itself, so nobody can pretend to be someone else.</p>
+
+  <h3>TLS termination and certificate rotation</h3>
+  <p>The gateway decrypts client TLS (it is the TLS <b>terminator</b>), then opens a <i>separate</i> mTLS connection to the service. In the architecture of <a href="#api-gateway--ch7">Chapter 7</a>, a certificate signer in the control plane issues short-lived certificates and pushes them to gateways over <b>SDS</b> (secret discovery service), so certificates rotate without restarts. TLS handshakes are the most expensive CPU work in the gateway; at 1,000 new connections per second (<a href="#api-gateway--ch4">Chapter 4</a>) session resumption saves most of that cost.</p>
+
+  <h3>Tracing: following one request across services</h3>
+  <p>A <b>trace</b> is the story of one request across all the services it touched. The <b>W3C Trace Context</b> standard passes it in a header called <code>traceparent</code>. The gateway must propagate it on every request (100% propagation), and records full timing <b>spans</b> for only a sample chosen at the start (head-based sampling).</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>The W3C example header: version, trace ID, parent span ID, flags.</p>
+    <div class="code"><pre><code>traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>00</dt><dd>version, 2 hex characters</dd>
+      <dt>4bf9&hellip;4736</dt><dd>trace ID, 32 hex characters, the same for every hop of this request</dd>
+      <dt>00f0&hellip;02b7</dt><dd>parent ID, 16 hex characters; the gateway may replace it with its own span ID when forwarding</dd>
+      <dt>01</dt><dd>flags, 2 hex characters; <code>01</code> means &ldquo;sampled&rdquo;</dd>
+    </dl>
+    <p class="result"><b>So:</b> 2 + 1 + 32 + 1 + 16 + 1 + 2 = 55 characters, always. Gateways must pass both <code>traceparent</code> and <code>tracestate</code>.</p>
+  </div>
+  <p>Metrics and traces leave the gateway asynchronously and land in a monitoring system; how that system stores and queries them is the subject of <a href="#metrics-monitoring">Design a metrics and monitoring system</a>.</p>
+
+  <h3>Service discovery: where is &ldquo;user-service&rdquo; right now?</h3>
+  <p>Service copies (pods) start, stop and move all day, and each gets a new IP. A <b>service registry</b> is the live address book. Copies <b>register</b> on start, send a <b>heartbeat</b> every few seconds (&ldquo;still alive&rdquo;), and are removed when they stop or when heartbeats stop arriving. Netflix Eureka&rsquo;s clients, for example, renew every 30 seconds and the server drops an instance after 90 seconds without a renewal; Consul supports <b>TTL checks</b> that mark a service critical if no update arrives within the TTL.</p>
+  <div class="compare">
+    <div style="--hue:var(--c12)"><h4>Active health checks</h4><p>Someone calls each copy&rsquo;s <code>/health</code> on a timer, or the copy reports in (heartbeat). Finds dead copies even with no traffic.</p></div>
+    <div style="--hue:var(--c11)"><h4>Passive health checks</h4><p>Watch real responses (outlier detection, <a href="#api-gateway--ch11">Chapter 11</a>). Reacts in seconds to a copy that is up but broken.</p></div>
+  </div>
+  <figure class="figure">
+    <svg viewBox="0 0 680 220" role="img" aria-label="Pods send heartbeats to the registry; the control plane watches the registry and pushes endpoint lists to gateways over EDS; gateways forward traffic to pods and eject bad ones passively">
+      <defs><marker id="apigw-a9" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="80" width="120" height="60" rx="10" class="d-box"/><text x="80" y="106" text-anchor="middle" class="d-tb">Pods</text><text x="80" y="126" text-anchor="middle" class="d-ts">user-svc &times; 12</text>
+      <rect x="200" y="80" width="120" height="60" rx="10" class="d-soft"/><text x="260" y="106" text-anchor="middle" class="d-tb">Registry</text><text x="260" y="126" text-anchor="middle" class="d-ts">leases + TTL</text>
+      <rect x="380" y="80" width="120" height="60" rx="10" class="d-box"/><text x="440" y="106" text-anchor="middle" class="d-tb">Control plane</text><text x="440" y="126" text-anchor="middle" class="d-ts">watches changes</text>
+      <rect x="560" y="80" width="105" height="60" rx="10" class="d-soft"/><text x="612" y="106" text-anchor="middle" class="d-tb">Gateways</text><text x="612" y="126" text-anchor="middle" class="d-ts">endpoint lists</text>
+      <line x1="140" y1="110" x2="197" y2="110" class="d-line" marker-end="url(#apigw-a9)"/><text x="168" y="100" text-anchor="middle" class="d-ts">heartbeat</text>
+      <line x1="320" y1="110" x2="377" y2="110" class="d-line" marker-end="url(#apigw-a9)"/><text x="348" y="100" text-anchor="middle" class="d-ts">watch</text>
+      <line x1="500" y1="110" x2="557" y2="110" class="d-hue" marker-end="url(#apigw-a9)"/><text x="528" y="100" text-anchor="middle" class="d-ts">EDS</text>
+      <path d="M612,140 C612,200 80,200 80,143" class="d-line d-dash" marker-end="url(#apigw-a9)"/>
+      <text x="346" y="196" text-anchor="middle" class="d-ts">real traffic; failing pods ejected passively (outlier detection)</text>
+      <text x="346" y="40" text-anchor="middle" class="d-th">ACTIVE: HEARTBEATS + TTL &#183; PASSIVE: OUTLIER DETECTION</text>
+    </svg>
+    <figcaption>Discovery feeds gateways their endpoint lists. Active heartbeats catch dead pods; passive outlier detection catches pods that are alive but failing. In a mesh, each sidecar reads the registry directly (that is the HLD-121 setup).</figcaption>
+  </figure>
+  <p>A registry is a good example of an <b>AP</b> system (see CAP in <a href="#blocks-data">Storing data</a>): it is better to hand out a slightly stale list than no list at all, because callers retry another copy if one fails. That is the exact consistency model of the Arena problem in <a href="#api-gateway--ch16">Chapter 16</a>.</p>
+</section>
+
+
+<section class="chapter" id="api-gateway--ch13" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">13</div><div class="ch-label">Real world</div><h2>Netflix Zuul 2: more than a million requests per second</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>How a production gateway fronting all of Netflix streaming is built</li><li>Filters in three phases, dynamic routing rules, and P2C load balancing with a utilisation signal</li><li>The mTLS connection crisis and its fix, with the numbers</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/api-gateway/#real-world-example">Read · HLD 8.50 Real-world example</a><a class="watch" href="https://netflixtechblog.com/open-sourcing-zuul-2-82ea476cb2b3">Read · Open Sourcing Zuul 2</a></div>
+  <p>Zuul 2 is the gateway in front of Netflix streaming traffic: over <b>1,000,000 requests per second</b> across <b>80+ clusters</b>, routing to roughly <b>100 backend service clusters</b>.</p>
+  <h3>How it is built</h3>
+  <ul>
+    <li><b>Netty, one event loop per core.</b> Each event loop has its own connection pool, so a request&rsquo;s whole life (in and out) stays on one thread. No context switching, no locks.</li>
+    <li><b>Filters in three phases:</b> <i>inbound</i> (before proxying: auth, routing decisions), <i>endpoint</i> (proxy to an origin, or answer directly with a static response), <i>outbound</i> (after the response: add headers, metrics).</li>
+    <li><b>Dynamic filters.</b> Filter logic is Groovy or Java that can be loaded at runtime, so service teams push routing rules themselves without a gateway deploy (&ldquo;self-service routing&rdquo;).</li>
+    <li><b>Load balancing:</b> choice-of-two (P2C) that uses instance health and utilisation. Origins send back a <code>utilization</code> header, and Zuul factors it into the score when choosing between the two candidates.</li>
+  </ul>
+  <h3>The mTLS connection crisis</h3>
+  <p>When Netflix turned on mTLS to origins, connection counts exploded, exactly as worked in <a href="#api-gateway--ch11">Chapter 11</a>: 12,800 upstream connections per Zuul instance for one 800-host origin, and 1.28 million across a 100-instance fleet. They applied Google&rsquo;s Ringsteady subsetting (van der Corput sequence) <i>per event loop</i>, not per instance. Results:</p>
+  <div class="tbl"><table>
+    <tr><th>Measure</th><th>Before</th><th>After</th></tr>
+    <tr><td>Peak connections</td><td>baseline</td><td>10&times; lower</td></tr>
+    <tr><td>Connections on one shard</td><td>baseline</td><td>13 million fewer</td></tr>
+    <tr><td>New connections per second per instance (churn)</td><td>thousands</td><td>about 60</td></tr>
+  </table></div>
+  <div class="note key"><span class="k">Lesson</span><p>&ldquo;Connections are free&rdquo; is wrong at scale. HTTP/2 multiplexing alone did not help, because origin clusters were so large that connections were rarely reused at steady state. Deterministic subsetting was the real fix.</p></div>
+</section>
+
+
+<section class="chapter" id="api-gateway--ch14" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">14</div><div class="ch-label">Scaling and failure</div><h2>What breaks at 10&times;, 100&times;, 1000&times;, and how the gateway survives</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The next bottleneck at each order of magnitude</li><li>Four failure modes and the exact behaviour in each</li><li>Security and abuse at the front door</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/api-gateway/#scaling-and-failure-modes">Read · HLD 8.50 Scaling and failure modes</a></div>
+
+  <h3>Growing up</h3>
+  <div class="tbl"><table>
+    <tr><th>Scale</th><th>What breaks</th><th>Fix</th></tr>
+    <tr><td>10&times; (1M RPS)</td><td>A single Redis instance for rate limiting saturates.</td><td>Shard rate-limit keys across a Redis Cluster; let the local tier decide ~99% of requests.</td></tr>
+    <tr><td>100&times; (10M RPS)</td><td>State-of-the-world xDS pushes melt the control plane.</td><td>Delta xDS with incremental updates; regional control-plane caches.</td></tr>
+    <tr><td>1000&times; (100M RPS)</td><td>The gateway fleet itself becomes the main cost.</td><td>Push auth and rate limiting to the edge (Cloudflare Workers, Fastly Compute) and shrink the gateway to a thin routing layer.</td></tr>
+  </table></div>
+
+  <h3>Four failures, four behaviours</h3>
+  <figure class="figure">
+    <svg viewBox="0 0 680 330" role="img" aria-label="Gateway in the centre with four failures around it: control plane outage leads to serving last-known-good config; Redis partition leads to fail open; slow upstream leads to host ejection capped at 10 percent; bad config push leads to NACK and keep old version">
+      <defs><marker id="apigw-a10" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="265" y="130" width="150" height="70" rx="14" class="d-soft"/><text x="340" y="160" text-anchor="middle" class="d-tb">Gateway fleet</text><text x="340" y="180" text-anchor="middle" class="d-ts">keeps serving</text>
+      <rect x="20" y="20" width="220" height="80" rx="10" class="d-box"/>
+      <text x="130" y="44" text-anchor="middle" class="d-tb">Control plane down</text>
+      <text x="130" y="66" text-anchor="middle" class="d-ts">serve last-known-good config;</text>
+      <text x="130" y="84" text-anchor="middle" class="d-ts">changes queue until recovery</text>
+      <rect x="440" y="20" width="220" height="80" rx="10" class="d-box"/>
+      <text x="550" y="44" text-anchor="middle" class="d-tb">Redis partitioned</text>
+      <text x="550" y="66" text-anchor="middle" class="d-ts">fail open; tenants may overrun</text>
+      <text x="550" y="84" text-anchor="middle" class="d-ts">quota 5&ndash;30 s; alert, reconcile</text>
+      <rect x="20" y="230" width="220" height="80" rx="10" class="d-box"/>
+      <text x="130" y="254" text-anchor="middle" class="d-tb">Upstream slow (p99 &gt; 5 s)</text>
+      <text x="130" y="276" text-anchor="middle" class="d-ts">eject after 5&times;5xx; healthy hosts</text>
+      <text x="130" y="294" text-anchor="middle" class="d-ts">absorb; cap ejection at 10%</text>
+      <rect x="440" y="230" width="220" height="80" rx="10" class="d-box"/>
+      <text x="550" y="254" text-anchor="middle" class="d-tb">Bad config pushed</text>
+      <text x="550" y="276" text-anchor="middle" class="d-ts">NACK with error_detail;</text>
+      <text x="550" y="294" text-anchor="middle" class="d-ts">previous version keeps running</text>
+      <line x1="240" y1="80" x2="285" y2="127" class="d-bad" marker-end="url(#apigw-a10)"/>
+      <line x1="440" y1="80" x2="395" y2="127" class="d-bad" marker-end="url(#apigw-a10)"/>
+      <line x1="240" y1="250" x2="285" y2="203" class="d-bad" marker-end="url(#apigw-a10)"/>
+      <line x1="440" y1="250" x2="395" y2="203" class="d-bad" marker-end="url(#apigw-a10)"/>
+    </svg>
+    <figcaption>Each failure degrades one property (freshness, accuracy, capacity) while the forward path stays up.</figcaption>
+  </figure>
+  <ol class="steps">
+    <li><b>Control-plane outage.</b> Gateways keep serving on last-known-good config. New route changes wait. No user impact if the outage is shorter than the config-staleness SLA.</li>
+    <li><b>Slow upstream (p99 above 5 s).</b> The breaker ejects a host after 5 consecutive 5xx; the remaining hosts take its traffic. If the whole cluster is slow, ejection stops at 10% so the cluster is never blacked out. Timeouts per route stop requests from waiting forever.</li>
+    <li><b>Redis rate-limit partition.</b> The gateway fails open (allows requests). Noisy tenants may exceed quota for 5&ndash;30 seconds. An alert fires; monthly reconciliation catches the difference.</li>
+    <li><b>Bad config push.</b> The gateway NACKs and keeps the previous version. The control plane logs <code>error_detail</code> for operators.</li>
+  </ol>
+  <p>Two more worth naming in an interview: <b>losing a whole availability zone</b> (the L4 balancer stops sending to that zone&rsquo;s gateways; the sizing in <a href="#api-gateway--ch4">Chapter 4</a> leaves room for exactly this) and <b>losing the service registry</b> (gateways keep their last endpoint lists and rely on outlier detection; see <a href="#api-gateway--ch16">Chapter 16</a>).</p>
+
+  <h3>Security and abuse at the front door</h3>
+  <ul>
+    <li><b>Strip spoofable headers</b> (identity, <code>X-Forwarded-*</code>) from client requests before adding trusted ones.</li>
+    <li><b>Connection limits per client IP</b> (Envoy&rsquo;s connection-limit filter) plus per-client rate limits, so one client cannot hold all connections or all request capacity.</li>
+    <li><b>Request size and time limits</b>, so slow-upload attacks cannot pin event loops.</li>
+    <li><b>Keep plugins sandboxed</b> (WebAssembly, Lua) and reviewed: they run on every request with access to secrets.</li>
+    <li><b>Short-lived certificates</b> rotated by SDS; Kong hybrid mode shows the value of data planes holding no database credentials.</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="api-gateway--ch15" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">15</div><div class="ch-label">Trade-offs</div><h2>Choosing a gateway, build vs buy, and common mistakes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Seven gateway products compared, and when each fits</li><li>The build-vs-buy cost maths, worked from AWS&rsquo;s own pricing example</li><li>A design-decision trade-off table and six common mistakes</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/api-gateway/#trade-offs">Read · HLD 8.50 Trade-offs</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/api-gateway/#common-pitfalls">Read · HLD 8.50 Pitfalls</a></div>
+
+  <h3>Which gateway?</h3>
+  <div class="tbl"><table>
+    <tr><th>Gateway</th><th>Strengths</th><th>Weaknesses</th><th>When to use</th></tr>
+    <tr><td><b>Envoy</b></td><td>CNCF standard, L3&ndash;L7, lock-free thread-per-core, xDS and mesh-ready, Delta xDS for 10K+ clusters</td><td>Complex YAML; steep learning curve</td><td>Cloud-native, service mesh, &gt;100K RPS</td></tr>
+    <tr><td><b>Kong</b></td><td>Plugin-rich, admin UI, hybrid mode, OpenResty compatible</td><td>NGINX/Lua base, older architecture; a database per data plane in traditional mode</td><td>SaaS that needs a plugin marketplace</td></tr>
+    <tr><td><b>AWS API Gateway</b></td><td>Fully managed, Lambda integration, four-tier throttling, free tier</td><td>Vendor lock-in; 10K RPS default throttle (soft, can be raised); expensive at volume</td><td>AWS-native serverless, low-ops teams</td></tr>
+    <tr><td><b>NGINX + Lua</b></td><td>Mature, fast; SIGHUP reload well understood</td><td>Not mesh-native; reload can drop long streams</td><td>Bespoke on-prem, existing NGINX skills</td></tr>
+    <tr><td><b>Cloudflare Workers</b></td><td>V8 isolates, ~5 ms cold start, ~3 MB baseline memory, 330+ cities</td><td>JS/TS/WASM only; limited long-running compute</td><td>Edge routing, WAF, A/B, auth at the edge</td></tr>
+    <tr><td><b>Fastly Compute</b></td><td>WebAssembly (Wasmtime), sub-ms edge execution, any language that compiles to WASM</td><td>Smaller ecosystem; VCL legacy</td><td>Low-latency edge logic in Rust, Go, C++</td></tr>
+    <tr><td><b>Traefik</b></td><td>Easy Kubernetes ingress, auto-discovery, Gateway API support</td><td>Less mature for complex routing</td><td>K8s ingress for small and medium fleets</td></tr>
+  </table></div>
+
+  <h3>Build vs buy, with real numbers</h3>
+  <p>The handbook calls this the single biggest meta-decision. AWS&rsquo;s own pricing example puts 15 billion REST requests a month at about <b>$36,353</b> in request fees alone (before data transfer and caching). Using the handbook&rsquo;s tier prices ($3.50 per million for the first 333M, $2.80 for the next 667M, $2.38 above 1B):</p>
+  <ol class="steps">
+    <li>First 333M: 333 &times; $3.50 = $1,165.50</li>
+    <li>Next 667M: 667 &times; $2.80 = $1,867.60</li>
+    <li>Remaining 14,000M: 14,000 &times; $2.38 = $33,320.00</li>
+    <li>Total: $1,165.50 + $1,867.60 + $33,320.00 = <b>$36,353.10</b> per month</li>
+  </ol>
+  <p>Now 10 billion requests <i>a day</i> = 300 billion a month. At the same three tiers: $1,165.50 + $1,867.60 + 299,000 &times; $2.38 ($711,620) &asymp; <b>$714,650 a month</b>, which is the handbook&rsquo;s &ldquo;over $700K&rdquo;. AWS&rsquo;s pricing page may list further volume discounts at that size, so check it; the order of magnitude is the point. Compare with the nine self-run gateway machines sized in <a href="#api-gateway--ch4">Chapter 4</a> for that same 10B/day: at that scale a self-managed Envoy fleet pays for itself within weeks. Below about 100M requests a month, the managed option wins on operations cost.</p>
+  <p>The same front-door pattern shows up for language models: an LLM gateway adds per-token cost tracking, model routing and semantic caching on top of everything here. See <a href="#llm-gateway">Design an LLM gateway</a>.</p>
+
+  <h3>Design decisions in one table</h3>
+  <div class="tbl"><table>
+    <tr><th>Choice</th><th>Why</th><th>What we give up</th><th>Alternative</th></tr>
+    <tr><td>Separate control and data plane</td><td>Data plane stays fast and survives CP outages</td><td>Config is eventually consistent (seconds)</td><td>Gateway reads a DB per request (simple, slow, fragile)</td></tr>
+    <tr><td>Radix-tree routing</td><td>Match cost independent of route count</td><td>No arbitrary regex routes</td><td>Ordered regex list (flexible, O(N))</td></tr>
+    <tr><td>Two-tier rate limits</td><td>Nanosecond decisions for ~99% of requests</td><td>Small over-admission at the boundary</td><td>Redis on every request (exact, +0.5 ms, 10&times; Redis cost)</td></tr>
+    <tr><td>Fail open on Redis / CP loss</td><td>Availability of the front door</td><td>Quota accuracy and freshness for a while</td><td>Fail closed (safer for paid quotas, but an outage)</td></tr>
+    <tr><td>Outlier detection with a 10% cap</td><td>Stops one bad host hurting everyone</td><td>Some bad hosts stay in rotation in a correlated failure</td><td>No cap (risk of total blackout)</td></tr>
+    <tr><td>Retry budget 10%</td><td>Prevents retry storms</td><td>Some failures surface to users</td><td>Fixed retry counts (amplify 2&ndash;4&times; in incidents)</td></tr>
+    <tr><td>Delta xDS</td><td>Scales to 10K+ clusters</td><td>More complex client state tracking</td><td>State-of-the-world (simple, melts at scale)</td></tr>
+  </table></div>
+
+  <h3>Common mistakes</h3>
+  <div class="note careful"><span class="k">1 · Full-state xDS explosion</span><p>One cluster change resends all N clusters to all M gateways. Use Delta xDS for CDS/EDS/LDS.</p></div>
+  <div class="note careful"><span class="k">2 · Connection explosion on mTLS</span><p>16 cores &times; 800 origins = 12,800 connections per instance. Use HTTP/2 plus deterministic subsetting.</p></div>
+  <div class="note careful"><span class="k">3 · &ldquo;Hitless&rdquo; reload that drops streams</span><p>NGINX SIGHUP can kill WebSocket/SSE connections that outlive the worker shutdown deadline. Set <code>worker_shutdown_timeout</code> generously or use Envoy hot restart with drain periods.</p></div>
+  <div class="note careful"><span class="k">4 · Unbounded retries</span><p>Gateway retries plus client retries multiply load on a failing backend (commonly 2&ndash;4&times;, up to 9&times; with 3&times;3 attempts). Cap retries at 10% of successes with exponential backoff.</p></div>
+  <div class="note careful"><span class="k">5 · Rate-limit tier inversion</span><p>A lenient per-method limit does not override the account ceiling; a key without its own limit can burn the whole account burst. Per-client &lt; per-stage &lt; per-account.</p></div>
+  <div class="note careful"><span class="k">6 · Wildcard regex routes</span><p>One <code>/.*</code> forces an O(N) scan. Use prefix matchers and captured segments.</p></div>
+</section>
+
+
+<section class="chapter" id="api-gateway--ch16" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">16</div><div class="ch-label">Practice</div><h2>Solve it on HLD Arena: HLD-121 service discovery registry</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The problem restated in plain words, with all three sample test cases and the three load waves</li><li>Our full solution with HLD Arena&rsquo;s component names, sized for every case and the 68K RPS peak</li><li>Latency budget, availability maths, chaos survival, FR mapping, and a cost table under the $4,900/month cap</li><li>A ready-to-paste design write-up</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://www.hldarena.com/problems/service-discovery-registry">Practice · HLD-121 on HLD Arena</a></div>
+
+  <div class="arena"><span class="k">The spec, in plain words</span>
+    <p><b>HLD-121 &middot; Microservice Health-Check &amp; Service Discovery Registry</b> &middot; Easy &middot; category <i>Coordination &amp; IDs</i> &middot; relevant practice for <b>Google</b> &middot; <b>500 points</b> &middot; 7 test cases (3 sample + 4 hidden).</p>
+    <p><b>Summary:</b> design a Consul / Netflix Eureka-style registry. Pods of thousands of microservices send continuous heartbeats; sidecar proxies make high-QPS lookups of &ldquo;which pods of service X are healthy right now?&rdquo;.</p>
+    <p><b>Scale:</b> steady mesh traffic of <b>20,000 lookups/s + 4,500 heartbeats/s</b>; a cluster-rollout surge of <b>56,000 lookups/s + 12,000 heartbeats/s</b>; an active working set of <b>6 GB</b> of live pod leases; reads concentrate heavily on core services such as auth and gateway.</p>
+    <p><b>SLO:</b> p99 &le; <b>32 ms</b>, availability &ge; <b>99.5%</b>. <b>Budget:</b> &le; <b>$4,900 per month</b>.</p>
+    <p><b>Consistency model:</b> AP-first, bounded eventual discovery. A stale endpoint window under 3 seconds is fine, because clients retry another endpoint when one fails.</p>
+    <ul>
+      <li><b>FR-1</b> <code>POST /registry/{service_name}/heartbeat</code>: renew a pod&rsquo;s lease TTL and health status.</li>
+      <li><b>FR-2</b> <code>GET /registry/{service_name}/endpoints</code>: return the healthy pod IP:port list to sidecars.</li>
+      <li><b>FR-3</b> <code>DELETE /registry/{service_name}/heartbeat</code>: release cancelled or expired leases atomically and immediately refresh cached availability.</li>
+      <li><b>FR-4</b> Sidecar discovery reads stay available when a primary registry shard crashes.</li>
+    </ul>
+    <p><b>Public hints</b> (paraphrased): build Client &rarr; Load Balancer &rarr; Service &rarr; Message Queue &rarr; SQL/NoSQL DB with a Cache on hot reads; give the cache at least 6 GB of RAM; partition the database on <code>service_name</code> with Multi-AZ and one synchronous replica.</p>
+  </div>
+  <div class="note key"><span class="k">Label</span><p>Our solution &mdash; written for these notes, not HLD Arena&rsquo;s official editorial.</p></div>
+
+  <h3>a) What the problem really asks</h3>
+  <p>Two kinds of traffic hit the registry. <b>Writes</b> are heartbeats: small, steady, one every few seconds per pod, with bursts when autoscaling starts and stops pods. <b>Reads</b> are endpoint lookups by sidecars: about four times as many, and very uneven, because everybody looks up auth and the gateway. The data is <b>soft</b>: if it were all lost, every pod would re-announce itself within one heartbeat interval. So we optimise for <b>always answering reads fast from memory</b>, accept a little staleness, keep the database off the read path, and stay inside a fixed monthly budget.</p>
+
+  <h3>b) Test cases and load waves</h3>
+  <div class="tbl"><table>
+    <tr><th>Case</th><th>Read RPS</th><th>Write RPS</th><th>Key skew</th><th>Chaos fault</th><th>Pass criteria</th></tr>
+    <tr><td>Sample 1 &middot; Smoke &amp; API contract</td><td>2,000</td><td>400</td><td>Uniform (low)</td><td>None</td><td>p99 &le; 64 ms; &ge; 99.5%; valid Client &rarr; Compute &rarr; Storage topology</td></tr>
+    <tr><td>Sample 2 &middot; Baseline steady state</td><td>20,000</td><td>4,500</td><td>Normal production skew</td><td>None</td><td>p99 &le; 32 ms; &ge; 99.5%</td></tr>
+    <tr><td>Sample 3 &middot; Monthly budget gate</td><td>20,000</td><td>4,500</td><td>Baseline provisioned cost</td><td>None (cost audit)</td><td>p99 &le; 32 ms; &ge; 99.5%; estimated cluster + egress cost &le; $4,900/month</td></tr>
+  </table></div>
+  <p>Each run follows three 20-second <b>waves</b>, which also describe what the four hidden cases most likely test (our inference):</p>
+  <div class="tbl"><table>
+    <tr><th>Wave</th><th>Time</th><th>Load</th><th>What it tests</th></tr>
+    <tr><td>1 &middot; Sidecar polls &amp; heartbeats</td><td>0&ndash;20 s</td><td>baseline (20K reads / 4.5K writes)</td><td>steady p99 and availability</td></tr>
+    <tr><td>2 &middot; Autoscaling pod churn</td><td>20&ndash;40 s</td><td>burst with skew: 68K RPS (56K reads / 12K writes), hot auth/gateway keys</td><td>static headroom (20 s is too short for autoscaling to react), hot-key handling</td></tr>
+    <tr><td>3 &middot; Registry primary node crash</td><td>40&ndash;60 s</td><td>baseline + a primary store node dies</td><td>FR-4: reads stay up, p99 holds through failover</td></tr>
+  </table></div>
+
+  <h3>c) Our solution: components and how they connect</h3>
+  <p>Using HLD Arena&rsquo;s whiteboard names, following the hinted shape:</p>
+  <ul>
+    <li><b>Client</b>: pods (send heartbeats every 5 s, <i>assumed</i>) and their sidecars (read endpoints). Sidecars keep their last good list and retry another endpoint on failure.</li>
+    <li><b>Load Balancer</b>: internal, zone-aware (prefers a registry node in the caller&rsquo;s own AZ, which also cuts cross-AZ traffic cost).</li>
+    <li><b>Service &middot; Registry API</b>: 12 stateless nodes, 4 per AZ. Each keeps a 500 ms in-process cache of endpoint lists with <b>single-flight</b> (one refresh per key per node; other requests wait for it) and a last-known-good copy.</li>
+    <li><b>Cache</b> (Redis Cluster, 3 primaries + 3 replicas in other AZs, 6.5 GB nodes = 19.5 GB of RAM for the 6 GB working set): the <b>authoritative hot lease table</b>. One sorted set per service: member = <code>instance_id|ip:port|status</code>, score = <code>expires_at</code>. A read takes only members with score &gt; now, so an expired pod vanishes the instant its lease ends.</li>
+    <li><b>Queue / Stream</b> (3 small brokers): topic <code>lease-updates</code> (every heartbeat and release, keyed by <code>service_name</code>, 12 partitions) and topic <code>registry-changes</code> (only real changes, used to drop node caches and wake long-pollers).</li>
+    <li><b>Service &middot; Lease writer</b>: 2 small workers that consume <code>lease-updates</code> and write to the database in batches of ~500 rows.</li>
+    <li><b>SQL DB</b> (PostgreSQL, Multi-AZ primary + 1 synchronous standby, hash-partitioned on <code>service_name</code>): durable lease records. Used to rebuild Redis and as the last read fallback.</li>
+  </ul>
+  <p>Deliberately left out: <b>DNS / Edge CDN</b> (internal traffic; health data must be under 3 s old), <b>API Gateway</b> (an extra hop and cost for internal mTLS traffic; the load balancer and mTLS suffice), <b>Lock / Consensus</b> (expiry is enforced by the score filter on read and cleanup is idempotent, so no leader is needed), <b>Search Index</b>, <b>Object Store</b>.</p>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 410" role="img" aria-label="HLD-121 topology: pods and sidecars call a zone-aware load balancer, which spreads to twelve registry service nodes across three zones; services read and write a Redis cluster with three primaries and three replicas; heartbeats are also published to a stream, consumed by lease writers that batch-write to a Multi-AZ PostgreSQL partitioned by service name; change events invalidate node caches and wake watchers">
+      <defs><marker id="apigw-a11" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="15" y="60" width="120" height="110" rx="12" class="d-box"/>
+      <text x="75" y="84" text-anchor="middle" class="d-tb">Client</text>
+      <text x="75" y="104" text-anchor="middle" class="d-ts">pods: heartbeat</text>
+      <text x="75" y="122" text-anchor="middle" class="d-ts">sidecars: GET</text>
+      <text x="75" y="141" text-anchor="middle" class="d-ts">keep last list,</text>
+      <text x="75" y="160" text-anchor="middle" class="d-ts">retry on failure</text>
+      <rect x="170" y="85" width="105" height="60" rx="10" class="d-box"/><text x="222" y="108" text-anchor="middle" class="d-tb">Load</text><text x="222" y="131" text-anchor="middle" class="d-tb">Balancer</text>
+      <line x1="135" y1="115" x2="167" y2="115" class="d-line" marker-end="url(#apigw-a11)"/>
+      <rect x="310" y="20" width="160" height="190" rx="14" class="d-soft"/>
+      <text x="390" y="42" text-anchor="middle" class="d-th">SERVICE (REGISTRY API)</text>
+      <rect x="325" y="55" width="130" height="42" rx="8" class="d-box"/><text x="390" y="74" text-anchor="middle" class="d-t">4 nodes AZ-a</text><text x="390" y="90" text-anchor="middle" class="d-tm">local cache 500 ms</text>
+      <rect x="325" y="105" width="130" height="42" rx="8" class="d-box"/><text x="390" y="124" text-anchor="middle" class="d-t">4 nodes AZ-b</text><text x="390" y="140" text-anchor="middle" class="d-tm">single-flight</text>
+      <rect x="325" y="155" width="130" height="42" rx="8" class="d-box"/><text x="390" y="174" text-anchor="middle" class="d-t">4 nodes AZ-c</text><text x="390" y="190" text-anchor="middle" class="d-tm">last-known-good</text>
+      <line x1="275" y1="115" x2="307" y2="115" class="d-line" marker-end="url(#apigw-a11)"/>
+      <rect x="520" y="20" width="165" height="120" rx="12" class="d-box"/>
+      <text x="602" y="42" text-anchor="middle" class="d-th">CACHE (REDIS CLUSTER)</text>
+      <text x="602" y="64" text-anchor="middle" class="d-tm">ep:{svc} sorted set</text>
+      <text x="602" y="82" text-anchor="middle" class="d-tm">score = expires_at</text>
+      <text x="602" y="104" text-anchor="middle" class="d-ts">3 primaries + 3 replicas</text>
+      <text x="602" y="122" text-anchor="middle" class="d-ts">19.5 GB RAM for 6 GB</text>
+      <line x1="470" y1="80" x2="517" y2="80" class="d-hue" marker-end="url(#apigw-a11)"/>
+      <text x="494" y="72" text-anchor="middle" class="d-ts">r/w</text>
+      <rect x="300" y="270" width="180" height="70" rx="12" class="d-box"/>
+      <text x="390" y="292" text-anchor="middle" class="d-th">QUEUE / STREAM</text>
+      <text x="390" y="312" text-anchor="middle" class="d-ts">lease-updates (12 parts)</text>
+      <text x="390" y="330" text-anchor="middle" class="d-ts">registry-changes</text>
+      <line x1="370" y1="210" x2="370" y2="267" class="d-line" marker-end="url(#apigw-a11)"/>
+      <text x="364" y="244" text-anchor="end" class="d-ts">publish</text>
+      <line x1="410" y1="267" x2="410" y2="213" class="d-line d-dash" marker-end="url(#apigw-a11)"/>
+      <text x="416" y="244" class="d-ts">invalidate</text>
+      <rect x="520" y="170" width="165" height="60" rx="12" class="d-soft"/>
+      <text x="602" y="194" text-anchor="middle" class="d-tb">Lease writer</text>
+      <text x="602" y="214" text-anchor="middle" class="d-ts">batches of ~500 rows</text>
+      <path d="M480,290 C510,290 520,250 560,233" class="d-line" marker-end="url(#apigw-a11)"/>
+      <rect x="520" y="280" width="165" height="80" rx="12" class="d-box"/>
+      <text x="602" y="300" text-anchor="middle" class="d-th">SQL DB</text>
+      <text x="602" y="319" text-anchor="middle" class="d-ts">Postgres Multi-AZ + sync</text>
+      <text x="602" y="337" text-anchor="middle" class="d-ts">standby; hash-partitioned</text>
+      <text x="602" y="355" text-anchor="middle" class="d-ts">on service_name</text>
+      <line x1="660" y1="230" x2="660" y2="277" class="d-line" marker-end="url(#apigw-a11)"/>
+      <path d="M300,320 C150,320 75,260 75,173" class="d-line d-dash" marker-end="url(#apigw-a11)"/>
+      <text x="190" y="372" text-anchor="middle" class="d-ts">wake long-poll watchers</text>
+      <text x="390" y="398" text-anchor="middle" class="d-ts">read order: local cache &rarr; Redis primary &rarr; replica &rarr; SQL &rarr; last-known-good</text>
+    </svg>
+    <figcaption>Heartbeats land in Redis synchronously (so reads see them) and in the stream for durable, batched storage. Reads never touch the database unless every Redis copy of a shard is gone.</figcaption>
+  </figure>
+
+  <h4>The heartbeat (write) path, FR-1</h4>
+  <ol class="steps">
+    <li>A pod sends <code>POST /registry/user-svc/heartbeat</code> with <code>{instance_id, ip, port, status, ttl_s: 15}</code> every 5 s (3 missed beats = dead; both numbers <i>assumed</i>).</li>
+    <li>The registry node runs <code>ZADD ep:{user-svc} &lt;now+15s&gt; &lt;member&gt;</code> on the Redis primary and publishes the heartbeat to <code>lease-updates</code> (key <code>user-svc</code>), in parallel.</li>
+    <li>If its local view shows a new pod or a changed status, it also publishes to <code>registry-changes</code>.</li>
+    <li>It replies <code>200 {lease_expires_at, version}</code>. The lease writer later upserts the row into Postgres in a batch.</li>
+  </ol>
+  <h4>The lookup (read) path, FR-2</h4>
+  <ol class="steps">
+    <li>A sidecar sends <code>GET /registry/user-svc/endpoints</code> (optionally <code>?index=41&amp;wait=30s</code> to long-poll for a change).</li>
+    <li>The node checks its in-process cache (500 ms, or until a change event drops the entry). For hot services like auth this answers almost every request.</li>
+    <li>Miss: <code>ZRANGEBYSCORE ep:{user-svc} &lt;now&gt; +inf</code> on the Redis primary: only unexpired, healthy members.</li>
+    <li>Shard unreachable: read the replica, then Postgres (<code>expires_at &gt; now</code>, from the <code>service_name</code> partition), then last-known-good with a stale header.</li>
+    <li>Reply <code>200 {version, endpoints: ["10.0.3.7:8080", &hellip;]}</code>.</li>
+  </ol>
+  <h4>The release path, FR-3</h4>
+  <ol class="steps">
+    <li>A pod shutting down sends <code>DELETE /registry/user-svc/heartbeat</code> with its <code>instance_id</code>.</li>
+    <li>One Redis Lua script removes the member <i>and</i> bumps <code>ver:{user-svc}</code> atomically (both keys share the hash tag <code>{user-svc}</code>, so they live on one shard).</li>
+    <li>The node publishes the release to <code>lease-updates</code> (the writer deletes the row) and a <code>removed</code> event to <code>registry-changes</code>; every node drops its cached list and wakes watchers. Readers stop seeing the pod within milliseconds, worst case one 500 ms local-cache window.</li>
+    <li>Expired leases need no call: the score filter hides them on the next read. A periodic, idempotent <code>ZREMRANGEBYSCORE ep:{svc} -inf &lt;now&gt;</code> only frees memory and emits <code>expired</code> events.</li>
+  </ol>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>FR-3&rsquo;s atomic release, as a Redis Lua script (our sketch).</p>
+    <div class="code"><pre><code>-- KEYS[1] = "ep:{user-svc}", KEYS[2] = "ver:{user-svc}"
+-- ARGV[1] = member to remove
+local removed = redis.call('ZREM', KEYS[1], ARGV[1])
+local ver = redis.call('INCR', KEYS[2])
+return { removed, ver }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>{user-svc}</dt><dd>the hash tag puts both keys on one Redis Cluster shard, which a multi-key script requires</dd>
+      <dt>ZREM</dt><dd>removes the pod from the live set; returns 1 if it was there, 0 if already gone (so a repeated DELETE is harmless)</dd>
+      <dt>INCR</dt><dd>a new version number that long-polling sidecars and node caches compare against</dd>
+    </dl>
+    <p class="result"><b>So:</b> no reader can see the pod gone but the version unchanged, or the other way round.</p>
+  </div>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>The lease writer&rsquo;s table and batched upsert (our sketch).</p>
+    <div class="code"><pre><code>CREATE TABLE leases (
+  service_name TEXT NOT NULL,
+  instance_id  TEXT NOT NULL,
+  addr         TEXT NOT NULL,           -- ip:port
+  status       TEXT NOT NULL,
+  expires_at   TIMESTAMPTZ NOT NULL,
+  PRIMARY KEY (service_name, instance_id)
+) PARTITION BY HASH (service_name);     -- e.g. 16 partitions
+
+INSERT INTO leases (service_name, instance_id, addr, status, expires_at)
+VALUES (...), (...), ...                -- ~500 heartbeats per statement
+ON CONFLICT (service_name, instance_id)
+DO UPDATE SET addr = EXCLUDED.addr, status = EXCLUDED.status,
+              expires_at = GREATEST(leases.expires_at, EXCLUDED.expires_at);</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>PARTITION BY HASH</dt><dd>the hinted partitioning on <code>service_name</code>: one service&rsquo;s leases sit together, so the fallback read scans one small partition</dd>
+      <dt>~500 rows per statement</dt><dd>12,000 heartbeats/s become ~24 statements/s, which a modest primary handles</dd>
+      <dt>GREATEST</dt><dd>if batches arrive out of order, an older heartbeat can never shorten a newer lease</dd>
+    </dl>
+    <p class="result"><b>So:</b> heartbeat bursts hit the queue, not the database; the database sees a smooth, batched stream.</p>
+  </div>
+
+  <h3>d) Sizing for every case and the peak</h3>
+  <p>Assumptions (all <i>assumed</i>, not measured): a 4 vCPU registry node serves 8,000 small requests/s; a Redis shard handles 100,000 ops/s (the handbook&rsquo;s figure from <a href="#api-gateway--ch10">Chapter 10</a>); a 4 vCPU Postgres primary absorbs ~15,000 row upserts/s in batches; a small broker handles 10 MB/s; heartbeats every 5 s; ~300 B per heartbeat message; ~500 B per endpoints response.</p>
+  <div class="tbl"><table>
+    <tr><th>Item</th><th>Sample 1 (2K r / 400 w)</th><th>Samples 2&ndash;3 (20K r / 4.5K w)</th><th>Wave 2 peak (56K r / 12K w)</th></tr>
+    <tr><td>Pods implied (writes &times; 5 s)</td><td>2,000</td><td>22,500</td><td>60,000 during churn</td></tr>
+    <tr><td>Registry nodes (12 static, 96K RPS capacity)</td><td>2,400 &divide; 96,000 = 3% busy (3 nodes would do)</td><td>24,500 &divide; 96,000 = 26% busy</td><td>68,000 &divide; 96,000 = 71% busy</td></tr>
+    <tr><td>&hellip; after losing an AZ (8 nodes, 64K)</td><td>4%</td><td>38%</td><td>not required (the crash is in wave 3, at baseline)</td></tr>
+    <tr><td>Redis ops/s (3 shards, 300K)</td><td>&le; 2,400</td><td>&le; 24,500 (8%)</td><td>&le; 68,000 (23%); hot keys absorbed locally</td></tr>
+    <tr><td>Hot key (auth gets ~40% of reads, <i>assumed</i>)</td><td>&mdash;</td><td>8,000 reads/s &rarr; 12 nodes &times; 2 refreshes/s = 24 Redis reads/s</td><td>22,400 reads/s &rarr; still ~24 Redis reads/s</td></tr>
+    <tr><td>Redis memory</td><td colspan="3">6 GB working set &divide; 3 primaries = 2 GB each on 6.5 GB nodes: about 3&times; headroom for overhead and growth; replicas mirror it</td></tr>
+    <tr><td>Stream throughput</td><td>400 &times; 300 B = 0.12 MB/s</td><td>4,500 &times; 300 B = 1.35 MB/s</td><td>12,000 &times; 300 B = 3.6 MB/s (3 brokers, 12 partitions)</td></tr>
+    <tr><td>Postgres row upserts</td><td>400/s</td><td>4,500/s (30%)</td><td>12,000/s (80%); the queue buffers anything above</td></tr>
+  </table></div>
+  <p>Why 12 nodes for a 24,500 RPS baseline? Wave 2 lasts only 20 seconds, far too short for autoscaling (minutes) to add capacity. So we provision statically for the 68K burst at about 70% and let autoscaling add nodes only for long surges.</p>
+
+  <h3>e) Latency budget and availability</h3>
+  <p>Per-hop p99 values are <i>assumed</i> for one region. Adding p99s gives an upper bound.</p>
+  <div class="tbl"><table>
+    <tr><th>Hop</th><th>GET endpoints (p99)</th><th>POST heartbeat (p99)</th></tr>
+    <tr><td>Sidecar &rarr; Load Balancer (same AZ)</td><td>1 ms</td><td>1 ms</td></tr>
+    <tr><td>Load Balancer &rarr; Service</td><td>1 ms</td><td>1 ms</td></tr>
+    <tr><td>Service handling</td><td>1 ms</td><td>1 ms</td></tr>
+    <tr><td>Local cache / Redis</td><td>0.05 ms hit, 2 ms Redis</td><td>Redis ZADD 2 ms &parallel; stream publish 3 ms &rarr; 3 ms</td></tr>
+    <tr><td>Serialise + return</td><td>2 ms</td><td>1 ms</td></tr>
+    <tr><td><b>Total</b></td><td><b>&le; 7 ms</b> (&le; 15 ms on SQL fallback)</td><td><b>&le; 7 ms</b></td></tr>
+    <tr><td>Targets</td><td colspan="2">32 ms (samples 2&ndash;3 and waves) and 64 ms (sample 1): met with more than 4&times; headroom, leaving room for queueing at 71% load in wave 2</td></tr>
+  </table></div>
+  <p><b>Availability target 99.5%</b> allows 8,760 h &times; 0.005 = 43.8 hours of failure a year. Assuming independent failures and <i>assumed</i> component availabilities: load balancer 99.99%; service tier down only if all 12 nodes are down (effectively 100%); read storage fails only if Redis primary <i>and</i> replica (99.9% each: 10<sup>&minus;6</sup>) <i>and</i> Postgres (99.95%) are all down: 5 &times; 10<sup>&minus;10</sup>, with last-known-good behind that. Series: 0.9999 &times; ~1 &times; ~1 &asymp; <b>99.99%</b>. Correlated failures (a bad deploy to every node) dominate in practice, so deploy one AZ at a time.</p>
+
+  <h3>f) Chaos faults, step by step, and FR coverage</h3>
+  <h4>Wave 3: registry primary node crash (FR-4)</h4>
+  <ol class="steps">
+    <li>Redis shard 2&rsquo;s primary dies at t = 40 s. It holds about a third of the services&rsquo; sorted sets.</li>
+    <li>Reads for those services: nodes serve their in-process cache for up to 500 ms, then read the shard&rsquo;s replica (Redis Cluster allows replica reads). The replica may lag by a moment, inside the 3 s window. p99 barely moves: a replica read costs the same ~2 ms.</li>
+    <li>Redis Cluster promotes the replica after its node timeout. Meanwhile heartbeats for those services still go to the stream (durable), so nothing is lost; their Redis writes fail and are skipped.</li>
+    <li>After promotion, the next heartbeat round (5 s) refreshes every lease on the new primary: soft state heals itself.</li>
+    <li>If primary and replica were both lost, nodes read Postgres instead (~15 ms, still under 32 ms) and rebuild the sorted sets from it in the background.</li>
+    <li>If the crash is the <b>Postgres primary</b> instead: reads are unaffected (Redis); the synchronous standby is promoted; the lease writer pauses and resumes from its stream offset. No acknowledged heartbeat is lost.</li>
+    <li>Sidecars saw 200s throughout; any single dead endpoint was retried on another pod.</li>
+  </ol>
+  <h4>Wave 2: autoscaling churn with hot keys</h4>
+  <p>68K RPS lands on 12 nodes at ~71%. Pod churn means many new and removed leases: <code>registry-changes</code> traffic rises, so local caches are dropped more often, but single-flight keeps Redis refreshes per hot key to about 2 per node per second. The stream and lease writer absorb 12K writes/s; Postgres runs near 80%, and any excess waits in the queue without slowing heartbeats.</p>
+  <h4>Pod dies without saying goodbye</h4>
+  <p>No DELETE arrives. Its lease expires after 15 s, and from then reads stop returning it. Before that, the sidecar&rsquo;s passive outlier detection (<a href="#api-gateway--ch11">Chapter 11</a>) ejects it after a few failed calls and retries elsewhere: the &ldquo;client health retries&rdquo; the consistency model counts on. Beating every 1 s with a 3 s TTL would shrink the window at 5&times; the write load (and cost).</p>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>How it is met</th></tr>
+    <tr><td>FR-1 heartbeat</td><td>ZADD (score = now + TTL) on the Redis primary + publish to <code>lease-updates</code> in parallel; batched durable upsert into Postgres partitioned by <code>service_name</code>.</td></tr>
+    <tr><td>FR-2 endpoints</td><td>Local cache (500 ms, single-flight) &rarr; <code>ZRANGEBYSCORE now +inf</code>; expired pods filtered by score, so the list is always &ldquo;healthy right now&rdquo;. Long-poll with <code>index</code>.</td></tr>
+    <tr><td>FR-3 release</td><td>Atomic Lua: ZREM + version INCR on one shard; durable delete via the stream; <code>removed</code> event drops every node&rsquo;s cache and wakes watchers.</td></tr>
+    <tr><td>FR-4 survive shard crash</td><td>Replica reads, Postgres fallback, per-node last-known-good, sidecar-held lists, self-healing soft state; Multi-AZ sync standby for the database.</td></tr>
+  </table></div>
+
+  <h3>g) Cost under the $4,900 cap</h3>
+  <p><b>How HLD Arena grades this problem.</b> Every question splits its marks 60/40 (<a href="https://www.hldarena.com/rules">HLD Arena rules page</a>, section 1). <b>Part A, 60%, grades the write-up</b>: A1 coverage of every FR (22.5%), A2 plain-English explanation quality (10.5%), A3 data model, keys and partitioning (10.5%), A4 consistency and failure handling (9%), and A5 one-to-one alignment between diagram and write-up, with sizing stated for every box (7.5%). <b>Part B, 40%, is the simulation</b>: B1 p50/p99 latency against the SLO (11%), B2 throughput and burst goodput (11%), B3 resilience and availability (9%), B4 monthly cloud cost efficiency (6%) and B5 topology clarity (3%). For this Easy problem that is 300 + 200 of the 500 points. The verdict is <b>AC</b> only if all 7 waves pass; a monthly total above the cap returns <b>MLE_OVER_BUDGET</b>, and each opt-in hint you reveal costs 5% of the maximum marks.</p>
+  <p><b>The cost formula.</b> HLD Arena prices a design with one published formula: monthly total = the sum of every drawn box&rsquo;s cost + network egress (<a href="https://www.hldarena.com/rules">HLD Arena rules page</a>, section 2). Each box has a Small, Medium or Large unit price and its own scaling rule: compute, load balancers, locks and object stores cost unit &times; instances; a queue costs unit &times; max(instances, &lceil;partitions &divide; 8&rceil;) &times; (1 + min(2, replicas)); a cache costs (unit &times; nodes + $3 per GB above 8 GB per node) &times; (1 + replicas); a database costs unit &times; shards &times; (1 + replicas) &times; instances. Multi-AZ multiplies a box by 1.05 when it has redundancy (more than one instance, or a replica) and by 1.30 when it stands alone. Egress is $55 per 10,000 average RPS ($32 behind an Edge CDN).</p>
+  <p><b>Our assumptions</b> (the only inputs the rules leave open). <i>Tier mapping:</i> a 2 vCPU box is Small, 4 vCPU Medium, 8 vCPU / 64 GB Large; a database with 8 GB RAM is Small and 16&ndash;32 GB Medium; a cache node is Small up to about 25,000 ops/s and Medium above; a load-balancer pair is Medium up to 100,000 RPS at peak and Large above; DNS and Object Store are Small. <i>Average RPS for egress:</i> the budget-gate load, 24,500 RPS (20,000 lookups + 4,500 heartbeats). We also read the Multi-AZ multiplier as per box and not applied to egress, and we price the fleet sized for the wave-2 peak running all month, since a 20-second wave is too short to add machines.</p>
+  <div class="tbl"><table>
+    <tr><th>Arena box and our sizing</th><th>Tier (assumed)</th><th>Rules formula, worked</th><th>$/month</th></tr>
+    <tr><td>Load Balancer &times;2, internal, zone-aware (68K RPS peak)</td><td>Medium</td><td>$80 &times; 2 = $160; &times; 1.05 Multi-AZ = $168</td><td>$168</td></tr>
+    <tr><td>Service: Registry API &times;12, 4 vCPU / 8 GB, plus auto-scaling for long surges</td><td>Medium</td><td>$95 &times; 12 = $1,140; &times; 1.25 auto-scaling burst pool = $1,425; &times; 1.05 Multi-AZ = $1,496.25</td><td>$1,496.25</td></tr>
+    <tr><td>Cache (Redis Cluster) 3 primaries &times; 6.5 GB, 1 replica each</td><td>Small</td><td>($65 &times; 3 + $0 extra RAM) &times; (1 + 1) = $390; &times; 1.05 Multi-AZ = $409.50</td><td>$409.50</td></tr>
+    <tr><td>Queue / Stream, 1 cluster, 12 partitions, 2 replicas (RF 3)</td><td>Small</td><td>$60 &times; max(1, &lceil;12/8&rceil;) &times; (1 + 2) = $60 &times; 2 &times; 3 = $360; &times; 1.05 Multi-AZ = $378</td><td>$378</td></tr>
+    <tr><td>Service: Lease writer &times;2, 2 vCPU</td><td>Small</td><td>$45 &times; 2 = $90; &times; 1.05 Multi-AZ = $94.50</td><td>$94.50</td></tr>
+    <tr><td>SQL DB (Postgres) 1 shard, 4 vCPU / 16 GB, 1 sync standby</td><td>Medium</td><td>$245 &times; 1 shard &times; (1 + 1) &times; 1 = $490; &times; 1.05 Multi-AZ = $514.50</td><td>$514.50</td></tr>
+    <tr><td colspan="3"><b>Components subtotal</b></td><td><b>$3,060.75</b></td></tr>
+    <tr><td>Network egress</td><td>no Edge CDN</td><td>24,500 average RPS (assumed) &divide; 10,000 &times; $55 = $134.75</td><td>$134.75</td></tr>
+    <tr><td colspan="3"><b>Total per month</b></td><td><b>$3,195.50</b></td></tr>
+    <tr><td colspan="3"><b>Budget cap</b></td><td><b>$4,900</b>: 65% used, $1,704.50 spare</td></tr>
+  </table></div>
+  <p><b>Sensitivity.</b> If the judge averaged all three waves instead (about 39,000 RPS), egress would be $214.50 and the total $3,275.25: still under the $4,900 cap. Lines from a real cloud bill such as cross-AZ transfer and monitoring are not in Arena&rsquo;s formula (the Multi-AZ multiplier stands in for cross-AZ traffic), so they no longer appear. The auto-scaling pool on the Registry Service is the rules&rsquo; +25% for an elastic box; it is there for long surges, not for the 20-second wave, which the static 12 nodes carry.</p>
+  <ul>
+    <li><b>A per-request-priced key-value service would blow the cap on a real cloud.</b> 4,500 writes/s &times; 2.6 million seconds in a month = 11.7 billion writes; at an <i>assumed</i> $1.25 per million that is about $14,600 a month for writes alone. Batching into Postgres is what makes a real bill work. Arena&rsquo;s formula is kinder: it prices a serverless or on-demand KV store at 0.55&times; its unit price, so in the judge this is not a trap.</li>
+    <li>Sample 1 alone fits 3 nodes and one Redis primary + replica: about $1,604 a month by the same formula (stream, writers, Postgres pair and load balancers unchanged, no auto-scaling pool).</li>
+    <li>Under a tighter budget: drop the auto-scaling pool ($299.25), drop the stream (the service batches straight into Postgres, saving $378, but write bursts then hit the database directly), or cut Redis to 2 primaries (saving $136.50).</li>
+    <li>The heartbeat interval is the biggest cost dial: halving it doubles write RPS, stream size and database load.</li>
+    <li>Zone-aware load balancing keeps most traffic inside one AZ. Arena prices cross-AZ traffic through its 1.05&times; Multi-AZ multiplier; on a real cloud it keeps the cross-AZ transfer line small.</li>
+  </ul>
+
+  <h3>h) Ready-to-paste write-up</h3>
+  <pre><code>### Architecture
+Client (pods + sidecar proxies) -&gt; Load Balancer (internal, zone-aware) -&gt; Service
+"Registry API" (12 x 4 vCPU stateless nodes, 4 per AZ; 500 ms local cache with
+single-flight; last-known-good) -&gt; Cache (Redis Cluster 3 primaries + 3 cross-AZ
+replicas, 19.5 GB RAM for the 6 GB working set). Service -&gt; Queue/Stream
+(lease-updates keyed by service_name, 12 partitions; registry-changes) -&gt; Service
+"Lease writer" (batched upserts) -&gt; SQL DB (Postgres Multi-AZ primary + 1 sync
+standby, hash-partitioned on service_name).
+
+### Data
+Redis: ep:{svc} = sorted set, member "instance_id|ip:port|status", score = expires_at;
+ver:{svc} = version counter (same hash tag, same shard).
+Postgres: leases(service_name, instance_id, addr, status, expires_at),
+PK (service_name, instance_id), PARTITION BY HASH(service_name).
+Heartbeat every 5 s, TTL 15 s. State is soft and self-heals within one interval.
+
+### FR-1 POST /registry/{service_name}/heartbeat
+ZADD ep:{svc} now+15s member (Redis primary) || publish to lease-updates.
+Lease writer upserts ~500 rows/statement (GREATEST on expires_at). Publish to
+registry-changes only on new pod / status change.
+
+### FR-2 GET /registry/{service_name}/endpoints
+Local cache (500 ms, dropped on change events, single-flight)
+-&gt; ZRANGEBYSCORE ep:{svc} now +inf -&gt; replica -&gt; Postgres partition
+(expires_at &gt; now) -&gt; last-known-good (stale header). Long-poll ?index=N&amp;wait=30s.
+
+### FR-3 DELETE /registry/{service_name}/heartbeat
+Atomic Lua on one shard: ZREM member + INCR ver:{svc}; durable delete via stream;
+"removed" event -&gt; all nodes evict + wake watchers. Expired leases hidden by the
+score filter at once; idempotent ZREMRANGEBYSCORE cleanup (no lock needed).
+
+### FR-4 Reads survive a primary shard crash
+Replica reads + Postgres fallback + per-node last-known-good + sidecar-held lists
+and retries; next heartbeat round repopulates the promoted primary. Postgres crash:
+reads unaffected, sync standby promoted, writer resumes from stream offset.
+
+### Consistency
+AP. Change propagation &lt;= ~0.5 s (local cache) &lt; 3 s. Silent pod death covered by
+the 15 s TTL plus sidecar outlier detection and retries.
+
+### Sizing (assumed: node 8K rps, Redis shard 100K ops/s, PG 15K batched upserts/s)
+Sample 1 (2K/400): 3% of capacity. Samples 2-3 (20K/4.5K): 12 nodes at 26%,
+Redis 8%, PG 30%. Wave 2 peak (56K/12K = 68K): 12 nodes at 71% (static, since a
+20 s burst is too short for autoscaling), Redis 23%, PG 80% with queue buffering.
+Hot auth/gateway keys: ~24 Redis reads/s total thanks to local cache + single-flight.
+
+### Latency / availability
+GET p99 &lt;= ~7 ms (15 ms on SQL fallback) vs 32 ms; heartbeat p99 ~7 ms.
+Availability ~99.99% vs 99.5%.
+
+### Cost (HLD Arena formula, Multi-AZ)
+LB medium x2 $168 + Registry Service medium x12 with auto-scaling (+25%) $1,496.25
++ Redis small 3 primaries + 3 replicas $409.50 + stream small 12 partitions RF 3 $378
++ lease writers small x2 $94.50 + Postgres medium 1 shard + 1 sync standby $514.50
++ egress $134.75 (24.5k avg RPS) = ~$3,196/month &lt;= $4,900 cap.</code></pre>
+</section>
+
+
+<section class="chapter" id="api-gateway--ch17" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">17</div><div class="ch-label">Interview</div><h2>Interview playbook</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>A 45-minute plan and what to draw first</li><li>Twelve likely follow-up questions with model answers</li></ul></div>
+  <p>The general framework is in <a href="#how-to-approach">How to approach a design question</a>. Here it is applied to &ldquo;design an API gateway&rdquo;.</p>
+  <div class="tbl"><table>
+    <tr><th>Minutes</th><th>Do</th><th>Say</th></tr>
+    <tr><td>0&ndash;5</td><td>Clarify</td><td>North-south or mesh? Which functions? Config SLA (10 s)? Fail open? Multi-region?</td></tr>
+    <tr><td>5&ndash;10</td><td>Estimate</td><td>100K RPS/instance, 5,000 in flight, 10 MB config, 50 MB/s logs, fleet of ~9 for 10B/day.</td></tr>
+    <tr><td>10&ndash;20</td><td>Draw the high-level picture</td><td>L4 LB &rarr; stateless gateway fleet &rarr; services; control plane pushing xDS; Redis; telemetry.</td></tr>
+    <tr><td>20&ndash;35</td><td>Deep dives (pick 2&ndash;3)</td><td>Hitless reload (ACK/NACK + RCU), two-tier rate limiting, circuit breaking + retry budgets, radix routing.</td></tr>
+    <tr><td>35&ndash;42</td><td>Failures and scale</td><td>CP outage, Redis partition, slow upstream, bad config; 10&times;/100&times;/1000&times;.</td></tr>
+    <tr><td>42&ndash;45</td><td>Trade-offs</td><td>Build vs buy with the $36K/month example; Envoy vs Kong vs managed.</td></tr>
+  </table></div>
+  <div class="note tip"><span class="k">Draw first</span><p>Two boxes stacked: <b>control plane</b> on top, <b>data plane fleet</b> below, with a labelled &ldquo;xDS push, ACK/NACK&rdquo; arrow between them. Then the request line left to right through the data plane. That single split shows the interviewer you know the core insight.</p></div>
+
+  <h3>Follow-up questions</h3>
+  <details class="q"><summary>How would you cache idempotent GETs at the gateway?</summary><div><p>Key responses by route, path, query parameters and the headers named in <code>Vary</code>; keep them in a local LRU with a TTL; serve stale-while-revalidate (return the old copy while one request refreshes it). The gateway then behaves like a small CDN for hot reads. Never cache authenticated personal responses under a shared key.</p></div></details>
+  <details class="q"><summary>How do you send 10% of traffic to a new version of a service?</summary><div><p>Weighted route splits in the route table (Envoy <code>weighted_clusters</code>). Hash on a stable key such as user ID so each user sticks to one version. Watch the canary&rsquo;s error rate and roll back automatically if it exceeds the baseline by 2&times;. For finer, in-code switches, use <a href="#feature-flags">feature flags</a>.</p></div></details>
+  <details class="q"><summary>How do you stop one misbehaving client from taking all gateway connections?</summary><div><p>Per-client connection limits at the listener (Envoy&rsquo;s connection-limit filter caps concurrent connections per downstream IP), combined with per-client rate limits, so both connection count and request rate are bounded.</p></div></details>
+  <details class="q"><summary>How does gRPC streaming change things?</summary><div><p>gRPC runs on HTTP/2. The gateway must not buffer bodies, so body-inspection plugins are off for gRPC routes. Flow control passes end to end through HTTP/2 WINDOW_UPDATE frames. Timeouts become per-stream with idle detection instead of per-request.</p></div></details>
+  <details class="q"><summary>How do you migrate from one gateway product to another with zero downtime?</summary><div><p>Run both behind the L4 balancer. Shift weight 1% &rarr; 10% &rarr; 50% &rarr; 100% over days, comparing access logs for parity. Roll back by shifting the weight back.</p></div></details>
+  <details class="q"><summary>What changes for a multi-tenant gateway with per-tenant observability?</summary><div><p>Tag every metric and log with <code>tenant_id</code>; route tenant metrics to tenant dashboards with Prometheus relabelling; cap label cardinality by grouping long-tail tenants into &ldquo;other&rdquo;. See <a href="#multi-tenant-saas">multi-tenant SaaS</a>.</p></div></details>
+  <details class="q"><summary>Isn&rsquo;t the gateway a single point of failure?</summary><div><p>Logically yes, physically no: it is a stateless fleet across zones behind an anycast L4 balancer, each instance holding a full config snapshot. Losing a zone, the control plane or Redis degrades freshness or accuracy, not the forward path.</p></div></details>
+  <details class="q"><summary>Should services still check auth if the gateway does?</summary><div><p>Yes, lightly (defence in depth). The gateway authenticates and passes a verified identity; services authorise actions on their own data and trust only identity headers arriving over mTLS from the gateway.</p></div></details>
+  <details class="q"><summary>How do config changes reach 1,000 gateways within 10 seconds?</summary><div><p>A streaming xDS connection per gateway (no polling), Delta xDS so only changes travel, regional control-plane caches to fan out, and per-gateway ACKs so the operator sees progress. A bad push is NACKed and never applied.</p></div></details>
+  <details class="q"><summary>How do you keep rate limits correct across regions?</summary><div><p>Usually you do not try to be exact globally: give each region a share of the limit and enforce it with that region&rsquo;s Redis, rebalancing shares periodically from usage. Exact global counting would put a cross-region round trip on the hot path.</p></div></details>
+  <details class="q"><summary>What is a backend-for-frontend (BFF), and is it the same as a gateway?</summary><div><p>A BFF is a small service per client type (mobile, web) that combines several backend calls into one response shaped for that client. It sits behind the gateway; the gateway stays generic (auth, limits, routing) while BFFs hold product logic.</p></div></details>
+  <details class="q"><summary>How does the gateway learn about new service instances?</summary><div><p>From a service registry: pods heartbeat into it, the control plane watches it and pushes endpoint lists over EDS. Passive outlier detection covers the gap between a pod dying and its lease expiring. That registry is exactly HLD-121 (<a href="#api-gateway--ch16">Chapter 16</a>).</p></div></details>
+</section>
+
+
+<section class="chapter" id="api-gateway--timeline" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">A</div><div class="ch-label">Appendix</div><h2>Sources, part by part</h2></div>
+  <p>Every source used for this page, section by section, with where each part is covered here. This lesson has no videos.</p>
+  <div class="vtools"><span>1 case study · 1 practice problem</span></div>
+  <div class="vids">
+
+  <details class="vdet" style="--hue:var(--c2)">
+    <summary><span class="vnum">1</span><span class="vtitle"><b>8.50 Design an API Gateway at Scale (Kong / AWS API Gateway / Apigee / Envoy)</b><small>HLD Handbook · case study · advanced · CC BY-SA 4.0 · reading</small></span></summary>
+    <div class="vbody">
+      <p>A gateway that serves 100K RPS per instance with under 5 ms p99 overhead across 10K upstream services. The case study covers the radix-tree router, local plus global rate limiting, mTLS termination, hitless config reload through xDS ACK/NACK and RCU, and per-upstream circuit breaking, with Netflix Zuul 2 as the production example.</p>
+      <p class="vk">Key takeaways</p>
+      <ul><li>The gateway is a budget, not a feature list: every filter competes for the same 5 ms</li><li>Split control plane and data plane; the data plane survives on last-known-good config</li><li>Routing is a compiled radix tree; one wildcard regex defeats it</li><li>Local rate limits decide ~99% of requests in nanoseconds; only boundary cases pay for Redis</li><li>Circuit-break aggressively; cap retries; connections are not free at scale</li></ul>
+      <div class="tbl"><table><tr><th>Section</th><th>What it covers</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/api-gateway/">TL;DR, objectives</a></td><td>Choke point for north-south traffic; Zuul 2 1M+ RPS; Maglev 10 Gbps; control plane is the hard part</td><td><a href="#api-gateway--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/api-gateway/#intuition">Intuition</a></td><td>Hot-path budget, risky config changes, gateway as SPOF; control/data plane split</td><td><a href="#api-gateway--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/api-gateway/#requirements">Requirements</a></td><td>Six clarifying questions; functional and non-functional requirements</td><td><a href="#api-gateway--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/api-gateway/#capacity-estimation">Capacity estimation</a></td><td>In-flight requests, config size, metrics and logs, TLS handshakes, connections, memory, CPU</td><td><a href="#api-gateway--ch4">Ch 4</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/api-gateway/#api-and-data-model">API and data model</a></td><td>Admin API, data-plane endpoints, rate-limit headers; routes/clusters/plugins; ER diagram</td><td><a href="#api-gateway--ch5">Ch 5</a>, <a href="#api-gateway--ch6">Ch 6</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/api-gateway/#high-level-architecture">High-level architecture</a></td><td>Flowchart; write, request and async paths; request sequence diagram</td><td><a href="#api-gateway--ch7">Ch 7</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/api-gateway/#routing-at-10k-routes-with-olog-n-match">Routing at 10K routes</a></td><td>Compiled matcher, RCU swap, Gateway API roles, regex danger, SotW vs Delta xDS, ACK/NACK sequence</td><td><a href="#api-gateway--ch8">Ch 8</a>, <a href="#api-gateway--ch9">Ch 9</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/api-gateway/#local-plus-distributed-rate-limiting">Local plus distributed rate limiting</a></td><td>Two tiers, AWS four-layer throttling, tier inversion</td><td><a href="#api-gateway--ch10">Ch 10</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/api-gateway/#per-upstream-circuit-breaking-and-outlier-detection">Circuit breaking and outlier detection</a></td><td>Four detectors, ejection times, 10% cap, state diagram, YAML, retry amplification, connection explosion</td><td><a href="#api-gateway--ch11">Ch 11</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/api-gateway/#hitless-config-reload">Hitless config reload</a></td><td>NGINX SIGHUP, Envoy xDS + RCU, Kong hybrid mode</td><td><a href="#api-gateway--ch9">Ch 9</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/api-gateway/#real-world-example">Real-world example</a></td><td>Zuul 2 architecture, P2C with utilisation, mTLS connection crisis and subsetting</td><td><a href="#api-gateway--ch13">Ch 13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/api-gateway/#trade-offs">Trade-offs</a></td><td>Seven gateways compared; build vs buy with AWS pricing</td><td><a href="#api-gateway--ch15">Ch 15</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/api-gateway/#scaling-and-failure-modes">Scaling and failure modes</a></td><td>10&times;/100&times;/1000&times;; four failure modes</td><td><a href="#api-gateway--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/api-gateway/#common-pitfalls">Common pitfalls</a></td><td>Six warnings</td><td><a href="#api-gateway--ch15">Ch 15</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/api-gateway/#follow-up-questions">Follow-up questions</a></td><td>Caching, canaries, connection limits, gRPC, migration, multi-tenant observability</td><td><a href="#api-gateway--ch17">Ch 17</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/api-gateway/#exercise">Exercise</a></td><td>Sizing the rate-limit Redis cluster</td><td><a href="#api-gateway--ch10">Ch 10</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/api-gateway/#key-takeaways">Key takeaways, further reading</a></td><td>Six takeaways; eight readings</td><td><a href="#api-gateway--ch4">Ch 4</a>, <a href="#api-gateway--refs">References</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/api-gateway/#flashcards">Flashcards</a></td><td>Eleven cards: budget, RCU, SotW vs Delta, two-tier RL, Netflix connections, ejection cap, NACK, traceparent, AWS pricing, Kong hybrid, Gateway API</td><td><a href="#api-gateway--quiz">Appendix C</a> and chapters 8&ndash;15</td></tr>
+      </table></div>
+    </div>
+  </details>
+
+  <details class="vdet" style="--hue:var(--c4)">
+    <summary><span class="vnum">2</span><span class="vtitle"><b>HLD-121 Microservice Health-Check &amp; Service Discovery Registry</b><small>HLD Arena · Easy · Coordination &amp; IDs · practice problem</small></span></summary>
+    <div class="vbody">
+      <p>Design a Consul / Eureka-style registry that absorbs continuous pod heartbeats and serves high-QPS endpoint lookups to sidecars, staying readable through a primary shard crash. We used only the public spec; HLD Arena&rsquo;s paid editorial was not used.</p>
+      <p class="vk">Key takeaways</p>
+      <ul><li>AP-first: a stale list under 3 s beats no list, because sidecars retry</li><li>Registry state is soft and self-healing through heartbeats</li><li>A 20-second burst cannot wait for autoscaling: provision static headroom, then check the bill against the cap</li><li>A sorted set scored by lease expiry makes &ldquo;healthy right now&rdquo; a single range query</li></ul>
+      <div class="tbl"><table><tr><th>Spec item</th><th>Content</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/service-discovery-registry">Summary</a></td><td>Consul/Eureka-style registry, heartbeats + discovery lookups across thousands of services</td><td><a href="#api-gateway--ch16">Ch 16</a></td></tr>
+        <tr><td>Consistency model</td><td>AP-first bounded eventual discovery, &lt; 3 s stale window with client retries</td><td><a href="#api-gateway--ch16">Ch 16</a>, <a href="#api-gateway--ch12">Ch 12</a></td></tr>
+        <tr><td>Relevant practice for</td><td>Google</td><td><a href="#api-gateway--ch16">Ch 16</a></td></tr>
+        <tr><td>FR-1 &hellip; FR-4</td><td>Heartbeat, endpoints, atomic release + cache refresh, reads survive shard crash</td><td><a href="#api-gateway--ch3">Ch 3</a>, <a href="#api-gateway--ch16">Ch 16</a></td></tr>
+        <tr><td>Scale specs</td><td>Steady 20K lookups + 4.5K heartbeats/s; surge 56K + 12K; 6 GB live leases; heavy fan-out on auth/gateway</td><td><a href="#api-gateway--ch16">Ch 16</a></td></tr>
+        <tr><td>SLO and budget</td><td>p99 &le; 32 ms, &ge; 99.5%; &le; $4,900/month; 500 points</td><td><a href="#api-gateway--ch16">Ch 16</a></td></tr>
+        <tr><td>Sample cases 1&ndash;3</td><td>Smoke 2K/400 (p99 64 ms); baseline 20K/4.5K (32 ms); budget gate 20K/4.5K (&le; $4,900)</td><td><a href="#api-gateway--ch16">Ch 16</a></td></tr>
+        <tr><td>Waves (hidden cases 4&ndash;7)</td><td>Baseline; autoscaling churn burst 68K RPS with skew; registry primary node crash</td><td><a href="#api-gateway--ch16">Ch 16</a></td></tr>
+        <tr><td>Public hints</td><td>Client &rarr; LB &rarr; Service &rarr; Queue &rarr; DB + Cache; cache RAM &ge; 6 GB; partition on service_name, Multi-AZ + sync replica</td><td><a href="#api-gateway--ch16">Ch 16</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+  </div>
+</section>
+
+
+<section class="chapter" id="api-gateway--words" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">B</div><div class="ch-label">Appendix</div><h2>Word list</h2></div>
+  <dl class="glossary">
+    <dt>ACK / NACK</dt><dd>A gateway&rsquo;s reply to a config push: accepted, or rejected with an error (old config kept).</dd>
+    <dt>Anycast VIP</dt><dd>One IP address announced from many places; traffic reaches the nearest.</dd>
+    <dt>API gateway</dt><dd>The reverse proxy every outside request passes through: TLS, auth, limits, routing, telemetry.</dd>
+    <dt>Circuit breaker</dt><dd>Stops calls to a failing backend for a while, then probes for recovery.</dd>
+    <dt>Cluster (upstream)</dt><dd>A named group of identical service instances the gateway forwards to.</dd>
+    <dt>Control plane</dt><dd>The part that stores, compiles and distributes config; not on the request path.</dd>
+    <dt>Data plane</dt><dd>The part that carries real traffic, using a local config snapshot.</dd>
+    <dt>Delta xDS</dt><dd>xDS mode that sends only changed resources.</dd>
+    <dt>Deterministic subsetting</dt><dd>Each proxy thread connects to a fixed, evenly spread slice of upstream hosts.</dd>
+    <dt>East-west / north-south</dt><dd>Traffic between internal services / traffic coming in from outside.</dd>
+    <dt>EDS / RDS / CDS / LDS / SDS</dt><dd>xDS streams for endpoints, routes, clusters, listeners and secrets.</dd>
+    <dt>Event loop</dt><dd>One thread that handles many connections by reacting to events, never blocking.</dd>
+    <dt>Fail open / fail closed</dt><dd>On a dependency failure, allow traffic / refuse traffic.</dd>
+    <dt>Heartbeat / lease</dt><dd>A periodic &ldquo;still alive&rdquo; message / a registration that expires unless renewed.</dd>
+    <dt>Hitless reload</dt><dd>Applying new config without failing any in-flight request.</dd>
+    <dt>JWT</dt><dd>A signed token carrying identity and permissions, checkable without a database call.</dd>
+    <dt>Last-known-good</dt><dd>The most recent valid config or data a component keeps using when its source is down.</dd>
+    <dt>Little&rsquo;s law</dt><dd>Items in a system = arrival rate &times; time each stays.</dd>
+    <dt>mTLS</dt><dd>TLS where both sides present certificates.</dd>
+    <dt>Outlier detection</dt><dd>Passive health checking from real responses; ejects bad hosts.</dd>
+    <dt>P2C</dt><dd>Power of two choices: pick two hosts at random, use the less loaded.</dd>
+    <dt>p99</dt><dd>The latency 99% of requests stay under.</dd>
+    <dt>Quiescent point</dt><dd>A moment when a thread holds no reference to shared data, so it can swap safely.</dd>
+    <dt>Radix tree</dt><dd>A prefix tree that stores shared beginnings once; fast path matching.</dd>
+    <dt>RCU</dt><dd>Read-copy-update: readers never lock; writers publish a new copy by flipping a pointer.</dd>
+    <dt>Retry budget</dt><dd>A cap on retries as a share of successes (e.g. 10%).</dd>
+    <dt>Reverse proxy</dt><dd>A server that receives requests on behalf of other servers.</dd>
+    <dt>Service registry</dt><dd>A live address book of healthy service instances.</dd>
+    <dt>Sidecar</dt><dd>A small proxy running next to each service instance.</dd>
+    <dt>Soft state</dt><dd>Data that is constantly refreshed, so losing it heals by itself.</dd>
+    <dt>SotW</dt><dd>State-of-the-world xDS: every change resends everything.</dd>
+    <dt>Token bucket</dt><dd>Rate-limit method: tokens refill steadily; each request spends one.</dd>
+    <dt>traceparent</dt><dd>The 55-character W3C header carrying trace ID, parent ID and flags.</dd>
+    <dt>TTL</dt><dd>Time to live: how long until something expires.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="api-gateway--quiz" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">C</div><div class="ch-label">Appendix</div><h2>Check yourself</h2></div>
+  <details class="q"><summary>A gateway takes 80,000 RPS and upstreams average 25 ms. How many requests are in flight?</summary><div><p>Little&rsquo;s law: 80,000 &times; 0.025 = 2,000.</p></div></details>
+  <details class="q"><summary>Why is the control plane kept off the request path?</summary><div><p>So its outages, slowness or bad pushes cannot hurt live traffic. Gateways serve from a local last-known-good snapshot; the control plane only changes that snapshot.</p></div></details>
+  <details class="q"><summary>What happens when a gateway receives an invalid config over xDS?</summary><div><p>It NACKs: sends a DiscoveryRequest with the previous good version and an error_detail. The bad config is never applied.</p></div></details>
+  <details class="q"><summary>How do Envoy worker threads switch route tables without locks?</summary><div><p>RCU: the main thread builds a read-only snapshot and posts it to each worker&rsquo;s thread-local slot; each worker flips its pointer at a quiescent point; in-flight requests finish on the old snapshot.</p></div></details>
+  <details class="q"><summary>Why does a single <code>/.*</code> route hurt performance?</summary><div><p>It can match anything, so the router cannot prune branches and falls back to an O(N) ordered scan.</p></div></details>
+  <details class="q"><summary>SotW vs Delta xDS: what is resent when one endpoint changes?</summary><div><p>SotW resends all N resources to every gateway; Delta sends only the changed resource.</p></div></details>
+  <details class="q"><summary>A 1,000 RPS key limit, 25 gateways. What is each gateway&rsquo;s local share in the two-tier scheme?</summary><div><p>1,000 &divide; 25 = 40 RPS. Below it, allow locally; above it, ask Redis.</p></div></details>
+  <details class="q"><summary>Redo the handbook exercise: 20 gateways &times; 50K RPS, 5% hit Redis, 100K ops/s per shard. Shards by load?</summary><div><p>1,000,000 &times; 0.05 = 50,000 ops/s &divide; 100,000 = 0.5 &rarr; one shard by load, but run a 3-node cluster for availability; a 20% spike (200K) needs 2 primaries.</p></div></details>
+  <details class="q"><summary>Base ejection 30 s, max 300 s. How long is a host ejected the 4th time? The 12th?</summary><div><p>4th: 30 &times; 4 = 120 s. 12th: 30 &times; 12 = 360 s, capped at 300 s.</p></div></details>
+  <details class="q"><summary>16 cores, 400 upstream hosts, 50 gateways. Connections fleet-wide without subsetting?</summary><div><p>16 &times; 400 = 6,400 per gateway &times; 50 = 320,000.</p></div></details>
+  <details class="q"><summary>How many characters is a traceparent header, and what are its parts?</summary><div><p>55: version (2) - trace ID (32) - parent ID (16) - flags (2), plus 3 dashes.</p></div></details>
+  <details class="q"><summary>In HLD-121, why can a pod that died silently still be returned, and why is that acceptable?</summary><div><p>Its lease lives until the TTL (15 s in our design). The consistency model accepts it because sidecars eject failing endpoints passively and retry another pod.</p></div></details>
+  <details class="q"><summary>Why would a per-request-priced key-value store break HLD-121&rsquo;s budget on a real cloud?</summary><div><p>4,500 writes/s &times; ~2.6 million s/month = 11.7 billion writes; at an assumed $1.25 per million that is ~$14,600/month, three times the $4,900 cap. Batched upserts into a fixed-size Postgres cost a few hundred dollars ($514.50 for the Multi-AZ pair in Arena&rsquo;s formula). The Arena judge itself does not bill per request: it prices an on-demand KV store at 0.55&times; its unit price.</p></div></details>
+  <details class="q"><summary>Why does the HLD-121 design need no Lock / Consensus component?</summary><div><p>Expiry is enforced by the score filter on read, and the cleanup command is idempotent, so two nodes running it is harmless. No leader is needed.</p></div></details>
+</section>
+
+
+<section class="chapter" id="api-gateway--refs" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">D</div><div class="ch-label">Appendix</div><h2>References</h2></div>
+  <ol class="refs">
+    <li><a href="https://hld.handbook.academy/curriculum/case-studies/api-gateway/">8.50 Design an API Gateway at Scale</a><small>HLD Handbook · case study (CC BY-SA 4.0) · source of chapters 1&ndash;15, 17</small></li>
+    <li><a href="https://www.hldarena.com/problems/service-discovery-registry">HLD-121 Microservice Health-Check &amp; Service Discovery Registry</a><small>HLD Arena · problem spec · chapter 16 (our own solution)</small></li>
+    <li><a href="https://github.com/Netflix/eureka/wiki/Understanding-eureka-client-server-communication">Understanding Eureka client/server communication</a><small>Netflix · Eureka wiki · 30 s renewals, 90 s eviction, 30 s registry fetch</small></li>
+    <li><a href="https://developer.hashicorp.com/consul/docs/register/health-check/vm">Consul: define health checks (TTL checks)</a><small>HashiCorp · official docs</small></li>
+    <li><a href="https://netflixtechblog.com/open-sourcing-zuul-2-82ea476cb2b3">Open Sourcing Zuul 2</a><small>Netflix TechBlog, 2018 · cited by 8.50</small></li>
+    <li><a href="https://netflixtechblog.com/curbing-connection-churn-in-zuul-2feb273a3598">Curbing Connection Churn in Zuul</a><small>Netflix TechBlog, 2023 · cited by 8.50</small></li>
+    <li><a href="https://www.usenix.org/conference/nsdi16/technical-sessions/presentation/eisenbud">Maglev: A Fast and Reliable Software Network Load Balancer</a><small>Eisenbud et al., NSDI 2016 · cited by 8.50</small></li>
+    <li><a href="https://www.envoyproxy.io/docs/envoy/latest/operations/performance">Envoy: Performance</a><small>Envoy Proxy docs · cited by 8.50</small></li>
+    <li><a href="https://web.archive.org/web/20201012074707/https://blog.envoyproxy.io/envoy-threading-model-a8d44b922310">Envoy threading model</a><small>Matt Klein, 2017 · cited by 8.50</small></li>
+    <li><a href="https://www.envoyproxy.io/docs/envoy/latest/api-docs/xds_protocol">Envoy: xDS REST and gRPC protocol</a><small>Envoy Proxy docs · cited by 8.50</small></li>
+    <li><a href="https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/arch_overview">Envoy: Architecture overview</a><small>Envoy Proxy docs · cited by 8.50</small></li>
+    <li><a href="https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/outlier">Envoy: Outlier detection</a><small>Envoy Proxy docs · cited by 8.50</small></li>
+    <li><a href="https://www.w3.org/TR/trace-context/">Trace Context</a><small>W3C Recommendation, 2021 · cited by 8.50</small></li>
+    <li><a href="https://web.archive.org/web/20260430174811/https://gateway-api.sigs.k8s.io/concepts/api-overview/">Kubernetes Gateway API: API overview</a><small>Kubernetes SIG Network · cited by 8.50</small></li>
+    <li><a href="https://docs.aws.amazon.com/apigateway/latest/developerguide/api-gateway-request-throttling.html">Throttle requests to your REST APIs in API Gateway</a><small>AWS docs · cited by 8.50</small></li>
+    <li><a href="https://docs.aws.amazon.com/apigateway/latest/developerguide/api-gateway-execution-service-limits-table.html">Quotas for REST APIs in API Gateway</a><small>AWS docs · cited by 8.50</small></li>
+    <li><a href="https://repost.aws/knowledge-center/api-gateway-throttling">Increase and manage API Gateway throttling limits</a><small>AWS re:Post · cited by 8.50</small></li>
+    <li><a href="https://aws.amazon.com/about-aws/whats-new/2017/06/amazon-api-gateway-increases-account-level-throttle-limits-to-10000-requests-per-second-rps/">API Gateway increases account-level throttle limits to 10,000 RPS</a><small>AWS, 2017 · cited by 8.50</small></li>
+    <li><a href="https://aws.amazon.com/api-gateway/pricing/">Amazon API Gateway pricing</a><small>AWS · cited by 8.50</small></li>
+    <li><a href="https://docs.nginx.com/nginx/admin-guide/basic-functionality/runtime-control/">Control NGINX processes at runtime</a><small>NGINX docs · cited by 8.50</small></li>
+    <li><a href="https://developer.konghq.com/gateway/deployment-topologies/">Kong Gateway deployment topologies</a><small>Kong docs · cited by 8.50</small></li>
+    <li><a href="https://github.com/Kong/kong">Kong Gateway repository</a><small>GitHub · cited by 8.50</small></li>
+    <li><a href="https://blog.cloudflare.com/cloud-computing-without-containers/">Cloud Computing without Containers</a><small>Cloudflare blog, 2018 · cited by 8.50</small></li>
+    <li><a href="https://www.cloudflare.com/network/">The Cloudflare global network</a><small>Cloudflare · cited by 8.50</small></li>
+    <li><a href="https://www.fastly.com/documentation/guides/compute/getting-started-with-compute/">Getting started with Fastly Compute</a><small>Fastly docs · cited by 8.50</small></li>
+  </ol>
+</section>
+<p class="origin">Notes made from the HLD Handbook case study 8.50 (CC BY-SA 4.0) and the public HLD Arena problem spec HLD-121, written for complete beginners. The Arena solution is our own, not HLD Arena&rsquo;s editorial. All credit for the original material goes to its authors.</p>
+</main>
+</html>

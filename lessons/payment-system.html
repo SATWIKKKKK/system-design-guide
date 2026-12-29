@@ -1,0 +1,1439 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Design a payment system (Stripe)</title>
+<!-- Loaded into ../index.html. Adapted from https://coderraj07.github.io/system-design-notes/commerce/payment-system.html by coderraj07, CC BY-SA 4.0 -->
+<main>
+
+
+<section class="chapter" id="payment-system--ch1" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">01</div><div class="ch-label">The problem</div><h2>What a payment system does, and why it is hard</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What a payment platform like Stripe or PayPal does, in plain words</li><li>The three things that break when you grow from 10 customers to 10 million payments a day</li><li>The three ideas the whole design rests on: a double-entry ledger, idempotency keys and sagas</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/payment-system/#intuition">Read · HLD 8.19 Intuition</a></div>
+
+  <p>An online shop wants to take card payments. It does not want to talk to Visa, Mastercard and hundreds of banks itself. So it uses a <b>payment platform</b> (also called a <b>payment service provider</b>, or <b>PSP</b>) such as Stripe, PayPal or Adyen. The shop sends the platform &ldquo;charge this card $50&rdquo;. The platform asks the card&rsquo;s bank for permission, records the money movement, pays the shop a few days later, and tells the shop what happened.</p>
+  <p>The people involved are: the <b>customer</b> (the card holder), the <b>merchant</b> (the shop), the platform (us), and the banks and card networks behind the scenes. In this lesson <b>we are the platform</b>. We connect directly to card networks and banks, like Stripe does.</p>
+
+  <h3>It looks like a simple database update</h3>
+  <p>The first version is easy. Subtract $50 from the buyer, add $50 to the seller, in one database transaction. For your first ten customers this works. The case study says that at <b>10 million transactions per day</b>, three things break at the same time <a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/payment-system/#intuition">HLD 8.19</a>:</p>
+  <ol class="steps">
+    <li><b>The card network is not your database.</b> Asking a bank for permission takes 1 to 2 seconds, involves four separate companies, and the money really moves days later. You cannot wrap that in one <code>BEGIN ... COMMIT</code>.</li>
+    <li><b>Networks lose, repeat and reorder messages.</b> If your request times out, you do not know whether the charge happened. A timeout does not mean &ldquo;failed&rdquo;. It means &ldquo;unknown&rdquo;. Retry blindly and you may charge twice.</li>
+    <li><b>Regulators and auditors need a permanent record.</b> Every cent that moved, and why, must be kept and never edited.</li>
+  </ol>
+
+  <div class="story"><p>Think of a careful shopkeeper with a paper notebook. She never rubs anything out. When a customer pays, she writes two lines: &ldquo;+$50 cash drawer&rdquo; and &ldquo;&minus;$50 owed by customer&rdquo;. When she gives a refund, she does not erase the sale; she writes two new lines that undo it. When a customer says &ldquo;did my payment go through?&rdquo; and hands her the same receipt number twice, she checks the notebook first and says &ldquo;yes, already paid&rdquo; instead of taking the money again. That notebook, the two-line habit and the receipt-number check are this whole lesson.</p></div>
+
+  <h3>The three ideas that make it work</h3>
+  <div class="compare">
+    <div style="--hue:var(--c6)"><h4>1. Double-entry ledger</h4><p>Every money movement is written as entries that add up to zero: a debit on one account, a credit on another. History is never edited; mistakes are fixed with new entries. The idea is over 700 years old.</p></div>
+    <div style="--hue:var(--c4)"><h4>2. Idempotency keys</h4><p>The client attaches a unique key to every &ldquo;change something&rdquo; request. If the same key arrives again, the server returns the first answer instead of charging again. Stripe keeps keys for 24 hours.</p></div>
+    <div style="--hue:var(--c5)"><h4>3. Sagas</h4><p>A payment touches systems we do not control (banks, card networks). Instead of one giant transaction, each step commits on its own and has an &ldquo;undo&rdquo; step to run if a later step fails.</p></div>
+  </div>
+  <p>Add a fourth idea, <b>tokenization</b>: raw card numbers go into a small, locked-down vault and the rest of the system only sees a stand-in token. That keeps the security audit small. The case study sums it up: get the ledger right and everything else follows; get it wrong and you spend your career in reconciliation meetings.</p>
+  <p>How big can this get? Stripe processed <b>$1.4 trillion</b> in payment volume in 2024 <a class="watch" href="https://stripe.com/newsroom/news/stripe-2024-update">Stripe newsroom</a>, on exactly these ideas.</p>
+  <div class="note interview"><span class="k">Interview angle</span><p>Open with the punchline: &ldquo;Payments look like CRUD, but every retry is a possible double charge and every crash is a possible lost payment. So I&rsquo;ll design around three things: an append-only double-entry ledger, idempotency keys on every write, and a saga orchestrator for the multi-party flow.&rdquo; That one sentence tells the interviewer you know where the danger is.</p></div>
+</section>
+
+
+<section class="chapter" id="payment-system--ch2" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">02</div><div class="ch-label">Vocabulary</div><h2>Words you need first</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The money words: authorize, capture, settle, refund, chargeback</li><li>The bookkeeping words: account, debit, credit, journal entry, ledger</li><li>The system words, each linked to the foundations lesson that teaches it</li></ul></div>
+
+  <h3>Money words</h3>
+  <div class="tbl"><table>
+    <tr><th>Word</th><th>Plain meaning</th></tr>
+    <tr><td><b>Authorization</b> (auth)</td><td>Asking the card&rsquo;s bank &ldquo;can this card pay $50?&rdquo;. If yes, the bank puts a <b>hold</b> on $50 of the customer&rsquo;s credit. No money moves yet.</td></tr>
+    <tr><td><b>Capture</b></td><td>The merchant says &ldquo;I shipped it, take the money&rdquo;. The hold turns into a real charge record.</td></tr>
+    <tr><td><b>Void</b></td><td>Cancel an authorization before capture. The hold disappears.</td></tr>
+    <tr><td><b>Clearing</b></td><td>Overnight, the banks swap files listing every captured charge.</td></tr>
+    <tr><td><b>Settlement</b></td><td>Real money moves between banks, 1 to 3 business days later (written <b>T+1 to T+3</b>, &ldquo;trade day plus 1 to 3&rdquo;).</td></tr>
+    <tr><td><b>Refund</b></td><td>Giving money back after capture. Recorded as new entries, never by deleting the charge.</td></tr>
+    <tr><td><b>Chargeback</b> / <b>dispute</b></td><td>The customer tells their bank &ldquo;I did not get this&rdquo; and the bank pulls the money back from the merchant. The merchant can fight it with evidence.</td></tr>
+    <tr><td><b>Issuer</b> / <b>acquirer</b></td><td>The issuer is the customer&rsquo;s bank (it issued the card). The acquirer is the merchant&rsquo;s bank (it acquires card payments for the merchant).</td></tr>
+    <tr><td><b>Card network</b></td><td>Visa, Mastercard and friends: the switch that routes messages between acquirers and issuers.</td></tr>
+    <tr><td><b>PAN</b></td><td>Primary account number: the 16-digit card number. The most dangerous thing to store.</td></tr>
+    <tr><td><b>PCI-DSS</b></td><td>The security rulebook for anyone who stores, processes or sends card data.</td></tr>
+  </table></div>
+
+  <h3>Bookkeeping words</h3>
+  <ul>
+    <li><b>Account</b>: a named bucket of money in our books, for example &ldquo;customer 42&rsquo;s card&rdquo;, &ldquo;merchant m_abc&rsquo;s balance&rdquo; or &ldquo;our fee income&rdquo;.</li>
+    <li><b>Debit</b> and <b>credit</b>: the two sides of every movement. In our tables a debit is a positive number and a credit is a negative number, so the two always add up to zero.</li>
+    <li><b>Ledger entry</b>: one line: account, amount, reason code.</li>
+    <li><b>Journal entry</b>: a group of ledger entries that belong to one business event (one charge, one refund). Its lines must sum to zero.</li>
+    <li><b>Ledger</b>: the whole append-only book of entries. Here also a currency number (840 = USD) so each account lives in exactly one currency.</li>
+    <li><b>Reconciliation</b>: comparing our books against the bank&rsquo;s files, line by line, to find anything that does not match.</li>
+  </ul>
+
+  <h3>System words (with the foundations lesson for each)</h3>
+  <div class="tbl"><table>
+    <tr><th>Word</th><th>Plain meaning</th><th>Learn it in</th></tr>
+    <tr><td><b>Idempotent</b></td><td>Doing it twice has the same effect as doing it once.</td><td><a href="#blocks-async">Building blocks 3</a></td></tr>
+    <tr><td><b>Idempotency key</b></td><td>A unique id the client sends so the server can spot a repeat.</td><td><a href="#blocks-async">Building blocks 3</a></td></tr>
+    <tr><td><b>API gateway</b></td><td>The front door that checks keys, limits traffic and routes requests.</td><td><a href="#blocks-traffic">Building blocks 1</a></td></tr>
+    <tr><td><b>Load balancer</b></td><td>Spreads requests over many identical servers.</td><td><a href="#blocks-traffic">Building blocks 1</a></td></tr>
+    <tr><td><b>Cache</b> (Redis)</td><td>A fast in-memory store for answers you will need again soon.</td><td><a href="#blocks-traffic">Building blocks 1</a></td></tr>
+    <tr><td><b>Replication</b></td><td>Keeping copies of data on several machines so one crash loses nothing.</td><td><a href="#blocks-data">Building blocks 2</a></td></tr>
+    <tr><td><b>Sharding</b></td><td>Splitting one big table over many machines by a key.</td><td><a href="#blocks-data">Building blocks 2</a></td></tr>
+    <tr><td><b>Strict serializability</b></td><td>Transactions behave as if they ran one at a time, in real-time order. The strongest consistency there is.</td><td><a href="#blocks-data">Building blocks 2</a></td></tr>
+    <tr><td><b>CAP / PACELC</b></td><td>During a network split you pick consistency or availability; otherwise you trade latency for consistency.</td><td><a href="#blocks-data">Building blocks 2</a></td></tr>
+    <tr><td><b>Message queue / stream</b> (Kafka)</td><td>A durable line of events that other services read at their own pace.</td><td><a href="#blocks-async">Building blocks 3</a>, <a href="#message-queue">Message queue lesson</a></td></tr>
+    <tr><td><b>Rate limiting</b></td><td>Refusing requests above a set speed per client.</td><td><a href="#rate-limiter">Rate limiter lesson</a></td></tr>
+    <tr><td><b>Saga</b></td><td>A long business flow split into local steps, each with an undo step.</td><td><a href="#payment-ledger--ch7">Wallet and ledger lesson, ch 7</a></td></tr>
+    <tr><td><b>2PC</b> (two-phase commit)</td><td>A protocol that makes several databases commit together; blocks if the coordinator dies.</td><td><a href="#payment-ledger--ch7">Wallet and ledger lesson, ch 7</a></td></tr>
+    <tr><td><b>Webhook</b></td><td>We call the merchant&rsquo;s URL to tell them something happened.</td><td><a href="#notification-system">Notification system lesson</a></td></tr>
+    <tr><td><b>p99 latency</b></td><td>99 out of 100 requests finish faster than this.</td><td><a href="#numbers-and-estimation">Numbers and estimation</a></td></tr>
+  </table></div>
+</section>
+
+
+<section class="chapter" id="payment-system--ch3" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">03</div><div class="ch-label">Requirements</div><h2>What we must build, and what we will not</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The six clarifying questions to ask first, with the assumptions we make</li><li>Functional requirements (what the system does) from the handbook and from HLD Arena</li><li>Non-functional requirements (how well it does it) and what is out of scope</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/payment-system/#requirements">Read · HLD 8.19 Requirements</a></div>
+
+  <h3>Clarifying questions</h3>
+  <p>Before drawing anything, ask questions. Each answer changes the design. These are the case study&rsquo;s six, with its assumptions:</p>
+  <div class="tbl"><table>
+    <tr><th>Question</th><th>Assumption</th><th>Why it matters</th></tr>
+    <tr><td>Do we process cards ourselves or sit on top of Stripe/Adyen?</td><td>We <b>are</b> the platform. We connect to card networks and acquiring banks directly.</td><td>We own the card-network integration, settlement files and PCI scope.</td></tr>
+    <tr><td>What consistency for the ledger?</td><td><b>Strict serializability</b>. Money cannot be &ldquo;eventually&rdquo; right. A transaction posted or it did not.</td><td>Rules out eventually consistent stores on the ledger path.</td></tr>
+    <tr><td>Multiple currencies?</td><td>Yes. Each ledger is one currency; currency exchange (FX) is a transfer between ledgers.</td><td>The &ldquo;sums to zero&rdquo; rule is checked per currency.</td></tr>
+    <tr><td>Authorization latency target?</td><td>p99 under <b>2 seconds</b>, set by the card network round trip.</td><td>Our own part must be fast (under 200 ms) because the network eats most of it.</td></tr>
+    <tr><td>PCI-DSS level?</td><td><b>Level 1</b> (over 6 million card transactions a year). The token vault is in scope; app services are not.</td><td>Drives tokenization.</td></tr>
+    <tr><td>Chargebacks and disputes?</td><td>Yes. We rebuild evidence from the ledger and answer within <b>7 days</b>.</td><td>The ledger must be complete and immutable.</td></tr>
+  </table></div>
+
+  <h3>Functional requirements</h3>
+  <p>From the case study:</p>
+  <ul>
+    <li><b>Accept a payment</b>: authorize, capture, and record the charge in the ledger.</li>
+    <li><b>Refund a payment</b>: post reversal entries, tell the card network, credit the cardholder.</li>
+    <li><b>Handle disputes</b>: rebuild the original transaction, submit evidence, post chargeback entries if we lose.</li>
+    <li><b>Send webhooks</b> to merchants for async events (charge succeeded, dispute created, payout completed).</li>
+    <li><b>Reconcile</b> our ledger against card-network settlement files and bank statements every day.</li>
+  </ul>
+  <p>HLD Arena&rsquo;s problem HLD-319 phrases the core of this as four requirements (solved in <a href="#payment-system--ch16">chapter 16</a>):</p>
+  <div class="arena"><span class="k">HLD-319 functional requirements</span>
+    <ul>
+      <li><b>FR-1</b> <code>POST /v1/payment_intents</code>: atomically take the idempotency-key lock, run the state change, and cache the response.</li>
+      <li><b>FR-2</b> <code>GET /v1/payment_intents/{intent_id}</code>: return the authoritative authorization/capture status.</li>
+      <li><b>FR-3</b> <code>POST /v1/payment_intents/{idempotency_key}/reverse</code>: idempotent reversal/refund that keeps cached state and dedup keys consistent.</li>
+      <li><b>FR-4</b> Zero duplicate charges on concurrent retries, and zero lost authorizations when the primary database crashes (<b>RPO = 0</b>).</li>
+    </ul>
+  </div>
+
+  <h3>Non-functional requirements</h3>
+  <div class="tbl"><table>
+    <tr><th>Quality</th><th>Target</th><th>Plain meaning</th></tr>
+    <tr><td>Load</td><td>10M transactions/day, peak 5,000 TPS (Black Friday)</td><td>TPS = transactions per second.</td></tr>
+    <tr><td>Latency</td><td>p99 authorization &lt; 2 s; p99 internal processing &lt; 200 ms</td><td>The network takes most of the 2 s; our code gets 200 ms.</td></tr>
+    <tr><td>Availability</td><td>99.95% on the authorization path</td><td>About 4.4 hours of downtime a year at most (0.05% &times; 8,760 h = 4.38 h).</td></tr>
+    <tr><td>Consistency</td><td>Strict serializability on the ledger</td><td>Zero tolerance for an off-by-one cent.</td></tr>
+    <tr><td>Durability</td><td>11 nines (99.999999999%)</td><td>No transaction may ever be lost.</td></tr>
+  </table></div>
+  <div class="note key"><span class="k">RPO and RTO</span><p><b>RPO</b> (recovery point objective) is how much recent data you may lose in a crash. RPO = 0 means &ldquo;nothing that we said was committed may be lost&rdquo;, which forces <b>synchronous replication</b>: we only say &ldquo;done&rdquo; after a second machine has the data. <b>RTO</b> (recovery time objective) is how long you may be down while recovering.</p></div>
+
+  <h3>Out of scope (say it out loud)</h3>
+  <ul>
+    <li>Building the fraud model itself (we call a fraud engine; how it is trained is another interview).</li>
+    <li>Payouts to merchants&rsquo; bank accounts in detail, subscriptions and invoicing (mentioned in <a href="#payment-system--ch17">follow-ups</a>).</li>
+    <li>Wallet-to-wallet transfers between users (that is the <a href="#payment-ledger">next lesson</a>).</li>
+    <li>The merchant dashboard UI.</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="payment-system--ch4" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">04</div><div class="ch-label">Estimates</div><h2>Back-of-the-envelope numbers</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Every number in the case study&rsquo;s capacity table, worked step by step</li><li>Bandwidth, in-flight requests (Little&rsquo;s law) and ledger write rate</li><li>Why one database cluster is enough at this size</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/payment-system/#capacity-estimation">Read · HLD 8.19 Capacity</a><a class="watch" href="#numbers-and-estimation">Lesson · estimation</a></div>
+
+  <p>Estimates tell you which parts are big and which are small. Work them on the whiteboard; round freely. Every line below shows the sum.</p>
+  <div class="tbl"><table>
+    <tr><th>Metric</th><th>Value</th><th>How we got it</th></tr>
+    <tr><td>Transactions per day</td><td>10M</td><td>Given.</td></tr>
+    <tr><td>Average TPS</td><td>~116</td><td>10,000,000 &divide; 86,400 seconds = 115.7.</td></tr>
+    <tr><td>Peak TPS</td><td>5,000</td><td>Given (Black Friday burst).</td></tr>
+    <tr><td>Average payment</td><td>$50</td><td>Mid-market online shopping.</td></tr>
+    <tr><td>Money per day</td><td>$500M</td><td>10M &times; $50.</td></tr>
+    <tr><td>Ledger entries per day</td><td>40M</td><td>About 4 entries per payment (auth, capture, fee, settlement) &times; 10M.</td></tr>
+    <tr><td>Ledger storage per year</td><td>~2.4 TB</td><td>40M &times; 365 = 14.6 billion entries; &times; ~160 bytes = 2.34 TB.</td></tr>
+    <tr><td>With 3 copies</td><td>~7 TB</td><td>2.4 TB &times; 3 replicas (before indexes).</td></tr>
+    <tr><td>Active idempotency keys</td><td>10M</td><td>One key per payment, kept 24 hours.</td></tr>
+    <tr><td>Idempotency memory</td><td>~1.6 GB</td><td>10M &times; ~160 bytes (key + stored response).</td></tr>
+    <tr><td>Webhooks per day</td><td>30M</td><td>~3 events per payment &times; 10M. That is 30,000,000 &divide; 86,400 &asymp; 350 per second on average.</td></tr>
+  </table></div>
+
+  <div class="note careful"><span class="k">Check the peak factor</span><p>The case study labels 5,000 TPS a &ldquo;3&ndash;5&times; average&rdquo; burst, but 5,000 &divide; 116 &asymp; 43&times;. A 3&ndash;5&times; factor fits an ordinary busy hour (350&ndash;580 TPS). The 5,000 figure is the worst second of Black Friday. In an interview, say both numbers and design for the bigger one.</p></div>
+
+  <h3>Three more numbers worth doing</h3>
+  <p><b>Ledger writes at peak.</b> 5,000 payments/s &times; 4 entries = <b>20,000 entry inserts per second</b>. A single well-tuned PostgreSQL primary can do this with batching, but it is near the edge under contention. That is why the case study later moves hot paths to TigerBeetle or shards.</p>
+  <p><b>Payments in flight at once (Little&rsquo;s law).</b> Little&rsquo;s law says: items in the system = arrival rate &times; time each item spends inside. At peak, 5,000 per second &times; 2 seconds per authorization = <b>10,000 payments waiting on banks at the same moment</b>. If each one held database locks for those 2 seconds (as two-phase commit would), we would hold 10,000 sets of locks. This single number is why we use sagas (<a href="#payment-system--ch10">chapter 10</a>).</p>
+  <p><b>Bandwidth.</b> Assume about 2 KB per request plus response. 5,000 &times; 2 KB = 10 MB/s at peak (about 80 Mbit/s). Tiny. Payments are hard because of correctness, not size.</p>
+
+  <h3>How do real companies compare?</h3>
+  <p>Stripe handles 500M+ API requests per day. 500,000,000 &divide; 86,400 &asymp; <b>5,800 requests per second</b> on average. PayPal&rsquo;s Kafka fleet handled 1.32 trillion messages on peak days across 1,500+ brokers. Our 5,000 TPS target fits in one cluster for the ledger and one for the event bus.</p>
+  <div class="note tip"><span class="k">Compare with HLD Arena</span><p>HLD-319 sizes for 7,500 charge writes/s and 34,000 status reads/s at baseline, rising to 24,000 and 88,000 on Cyber Monday: about 1.5&times; to 5&times; the case study&rsquo;s 5,000 TPS peak. <a href="#payment-system--ch16">Chapter 16</a> sizes for those numbers.</p></div>
+  <div class="note interview"><span class="k">Interview angle</span><p>Say: &ldquo;Data volume is small: 2.4 TB a year and 10 MB/s. The hard parts are correctness under retries, the 2-second external call, and 20K ledger writes per second at peak. So I&rsquo;ll spend my time on idempotency, the ledger and the saga, not on storage.&rdquo;</p></div>
+</section>
+
+
+<section class="chapter" id="payment-system--ch5" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">05</div><div class="ch-label">API</div><h2>API design</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The four endpoints from the case study, with request and response examples</li><li>Why every write needs an <code>Idempotency-Key</code> header</li><li>The error codes: 402, 409, 422, 429</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/payment-system/#api-design">Read · HLD 8.19 API design</a><a class="watch" href="https://stripe.com/docs/api/idempotent_requests">Stripe · idempotent requests</a></div>
+
+  <p>Money is always sent as an <b>integer number of the smallest unit</b>: 5000 means $50.00 (5,000 cents). Never use floating point for money; 0.1 + 0.2 is not exactly 0.3 in a computer.</p>
+
+  <div class="term">
+    <p class="does"><span class="tag">Charge</span>Charges a tokenized card. The header makes retries safe.</p>
+    <div class="code"><pre><code>POST /v1/charges
+Idempotency-Key: 6f1c2a9e-3b7d-4e2a-9c41-0d5f8b7e1a22
+Content-Type: application/json
+
+{ "amount": 5000, "currency": "usd",
+  "payment_method": "tok_visa_4242", "merchant_id": "m_abc" }
+
+201 Created
+{ "id": "ch_xyz", "status": "succeeded", "amount": 5000 }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>Idempotency-Key</dt><dd>a random UUID the client creates once per logical payment and reuses on every retry</dd>
+      <dt>amount: 5000</dt><dd>$50.00 in cents</dd>
+      <dt>payment_method: tok_…</dt><dd>a token from the card vault, never the raw card number (<a href="#payment-system--ch11">chapter 11</a>)</dd>
+      <dt>201 / status</dt><dd>created; <code>succeeded</code> means authorized and captured</dd>
+    </dl>
+    <p class="result"><b>Errors:</b> <code>402 card_declined</code> (the bank said no), <code>409 idempotency_conflict</code> (same key still running), <code>429 rate_limited</code> (too many requests). The IETF Idempotency-Key draft adds <code>422</code> for a key reused with a <i>different</i> body and <code>400</code> when a required key is missing.</p>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Refund</span>Gives back part or all of a charge, as new ledger entries.</p>
+    <div class="code"><pre><code>POST /v1/refunds
+Idempotency-Key: 0b8e7c55-1f0a-4a5e-8d6b-2c4f9a3e7d10
+
+{ "charge_id": "ch_xyz", "amount": 2000 }
+
+201 Created
+{ "id": "re_abc", "status": "succeeded" }</code></pre><button class="copy" type="button">Copy</button></div>
+    <p class="result"><b>So:</b> $20 of the $50 goes back. A second identical call with the same key returns the same <code>re_abc</code>, never a second refund.</p>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Read</span>Reads a charge, and pages through an account&rsquo;s ledger entries.</p>
+    <div class="code"><pre><code>GET /v1/charges/ch_xyz
+200 { "id": "ch_xyz", "status": "succeeded", "amount": 5000, "refunded": 2000 }
+
+GET /v1/ledger/accounts/acct_m_abc/entries?cursor=eyJpZCI6...&amp;limit=100
+200 { "entries": [ ... ], "balance": 300000, "next_cursor": "eyJpZCI6..." }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>cursor</dt><dd>an opaque bookmark (the last entry id seen). Cursor paging stays fast and correct while new entries keep arriving, unlike page numbers</dd>
+      <dt>balance: 300000</dt><dd>$3,000.00, read from the cached running balance on the account row</dd>
+    </dl>
+  </div>
+  <p>The rule from the case study: <b>every mutating endpoint requires an <code>Idempotency-Key</code></b>. The server stores the key and the full response for 24 hours; a retry with the same key replays the stored response. GETs are naturally idempotent and need no key.</p>
+  <div class="note tip"><span class="k">Arena naming</span><p>HLD Arena calls the same object a <b>payment intent</b>: <code>POST /v1/payment_intents</code> creates it, <code>GET /v1/payment_intents/{id}</code> reads it. Stripe&rsquo;s modern API uses PaymentIntents too. A payment intent is the long-lived record of &ldquo;this merchant wants this much from this card&rdquo;, and it moves through states (created &rarr; authorized &rarr; captured &rarr; refunded).</p></div>
+</section>
+
+
+<section class="chapter" id="payment-system--ch6" style="--hue:var(--c6)">
+  <div class="ch-head"><div class="ch-num">06</div><div class="ch-label">Data model</div><h2>Data model: accounts, journals and entries</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The three ledger tables from the case study, line by line</li><li>The idempotency-key table and the payment-intent table</li><li>Why a relational database, which keys, which indexes, and how to shard later</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/payment-system/#data-model">Read · HLD 8.19 Data model</a></div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Schema</span>The double-entry ledger. A journal groups entries; entries must sum to zero per journal; accounts carry a cached balance.</p>
+    <div class="code"><pre><code>-- Double-entry ledger (PostgreSQL or TigerBeetle). Adapted from HLD Handbook 8.19, CC BY-SA 4.0
+CREATE TABLE accounts (
+  id        UUID PRIMARY KEY,
+  ledger    INT    NOT NULL,          -- 840 = USD, 978 = EUR
+  type      TEXT   NOT NULL,          -- asset, liability, income, expense
+  balance   BIGINT NOT NULL DEFAULT 0,
+  version   BIGINT NOT NULL DEFAULT 0
+);
+
+CREATE TABLE journal_entries (
+  id              UUID PRIMARY KEY,
+  idempotency_key TEXT UNIQUE,
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE ledger_entries (
+  id          UUID PRIMARY KEY,
+  journal_id  UUID REFERENCES journal_entries(id),
+  account_id  UUID REFERENCES accounts(id),
+  amount      BIGINT NOT NULL,        -- positive = debit, negative = credit
+  code        TEXT   NOT NULL         -- CARD_AUTH, CARD_CAPTURE, REFUND, FEE
+);
+-- Invariant: SUM(amount) = 0 for all entries sharing a journal_id
+CREATE INDEX ON ledger_entries (account_id, id);</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>ledger INT</dt><dd>the currency, using ISO 4217 numeric codes. An account lives in exactly one ledger, so &ldquo;sums to zero&rdquo; is checked per currency</dd>
+      <dt>type</dt><dd>the accounting kind. Customer card funds are tracked as an asset; money we owe merchants is a liability; our fees are income</dd>
+      <dt>balance</dt><dd>a <b>cached running balance</b>, updated in the same transaction as the entries. It is a shortcut; the entries are the truth</dd>
+      <dt>version</dt><dd>bumped on every change; used for optimistic concurrency checks</dd>
+      <dt>idempotency_key UNIQUE</dt><dd>the database refuses a second journal with the same key: a last line of defence against double posting</dd>
+      <dt>amount BIGINT</dt><dd>a 64-bit integer of cents. Sign carries direction</dd>
+      <dt>code</dt><dd>why the money moved, used by reconciliation and audits</dd>
+      <dt>CHECK (true)</dt><dd>the handbook notes a per-row check cannot see other rows; &ldquo;balanced&rdquo; is enforced at the journal level by the posting code (or by a deferred trigger, or natively by TigerBeetle)</dd>
+    </dl>
+  </div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 300" role="img" aria-label="Entity diagram: accounts has many ledger entries; journal entries groups many ledger entries">
+      <defs><marker id="ps-er" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="30" width="190" height="150" rx="12" class="d-soft"/>
+      <text x="115" y="56" text-anchor="middle" class="d-tb">ACCOUNTS</text>
+      <text x="36" y="84" class="d-tm">id  uuid  PK</text>
+      <text x="36" y="104" class="d-tm">ledger  int</text>
+      <text x="36" y="124" class="d-tm">type  text</text>
+      <text x="36" y="144" class="d-tm">balance  bigint</text>
+      <text x="36" y="164" class="d-tm">version  bigint</text>
+      <rect x="250" y="110" width="200" height="150" rx="12" class="d-soft"/>
+      <text x="350" y="136" text-anchor="middle" class="d-tb">LEDGER_ENTRIES</text>
+      <text x="266" y="164" class="d-tm">id  uuid  PK</text>
+      <text x="266" y="184" class="d-tm">journal_id  FK</text>
+      <text x="266" y="204" class="d-tm">account_id  FK</text>
+      <text x="266" y="224" class="d-tm">amount  bigint (+/&#8722;)</text>
+      <text x="266" y="244" class="d-tm">code  text</text>
+      <rect x="490" y="30" width="170" height="130" rx="12" class="d-soft"/>
+      <text x="575" y="56" text-anchor="middle" class="d-tb">JOURNAL_ENTRIES</text>
+      <text x="504" y="84" class="d-tm">id  uuid  PK</text>
+      <text x="504" y="104" class="d-tm">idempotency_key UK</text>
+      <text x="504" y="124" class="d-tm">created_at</text>
+      <line x1="210" y1="120" x2="248" y2="160" class="d-line" marker-end="url(#ps-er)"/>
+      <text x="36" y="204" class="d-ts">1 account has</text>
+      <text x="36" y="220" class="d-ts">many entries</text>
+      <line x1="490" y1="110" x2="452" y2="160" class="d-line" marker-end="url(#ps-er)"/>
+      <text x="470" y="200" class="d-ts">1 journal groups</text>
+      <text x="470" y="216" class="d-ts">2+ entries, sum = 0</text>
+      <text x="340" y="288" text-anchor="middle" class="d-th">invariant: for each journal_id, SUM(amount) = 0</text>
+    </svg>
+    <figcaption>Every journal groups ledger entries that must sum to zero; the accounts table caches the running balance, updated atomically in the same transaction.</figcaption>
+  </figure>
+
+  <h3>Two more tables: intents and idempotency keys</h3>
+  <div class="term">
+    <p class="does"><span class="tag">Schema</span>The payment intent (the state machine row) and the idempotency record (the dedup row).</p>
+    <div class="code"><pre><code>CREATE TABLE payment_intents (
+  id             TEXT PRIMARY KEY,          -- pi_...
+  merchant_id    TEXT   NOT NULL,
+  amount         BIGINT NOT NULL,
+  currency       CHAR(3) NOT NULL,
+  payment_token  TEXT   NOT NULL,           -- tok_..., never a PAN
+  status         TEXT   NOT NULL,           -- created, processing, authorized,
+                                            -- captured, failed, canceled, refunded
+  version        BIGINT NOT NULL DEFAULT 0,
+  network_ref    TEXT,                      -- id the card network gave us
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX ON payment_intents (merchant_id, created_at DESC);
+
+CREATE TABLE idempotency_keys (
+  merchant_id     TEXT  NOT NULL,
+  idempotency_key TEXT  NOT NULL,
+  request_hash    BYTEA NOT NULL,           -- hash of method + path + body
+  recovery_point  TEXT  NOT NULL,           -- started, intent_created, finished
+  locked_at       TIMESTAMPTZ,
+  response_code   INT,
+  response_body   JSONB,
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (merchant_id, idempotency_key)
+);</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>PRIMARY KEY (merchant_id, idempotency_key)</dt><dd>keys are unique <b>per merchant</b>, so two merchants can both use key &ldquo;1&rdquo; without clashing, and nobody can guess another tenant&rsquo;s keys</dd>
+      <dt>request_hash</dt><dd>a fingerprint of the request; a retry with the same key but a different body is rejected</dd>
+      <dt>recovery_point</dt><dd>how far a multi-step request got, so a crashed request resumes instead of restarting (<a href="#payment-system--ch9">chapter 9</a>)</dd>
+      <dt>status + version</dt><dd>the intent&rsquo;s state machine; each move is a compare-and-set on <code>version</code></dd>
+    </dl>
+  </div>
+
+  <h3>Why a relational database?</h3>
+  <ul>
+    <li><b>Multi-row ACID transactions.</b> One payment writes a journal, two or more entries, two balance updates and an outbox row. They must all commit or none.</li>
+    <li><b>Unique constraints</b> give us idempotency for free at the storage layer.</li>
+    <li><b>Strict serializability</b> on a single primary (or on a consensus SQL database like Spanner or CockroachDB).</li>
+    <li>The data is small (2.4 TB/year), so we do not need a NoSQL store&rsquo;s scale. Square runs its ledger on Spanner; the case study suggests PostgreSQL to start and TigerBeetle for 100K+ TPS.</li>
+  </ul>
+  <h3>Keys and sharding (for later)</h3>
+  <p>If one primary is not enough (see <a href="#payment-system--ch14">chapter 14</a>), shard by <b>merchant_id</b>: all of one merchant&rsquo;s intents, keys and accounts live on one shard, so most transactions stay on one machine. Platform-wide accounts (our fee income) become hot; split them into several sub-accounts and sum them when reading. <a href="#blocks-data">Sharding</a> is explained in the foundations.</p>
+</section>
+
+
+<section class="chapter" id="payment-system--ch7" style="--hue:var(--c7)">
+  <div class="ch-head"><div class="ch-num">07</div><div class="ch-label">Architecture</div><h2>High-level architecture and the life of a payment</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Every box in the case study&rsquo;s architecture and what it is for</li><li>The write path, read path and async path, step by step</li><li>A sequence diagram of one charge, including a lost response and a retry</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/payment-system/#high-level-architecture">Read · HLD 8.19 Architecture</a></div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 430" role="img" aria-label="Architecture: merchant SDK to API gateway, idempotency store, payments orchestrator, vault, fraud engine, card network gateway, ledger, Kafka, webhooks, reporting, reconciliation">
+      <defs><marker id="ps-a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="20" width="120" height="46" rx="10" class="d-box"/><text x="70" y="48" text-anchor="middle" class="d-tb">Merchant SDK</text>
+      <line x1="130" y1="43" x2="176" y2="43" class="d-line" marker-end="url(#ps-a1)"/>
+      <rect x="180" y="20" width="130" height="46" rx="10" class="d-soft"/><text x="245" y="42" text-anchor="middle" class="d-tb">API Gateway</text><text x="245" y="58" text-anchor="middle" class="d-ts">auth, rate limit</text>
+      <line x1="310" y1="43" x2="376" y2="43" class="d-line" marker-end="url(#ps-a1)"/>
+      <rect x="380" y="20" width="160" height="46" rx="10" class="d-box"/><text x="460" y="42" text-anchor="middle" class="d-tb">Idempotency store</text><text x="460" y="58" text-anchor="middle" class="d-ts">key + response, 24 h</text>
+      <text x="560" y="40" class="d-ts">cached? replay</text><text x="560" y="56" class="d-ts">the response</text>
+      <line x1="460" y1="66" x2="460" y2="116" class="d-line" marker-end="url(#ps-a1)"/><text x="468" y="96" class="d-ts">new key</text>
+      <rect x="330" y="120" width="260" height="56" rx="12" class="d-soft"/><text x="460" y="144" text-anchor="middle" class="d-tb">Payments orchestrator</text><text x="460" y="162" text-anchor="middle" class="d-ts">saga state machine (durable)</text>
+      <rect x="10" y="210" width="150" height="50" rx="10" class="d-box"/><text x="85" y="232" text-anchor="middle" class="d-tb">Token vault</text><text x="85" y="250" text-anchor="middle" class="d-ts">PCI boundary</text>
+      <rect x="180" y="210" width="140" height="50" rx="10" class="d-box"/><text x="250" y="232" text-anchor="middle" class="d-tb">Fraud engine</text><text x="250" y="250" text-anchor="middle" class="d-ts">ML score &lt; 50 ms</text>
+      <rect x="340" y="210" width="160" height="50" rx="10" class="d-box"/><text x="420" y="232" text-anchor="middle" class="d-tb">Card network gw</text><text x="420" y="250" text-anchor="middle" class="d-ts">Visa / Mastercard</text>
+      <rect x="520" y="210" width="170" height="50" rx="10" class="d-soft"/><text x="605" y="232" text-anchor="middle" class="d-tb">Double-entry ledger</text><text x="605" y="250" text-anchor="middle" class="d-ts">Postgres / TigerBeetle</text>
+      <line x1="360" y1="176" x2="110" y2="208" class="d-line" marker-end="url(#ps-a1)"/>
+      <line x1="400" y1="176" x2="265" y2="208" class="d-line" marker-end="url(#ps-a1)"/>
+      <line x1="440" y1="176" x2="425" y2="208" class="d-line" marker-end="url(#ps-a1)"/>
+      <line x1="520" y1="176" x2="590" y2="208" class="d-line" marker-end="url(#ps-a1)"/>
+      <rect x="340" y="300" width="160" height="44" rx="10" class="d-box"/><text x="420" y="327" text-anchor="middle" class="d-tb">Acquiring bank</text>
+      <line x1="420" y1="260" x2="420" y2="296" class="d-line" marker-end="url(#ps-a1)"/>
+      <rect x="520" y="370" width="170" height="44" rx="10" class="d-box"/><text x="605" y="397" text-anchor="middle" class="d-tb">Reconciliation</text>
+      <line x1="500" y1="330" x2="560" y2="366" class="d-line d-dash" marker-end="url(#ps-a1)"/><text x="360" y="362" class="d-ts">files T+1..T+3</text>
+      <line x1="605" y1="260" x2="605" y2="366" class="d-line" marker-end="url(#ps-a1)"/>
+      <rect x="10" y="300" width="150" height="44" rx="10" class="d-soft"/><text x="85" y="327" text-anchor="middle" class="d-tb">Kafka event bus</text>
+      <path d="M330 160 C 200 170, 120 250, 90 296" class="d-line" marker-end="url(#ps-a1)"/><text x="108" y="288" class="d-ts">events</text>
+      <rect x="10" y="370" width="150" height="50" rx="10" class="d-box"/><text x="85" y="392" text-anchor="middle" class="d-tb">Webhook delivery</text><text x="85" y="410" text-anchor="middle" class="d-ts">at-least-once, 3 days</text>
+      <rect x="180" y="370" width="150" height="50" rx="10" class="d-box"/><text x="255" y="392" text-anchor="middle" class="d-tb">Reporting</text><text x="255" y="410" text-anchor="middle" class="d-ts">CQRS read store</text>
+      <line x1="85" y1="344" x2="85" y2="366" class="d-line" marker-end="url(#ps-a1)"/>
+      <line x1="140" y1="344" x2="230" y2="366" class="d-line" marker-end="url(#ps-a1)"/>
+    </svg>
+    <figcaption>A charge passes the idempotency check, then the saga orchestrator calls the vault, the fraud engine, the card network and the ledger. The ledger is the append-only source of truth; Kafka feeds webhooks, reporting and reconciliation.</figcaption>
+  </figure>
+
+  <h3>What each box does</h3>
+  <ul>
+    <li><b>API gateway</b>: checks the merchant&rsquo;s API key, applies <a href="#rate-limiter">rate limits</a>, and enforces &ldquo;every POST has an <code>Idempotency-Key</code>&rdquo;. See <a href="#api-gateway">the API gateway lesson</a>.</li>
+    <li><b>Idempotency store</b>: remembers each key and its finished response for 24 hours. The case study uses Redis for speed; <a href="#payment-system--ch9">chapter 9</a> explains why the durable copy should sit in the database too.</li>
+    <li><b>Payments orchestrator</b>: a durable state machine (for example built on Temporal or AWS Step Functions) that drives each payment through its steps and runs undo steps on failure.</li>
+    <li><b>Token vault</b>: the only place raw card numbers exist. Everything else uses tokens.</li>
+    <li><b>Fraud engine</b>: scores the payment (Stripe&rsquo;s is called Radar).</li>
+    <li><b>Card network gateway</b>: speaks the card networks&rsquo; protocols to the acquiring bank.</li>
+    <li><b>Ledger</b>: the double-entry book, the single source of truth for money.</li>
+    <li><b>Kafka event bus</b>: carries &ldquo;charge succeeded&rdquo;-type events to webhooks, reporting and reconciliation. See <a href="#message-queue">the message queue lesson</a>.</li>
+    <li><b>Reporting (CQRS read store)</b>: <b>CQRS</b> means &ldquo;command query responsibility segregation&rdquo;: writes go to one model (the ledger), heavy reads go to a separate copy built for queries, so analytics never slows down payments.</li>
+    <li><b>Reconciliation</b>: compares the ledger with the bank&rsquo;s settlement files every day.</li>
+  </ul>
+
+  <h3>Write path: one charge</h3>
+  <ol class="steps">
+    <li>The merchant&rsquo;s server calls <code>POST /v1/charges</code> with an <code>Idempotency-Key</code>.</li>
+    <li>The gateway authenticates the merchant and checks the idempotency store. If this key already finished, it returns the stored response and stops.</li>
+    <li>On a new key, it records the key as &ldquo;started&rdquo; (atomically, so a parallel retry cannot also start) and hands the request to the orchestrator.</li>
+    <li>The orchestrator starts a saga: confirm the token with the vault and score fraud (these two run in parallel), then ask the card network to authorize.</li>
+    <li>On approval, it captures (immediately, or later when the merchant ships) and posts balanced entries to the ledger in one database transaction.</li>
+    <li>The final response is stored against the idempotency key and returned. An event goes to Kafka.</li>
+  </ol>
+  <h3>Read path</h3>
+  <p>Merchants read charge status and ledger entries from the primary store, so they always see the truth. Analytics and reports read the CQRS store, which is updated from Kafka a little later.</p>
+  <h3>Async path</h3>
+  <p>Kafka carries events to webhook delivery (at-least-once, retried for up to 3 days), to reconciliation, and to analytics.</p>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 440" role="img" aria-label="Sequence: client posts charge, response is lost, client retries with the same key and gets the stored response">
+      <defs><marker id="ps-s1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="60" y="24" text-anchor="middle" class="d-tb">Merchant</text>
+      <text x="210" y="24" text-anchor="middle" class="d-tb">Gateway</text>
+      <text x="360" y="24" text-anchor="middle" class="d-tb">Idem. store</text>
+      <text x="510" y="24" text-anchor="middle" class="d-tb">Orchestrator</text>
+      <text x="640" y="24" text-anchor="middle" class="d-tb">Network</text>
+      <line x1="60" y1="34" x2="60" y2="430" class="d-line d-dash"/>
+      <line x1="210" y1="34" x2="210" y2="430" class="d-line d-dash"/>
+      <line x1="360" y1="34" x2="360" y2="430" class="d-line d-dash"/>
+      <line x1="510" y1="34" x2="510" y2="430" class="d-line d-dash"/>
+      <line x1="640" y1="34" x2="640" y2="430" class="d-line d-dash"/>
+      <line x1="60" y1="60" x2="206" y2="60" class="d-line" marker-end="url(#ps-s1)"/><text x="66" y="54" class="d-ts">POST /charges key=K1</text>
+      <line x1="210" y1="90" x2="356" y2="90" class="d-line" marker-end="url(#ps-s1)"/><text x="216" y="84" class="d-ts">insert K1 = started</text>
+      <line x1="210" y1="120" x2="506" y2="120" class="d-line" marker-end="url(#ps-s1)"/><text x="300" y="114" class="d-ts">run saga</text>
+      <line x1="510" y1="150" x2="636" y2="150" class="d-line" marker-end="url(#ps-s1)"/><text x="520" y="144" class="d-ts">authorize</text>
+      <line x1="640" y1="180" x2="514" y2="180" class="d-line" marker-end="url(#ps-s1)"/><text x="560" y="174" class="d-ts">approved</text>
+      <rect x="440" y="192" width="140" height="26" rx="6" class="d-soft"/><text x="510" y="210" text-anchor="middle" class="d-ts">post ledger entries</text>
+      <line x1="506" y1="240" x2="214" y2="240" class="d-line" marker-end="url(#ps-s1)"/><text x="300" y="234" class="d-ts">201 ch_xyz</text>
+      <line x1="210" y1="268" x2="356" y2="268" class="d-line" marker-end="url(#ps-s1)"/><text x="216" y="262" class="d-ts">K1 = finished + body</text>
+      <line x1="206" y1="296" x2="120" y2="296" class="d-bad"/><text x="70" y="316" class="d-ts">response lost (timeout)</text>
+      <line x1="60" y1="350" x2="206" y2="350" class="d-line" marker-end="url(#ps-s1)"/><text x="66" y="344" class="d-ts">retry, same key K1</text>
+      <line x1="210" y1="376" x2="356" y2="376" class="d-line" marker-end="url(#ps-s1)"/><text x="216" y="370" class="d-ts">look up K1</text>
+      <line x1="356" y1="398" x2="214" y2="398" class="d-line" marker-end="url(#ps-s1)"/><text x="230" y="414" class="d-ts">finished: stored 201</text>
+      <line x1="206" y1="432" x2="64" y2="432" class="d-good" marker-end="url(#ps-s1)"/><text x="70" y="420" class="d-ts">201 ch_xyz (replayed)</text>
+    </svg>
+    <figcaption>The first response is lost on the way back. The retry carries the same key, so the gateway replays the stored answer. The card is charged once.</figcaption>
+  </figure>
+</section>
+
+
+<section class="chapter" id="payment-system--ch8" style="--hue:var(--c8)">
+  <div class="ch-head"><div class="ch-num">08</div><div class="ch-label">Deep dive 1</div><h2>The double-entry ledger, and why UPDATE is forbidden</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The one rule: every journal entry sums to zero</li><li>Authorization, capture and refund as six balanced entries</li><li>The three reasons an <code>UPDATE balance</code> is dangerous, with the race shown in numbers</li><li>How TigerBeetle and Square&rsquo;s Books enforce the rule, and the chargeback exercise</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/payment-system/#deep-dive-1-double-entry-ledger-and-why-update-is-forbidden">Read · HLD 8.19 Deep dive 1</a><a class="watch" href="https://martin.kleppmann.com/2011/03/07/accounting-for-computer-scientists.html">Kleppmann · accounting for computer scientists</a></div>
+
+  <p><b>The invariant.</b> For every journal entry, the sum of its ledger entries is zero. A $50 charge posts two lines: a debit of +$50 on the customer&rsquo;s account and a credit of &minus;$50 on the merchant&rsquo;s account. Money is never created or destroyed. It only moves. A refund is <b>not an edit</b>: it is a new journal entry with the opposite signs.</p>
+  <div class="story"><p>Picture accounts as jars and each journal entry as a set of arrows moving marbles between jars. Martin Kleppmann describes double-entry exactly like this: accounts are the nodes of a graph and every transfer is an edge. If you count all marbles in all jars, the total never changes. If it ever does, someone made a mistake, and you know instantly.</p></div>
+
+  <h3>One payment, three journal entries</h3>
+  <p>The case study walks a $50 payment through authorization, capture and a $20 partial refund, across four accounts:</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 330" role="img" aria-label="Table of four accounts with entries at authorization, capture and refund, each row summing to zero">
+      <text x="110" y="28" class="d-th">JOURNAL</text>
+      <rect x="200" y="12" width="110" height="30" rx="6" class="d-soft"/><text x="255" y="32" text-anchor="middle" class="d-tb">Customer</text>
+      <rect x="320" y="12" width="110" height="30" rx="6" class="d-soft"/><text x="375" y="32" text-anchor="middle" class="d-tb">Auth holding</text>
+      <rect x="440" y="12" width="110" height="30" rx="6" class="d-soft"/><text x="495" y="32" text-anchor="middle" class="d-tb">Revenue</text>
+      <rect x="560" y="12" width="110" height="30" rx="6" class="d-soft"/><text x="615" y="32" text-anchor="middle" class="d-tb">Refunds exp.</text>
+      <rect x="10" y="56" width="660" height="56" rx="8" class="d-box"/>
+      <text x="20" y="80" class="d-tb">T0 Authorize $50</text><text x="20" y="100" class="d-ts">reserve on the card</text>
+      <text x="255" y="90" text-anchor="middle" class="d-t">+50</text><text x="375" y="90" text-anchor="middle" class="d-t">&#8722;50</text><text x="495" y="90" text-anchor="middle" class="d-ts">.</text><text x="615" y="90" text-anchor="middle" class="d-ts">.</text>
+      <rect x="10" y="122" width="660" height="56" rx="8" class="d-box"/>
+      <text x="20" y="146" class="d-tb">T1 Capture</text><text x="20" y="166" class="d-ts">release hold, book revenue</text>
+      <text x="255" y="156" text-anchor="middle" class="d-ts">.</text><text x="375" y="156" text-anchor="middle" class="d-t">+50</text><text x="495" y="156" text-anchor="middle" class="d-t">&#8722;50</text><text x="615" y="156" text-anchor="middle" class="d-ts">.</text>
+      <rect x="10" y="188" width="660" height="56" rx="8" class="d-box"/>
+      <text x="20" y="212" class="d-tb">T2 Refund $20</text><text x="20" y="232" class="d-ts">partial refund</text>
+      <text x="255" y="222" text-anchor="middle" class="d-t">&#8722;20</text><text x="375" y="222" text-anchor="middle" class="d-ts">.</text><text x="495" y="222" text-anchor="middle" class="d-ts">.</text><text x="615" y="222" text-anchor="middle" class="d-t">+20</text>
+      <line x1="200" y1="258" x2="670" y2="258" class="d-hue"/>
+      <text x="20" y="284" class="d-tb">Balance after T2</text>
+      <text x="255" y="284" text-anchor="middle" class="d-tb">+30</text><text x="375" y="284" text-anchor="middle" class="d-tb">0</text><text x="495" y="284" text-anchor="middle" class="d-tb">&#8722;50</text><text x="615" y="284" text-anchor="middle" class="d-tb">+20</text>
+      <text x="340" y="316" text-anchor="middle" class="d-th">each row sums to 0 · all balances sum to 30 + 0 &#8722; 50 + 20 = 0</text>
+    </svg>
+    <figcaption>Six balanced entries across four accounts. Each journal row sums to zero, so the whole ledger sums to zero at every step. (Debits shown as +, credits as &minus;.)</figcaption>
+  </figure>
+
+  <h3>Why not just <code>UPDATE balance</code>?</h3>
+  <p>The tempting code is <code>UPDATE accounts SET balance = balance - 50</code>. The case study gives three reasons not to make that the source of truth:</p>
+  <ol class="steps">
+    <li><b>It destroys the audit trail.</b> If a balance is $4,982 instead of $5,000, you cannot answer &ldquo;why?&rdquo; without history.</li>
+    <li><b>Concurrent updates race.</b> Two debits that both read the same balance can both succeed and push the account below zero.</li>
+    <li><b>Reconciliation becomes detective work.</b> With entries, you compare your journal to the bank&rsquo;s file line by line. With only balances, you have one number that is wrong and no idea which payment caused it.</li>
+  </ol>
+  <p>Here is the race from reason 2, in numbers. An account holds $100. Two $80 debits arrive at the same instant:</p>
+  <div class="tbl"><table>
+    <tr><th>Time</th><th>Request A</th><th>Request B</th><th>Stored balance</th></tr>
+    <tr><td>1</td><td>reads 100</td><td></td><td>100</td></tr>
+    <tr><td>2</td><td></td><td>reads 100</td><td>100</td></tr>
+    <tr><td>3</td><td>100 &ge; 80, writes 20</td><td></td><td>20</td></tr>
+    <tr><td>4</td><td></td><td>100 &ge; 80, writes 20</td><td>20 (but $160 left the account)</td></tr>
+  </table></div>
+  <p>Both checks passed because both read the old value. This is called a <b>lost update</b>. The fix is to lock the row, or to make the check and the write one atomic statement, inside the same transaction that appends the entries:</p>
+  <div class="term">
+    <p class="does"><span class="tag">Posting</span>Posts one balanced journal entry. The check, the entries and the balance changes commit together or not at all.</p>
+    <div class="code"><pre><code>BEGIN ISOLATION LEVEL SERIALIZABLE;
+
+INSERT INTO journal_entries (id, idempotency_key)
+VALUES ('j_123', 'cap:pi_77');          -- UNIQUE: a second post fails here
+
+-- lock the two accounts in a fixed order (by id) to avoid deadlocks
+SELECT id, balance FROM accounts
+ WHERE id IN ('acct_hold', 'acct_rev') ORDER BY id FOR UPDATE;
+
+INSERT INTO ledger_entries (id, journal_id, account_id, amount, code) VALUES
+  ('e1', 'j_123', 'acct_hold',  5000, 'CARD_CAPTURE'),
+  ('e2', 'j_123', 'acct_rev',  -5000, 'CARD_CAPTURE');
+
+-- guard: the journal must balance
+-- (app code or a deferred trigger raises if SUM(amount) &lt;&gt; 0)
+
+UPDATE accounts SET balance = balance + 5000, version = version + 1 WHERE id = 'acct_hold';
+UPDATE accounts SET balance = balance - 5000, version = version + 1 WHERE id = 'acct_rev';
+
+COMMIT;</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>SERIALIZABLE</dt><dd>the database makes concurrent transactions behave as if they ran one after another; a conflicting one is aborted and retried</dd>
+      <dt>idempotency_key 'cap:pi_77'</dt><dd>a deterministic key (&ldquo;capture of intent 77&rdquo;) so a duplicate capture hits the UNIQUE constraint</dd>
+      <dt>FOR UPDATE … ORDER BY id</dt><dd>row locks taken in the same order by everyone, so two transfers never wait on each other in a circle (a <b>deadlock</b>)</dd>
+      <dt>UPDATE balance</dt><dd>allowed here only as a cached total, changed in the same transaction as the entries that justify it</dd>
+    </dl>
+    <p class="result"><b>So:</b> the balance column can never disagree with the entries, because they only change together. The entries stay immutable forever.</p>
+  </div>
+
+  <h3>Purpose-built ledgers</h3>
+  <p><b>TigerBeetle</b> is a database built only for this job. Each transfer has exactly one debit account and one credit account, and the engine itself refuses unbalanced or invalid transfers. Complex flows (a split payment, a currency exchange) use <b>linked</b> transfers that all succeed or all fail together. Its benchmarks claim 100K to 500K TPS on commodity hardware, versus 100 to 1,000 TPS for a naive PostgreSQL ledger under contention (many transactions fighting over the same hot rows).</p>
+  <p><b>Square&rsquo;s Books</b> runs on Google Cloud Spanner with three tables: <code>books</code> (cached balance + version), <code>journal_entries</code>, and <code>book_entries</code>, which are stored physically next to their parent journal (Spanner calls this <b>interleaving</b>). Every insert updates the affected books&rsquo; balances and versions in the same Spanner transaction. A team of three engineers runs 20 TB across Square, Cash App and Caviar.</p>
+  <p>The <a href="#payment-ledger">wallet and ledger lesson</a> goes much deeper into balances, holds, hot accounts and reversals.</p>
+
+  <h3>Worked exercise: a chargeback</h3>
+  <p>From the case study: a customer disputes a $50 charge 60 days later. If the merchant loses, they owe the $50 plus a $15 dispute fee. Here are the entries at each stage. Every journal sums to zero.</p>
+  <div class="tbl"><table>
+    <tr><th>Stage</th><th>Debit (+)</th><th>Credit (&minus;)</th></tr>
+    <tr><td>(a) Original charge $50</td><td>Customer asset +50</td><td>Merchant liability &minus;50</td></tr>
+    <tr><td>(b) Chargeback opened: hold $50 from the merchant</td><td>Merchant liability +50</td><td>Chargeback holding &minus;50</td></tr>
+    <tr><td>(c) Dispute lost: return money + fee</td><td>Chargeback holding +50<br>Merchant liability +15</td><td>Customer asset &minus;50<br>Platform revenue &minus;15</td></tr>
+    <tr><td>(c&prime;) Or dispute won</td><td>Chargeback holding +50</td><td>Merchant liability &minus;50 (funds released back)</td></tr>
+  </table></div>
+  <p>Check (c): +50 + 15 &minus; 50 &minus; 15 = 0. The merchant&rsquo;s balance falls by $65 in total ($50 returned + $15 fee), and the entries show exactly when and why.</p>
+  <div class="note interview"><span class="k">Interview angle</span><p>If asked &ldquo;how do you show a balance fast if you never update it?&rdquo;, answer: &ldquo;I keep a cached balance column, but I only change it in the same transaction that appends the entries. The entries are the truth; a nightly job re-sums entries per account and alerts if any cached balance disagrees.&rdquo;</p></div>
+</section>
+
+
+<section class="chapter" id="payment-system--ch9" style="--hue:var(--c9)">
+  <div class="ch-head"><div class="ch-num">09</div><div class="ch-label">Deep dive 2</div><h2>Idempotency keys and safe retries</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why a timeout means &ldquo;unknown&rdquo;, and why retries are therefore required</li><li>The three cases on every request: finished, in flight, new</li><li>Making check-and-write atomic (Redis <code>SET NX</code>, or a database unique key)</li><li>Recovery points, child keys for downstream calls, and the mistakes that defeat it all</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/payment-system/#deep-dive-2-idempotency-keys-and-safe-retries">Read · HLD 8.19 Deep dive 2</a><a class="watch" href="https://stripe.com/blog/idempotency">Stripe blog · idempotency</a><a class="watch" href="https://brandur.org/idempotency-keys">brandur.org · keys in Postgres</a></div>
+
+  <p>A client sends a charge. The server does it. The response gets lost on the way back. The client cannot tell the difference between &ldquo;never arrived&rdquo; and &ldquo;done but the answer was lost&rdquo;, so it must retry. Without protection, the customer pays twice. The <a href="#payment-ledger--ch5">wallet lesson</a> explains why no network protocol can remove this doubt (the Two Generals problem); here we make retries harmless.</p>
+  <div class="story"><p>A coat check. You hand over your coat and get ticket 47. If you come back twice with ticket 47, you get one coat, not two. The ticket is the idempotency key. The attendant&rsquo;s rule is simple: &ldquo;Have I already handled 47? Then give back what I gave last time.&rdquo;</p></div>
+
+  <h3>The mechanism</h3>
+  <p>The client creates a UUID and sends it as <code>Idempotency-Key</code> on every mutating request. The server stores the key and the serialized response for 24 hours. On every request:</p>
+  <ol class="steps">
+    <li><b>Key exists and finished</b>: return the stored response. Do nothing else.</li>
+    <li><b>Key exists and still running</b>: return <code>409 Conflict</code> (or wait until it finishes).</li>
+    <li><b>Key is new</b>: run the operation and store the result.</li>
+  </ol>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 280" role="img" aria-label="Idempotency key states: absent, started and locked, finished; expired lock lets a retry take over">
+      <defs><marker id="ps-i1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="100" width="120" height="56" rx="28" class="d-box"/><text x="80" y="124" text-anchor="middle" class="d-tb">no row</text><text x="80" y="142" text-anchor="middle" class="d-ts">key unseen</text>
+      <line x1="140" y1="128" x2="236" y2="128" class="d-line" marker-end="url(#ps-i1)"/><text x="148" y="118" class="d-ts">INSERT wins</text>
+      <rect x="240" y="96" width="180" height="64" rx="14" class="d-soft"/><text x="330" y="122" text-anchor="middle" class="d-tb">started (locked)</text><text x="330" y="142" text-anchor="middle" class="d-ts">locked_at = now</text>
+      <line x1="420" y1="128" x2="516" y2="128" class="d-line" marker-end="url(#ps-i1)"/><text x="428" y="118" class="d-ts">store result</text>
+      <rect x="520" y="100" width="140" height="56" rx="28" class="d-soft"/><text x="590" y="124" text-anchor="middle" class="d-tb">finished</text><text x="590" y="142" text-anchor="middle" class="d-ts">code + body</text>
+      <path d="M300 96 C 290 40, 370 40, 360 96" class="d-line" marker-end="url(#ps-i1)"/><text x="250" y="34" class="d-ts">retry while locked: 409 Conflict</text>
+      <path d="M300 160 C 290 230, 370 230, 360 160" class="d-hue" marker-end="url(#ps-i1)"/><text x="232" y="250" class="d-ts">lock expired (process died): retry takes over,</text><text x="232" y="266" class="d-ts">resumes from recovery_point</text>
+      <path d="M560 156 C 545 220, 640 220, 625 156" class="d-good" marker-end="url(#ps-i1)"/><text x="530" y="236" class="d-ts">retry: replay stored</text><text x="530" y="252" class="d-ts">response (same body)</text>
+      <text x="20" y="200" class="d-ts">different body,</text><text x="20" y="216" class="d-ts">same key: 422</text>
+    </svg>
+    <figcaption>The life of one idempotency key. Only one request can win the insert; others either wait (409), replay (finished) or take over a dead request whose lock has expired.</figcaption>
+  </figure>
+
+  <h3>The key choice is load-bearing</h3>
+  <ul>
+    <li>If the client makes a <b>new key on every retry</b>, idempotency does nothing.</li>
+    <li>If it <b>reuses one key for different operations</b>, it gets a stale answer. Stripe returns an error when a key is reused with a different body; the IETF draft says <code>422</code>. The server stores a <b>request fingerprint</b> (a hash of method + path + body) to detect this.</li>
+    <li>Keys must be random enough not to collide or be guessed: use UUIDv4 (122 random bits) and make them unique <b>per merchant</b>.</li>
+    <li>A request that failed validation (a <code>400</code>) replays the same <code>400</code> on retry; the client must mint a new key after fixing the request.</li>
+  </ul>
+
+  <h3>Check and write must be one atomic step</h3>
+  <p>Two copies of the same request can arrive at two servers in the same millisecond (a client retried too fast). If both &ldquo;check, see nothing, then write&rdquo;, both charge. The check and the write must be a single atomic operation that only one caller can win. The case study uses Redis <code>SET NX</code> (&ldquo;set only if not exists&rdquo;) as a lock, then writes the response on completion:</p>
+  <div class="term">
+    <p class="does"><span class="tag">Redis</span>Claims a key atomically. Only the first caller gets <code>OK</code>.</p>
+    <div class="code"><pre><code>SET idem:m_abc:6f1c2a9e started NX EX 86400
+# OK    -&gt; we own it, run the payment
+# (nil) -&gt; someone else has it; GET it:
+GET idem:m_abc:6f1c2a9e
+# "started"           -&gt; 409 Conflict
+# "{\"code\":201,...}"  -&gt; replay this response
+SET idem:m_abc:6f1c2a9e "{\"code\":201,\"body\":{...}}" XX EX 86400</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>NX</dt><dd>only set if the key does not exist; this is the atomic claim</dd>
+      <dt>EX 86400</dt><dd>expire after 86,400 seconds = 24 hours</dd>
+      <dt>XX</dt><dd>only set if it already exists (overwrite our own &ldquo;started&rdquo; with the final response)</dd>
+    </dl>
+  </div>
+  <div class="note careful"><span class="k">Redis alone is not enough for money</span><p>Redis replication is asynchronous by default. If the Redis primary dies right after accepting <code>SET NX</code>, the replica that takes over may not have the key, and a retry would run the payment again. Keep the <b>durable</b> record in the database (the <code>idempotency_keys</code> table with its primary key, plus the UNIQUE key on <code>journal_entries</code>), and use Redis only as a fast cache in front of it. That is how our Arena solution gets &ldquo;zero double charges even under database failover&rdquo; (<a href="#payment-system--ch16">chapter 16</a>).</p></div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Code</span>The durable version: the database primary key is the lock. Adapted from Brandur Leach&rsquo;s Postgres design.</p>
+    <div class="code"><pre><code>def create_charge(merchant, key, body):
+    h = sha256(f"POST /v1/charges {canonical_json(body)}")
+    with db.transaction():
+        row = db.query_one("""
+            INSERT INTO idempotency_keys
+              (merchant_id, idempotency_key, request_hash, recovery_point, locked_at)
+            VALUES (%s, %s, %s, 'started', now())
+            ON CONFLICT (merchant_id, idempotency_key) DO NOTHING
+            RETURNING recovery_point""", merchant, key, h)
+    if row is None:                                  # key already exists
+        old = db.query_one("SELECT * FROM idempotency_keys WHERE merchant_id=%s AND idempotency_key=%s FOR UPDATE", merchant, key)
+        if old.request_hash != h:      return http(422, "key reused with different body")
+        if old.recovery_point == 'finished': return http(old.response_code, old.response_body)
+        if old.locked_at &gt; now() - LOCK_TIMEOUT: return http(409, "request in progress")
+        # lock expired: the first process died; take over and resume
+    return run_saga_from(merchant, key, body)        # stores response, sets 'finished'</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>ON CONFLICT DO NOTHING</dt><dd>the atomic claim: exactly one insert wins, even across many servers</dd>
+      <dt>request_hash</dt><dd>catches a reused key with a different body</dd>
+      <dt>LOCK_TIMEOUT</dt><dd>if the owner crashed, after this time another request may continue the work</dd>
+      <dt>run_saga_from</dt><dd>continues from the stored <b>recovery point</b> (started &rarr; intent_created &rarr; authorized &rarr; finished), so a crash in the middle never repeats a finished step</dd>
+    </dl>
+  </div>
+
+  <h3>Scope: at the gateway, plus child keys downstream</h3>
+  <p>The case study puts idempotency at the <b>gateway layer</b>, so every POST endpoint gets the same contract. It argues downstream services then need no dedup of their own, because the gateway lets each logical request into the saga only once. In practice, add one more layer where money leaves your walls: when calling the card network or a bank, pass a <b>child key</b> derived from the parent (for example <code>charge-{intent_id}</code>), because the saga itself retries steps after timeouts. Stripe does exactly this. Then both sides deduplicate independently.</p>
+  <p>Retries on the client side should use <b>exponential backoff with jitter</b> (wait 1 s, 2 s, 4 s&hellip; plus a random bit so thousands of clients do not retry in lockstep), always with the original key. Stripe&rsquo;s client libraries do this automatically.</p>
+  <div class="note careful"><span class="k">TTL must outlive the retry window</span><p>24 hours suits API clients. Some senders retry for longer: PayPal&rsquo;s IPN notifications retry for up to 4 days. Size every dedup window to at least the longest retry window of whoever sends to you.</p></div>
+</section>
+
+
+<section class="chapter" id="payment-system--ch10" style="--hue:var(--c10)">
+  <div class="ch-head"><div class="ch-num">10</div><div class="ch-label">Deep dive 3</div><h2>Saga orchestration across services you do not own</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why two-phase commit cannot span a card network</li><li>The five saga steps and their compensations</li><li>Orchestration vs choreography, and the isolation caveat</li><li>What to do when a step times out and you do not know if it happened</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/payment-system/#deep-dive-3-saga-orchestration-across-services-you-do-not-own">Read · HLD 8.19 Deep dive 3</a><a class="watch" href="https://microservices.io/patterns/data/saga.html">microservices.io · Saga</a></div>
+
+  <p>One checkout touches five systems: the token vault, the fraud engine, the card network, the ledger and the notification layer. They share no transaction manager. <b>Two-phase commit</b> (2PC: a coordinator asks everyone &ldquo;ready?&rdquo;, then tells everyone &ldquo;commit&rdquo;) would hold locks on every participant while the card network thinks for 1 to 2 seconds. At 5,000 TPS that is 10,000 lock sets at once (<a href="#payment-system--ch4">chapter 4</a>). And Visa will not join your 2PC anyway.</p>
+  <p>A <b>saga</b> splits the flow into local steps. Each step commits on its own and has an explicit <b>compensating action</b> that semantically undoes it:</p>
+  <div class="tbl"><table>
+    <tr><th>Step</th><th>Forward action</th><th>Compensation</th></tr>
+    <tr><td>1</td><td>Authorize card</td><td>Void authorization</td></tr>
+    <tr><td>2</td><td>Score fraud risk</td><td>Release risk hold</td></tr>
+    <tr><td>3</td><td>Capture funds</td><td>Issue refund</td></tr>
+    <tr><td>4</td><td>Post to ledger</td><td>Post reversal entries</td></tr>
+    <tr><td>5</td><td>Notify merchant</td><td>Send cancellation</td></tr>
+  </table></div>
+  <p>If step N fails, compensations run in reverse, from N&minus;1 down to 1. Each compensation is <b>retried until it succeeds</b>, because a compensation that gives up leaves money in limbo. Compensations must therefore be idempotent too (a retried refund must not refund twice).</p>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 330" role="img" aria-label="Saga state machine: authorize, fraud check, capture, post ledger, notify, succeeded; failures go to refund, void auth, failed">
+      <defs><marker id="ps-g1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="40" width="100" height="44" rx="10" class="d-soft"/><text x="60" y="67" text-anchor="middle" class="d-tb">Authorize</text>
+      <rect x="140" y="40" width="110" height="44" rx="10" class="d-soft"/><text x="195" y="67" text-anchor="middle" class="d-tb">FraudCheck</text>
+      <rect x="280" y="40" width="100" height="44" rx="10" class="d-soft"/><text x="330" y="67" text-anchor="middle" class="d-tb">Capture</text>
+      <rect x="410" y="40" width="110" height="44" rx="10" class="d-soft"/><text x="465" y="67" text-anchor="middle" class="d-tb">PostLedger</text>
+      <rect x="550" y="40" width="110" height="44" rx="10" class="d-soft"/><text x="605" y="67" text-anchor="middle" class="d-tb">Notify</text>
+      <line x1="110" y1="62" x2="136" y2="62" class="d-good" marker-end="url(#ps-g1)"/>
+      <line x1="250" y1="62" x2="276" y2="62" class="d-good" marker-end="url(#ps-g1)"/>
+      <line x1="380" y1="62" x2="406" y2="62" class="d-good" marker-end="url(#ps-g1)"/>
+      <line x1="520" y1="62" x2="546" y2="62" class="d-good" marker-end="url(#ps-g1)"/>
+      <text x="115" y="30" class="d-ts">approved</text><text x="256" y="30" class="d-ts">pass</text><text x="384" y="30" class="d-ts">captured</text><text x="526" y="30" class="d-ts">posted</text>
+      <rect x="550" y="120" width="110" height="40" rx="20" class="d-box"/><text x="605" y="145" text-anchor="middle" class="d-tb">Succeeded</text>
+      <line x1="605" y1="84" x2="605" y2="116" class="d-good" marker-end="url(#ps-g1)"/>
+      <rect x="410" y="200" width="110" height="44" rx="10" class="d-box"/><text x="465" y="227" text-anchor="middle" class="d-tb">Refund</text>
+      <line x1="465" y1="84" x2="465" y2="196" class="d-bad" marker-end="url(#ps-g1)"/><text x="472" y="150" class="d-ts">ledger_error</text>
+      <rect x="200" y="200" width="120" height="44" rx="10" class="d-box"/><text x="260" y="227" text-anchor="middle" class="d-tb">VoidAuth</text>
+      <line x1="410" y1="222" x2="324" y2="222" class="d-bad" marker-end="url(#ps-g1)"/>
+      <line x1="195" y1="84" x2="245" y2="196" class="d-bad" marker-end="url(#ps-g1)"/><text x="150" y="140" class="d-ts">fraud</text>
+      <line x1="330" y1="84" x2="285" y2="196" class="d-bad" marker-end="url(#ps-g1)"/><text x="318" y="150" class="d-ts">capture_failed</text>
+      <rect x="10" y="270" width="110" height="40" rx="20" class="d-box"/><text x="65" y="295" text-anchor="middle" class="d-tb">Failed</text>
+      <line x1="200" y1="236" x2="124" y2="282" class="d-bad" marker-end="url(#ps-g1)"/>
+      <line x1="60" y1="84" x2="62" y2="266" class="d-bad" marker-end="url(#ps-g1)"/><text x="68" y="180" class="d-ts">declined</text>
+    </svg>
+    <figcaption>The payment saga as a state machine. Green arrows are the happy path; red arrows trigger compensations in reverse order (refund, then void), each retried until it succeeds.</figcaption>
+  </figure>
+
+  <h3>Orchestration beats choreography for payments</h3>
+  <div class="compare">
+    <div style="--hue:var(--c6)"><h4>Orchestration</h4><p>A central orchestrator (Temporal, AWS Step Functions, or a home-made state machine) sends commands and tracks progress. You can ask &ldquo;which step is payment pi_77 on?&rdquo; and get one answer.</p></div>
+    <div style="--hue:var(--c1)"><h4>Choreography</h4><p>Each service listens for events and emits its own. No one owns the flow. The case study says it becomes impossible to debug past five or six steps, because no single log shows the whole story.</p></div>
+  </div>
+  <div class="term">
+    <p class="does"><span class="tag">Pseudocode</span>An orchestrated payment saga in the style of a durable-workflow engine. Each activity is retried automatically and must be idempotent.</p>
+    <div class="code"><pre><code>def payment_workflow(intent):
+    done = []                                    # compensations to run on failure
+    try:
+        auth = activity(authorize, intent, key=f"auth-{intent.id}")
+        done.append(lambda: activity(void_auth, auth, key=f"void-{intent.id}"))
+
+        activity(score_fraud, intent)            # run in parallel with tokenize in practice
+
+        cap = activity(capture, auth, key=f"cap-{intent.id}")
+        done.append(lambda: activity(refund, cap, key=f"refund-{intent.id}"))
+
+        activity(post_ledger, cap, key=f"ledger-cap-{intent.id}")
+        activity(emit_event, "charge.succeeded", intent)   # via outbox
+        return "succeeded"
+    except StepFailed:
+        for undo in reversed(done):
+            undo()                               # retried by the engine until success
+        return "failed"</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>key=f"auth-{intent.id}"</dt><dd>a deterministic child key, so a retried step is deduplicated by the bank or by our ledger</dd>
+      <dt>done.append(…)</dt><dd>each successful step registers its undo</dd>
+      <dt>reversed(done)</dt><dd>compensations run newest-first</dd>
+    </dl>
+    <p class="result"><b>So:</b> the engine records every step in a durable history. If the worker crashes after <code>capture</code>, a new worker replays the history and continues at <code>post_ledger</code>; it never captures twice.</p>
+  </div>
+
+  <h3>The isolation caveat</h3>
+  <p>Sagas give up the &ldquo;I&rdquo; (isolation) in ACID: other people can see the in-between states. A customer checking their card mid-saga sees the authorization hold but not the capture. For payments this is correct (the hold is real), but the UI must show &ldquo;pending&rdquo; charges separately from &ldquo;completed&rdquo; ones.</p>
+
+  <h3>The hardest case: the ambiguous timeout</h3>
+  <p>The authorize call times out. Did the bank approve it? You cannot compensate something you are not sure happened. The rule from the distributed-transactions chapter of the handbook is <b>query, then decide</b>: ask the network for the status using the same child key; proceed if approved; void if declined or unknown after N tries. The case study&rsquo;s version: mark the saga &ldquo;pending&rdquo;, let a background reconciler poll the network, and if nothing is found after 30 minutes, void and retry with a new key. Every step therefore needs both an idempotent forward action and an idempotent status-check call.</p>
+  <div class="note tip"><span class="k">Publishing events safely</span><p>&ldquo;Post to ledger, then publish to Kafka&rdquo; has a crash window between the two. Write the event into an <code>outbox</code> table in the same transaction as the ledger entries, and let a relay (polling or CDC with Debezium) publish it. This is the <b>transactional outbox</b>, explained in the <a href="#payment-ledger--ch7">wallet lesson</a> and the <a href="#message-queue">message queue lesson</a>.</p></div>
+</section>
+
+
+<section class="chapter" id="payment-system--ch11" style="--hue:var(--c11)">
+  <div class="ch-head"><div class="ch-num">11</div><div class="ch-label">Deep dive 4</div><h2>Card network flow and PCI tokenization</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The four-party model and the three phases: authorization, clearing, settlement</li><li>How long authorization holds last before they expire</li><li>Tokenization as the main way to keep PCI-DSS scope small (SAQ A vs SAQ D)</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/payment-system/#deep-dive-4-card-network-flow-and-pci-tokenization">Read · HLD 8.19 Deep dive 4</a><a class="watch" href="https://www.mastercard.com/eea/switching-services/our-technology/transaction.html">Mastercard · switching explained</a><a class="watch" href="https://stripe.com/guides/pci-compliance">Stripe · PCI guide</a></div>
+
+  <h3>The four-party model</h3>
+  <p>An authorization flashes through the cardholder, the merchant, the acquiring bank, the card network and the issuing bank in 1 to 2 seconds. The issuer checks the balance or credit limit and fraud signals, then approves or declines.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 300" role="img" aria-label="Four-party model: cardholder, merchant and us, acquirer, card network, issuer; three phases authorization, clearing, settlement">
+      <defs><marker id="ps-c1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="40" width="110" height="50" rx="10" class="d-box"/><text x="65" y="62" text-anchor="middle" class="d-tb">Cardholder</text><text x="65" y="80" text-anchor="middle" class="d-ts">taps / types card</text>
+      <rect x="150" y="40" width="120" height="50" rx="10" class="d-soft"/><text x="210" y="62" text-anchor="middle" class="d-tb">Merchant + us</text><text x="210" y="80" text-anchor="middle" class="d-ts">payment platform</text>
+      <rect x="300" y="40" width="110" height="50" rx="10" class="d-box"/><text x="355" y="62" text-anchor="middle" class="d-tb">Acquirer</text><text x="355" y="80" text-anchor="middle" class="d-ts">merchant's bank</text>
+      <rect x="440" y="40" width="110" height="50" rx="10" class="d-box"/><text x="495" y="62" text-anchor="middle" class="d-tb">Card network</text><text x="495" y="80" text-anchor="middle" class="d-ts">Visa / MC</text>
+      <rect x="580" y="40" width="110" height="50" rx="10" class="d-box"/><text x="635" y="62" text-anchor="middle" class="d-tb">Issuer</text><text x="635" y="80" text-anchor="middle" class="d-ts">cardholder's bank</text>
+      <line x1="120" y1="58" x2="146" y2="58" class="d-line" marker-end="url(#ps-c1)"/>
+      <line x1="270" y1="58" x2="296" y2="58" class="d-line" marker-end="url(#ps-c1)"/>
+      <line x1="410" y1="58" x2="436" y2="58" class="d-line" marker-end="url(#ps-c1)"/>
+      <line x1="550" y1="58" x2="576" y2="58" class="d-line" marker-end="url(#ps-c1)"/>
+      <line x1="576" y1="76" x2="554" y2="76" class="d-good" marker-end="url(#ps-c1)"/>
+      <line x1="436" y1="76" x2="414" y2="76" class="d-good" marker-end="url(#ps-c1)"/>
+      <line x1="296" y1="76" x2="274" y2="76" class="d-good" marker-end="url(#ps-c1)"/>
+      <rect x="10" y="130" width="680" height="44" rx="10" class="d-soft"/>
+      <text x="24" y="150" class="d-tb">1. Authorization</text><text x="24" y="166" class="d-ts">1 to 2 seconds. Issuer approves and puts a hold on the credit line. No money moves.</text>
+      <rect x="10" y="184" width="680" height="44" rx="10" class="d-box"/>
+      <text x="24" y="204" class="d-tb">2. Clearing</text><text x="24" y="220" class="d-ts">Overnight. Acquirer and issuer swap files of captured transactions through the network.</text>
+      <rect x="10" y="238" width="680" height="44" rx="10" class="d-box"/>
+      <text x="24" y="258" class="d-tb">3. Settlement</text><text x="24" y="274" class="d-ts">T+1 to T+3 business days. Real funds move issuer &#8594; acquirer &#8594; merchant (minus fees).</text>
+    </svg>
+    <figcaption>The four parties behind every card payment (we sit with the merchant) and the three phases that span days. Any of them can still be reversed.</figcaption>
+  </figure>
+  <p>An authorization hold reserves credit but moves no funds. Capture turns the hold into a clearing record. Holds expire if never captured:</p>
+  <div class="tbl"><table>
+    <tr><th>Kind of transaction</th><th>Typical hold life</th></tr>
+    <tr><td>Card-not-present (online), most brands</td><td>7 days</td></tr>
+    <tr><td>Visa merchant-initiated (MIT)</td><td>5 days</td></tr>
+    <tr><td>Card-present (in store)</td><td>2 to 5 days</td></tr>
+    <tr><td>JPY transactions on Japan-based accounts</td><td>up to 30 days</td></tr>
+  </table></div>
+  <p>So the ledger must keep <b>authorized</b>, <b>captured</b> and <b>settled</b> as separate states, because each can still be reversed. A scheduled job captures or voids holds before they expire.</p>
+
+  <h3>Tokenization: keep card numbers out of your systems</h3>
+  <p>PCI-DSS sets rules for how card data is stored, processed and sent. The architectural lever is <b>scope reduction</b>: the fewer systems touch a raw card number, the fewer systems the auditors examine. Card data enters through a PCI-validated vault (Stripe Elements, VGS and Skyflow are examples). The vault swaps the PAN for an opaque <b>token</b>. Application services only ever see the token.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 280" role="img" aria-label="PCI scope boundary: the browser sends the card number straight to the vault; the rest of the system only sees tokens">
+      <defs><marker id="ps-p1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="90" width="120" height="56" rx="10" class="d-box"/><text x="70" y="114" text-anchor="middle" class="d-tb">Browser</text><text x="70" y="132" text-anchor="middle" class="d-ts">card form</text>
+      <rect x="165" y="15" width="215" height="220" rx="14" class="d-soft"/><text x="272" y="38" text-anchor="middle" class="d-th">PCI SCOPE</text>
+      <rect x="185" y="55" width="175" height="56" rx="10" class="d-box"/><text x="272" y="78" text-anchor="middle" class="d-tb">Token vault</text><text x="272" y="96" text-anchor="middle" class="d-ts">PAN &#8596; tok_visa_4242</text>
+      <rect x="185" y="160" width="175" height="50" rx="10" class="d-box"/><text x="272" y="182" text-anchor="middle" class="d-tb">Card network gw</text><text x="272" y="200" text-anchor="middle" class="d-ts">uses the real PAN</text>
+      <line x1="272" y1="111" x2="272" y2="156" class="d-hue" marker-end="url(#ps-p1)"/>
+      <line x1="130" y1="104" x2="181" y2="86" class="d-hue" marker-end="url(#ps-p1)"/><text x="134" y="78" class="d-ts">PAN</text>
+      <line x1="185" y1="100" x2="134" y2="116" class="d-line" marker-end="url(#ps-p1)"/><text x="136" y="160" class="d-ts">token</text>
+      <rect x="430" y="55" width="240" height="120" rx="14" class="d-box"/><text x="550" y="78" text-anchor="middle" class="d-th">OUT OF SCOPE</text>
+      <text x="446" y="104" class="d-t">gateway, orchestrator,</text><text x="446" y="124" class="d-t">ledger, Kafka, reports</text><text x="446" y="148" class="d-ts">see only tok_&#8230; and last-4</text>
+      <path d="M70 146 V 252 H 645 V 179" class="d-line" marker-end="url(#ps-p1)"/>
+      <line x1="430" y1="84" x2="364" y2="84" class="d-line d-dash" marker-end="url(#ps-p1)"/><text x="386" y="50" class="d-ts">auth by token</text>
+      <text x="200" y="270" class="d-ts">merchant sends only the token to our services</text>
+      <text x="432" y="205" class="d-ts">Only the vault and network</text><text x="432" y="221" class="d-ts">gateway ever see a PAN.</text>
+    </svg>
+    <figcaption>Only the vault ever sees a raw card number. Everything else handles tokens, which keeps it outside the PCI audit boundary.</figcaption>
+  </figure>
+  <p>This lets merchants qualify for <b>SAQ A</b> (a short self-assessment questionnaire of roughly two dozen controls) instead of <b>SAQ D</b>, the most demanding questionnaire covering the full PCI DSS requirement set. Merchants processing more than 6 million Visa/Mastercard transactions a year are <b>Level 1</b> and need an annual on-site audit by a Qualified Security Assessor (QSA). As the platform, we are Level 1; our vault is in scope, and every other service stays out.</p>
+  <div class="note careful"><span class="k">PAN storage creep</span><p>A harmless-sounding feature request, &ldquo;show the last four digits on the refund screen&rdquo;, leads someone to store the full PAN, and suddenly the whole database is in PCI scope. Use tokens only; the vault returns last-4 and the card brand as metadata.</p></div>
+</section>
+
+
+<section class="chapter" id="payment-system--ch12" style="--hue:var(--c12)">
+  <div class="ch-head"><div class="ch-num">12</div><div class="ch-label">Async work</div><h2>Reconciliation and webhooks</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Daily three-way reconciliation: our ledger vs network files vs bank statements</li><li>Webhook delivery: at-least-once for 3 days, out of order</li><li>How a merchant&rsquo;s webhook handler must dedupe on <code>event.id</code></li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/payment-system/#common-pitfalls">Read · HLD 8.19 Pitfalls</a><a class="watch" href="https://docs.stripe.com/webhooks">Stripe · webhooks</a></div>
+
+  <h3>Reconciliation is a feature, not a month-end report</h3>
+  <p>Our ledger says what <i>we think</i> happened. The card network&rsquo;s settlement file and the bank statement say what <i>they think</i> happened. Settlement files arrive T+1 to T+3. A reconciliation job matches every line. The case study&rsquo;s rule: <b>alert on any unmatched entry older than 24 hours</b>. Without this loop, drift grows silently for months.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 280" role="img" aria-label="Three-way reconciliation: ledger, network settlement file, bank statement feed a matcher that outputs matched, missing, and mismatched buckets">
+      <defs><marker id="ps-r1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="20" width="170" height="50" rx="10" class="d-soft"/><text x="95" y="42" text-anchor="middle" class="d-tb">Our ledger</text><text x="95" y="60" text-anchor="middle" class="d-ts">captures, refunds, fees</text>
+      <rect x="10" y="110" width="170" height="50" rx="10" class="d-box"/><text x="95" y="132" text-anchor="middle" class="d-tb">Network file</text><text x="95" y="150" text-anchor="middle" class="d-ts">clearing / settlement</text>
+      <rect x="10" y="200" width="170" height="50" rx="10" class="d-box"/><text x="95" y="222" text-anchor="middle" class="d-tb">Bank statement</text><text x="95" y="240" text-anchor="middle" class="d-ts">money that arrived</text>
+      <rect x="250" y="95" width="160" height="80" rx="14" class="d-soft"/><text x="330" y="125" text-anchor="middle" class="d-tb">Matcher</text><text x="330" y="145" text-anchor="middle" class="d-ts">join on network_ref,</text><text x="330" y="161" text-anchor="middle" class="d-ts">amount, currency, date</text>
+      <line x1="180" y1="45" x2="246" y2="112" class="d-line" marker-end="url(#ps-r1)"/>
+      <line x1="180" y1="135" x2="246" y2="135" class="d-line" marker-end="url(#ps-r1)"/>
+      <line x1="180" y1="225" x2="246" y2="160" class="d-line" marker-end="url(#ps-r1)"/>
+      <rect x="480" y="20" width="190" height="44" rx="10" class="d-box"/><text x="575" y="47" text-anchor="middle" class="d-t">matched (most rows)</text>
+      <rect x="480" y="78" width="190" height="44" rx="10" class="d-box"/><text x="575" y="105" text-anchor="middle" class="d-t">in ledger, not in file</text>
+      <rect x="480" y="136" width="190" height="44" rx="10" class="d-box"/><text x="575" y="163" text-anchor="middle" class="d-t">in file, not in ledger</text>
+      <rect x="480" y="194" width="190" height="44" rx="10" class="d-box"/><text x="575" y="221" text-anchor="middle" class="d-t">amount mismatch</text>
+      <line x1="410" y1="120" x2="476" y2="42" class="d-good" marker-end="url(#ps-r1)"/>
+      <line x1="410" y1="128" x2="476" y2="100" class="d-bad" marker-end="url(#ps-r1)"/>
+      <line x1="410" y1="142" x2="476" y2="158" class="d-bad" marker-end="url(#ps-r1)"/>
+      <line x1="410" y1="152" x2="476" y2="216" class="d-bad" marker-end="url(#ps-r1)"/>
+      <text x="450" y="266" class="d-ts">red buckets &gt; 24 h old page a human</text>
+    </svg>
+    <figcaption>Reconciliation joins three independent views of the same money. Anything left unmatched for more than a day is investigated.</figcaption>
+  </figure>
+  <p>Because the ledger is made of immutable entries with a <code>network_ref</code> and a reason code, reconciliation is a mechanical join, not an investigation. Common causes of red rows: a capture we recorded but the network never received (fix: re-submit with the same child key), a refund the network applied that we never posted (fix: post the missing entries), currency rounding, or a fee we modelled wrongly.</p>
+  <p>The same job checks our own invariants every night: every journal sums to zero, and every cached account balance equals the sum of its entries.</p>
+
+  <h3>Webhooks: at-least-once, for days, out of order</h3>
+  <p>Merchants learn about async events (charge succeeded, dispute created, payout completed) through <b>webhooks</b>: we send an HTTP POST to a URL they registered. About 3 webhooks per payment means 30M per day. Webhook workers read events from Kafka and deliver them <b>at-least-once</b>: if the merchant&rsquo;s server is down or returns an error, Stripe retries for up to <b>3 days</b> with exponential backoff. Two consequences for the merchant:</p>
+  <ul>
+    <li>The same event can arrive more than once. Handlers must <b>dedupe on <code>event.id</code></b> before doing anything.</li>
+    <li>Events can arrive out of order. A <code>charge.refunded</code> may arrive before <code>charge.succeeded</code>. Handlers should treat the event as a hint and fetch the current object, or compare a version number.</li>
+  </ul>
+  <div class="term">
+    <p class="does"><span class="tag">Merchant side</span>An idempotent webhook handler. The dedup row and the side effect commit together.</p>
+    <div class="code"><pre><code>BEGIN;
+INSERT INTO processed_events (event_id) VALUES ('evt_1Nq...')
+  ON CONFLICT (event_id) DO NOTHING;
+-- if 0 rows inserted: already handled, COMMIT and return 200
+
+UPDATE orders SET status = 'paid'
+ WHERE charge_id = 'ch_xyz' AND status = 'pending';   -- guarded, safe if out of order
+COMMIT;
+-- respond 200 quickly; do slow work from a queue</code></pre><button class="copy" type="button">Copy</button></div>
+    <p class="result"><b>So:</b> a second delivery of the same event inserts nothing and changes nothing. If the handler ran &ldquo;credit the user&rdquo; on every delivery, three retries would credit three times.</p>
+  </div>
+  <p>A full webhook delivery service (per-endpoint queues, backoff, signing, disabling dead endpoints) is designed in the <a href="#notification-system">notification system lesson</a>.</p>
+</section>
+
+
+<section class="chapter" id="payment-system--ch13" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">13</div><div class="ch-label">Real world</div><h2>How Stripe, Square and Uber do it</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Stripe&rsquo;s numbers, its gateway-level idempotency, its Ledger and Radar</li><li>How Stripe migrates huge tables with no downtime</li><li>Uber&rsquo;s auditable ledger with a trillion entries</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/payment-system/#real-world-example">Read · HLD 8.19 Real-world example</a><a class="watch" href="https://stripe.dev/blog/ledger-stripe-system-for-tracking-and-validating-money-movement">Stripe · Ledger</a></div>
+
+  <h3>Stripe: $1.4T on idempotency, a ledger and Radar</h3>
+  <ul>
+    <li><b>Scale.</b> $1.4 trillion of payment volume in 2024, roughly 1.3% of global GDP. 500M+ API requests a day. Nearly 200 million active subscriptions across 300,000+ billing customers.</li>
+    <li><b>Idempotency as a cross-cutting concern.</b> Every POST endpoint accepts an <code>Idempotency-Key</code>; responses are cached for 24 hours in a dedicated store, at the gateway layer, so all clients get one uniform contract.</li>
+    <li><b>Ledger.</b> Stripe engineer Ilya Ganelin describes Ledger as Stripe&rsquo;s system for tracking and validating money movement. It is append-only and is the source of truth for all money movement; Radar and reporting read from it instead of keeping their own counts.</li>
+    <li><b>Radar fraud detection.</b> Trained on hundreds of billions of dollars of payments across the Stripe network. It uses <b>merchant embeddings</b> (a learned vector per merchant, similar to Word2Vec for words), so a fraud pattern seen on Uber generalizes to Lyft. 90% of cards on the network have been seen more than once, a network-wide signal no single shop could build.</li>
+    <li><b>Online migrations.</b> Stripe moved hundreds of millions of subscription objects between data stores with no downtime: <b>dual-write</b> to old and new, compare reads using GitHub&rsquo;s <b>Scientist</b> library, then cut writes over step by step. No maintenance windows. This is how you change a ledger schema at scale.</li>
+  </ul>
+  <h3>Square and Uber</h3>
+  <p><b>Square&rsquo;s Books</b> (<a href="#payment-system--ch8">chapter 8</a>) uses Spanner with interleaved journal and book-entry tables; three engineers run 20 TB. Square cites &ldquo;inconsistencies in the data, resulting in customer inquiries and delayed deposits&rdquo; as the reason it moved to double-entry. <b>Uber&rsquo;s Gulfstream</b> payments platform takes a complementary approach: auditable double-entry, with a trillion ledger entries migrated from DynamoDB to a tiered <b>LedgerStore</b> that keeps cryptographic proofs that old entries were never changed.</p>
+  <div class="note key"><span class="k">Pattern to notice</span><p>All three companies converge on the same core: an immutable, append-only double-entry ledger as the single source of truth, with every other view (balances, reports, fraud features) derived from it.</p></div>
+</section>
+
+
+<section class="chapter" id="payment-system--ch14" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">14</div><div class="ch-label">Scale and failure</div><h2>Scaling, failure modes and security</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What changes at 10&times;, 100&times; and 1000&times; the load</li><li>How the system survives a card-network timeout, a ledger failure, a dead webhook receiver and more</li><li>Why we choose consistency over availability on the ledger path</li><li>Security and abuse controls</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/payment-system/#scaling-and-failure-modes">Read · HLD 8.19 Scaling and failure</a></div>
+
+  <h3>Scaling step by step</h3>
+  <div class="tbl"><table>
+    <tr><th>Load</th><th>What breaks first</th><th>What we do</th></tr>
+    <tr><td>10&times; (50K TPS)</td><td>The PostgreSQL ledger under write contention (50K &times; 4 = 200K entries/s)</td><td>Move to TigerBeetle or <a href="#blocks-data">shard</a> by <code>merchant_id</code>. Idempotency store becomes a Redis Cluster. Kafka partitions go from 32 to 128.</td></tr>
+    <tr><td>100&times; (500K TPS)</td><td>One region saturates</td><td>Active-passive across regions with synchronous replication on the ledger. Shard the saga orchestrator by <code>payment_id</code>. (PayPal at this scale runs 85+ Kafka clusters, 1,500+ brokers.)</td></tr>
+    <tr><td>1000&times;</td><td>General-purpose databases</td><td>Purpose-built ledger engines (TigerBeetle claims 500K TPS on commodity hardware). Tiered storage: hot data (12 weeks) on SSD, cold data on blob storage with cryptographic proofs, like Uber&rsquo;s LedgerStore.</td></tr>
+  </table></div>
+  <p>Why 32 to 128 partitions? A Kafka partition is consumed by one consumer at a time in a group. If one webhook worker handles about 500 events/s (an assumption) and 10&times; load gives 3,500 webhooks/s average and maybe 50,000/s at peak, you need on the order of 100 parallel consumers, so 128 partitions.</p>
+
+  <h3>Consistency over availability on the ledger path</h3>
+  <p>The single biggest meta-decision: when the network splits, <b>the ledger chooses consistency</b> (<a href="#blocks-data">CAP and PACELC</a>). If the ledger cannot confirm a write, we reject the charge rather than risk posting an unbalanced or duplicate entry. The authorization path may be briefly unavailable (&ldquo;try again&rdquo;), but never inconsistent. A failed charge can be retried; a double charge costs trust.</p>
+
+  <h3>Failure modes and how we survive them</h3>
+  <figure class="figure">
+    <svg viewBox="0 0 680 300" role="img" aria-label="Card network timeout handling: saga goes pending, reconciler queries network; if approved continue, if not found after 30 minutes void and retry with a new key">
+      <defs><marker id="ps-f1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="20" width="150" height="50" rx="10" class="d-box"/><text x="85" y="42" text-anchor="middle" class="d-tb">Authorize call</text><text x="85" y="60" text-anchor="middle" class="d-ts">key auth-pi_77</text>
+      <line x1="160" y1="45" x2="226" y2="45" class="d-bad" marker-end="url(#ps-f1)"/><text x="166" y="36" class="d-ts">timeout</text>
+      <rect x="230" y="20" width="160" height="50" rx="10" class="d-soft"/><text x="310" y="42" text-anchor="middle" class="d-tb">Saga = pending</text><text x="310" y="60" text-anchor="middle" class="d-ts">merchant sees "processing"</text>
+      <line x1="310" y1="70" x2="310" y2="116" class="d-line" marker-end="url(#ps-f1)"/>
+      <rect x="220" y="120" width="180" height="56" rx="12" class="d-soft"/><text x="310" y="144" text-anchor="middle" class="d-tb">Reconciler polls</text><text x="310" y="162" text-anchor="middle" class="d-ts">status(auth-pi_77)</text>
+      <line x1="400" y1="134" x2="476" y2="70" class="d-good" marker-end="url(#ps-f1)"/><text x="470" y="110" class="d-ts">approved</text>
+      <rect x="480" y="30" width="190" height="50" rx="10" class="d-box"/><text x="575" y="52" text-anchor="middle" class="d-tb">Continue saga</text><text x="575" y="70" text-anchor="middle" class="d-ts">capture, post ledger</text>
+      <line x1="400" y1="150" x2="476" y2="150" class="d-bad" marker-end="url(#ps-f1)"/><text x="410" y="142" class="d-ts">declined</text>
+      <rect x="480" y="125" width="190" height="50" rx="10" class="d-box"/><text x="575" y="147" text-anchor="middle" class="d-tb">Fail intent</text><text x="575" y="165" text-anchor="middle" class="d-ts">nothing to undo</text>
+      <line x1="400" y1="166" x2="476" y2="226" class="d-bad" marker-end="url(#ps-f1)"/><text x="300" y="226" class="d-ts">not found 30 min</text>
+      <rect x="480" y="215" width="190" height="60" rx="10" class="d-box"/><text x="575" y="238" text-anchor="middle" class="d-tb">Void, then retry</text><text x="575" y="256" text-anchor="middle" class="d-ts">with a NEW key</text>
+      <text x="10" y="230" class="d-ts">Never guess. A timeout is "unknown":</text><text x="10" y="248" class="d-ts">ask the network with the same key,</text><text x="10" y="266" class="d-ts">then decide.</text>
+    </svg>
+    <figcaption>The case study&rsquo;s recipe for a card-network timeout: go to &ldquo;pending&rdquo;, query, then continue, fail, or void and retry.</figcaption>
+  </figure>
+  <div class="tbl"><table>
+    <tr><th>Failure</th><th>What happens</th></tr>
+    <tr><td>Card network timeout</td><td>Saga marked pending; a background reconciler queries the network. Confirmed: continue. Not found after 30 minutes: void and retry with a new idempotency key.</td></tr>
+    <tr><td>Ledger write fails</td><td>The saga&rsquo;s compensation voids the card authorization. Nothing is posted; the customer sees no charge; an alert fires for manual review.</td></tr>
+    <tr><td>Webhook receiver down</td><td>Retries for up to 3 days with exponential backoff. The merchant dedupes on <code>event.id</code>; events may arrive out of order.</td></tr>
+    <tr><td>Orchestrator worker crashes mid-saga</td><td>The workflow engine&rsquo;s durable history lets another worker resume at the last finished step. Steps use child keys, so a re-run step is deduplicated.</td></tr>
+    <tr><td>Redis (idempotency cache) fails</td><td>Fall back to the database&rsquo;s <code>idempotency_keys</code> table; latency rises a few ms, correctness is unchanged.</td></tr>
+    <tr><td>Ledger primary crashes</td><td>Synchronous replication means the new primary has every committed transaction (RPO = 0). In-flight requests fail; clients retry with the same key.</td></tr>
+    <tr><td>Region fails</td><td>Ledger fails over to the passive region; in-flight sagas recover from the orchestrator&rsquo;s durable log (for example Temporal&rsquo;s persistence); replicated idempotency keys make retries safe.</td></tr>
+  </table></div>
+
+  <h3>Security and abuse</h3>
+  <ul>
+    <li><b>Tokenization</b> and a separate, locked-down vault network (<a href="#payment-system--ch11">chapter 11</a>).</li>
+    <li><b>Per-merchant API keys</b>, separate test and live keys, and <b>rate limits</b> at the gateway to stop card-testing bots (criminals trying thousands of stolen cards with tiny charges).</li>
+    <li><b>Signed webhooks</b>: each webhook carries an HMAC signature and timestamp so merchants can reject forged or replayed calls.</li>
+    <li><b>Idempotency keys namespaced per merchant</b>, so one tenant cannot read another&rsquo;s cached response by guessing a key.</li>
+    <li><b>Fraud scoring</b> in parallel with tokenization; only block on the result just before calling the network.</li>
+    <li>Encryption in transit and at rest, least-privilege access, and an append-only audit log of every operator action.</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="payment-system--ch15" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">15</div><div class="ch-label">Trade-offs</div><h2>Trade-offs and common mistakes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Every major choice, why we made it, what it costs, and the alternative</li><li>The six pitfalls the case study warns about, plus three more</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/payment-system/#trade-offs">Read · HLD 8.19 Trade-offs</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/payment-system/#common-pitfalls">Read · HLD 8.19 Pitfalls</a></div>
+
+  <div class="tbl"><table>
+    <tr><th>Choice</th><th>Why</th><th>What we give up</th><th>Alternative</th></tr>
+    <tr><td>Double-entry, append-only ledger</td><td>Audit trail, mechanical reconciliation, 700 years of proof</td><td>More rows; balances need a cache</td><td>Single-row balance updates</td></tr>
+    <tr><td>PostgreSQL first, TigerBeetle at scale</td><td>Postgres is proven and flexible; TigerBeetle for 100K+ TPS</td><td>Postgres hits contention limits; TigerBeetle is specialised</td><td>Spanner (Square), CockroachDB</td></tr>
+    <tr><td>Idempotency at the gateway</td><td>One contract for all clients; less duplicated code</td><td>A shared store on the hot path</td><td>Per-service dedup</td></tr>
+    <tr><td>Durable idempotency record in the DB, Redis as cache</td><td>Survives cache failover without double charges</td><td>One extra DB write per request</td><td>Redis only (faster, can lose keys)</td></tr>
+    <tr><td>Saga with compensations</td><td>Cannot hold locks across card networks</td><td>No isolation; must write and test every compensation</td><td>2PC (blocks, not possible with external parties)</td></tr>
+    <tr><td>Orchestration (Temporal)</td><td>Observable state; debuggable past 5 steps</td><td>Another piece of infrastructure to run</td><td>Choreography via events</td></tr>
+    <tr><td>Tokenize through a vault</td><td>SAQ A instead of SAQ D; millions in compliance savings</td><td>Vault becomes critical infrastructure</td><td>Store cards in-house</td></tr>
+    <tr><td>At-least-once webhooks + dedup</td><td>3 days of retries absorb receiver outages</td><td>Receivers must dedupe and handle reordering</td><td>At-most-once (loses events)</td></tr>
+    <tr><td>Consistency over availability on the ledger</td><td>Money cannot be eventually consistent</td><td>Brief &ldquo;try again&rdquo; errors during failover</td><td>AP store with later repair</td></tr>
+  </table></div>
+
+  <h3>Common mistakes</h3>
+  <div class="note careful"><span class="k">Retries without idempotency keys</span><p>A timeout does not mean the charge failed. Without a key, the retry is a second charge. Mandate keys on every POST at the gateway.</p></div>
+  <div class="note careful"><span class="k">UPDATE balance instead of posting entries</span><p>Destroys the audit trail, races under concurrency, and makes reconciliation detective work. Square moved to double-entry because of exactly these inconsistencies.</p></div>
+  <div class="note careful"><span class="k">2PC across the card network</span><p>The network takes 1 to 2 seconds. Holding locks that long exhausts the connection pool and deadlocks under load. Use sagas.</p></div>
+  <div class="note careful"><span class="k">Non-idempotent webhook handlers</span><p>Stripe retries webhooks for 3 days. &ldquo;Credit the user&rdquo; on every delivery credits them several times. Dedupe on <code>event.id</code> first.</p></div>
+  <div class="note careful"><span class="k">PAN storage creep</span><p>&ldquo;Show last-4&rdquo; becomes &ldquo;store the full card number&rdquo; and the whole database enters PCI scope. Tokens only.</p></div>
+  <div class="note careful"><span class="k">No reconciliation loop</span><p>Drift grows silently for months. Run it daily and alert on anything unmatched after 24 hours.</p></div>
+  <div class="note careful"><span class="k">Three more we see in interviews</span><ul><li><b>Floating-point money.</b> Use integer minor units (cents).</li><li><b>Check-then-insert idempotency.</b> Two parallel retries both see &ldquo;no key&rdquo;. The claim must be atomic (<code>SET NX</code> or a unique insert).</li><li><b>Compensations that are not idempotent.</b> The orchestrator retries a refund after a timeout and refunds twice. Give every compensation its own deterministic key.</li></ul></div>
+</section>
+
+
+<section class="chapter" id="payment-system--ch16" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">16</div><div class="ch-label">Practice</div><h2>Solve it on HLD Arena: HLD-319</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The HLD-319 spec in plain words: scale, SLOs, the $8,600/month cap and the three load waves</li><li>Our full solution: components, topology, sizing for every sample case and the peak</li><li>Latency, availability and cost tables, chaos survival, FR mapping, and a write-up ready to paste</li></ul></div>
+  <div class="arena"><span class="k">HLD Arena · HLD-319 · Hard · Payments &amp; Ledger · 1,500 points</span>
+    <p><b>Global Card Payment Authorization &amp; Idempotent Retry Engine.</b> Design Stripe&rsquo;s <code>Idempotency-Key</code> payment-intent state machine so that client network retries <b>never</b> double-charge a card, even when the database fails over.</p>
+    <p><b>Scale:</b> baseline 34,000 status reads/s and 7,500 charge writes/s; Cyber Monday peak 88,000 reads/s and 24,000 charges/s; active working set 26 GB (24-hour idempotency keys and live intents). <b>SLO:</b> p99 &le; 115 ms, availability &ge; 99.5%. <b>Budget:</b> $8,600 per month. <b>Consistency:</b> strict serializable <code>idempotency_key</code> lease / compare-and-set, plus synchronous or quorum durability (RPO = 0); zero double charges.</p>
+    <p><b>Relevant practice for:</b> Stripe, Shopify, Airbnb. <b>Related:</b> HLD-404 (our <a href="#payment-ledger--ch17">wallet lesson</a>), HLD-304, HLD-418. <a href="https://www.hldarena.com/problems/stripe-idempotent-payment-gateway">Open the problem</a>.</p>
+  </div>
+  <div class="note key"><span class="k">Our solution — written for these notes, not HLD Arena&rsquo;s official editorial.</span><p>Everything below is our own design and our own numbers. Assumptions are labelled. HLD Arena&rsquo;s paid editorial was not used; the spec, test cases and public hints come from the public problem page.</p></div>
+
+  <h3>a) The spec in plain words</h3>
+  <ul>
+    <li><b>FR-1</b> <code>POST /v1/payment_intents</code>: one request creates a payment intent. It must grab the idempotency key as a lock in one atomic step, move the intent&rsquo;s state, and remember the response so retries get the same answer.</li>
+    <li><b>FR-2</b> <code>GET /v1/payment_intents/{intent_id}</code>: return the true, current status (authorized? captured?), not a stale copy.</li>
+    <li><b>FR-3</b> <code>POST /v1/payment_intents/{idempotency_key}/reverse</code>: undo (void or refund) safely even if called many times, and keep caches and dedup keys in step.</li>
+    <li><b>FR-4</b> No duplicate charges when retries race each other, and no lost authorizations when the primary database crashes (RPO = 0).</li>
+  </ul>
+  <p>The public hints point the same way as this lesson: isolate contention on hot idempotency keys with an atomic compare-and-set (or <code>SELECT … FOR UPDATE</code>, or a lock service), use quorum or synchronous replicas, and survive the crash with circuit breakers, exponential backoff and connection pooling.</p>
+
+  <h3>b) Test cases and load waves</h3>
+  <div class="tbl"><table>
+    <tr><th>Case</th><th>Read RPS</th><th>Write RPS</th><th>Key skew</th><th>Chaos fault</th><th>Pass criteria</th></tr>
+    <tr><td>Sample 1 · Smoke &amp; API contract</td><td>2,000</td><td>400</td><td>Uniform (low)</td><td>None</td><td>p99 &le; 230 ms; &ge; 99.5%; valid Client &rarr; Compute &rarr; Storage topology</td></tr>
+    <tr><td>Sample 2 · Baseline steady state</td><td>34,000</td><td>7,500</td><td>Normal production skew</td><td>None</td><td>p99 &le; 115 ms; &ge; 99.5%</td></tr>
+    <tr><td>Sample 3 · Monthly budget gate</td><td>34,000</td><td>7,500</td><td>Baseline provisioned cost</td><td>None (cost audit)</td><td>p99 &le; 115 ms; &ge; 99.5%; cluster + egress cost &le; $8,600/month</td></tr>
+    <tr><td>Hidden 4&ndash;7 (inferred from the waves)</td><td>up to 88,000</td><td>up to 24,000</td><td>Retry storm on hot keys</td><td>Primary intent DB node crash</td><td>Same SLO through every wave</td></tr>
+  </table></div>
+  <p>Each run has three 20-second <b>waves</b>: Wave 1 (0&ndash;20 s) steady global checkouts; Wave 2 (20&ndash;40 s) a Cyber Monday <b>retry storm at 112,000 RPS</b> (88,000 + 24,000); Wave 3 (40&ndash;60 s) the <b>primary intent DB node crashes</b>. There are 7 cases in total. Our reading of the 4 hidden ones, which is an <b>inference</b>: they replay these waves at peak, with heavier key skew, and possibly add zone loss or a stricter cost check.</p>
+  <p><b>How HLD Arena grades this.</b> Its <a href="https://www.hldarena.com/rules">rules page</a> splits the 1,500 points into 60% for the write-up (900) and 40% for the simulation (600). The write-up part covers A1 coverage of every FR (22.5%), A2 plain-English explanation (10.5%), A3 data model, keys and partitioning (10.5%), A4 consistency and failure handling (9%) and A5 diagram&ndash;write-up alignment with sizing for every box (7.5%). The simulation part covers B1 p99 latency (11%), B2 throughput and burst capacity (11%), B3 resilience and availability (9%), B4 monthly cost efficiency (6%) and B5 topology clarity (3%). An accepted (AC) run must pass all 7 waves; going over the budget cap returns MLE_OVER_BUDGET, and each opt-in hint you reveal costs 5% of the marks.</p>
+
+  <h3>c) Our solution: components and topology</h3>
+  <p>Using HLD Arena&rsquo;s whiteboard names:</p>
+  <ul>
+    <li><b>Client</b> &rarr; <b>DNS</b> &rarr; <b>Load Balancer</b> (L7, spread over 3 availability zones, or AZs: separate data centres in one region).</li>
+    <li><b>API Gateway</b>: a <b>self-hosted</b> fleet (Envoy or NGINX pods), not a pay-per-request managed gateway. At 41,500 req/s a month has 41,500 &times; 2,592,000 s &asymp; 108 billion requests; at an assumed $1 per million that would be about $108,000, twelve times the whole budget. It does merchant auth, per-merchant and per-key rate limits, rejects POSTs without <code>Idempotency-Key</code>, and computes the request hash.</li>
+    <li><b>Service: Payments API</b> (stateless, autoscaled, spread over 3 AZs). Runs the idempotency claim and the intent state change.</li>
+    <li><b>SQL DB</b>: a consensus-replicated SQL cluster (3 replicas per data range, one per AZ, Raft quorum commit; for example CockroachDB, YugabyteDB or Spanner). Holds <code>idempotency_keys</code>, <code>payment_intents</code>, ledger tables and the <code>outbox</code>. This is the strict-serializable source of truth.</li>
+    <li><b>Lock / Consensus</b>: the Raft groups inside the SQL cluster (leader election, quorum writes). If you prefer single-primary PostgreSQL, this box is etcd driving Patroni failover and fencing.</li>
+    <li><b>Cache</b> (Redis, 3 shards, primaries only, spread over the AZs): fast replay of finished responses, &ldquo;in progress&rdquo; markers, and versioned snapshots of terminal intents. Never the source of truth.</li>
+    <li><b>Queue / Stream</b> (Kafka, 3 brokers, replication factor 3, <code>min.insync.replicas=2</code>): small outbox events (just ids) relayed by CDC. It also <b>levels load</b>: during the storm, authorizations queue here instead of hitting the database all at once.</li>
+    <li><b>Service: Authorizer workers</b>: consume &ldquo;intent created / reverse requested&rdquo;, call the card network with child keys, write results back with compare-and-set, at a capped rate.</li>
+    <li><b>Object Store</b>: archived idempotency records, audit exports and settlement files.</li>
+    <li>No <b>Edge CDN</b> and no <b>NoSQL / KV</b> or <b>Search Index</b>: nothing here is cacheable at the edge, and SQL covers storage.</li>
+  </ul>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 400" role="img" aria-label="HLD-319 solution topology: client, DNS, load balancer, API gateway, payments API service, cache, SQL DB with Raft across three AZs, outbox CDC to Kafka, authorizer workers, card network, object store">
+      <defs><marker id="ps-t1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="20" width="90" height="40" rx="8" class="d-box"/><text x="55" y="45" text-anchor="middle" class="d-tb">Client</text>
+      <rect x="120" y="20" width="80" height="40" rx="8" class="d-box"/><text x="160" y="45" text-anchor="middle" class="d-tb">DNS</text>
+      <rect x="220" y="20" width="120" height="40" rx="8" class="d-box"/><text x="280" y="45" text-anchor="middle" class="d-tb">Load Balancer</text>
+      <rect x="360" y="20" width="130" height="40" rx="8" class="d-soft"/><text x="425" y="45" text-anchor="middle" class="d-tb">API Gateway</text>
+      <line x1="100" y1="40" x2="116" y2="40" class="d-line" marker-end="url(#ps-t1)"/>
+      <line x1="200" y1="40" x2="216" y2="40" class="d-line" marker-end="url(#ps-t1)"/>
+      <line x1="340" y1="40" x2="356" y2="40" class="d-line" marker-end="url(#ps-t1)"/>
+      <line x1="425" y1="60" x2="425" y2="96" class="d-line" marker-end="url(#ps-t1)"/>
+      <rect x="330" y="100" width="190" height="50" rx="10" class="d-soft"/><text x="425" y="122" text-anchor="middle" class="d-tb">Service: Payments API</text><text x="425" y="140" text-anchor="middle" class="d-ts">12 pods baseline, autoscaled</text>
+      <rect x="560" y="100" width="130" height="50" rx="10" class="d-box"/><text x="625" y="122" text-anchor="middle" class="d-tb">Cache</text><text x="625" y="140" text-anchor="middle" class="d-ts">replay + snapshots</text>
+      <line x1="520" y1="125" x2="556" y2="125" class="d-line" marker-end="url(#ps-t1)"/>
+      <rect x="230" y="190" width="390" height="100" rx="14" class="d-soft"/>
+      <text x="425" y="212" text-anchor="middle" class="d-tb">SQL DB (Raft, RF 3, 18 nodes) + Lock / Consensus</text>
+      <rect x="245" y="225" width="110" height="50" rx="8" class="d-box"/><text x="300" y="247" text-anchor="middle" class="d-t">AZ-a: 6 nodes</text><text x="300" y="265" text-anchor="middle" class="d-ts">leaders for 1/3</text>
+      <rect x="370" y="225" width="110" height="50" rx="8" class="d-box"/><text x="425" y="247" text-anchor="middle" class="d-t">AZ-b: 6 nodes</text><text x="425" y="265" text-anchor="middle" class="d-ts">leaders for 1/3</text>
+      <rect x="495" y="225" width="110" height="50" rx="8" class="d-box"/><text x="550" y="247" text-anchor="middle" class="d-t">AZ-c: 6 nodes</text><text x="550" y="265" text-anchor="middle" class="d-ts">leaders for 1/3</text>
+      <line x1="425" y1="150" x2="425" y2="186" class="d-line" marker-end="url(#ps-t1)"/><text x="432" y="174" class="d-ts">claim key + intent + outbox, 1 txn</text>
+      <rect x="10" y="190" width="180" height="50" rx="10" class="d-box"/><text x="100" y="212" text-anchor="middle" class="d-tb">Queue / Stream</text><text x="100" y="230" text-anchor="middle" class="d-ts">Kafka, outbox via CDC</text>
+      <line x1="230" y1="240" x2="194" y2="222" class="d-line" marker-end="url(#ps-t1)"/>
+      <rect x="10" y="280" width="180" height="50" rx="10" class="d-soft"/><text x="100" y="302" text-anchor="middle" class="d-tb">Service: Authorizers</text><text x="100" y="320" text-anchor="middle" class="d-ts">child key auth-{intent}</text>
+      <line x1="100" y1="240" x2="100" y2="276" class="d-line" marker-end="url(#ps-t1)"/>
+      <line x1="190" y1="300" x2="226" y2="280" class="d-line" marker-end="url(#ps-t1)"/><text x="196" y="318" class="d-ts">CAS result</text>
+      <rect x="10" y="350" width="180" height="40" rx="10" class="d-box"/><text x="100" y="375" text-anchor="middle" class="d-tb">Card network / PSP</text>
+      <line x1="100" y1="330" x2="100" y2="346" class="d-line" marker-end="url(#ps-t1)"/>
+      <rect x="500" y="320" width="190" height="44" rx="10" class="d-box"/><text x="595" y="347" text-anchor="middle" class="d-tb">Object Store (archive)</text>
+      <line x1="560" y1="290" x2="580" y2="316" class="d-line d-dash" marker-end="url(#ps-t1)"/>
+    </svg>
+    <figcaption>Our HLD-319 topology. The atomic claim, the intent row and the outbox event commit in one quorum-replicated SQL transaction. Redis absorbs replays and retry storms; Kafka and the authorizers take the slow card-network call off the request path and level the load.</figcaption>
+  </figure>
+
+  <h4>How a POST flows (FR-1)</h4>
+  <ol class="steps">
+    <li>Gateway authenticates, checks the per-key rate limit, computes <code>request_hash</code>.</li>
+    <li>Service checks Redis (the shard that owns the key) for <code>idem:{merchant}:{key}</code>. A finished response is replayed immediately (no DB work). A &ldquo;started&rdquo; marker returns <code>409</code>. A miss (or a shard that is down) is safe: the request simply falls through to SQL, which has the final say.</li>
+    <li>Otherwise one SQL transaction: <code>INSERT idempotency_keys … ON CONFLICT DO NOTHING</code> (the lease/CAS), <code>INSERT payment_intents (status='processing')</code>, <code>INSERT outbox ('intent.created')</code>, store the response body on the key row, <code>recovery_point='finished'</code>. Commit waits for a Raft quorum (2 of 3 AZs).</li>
+    <li>If the insert lost the race, read the existing row: same hash and finished &rarr; replay; same hash and in progress &rarr; 409; different hash &rarr; 422.</li>
+    <li>After commit, write the response to the Redis primary (TTL 24 h, the working set) and return <code>201 {id, status:"processing"}</code>.</li>
+    <li>CDC publishes the outbox id to Kafka. An authorizer calls the network with key <code>auth-{intent_id}</code>, then runs <code>UPDATE payment_intents SET status='authorized', version=version+1 WHERE id=$1 AND status='processing'</code> plus ledger entries and an outbox event, in one transaction.</li>
+  </ol>
+  <div class="note tip"><span class="k">Why the POST returns &ldquo;processing&rdquo;</span><p>A real card network takes 1&ndash;2 s, which cannot fit a 115 ms p99. So the POST commits the intent and the idempotency record, then authorization runs asynchronously; the client polls <code>GET</code> (FR-2) or receives a webhook. If an interviewer insists on a synchronous answer, the latency target becomes the handbook&rsquo;s &ldquo;p99 &lt; 2 s, bounded by the network&rdquo;, and the same idempotency design still applies.</p></div>
+  <h4>GET (FR-2) and reverse (FR-3)</h4>
+  <p><b>GET</b> for a non-terminal intent reads the SQL row through a <b>linearizable</b> read: from the leaseholder, or from the local-AZ replica after it confirms with the leader that it is up to date (Raft&rsquo;s ReadIndex idea), which saves cross-AZ bytes. Terminal states (<code>failed</code>, <code>canceled</code>, fully <code>refunded</code>) never change again, so they are served from a Redis snapshot that carries the row <code>version</code> and is only overwritten by a higher version. We <b>assume</b> 60% of status polls hit terminal intents.</p>
+  <p><b>Reverse</b> looks up the intent through <code>idempotency_keys(merchant, key)</code>. The reverse call carries its own <code>Idempotency-Key</code> (default <code>reverse:{original key}</code>). In one transaction: compare-and-set the intent (<code>authorized &rarr; voiding</code> or <code>captured &rarr; refunding</code>, checking <code>version</code>), insert a reversal row, insert an outbox event. The authorizer calls void/refund with child key <code>reverse-{intent_id}-{n}</code>, then posts reversal ledger entries and marks the intent <code>canceled</code> or <code>refunded</code>. A CDC consumer overwrites the Redis snapshot only if its version is newer. The original POST&rsquo;s cached response stays as it was, which is correct: replaying a create returns the create&rsquo;s answer; the current state is what GET returns.</p>
+
+  <h3>d) Sizing for every case and the peak</h3>
+  <p>Capacity assumptions (all <b>assumed</b>, not measured): a 4-vCPU gateway pod proxies ~10,000 req/s; a 4-vCPU Payments API pod serves ~5,000 req/s of mixed traffic; a 4-vCPU / 16 GB SQL node contributes ~2,000 small quorum-replicated write transactions/s <i>or</i> ~10,000 point reads/s (mix linearly); a Redis shard holds 13 GB and ~100,000 ops/s; an authorizer pod keeps ~2,000 network calls in flight; a card-network call averages 1.5 s.</p>
+  <div class="tbl"><table>
+    <tr><th>Component</th><th>Sample 1 (2,000 R / 400 W)</th><th>Samples 2&ndash;3 baseline (34,000 R / 7,500 W)</th><th>Wave 2 peak (88,000 R / 24,000 W)</th></tr>
+    <tr><td>API Gateway</td><td>1 needed &rarr; 3 (1/AZ)</td><td>41,500 &divide; 10,000 = 4.2 &rarr; 6</td><td>112,000 &divide; 10,000 = 11.2 &rarr; 12</td></tr>
+    <tr><td>Payments API</td><td>1 &rarr; 3</td><td>41,500 &divide; 5,000 = 8.3 &rarr; 12 (69% busy)</td><td>112,000 &divide; 5,000 = 22.4 &rarr; 24 (replays are cheap, so fewer suffice)</td></tr>
+    <tr><td>SQL writes</td><td>400 POST + 400 authorizer = 800 txn/s</td><td>7,500 + 7,500 = 15,000 txn/s &rarr; 7.5 node-equivalents</td><td>~12,000 unique POSTs (assume half of 24,000 are retries absorbed by Redis) + authorizers capped at 9,000/s = 21,000 &rarr; 10.5</td></tr>
+    <tr><td>SQL reads</td><td>~800/s</td><td>34,000 &times; 40% non-terminal = 13,600/s &rarr; 1.36</td><td>88,000 &times; 40% = 35,200/s &rarr; 3.52</td></tr>
+    <tr><td>SQL cluster</td><td>3 nodes would do; we run the baseline cluster</td><td>8.9 node-eq on <b>18 nodes</b> (6/AZ) = 49% busy</td><td>14.0 on 18 = 78% busy for 20 s</td></tr>
+    <tr><td>Redis</td><td>tiny</td><td>26 GB working set &rarr; 3 shards &times; 13 GB = 39 GB (67% full); ~83,000 ops/s</td><td>~224,000 ops/s &divide; 3 shards = 75,000 each</td></tr>
+    <tr><td>Kafka</td><td>3 brokers</td><td>15,000 small events/s (~200 B) = 3 MB/s; 16 partitions</td><td>backlog of up to 15,000/s &times; 20 s = 300,000 events, drained after the wave</td></tr>
+    <tr><td>Authorizers</td><td>1 &rarr; 2</td><td>7,500 &times; 1.5 s = 11,250 in flight &divide; 2,000 = 6 &rarr; 7 fixed</td><td>capped at 9,000/s &times; 1.5 s = 13,500 in flight &rarr; 7</td></tr>
+  </table></div>
+  <p><b>Peak handling.</b> The budget gate is checked on baseline provisioning, so we do not keep peak capacity running all month. Stateless tiers autoscale (gateway 6&rarr;12, API 12&rarr;24); authorizers run a fixed 7. Cyber Monday is on the calendar, so we also pre-scale on a schedule before it; a 20-second burst is too short for reactive autoscaling alone. The database is not autoscaled; it is sized so the peak lands at ~78%, because Kafka caps authorizer writes at 9,000/s and Redis absorbs duplicate POSTs.</p>
+
+  <h3>e) p99 latency budget (target 115 ms)</h3>
+  <div class="tbl"><table>
+    <tr><th>Hop</th><th>POST (new key)</th><th>POST (retry, replayed)</th><th>GET (non-terminal)</th></tr>
+    <tr><td>Client &harr; Load Balancer (assumed in-region)</td><td>10 ms</td><td>10 ms</td><td>10 ms</td></tr>
+    <tr><td>Load Balancer + gateway</td><td>6 ms</td><td>6 ms</td><td>6 ms</td></tr>
+    <tr><td>Redis check (owning shard)</td><td>2 ms</td><td>2 ms</td><td>2 ms</td></tr>
+    <tr><td>SQL: claim + intent + outbox, quorum commit across AZs (p99 at ~50% load, assumed)</td><td>30 ms</td><td>&mdash;</td><td>8 ms (linearizable read)</td></tr>
+    <tr><td>Redis response write</td><td>2 ms</td><td>&mdash;</td><td>&mdash;</td></tr>
+    <tr><td>Service CPU, JSON, connection pool</td><td>5 ms</td><td>3 ms</td><td>3 ms</td></tr>
+    <tr><td><b>Total</b></td><td><b>55 ms</b></td><td><b>21 ms</b></td><td><b>29 ms</b></td></tr>
+  </table></div>
+  <p>All under 115 ms (and far under Sample 1&rsquo;s 230 ms), leaving ~60 ms for queueing at 78% load in Wave 2. Adding p99s hop by hop overstates the real p99, so this is a safe upper bound.</p>
+
+  <h3>Availability maths (target 99.5%)</h3>
+  <p>Parts in series multiply; redundant parts in parallel fail only if all fail. Assume each single instance is 99.5% available.</p>
+  <ul>
+    <li>Stateless pods (6 gateways, 12 API pods) in parallel: 1 &minus; 0.005<sup>6</sup> &asymp; 100%.</li>
+    <li>Each SQL range is up if at least 2 of its 3 replicas are up: 3p&sup2;(1&minus;p) + p&sup3; with p = 0.995 = 0.014850 + 0.985075 = <b>99.9925%</b>.</li>
+    <li>DNS and LB (managed, assumed 99.99% each).</li>
+    <li>Redis and Kafka are <b>not</b> on the critical path of correctness (a cache miss falls back to SQL; Kafka is fed by the outbox after commit).</li>
+    <li>Series: 0.9999 &times; 0.9999 &times; ~1 &times; 0.999925 &asymp; <b>99.97%</b>.</li>
+  </ul>
+  <p><b>During Wave 3</b> one SQL node dies. With 18 nodes, about 1/18 of ranges had their leader there and pause for a Raft election, <b>assumed &le; 2 s</b> with tuned timeouts. Only requests that touch SQL are exposed: (7,500 + 13,600) &divide; 41,500 &asymp; 51% of traffic (terminal GETs and replays are served from Redis). Share of Wave 3 requests affected: 0.51 &times; (1/18) &times; (2 s &divide; 20 s) &asymp; <b>0.3%</b>. These are <i>delayed</i>, not failed: the service retries them with backoff (100, 200, 400 ms) until the new leader answers, which is safe because every request is idempotent. So availability stays near 100%, and because fewer than 1% of requests are slow, the p99 still holds.</p>
+  <div class="note careful"><span class="k">Why not single-primary PostgreSQL here?</span><p>It works for correctness (synchronous standby = RPO 0), but a typical failover takes tens of seconds (detection + promotion + reconnect). A 30-second write outage does not even fit inside the 20-second chaos wave: every write in the wave would fail, which breaks 99.5%. A consensus SQL cluster loses only the dead node&rsquo;s share of leaders, for seconds.</p></div>
+
+  <h3>f) Surviving each wave</h3>
+  <h4>Wave 2: the 112,000 RPS retry storm</h4>
+  <ol class="steps">
+    <li>Finished keys are replayed from Redis without touching SQL (21 ms path).</li>
+    <li>In-flight keys hit the Redis &ldquo;started&rdquo; marker and get a fast <code>409</code>.</li>
+    <li>The gateway limits each <code>(merchant, key)</code> to a few requests per second and each merchant to its quota, so one buggy client cannot flood the DB. Clients are told to back off exponentially with jitter.</li>
+    <li>Even if Redis misses, the SQL primary-key check is one index lookup that cannot create a second intent.</li>
+    <li>Authorizations queue in Kafka; authorizers drain them at a capped 9,000/s, so the database stays at ~78%. Intents simply stay &ldquo;processing&rdquo; a few seconds longer during the burst.</li>
+  </ol>
+  <h4>Wave 3: primary intent DB node crash (FR-4, RPO = 0)</h4>
+  <ol class="steps">
+    <li>One node in AZ-a dies mid-traffic.</li>
+    <li>Every transaction we already acknowledged was committed on at least 2 of 3 replicas, so it survives. <b>RPO = 0.</b></li>
+    <li>Transactions in flight were either committed on a quorum (visible after election) or not committed at all.</li>
+    <li>Raft elects new leaders for the affected ranges (about 1/18 of them) on the surviving nodes within seconds; the other 17 nodes absorb the load (49% &times; 18/17 &asymp; 52% busy).</li>
+    <li>Circuit breakers stop the service from hammering the dead node; the connection pool reconnects to the new leaders; the request is retried with the <b>same key</b>. If the earlier attempt committed, the insert conflicts and we replay or return 409. If it did not, the insert wins and the payment runs once. <b>No double charge either way.</b></li>
+    <li>Authorizers are at-least-once Kafka consumers. A re-delivered event calls the network again with the same child key <code>auth-{intent_id}</code>, which the network deduplicates; the result write is a compare-and-set on <code>status='processing'</code>, so a second write changes nothing.</li>
+  </ol>
+  <h4>Other faults the hidden cases may add</h4>
+  <ul>
+    <li><b>AZ loss</b>: SQL keeps quorum with 2 AZs; the LB drains the dead AZ; the API tier autoscales from 8 surviving pods back to 12+.</li>
+    <li><b>Redis loss</b>: the lost shard&rsquo;s replays and snapshots (a third of them) fall back to SQL until it is rebuilt; latency rises a few ms and SQL load rises (about +4 points at baseline); correctness is unchanged because Redis was never trusted.</li>
+    <li><b>Network partition</b>: a replica cut off from the majority cannot commit (the cluster chooses consistency); health checks steer traffic to the majority side.</li>
+    <li><b>Kafka broker loss</b>: RF 3 with <code>min.insync.replicas=2</code> keeps accepting events; if Kafka is fully down, the outbox holds events, so nothing is lost, only delayed.</li>
+  </ul>
+  <h4>FR coverage</h4>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>How our design satisfies it</th></tr>
+    <tr><td>FR-1</td><td>One SQL transaction claims the key (<code>INSERT … ON CONFLICT DO NOTHING</code> on <code>(merchant_id, key)</code>), creates the intent, writes the outbox event and stores the response; Redis caches the finished response for fast replay.</td></tr>
+    <tr><td>FR-2</td><td>Linearizable SQL read for non-terminal intents; only immutable terminal states come from a version-checked Redis snapshot.</td></tr>
+    <tr><td>FR-3</td><td>Reverse has its own idempotency key and a compare-and-set state move; the network call uses a child key; reversal ledger entries are posted; the Redis snapshot is overwritten only by a newer version; the original key&rsquo;s replay stays valid.</td></tr>
+    <tr><td>FR-4</td><td>Atomic claim + primary-key uniqueness = zero duplicates under concurrency; quorum (synchronous) replication across 3 AZs = RPO 0; child keys + CAS make async retries harmless.</td></tr>
+  </table></div>
+
+  <h3>g) Cost at baseline (cap $8,600/month)</h3>
+  <p>HLD Arena prices a design with its own published formula (<a href="https://www.hldarena.com/rules">rules page</a>): <b>total = sum of component costs + network egress</b>. Each box has a Small / Medium / Large monthly unit price. A database costs unit &times; shards &times; (1 + replicas); a queue costs unit &times; max(instances, &lceil;partitions &divide; 8&rceil;) &times; (1 + min(2, replicas)); a cache costs (unit &times; nodes + $3 per GB above 8 GB per node) &times; (1 + replicas); autoscaling adds a 25% burst pool; multi-AZ boxes with redundancy cost 1.05&times; and a single-instance multi-AZ box 1.30&times; (DNS and Edge CDN are flat); egress is $32 per 10K average RPS behind an Edge CDN ($55 without). There is no charge for cross-AZ traffic. Two inputs are <b>assumptions</b>: the tier of each box (Small &asymp; 2 vCPU, Medium &asymp; 4 vCPU / 16&ndash;32 GB, Large &asymp; 8 vCPU / 64 GB), and the average RPS for egress: the 60-second test average, (41,500 + 112,000 + 41,500) &divide; 3 = 65,000 RPS, which is safer than the baseline alone. There is no Edge CDN, so egress is priced at $55.</p>
+  <div class="note careful"><span class="k">What we changed to fit the cap</span><p>Our first version priced at <b>$9,952</b> on this formula, $1,352 over the $8,600 cap. The big lines were 9 large (8-vCPU) SQL nodes ($520 &times; 3 &times; 3 = $4,680) and medium Kafka brokers with 24 partitions ($135 &times; 3 &times; 3 = $1,215). Four small changes bring it under while keeping every latency and availability target: (1) <b>SQL: 9 large nodes &rarr; 18 medium nodes</b> (6 groups &times; RF 3). The total vCPU is the same, so the load is still 49% at baseline and 78% at peak; it costs $270 less before the multiplier, and a node crash now pauses 1/18 of the leaders instead of 1/9. (2) <b>Kafka: medium &rarr; small brokers, 24 &rarr; 16 partitions</b>. 3 MB/s of id-only events needs neither. (3) <b>Authorizers: 7 fixed pods</b> instead of 6 with autoscaling, because the peak needs 7 and a fixed 7 costs less than 6 plus the 25% burst pool. (4) <b>Redis without replicas</b> (3 primaries). This was already the first lever listed for a tighter cap. Redis is never the source of truth, so a lost shard only sends its replays and snapshots to SQL. Sizing, availability and the write-up below use the new numbers.</p></div>
+  <div class="tbl"><table>
+    <tr><th>Box (tier, assumed)</th><th>Arena formula</th><th>Monthly</th></tr>
+    <tr><td>DNS (small)</td><td>$25 flat</td><td>$25</td></tr>
+    <tr><td>Load Balancer (small &times; 2)</td><td>$35 &times; 2</td><td>$70</td></tr>
+    <tr><td>API Gateway (medium &times; 6, autoscaling to 12)</td><td>$115 &times; 6 &times; 1.25 burst pool</td><td>$863</td></tr>
+    <tr><td>Service: Payments API (medium &times; 12, autoscaling to 24)</td><td>$95 &times; 12 &times; 1.25 burst pool</td><td>$1,425</td></tr>
+    <tr><td>Service: Authorizers (small &times; 7, fixed)</td><td>$45 &times; 7</td><td>$315</td></tr>
+    <tr><td>Cache (small, 3 nodes of 13 GB, no replicas)</td><td>($65 &times; 3 + 15 GB extra &times; $3) &times; (1 + 0)</td><td>$240</td></tr>
+    <tr><td>SQL DB incl. Raft Lock / Consensus (medium, 6 groups &times; RF 3 = 18 nodes)</td><td>$245 &times; 6 &times; (1 + 2)</td><td>$4,410</td></tr>
+    <tr><td>Queue / Stream (small, 16 partitions, RF 3)</td><td>$60 &times; max(1, &lceil;16 &divide; 8&rceil; = 2) &times; (1 + 2)</td><td>$360</td></tr>
+    <tr><td><b>Redundant boxes</b> (LB to Queue)</td><td>$7,682.50 &times; 1.05 multi-AZ</td><td><b>$8,067</b></td></tr>
+    <tr><td>Object Store (small, 1 instance)</td><td>$35 &times; 1.30 (standalone, multi-AZ)</td><td>$46</td></tr>
+    <tr><td>Egress (no Edge CDN)</td><td>65,000 &divide; 10,000 &times; $55</td><td>$358</td></tr>
+    <tr><td><b>Total</b></td><td>$25 + $8,067 + $46 + $358</td><td><b>$8,496</b> &le; $8,600 ✓ ($104 spare)</td></tr>
+  </table></div>
+  <ul>
+    <li><b>The margin is thin.</b> If Arena prices egress at the Sample 3 baseline (41,500 RPS) instead of our 60-second average, that line is $228 and the spare grows to $234. Do not add boxes that no FR needs.</li>
+    <li><b>Lock / Consensus is the Raft inside the SQL cluster</b>, drawn as part of the SQL box. A separate etcd box (needed only with single-primary PostgreSQL) would add 3 &times; $55 &times; 1.05 = $173 and break the cap.</li>
+    <li><b>Autoscaling, not peak counts.</b> Arena prices autoscaling as a 25% burst pool on the baseline counts. Declaring the peak statically (12 gateways, 24 API pods) would add about $1,440 and break the cap.</li>
+    <li><b>Real-cloud note:</b> Arena does not charge for cross-AZ bytes, but a real cloud does: Raft replication, service-to-leader calls, Redis writes and Kafka come to roughly 35 MB/s &asymp; 90 TB/month &asymp; $1,800 at $0.02/GB (assumed). Keep events tiny (ids only), compress Raft traffic, read SQL from the local AZ where it is safe, and use rack-aware Kafka consumers.</li>
+    <li><b>Another lever we did not need:</b> Arena prices a serverless / on-demand DB at 0.55&times; the unit price. On-demand capacity for the original 9 large nodes would cost $520 &times; 0.55 &times; 3 &times; 3 = $2,574 before the multiplier. We kept provisioned nodes because the changes above fit without giving up any capacity, and the rules publish only the price of on-demand capacity, not how it behaves in the 20-second burst. The <a href="#payment-ledger--ch17">ledger solutions</a> use it where the provisioned path would cost headroom.</li>
+    <li>If the cap were tighter still: shrink the authorizer pool and let Kafka buffer longer, or move archives to cold storage. Never cut SQL below 3 replicas per range.</li>
+    <li>No CDN, no managed per-request gateway, no NoSQL or search cluster: none earn their cost here.</li>
+  </ul>
+
+  <h3>h) Ready-to-paste design write-up</h3>
+<pre><code>### Architecture
+Client -&gt; DNS -&gt; Load Balancer (3 AZs) -&gt; API Gateway (self-hosted Envoy
+fleet: auth, per-merchant and per-key rate limits, requires
+Idempotency-Key, computes request_hash)
+-&gt; Service "Payments API" (stateless, 12 pods baseline, autoscale to 24)
+-&gt; SQL DB: consensus-replicated SQL (Raft, RF=3, 18 medium nodes, 6 per AZ,
+   strict serializable). Tables: idempotency_keys PK(merchant_id, key),
+   payment_intents(status, version), ledger (journal/entries), outbox.
+-&gt; Cache (Redis, 3 shards, no replicas, 39 GB for the 26 GB working set):
+   replay cache of finished responses (TTL 24h), in-progress markers,
+   version-checked snapshots of terminal intents. Not authoritative.
+-&gt; Queue/Stream (Kafka RF=3, min.insync=2) fed by CDC from the outbox;
+   levels load during bursts.
+-&gt; Service "Authorizers": consume events, call card network with child key
+   auth-{intent_id}, write result with compare-and-set, capped 9k/s.
+-&gt; Object Store: archived idempotency records, audit exports.
+Lock/Consensus: Raft inside the SQL cluster (leader election, quorum commit).
+
+### FR-1 POST /v1/payment_intents
+One SQL txn: INSERT idempotency_keys ON CONFLICT DO NOTHING (lease/CAS),
+INSERT payment_intents(status=processing), INSERT outbox, store response,
+recovery_point=finished; commit on quorum. Lost race: same hash+finished -&gt;
+replay, same hash+in-flight -&gt; 409, different hash -&gt; 422. Cache response
+in Redis. Return 201 {id, status: processing}. Authorization is async.
+
+### FR-2 GET /v1/payment_intents/{id}
+Linearizable SQL read (leaseholder or local replica via ReadIndex).
+Only immutable terminal states are served from Redis snapshots with version.
+
+### FR-3 POST /v1/payment_intents/{idempotency_key}/reverse
+Own Idempotency-Key (default reverse:{key}). CAS authorized-&gt;voiding or
+captured-&gt;refunding on version; outbox event; worker calls void/refund with
+child key; posts balanced reversal ledger entries; CDC refreshes Redis only
+if version is newer. Original replay cache stays valid.
+
+### FR-4 zero duplicates, RPO=0
+PK uniqueness + atomic claim = one execution per key under concurrent
+retries. Quorum commit across 3 AZs = no acknowledged write lost on a node
+or AZ crash. Retries after failover reuse the same key. Child keys + CAS
+make at-least-once workers harmless.
+
+### Sizing
+Sample 1 (2k R/400 W): trivial on the baseline cluster.
+Baseline (34k R/7.5k W): gateway 6, API 12, SQL 18 nodes at ~49%
+(15k write txn/s + 13.6k reads/s), Redis 3 shards, Kafka 16 partitions, authorizers 7.
+Peak (88k R/24k W, 112k retry storm): gateway 12, API 24 (autoscale +
+scheduled pre-scale); Redis absorbs duplicates; Kafka caps authorizer
+writes at 9k/s; SQL ~78% for the 20 s wave.
+
+### Latency (p99, target 115 ms)
+POST new: 10 + 6 + 2 + 30 + 2 + 5 = 55 ms. Replay: 21 ms. GET: 29 ms.
+
+### Availability (target 99.5%)
+Quorum SQL 99.9925%, redundant stateless tiers ~100%, DNS/LB 99.99%
+-&gt; ~99.97%. Node crash: ~1/18 of ranges re-elect in ~2 s; ~0.3% of wave
+requests delayed (retried with backoff, idempotent), none lost.
+
+### Chaos
+Wave 2 retry storm: Redis replay + 409 marker + per-key rate limit + Kafka
+load levelling. Wave 3 node crash: quorum keeps committed data, Raft
+re-elects, circuit breaker + pooled reconnect + same-key retry.
+Redis loss: fall back to SQL. Kafka loss: outbox buffers. Partition: CP.
+
+### Cost (baseline, cap $8,600)
+HLD Arena formula, tiers assumed: DNS 25 + [LB 2x35 + gateway (medium)
+6x115x1.25 + API (medium) 12x95x1.25 (burst pool) + authorizers 7x45
++ Redis 3x65 + 15 GB x $3 + SQL (medium) 245 x 6 x 3 + Kafka (small)
+60 x max(1, 16/8 -&gt; 2) x 3] = 7,682.50 x 1.05 multi-AZ = 8,067 + object
+store 35 x 1.30 = 46 + egress 65K avg RPS / 10K x $55 = 358.
+Total ~$8,496/month &lt;= $8,600.
+Peak via autoscaling; no CDN; no managed per-request gateway.</code></pre>
+</section>
+
+
+<section class="chapter" id="payment-system--ch17" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">17</div><div class="ch-label">Interview</div><h2>Interview playbook</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>A minute-by-minute plan for a 45-minute interview</li><li>What to draw first</li><li>Twelve follow-up questions with model answers, including the case study&rsquo;s six</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/payment-system/#follow-up-questions">Read · HLD 8.19 Follow-ups</a><a class="watch" href="#how-to-approach">Lesson · how to approach</a></div>
+
+  <div class="tbl"><table>
+    <tr><th>Minutes</th><th>What you do</th></tr>
+    <tr><td>0&ndash;5</td><td>Clarify: are we the PSP or a merchant? Consistency? Currencies? Latency target? PCI level? Disputes? State out of scope.</td></tr>
+    <tr><td>5&ndash;10</td><td>Estimate: 10M/day = 116 TPS avg, 5,000 peak; 40M entries/day; 2.4 TB/year; 10,000 auths in flight at peak (Little&rsquo;s law).</td></tr>
+    <tr><td>10&ndash;15</td><td>API with <code>Idempotency-Key</code>; data model: accounts, journal_entries, ledger_entries, idempotency_keys.</td></tr>
+    <tr><td>15&ndash;25</td><td>Architecture: gateway &rarr; idempotency &rarr; orchestrator &rarr; vault / fraud / network / ledger &rarr; Kafka &rarr; webhooks, recon. Walk a charge end to end, then a lost response and retry.</td></tr>
+    <tr><td>25&ndash;40</td><td>Deep dives the interviewer picks: ledger invariant and the UPDATE race; atomic idempotency claim; saga + ambiguous timeout; tokenization.</td></tr>
+    <tr><td>40&ndash;45</td><td>Scale (10&times;, 100&times;), failure modes, CP choice, reconciliation. Summarize trade-offs.</td></tr>
+  </table></div>
+  <p><b>Draw first:</b> the box chain Client &rarr; Gateway &rarr; Idempotency store &rarr; Orchestrator, with the ledger as a big box on the right. Then write &ldquo;SUM(amount) = 0 per journal&rdquo; under the ledger. Those two things show you understand the problem before any detail.</p>
+
+  <h3>Likely follow-ups</h3>
+  <details class="q"><summary>How do you handle chargebacks and disputes?</summary><div><p>When the network opens a chargeback, post a debit to the merchant&rsquo;s account reversing the original credit (into a chargeback holding account). Rebuild evidence from immutable ledger entries: timestamps, delivery proof, IP address, the 3-D Secure result. Submit within 7 days. Win (representment): post a credit back. Lose: the debit stands, plus the fee. Every state is an entry.</p></div></details>
+  <details class="q"><summary>How would you add multi-currency support?</summary><div><p>Each account belongs to exactly one ledger (currency). An FX conversion is a journal that debits the source-currency account and credits the destination-currency account, with the exchange rate stored as metadata. The zero-sum rule is checked per currency: in practice each side balances against an FX clearing account in its own currency.</p></div></details>
+  <details class="q"><summary>How do partial captures and split payments work?</summary><div><p>Authorize the full amount; capture less if needed and void the remaining hold. A split payment is one journal (or a TigerBeetle linked chain) with one debit and several credits, for example merchant A 70% and merchant B 30%, all succeeding or failing together.</p></div></details>
+  <details class="q"><summary>What happens in a regional failover?</summary><div><p>The ledger runs active-passive with synchronous replication, so the new primary has every committed transaction. In-flight sagas are recovered from the orchestrator&rsquo;s durable log. Idempotency keys are replicated (durably, in the database), so retries during failover replay cached responses safely.</p></div></details>
+  <details class="q"><summary>How would you build usage-based (metered) billing?</summary><div><p>Collect usage events in Kafka. A billing worker aggregates per customer per period and posts one charge at period end. Aggregation is idempotent (re-processing gives the same total), and the charge uses a deterministic key such as <code>(customer_id, billing_period)</code> so retries never bill twice.</p></div></details>
+  <details class="q"><summary>How do you stop fraud without adding latency?</summary><div><p>Score fraud in parallel with tokenization, both before the network call, using precomputed features so the model answers in under 50 ms. Block only on the result right before sending to the network. Stripe&rsquo;s Radar uses network-wide signals for every transaction.</p></div></details>
+  <details class="q"><summary>Your idempotency store is Redis. What if it loses a key in a failover?</summary><div><p>That is why Redis is only a cache. The durable claim is a primary key in the SQL database, written in the same transaction as the intent, and journals have a UNIQUE idempotency key. A lost Redis key just means the retry goes to SQL and finds the existing row.</p></div></details>
+  <details class="q"><summary>Why not use 2PC between the ledger and the card network?</summary><div><p>The network will not participate, and even if it did, holding locks for 1&ndash;2 s at 5,000 TPS means 10,000 lock sets held at once; a coordinator crash would block them all. Sagas commit locally and compensate.</p></div></details>
+  <details class="q"><summary>The authorize call timed out. What now?</summary><div><p>Do not assume. Mark the saga pending and query the network with the same child key. Approved: continue. Declined: fail. Unknown after 30 minutes: void and retry with a new key. Tell the merchant &ldquo;processing&rdquo; meanwhile.</p></div></details>
+  <details class="q"><summary>How do you change the ledger schema with no downtime?</summary><div><p>Stripe&rsquo;s recipe: dual-write to old and new, backfill, compare reads with a tool like GitHub&rsquo;s Scientist until they match, then move reads, then writes, step by step. Never a maintenance window.</p></div></details>
+  <details class="q"><summary>The ledger is the bottleneck at 50K TPS. Options?</summary><div><p>Shard by merchant_id so most journals stay on one shard; split hot platform accounts into sub-accounts; batch entries; or move to a purpose-built engine like TigerBeetle (claims 100K&ndash;500K TPS). Cross-shard journals become sagas with a clearing account.</p></div></details>
+  <details class="q"><summary>How do you know the books are right?</summary><div><p>Nightly invariant checks (every journal sums to zero; every cached balance equals the sum of its entries), plus daily three-way reconciliation against network files and bank statements, alerting on anything unmatched after 24 hours.</p></div></details>
+</section>
+
+
+<section class="chapter" id="payment-system--ch18" style="--hue:var(--c6)">
+  <div class="ch-head"><div class="ch-num">18</div><div class="ch-label">Summary</div><h2>Putting it together</h2></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/payment-system/#key-takeaways">Read · HLD 8.19 Key takeaways</a></div>
+  <div class="tbl"><table>
+    <tr><th>Problem</th><th>Solution</th></tr>
+    <tr><td>Retries can double charge</td><td>Idempotency keys at the gateway, claimed atomically, stored durably, 24 h TTL; child keys downstream</td></tr>
+    <tr><td>Money must never appear or vanish</td><td>Double-entry journals that sum to zero; immutable entries; refunds as new entries</td></tr>
+    <tr><td>Concurrent debits race</td><td>Entries + cached balance in one serializable transaction with ordered row locks</td></tr>
+    <tr><td>Card network is slow and external</td><td>Saga with compensations, orchestrated by a durable workflow engine</td></tr>
+    <tr><td>Timeouts are ambiguous</td><td>Pending state; query with the same key, then decide</td></tr>
+    <tr><td>PCI audit scope</td><td>Tokenization vault; only tokens elsewhere (SAQ A, not SAQ D)</td></tr>
+    <tr><td>Books drift from the bank</td><td>Daily three-way reconciliation; alert after 24 h</td></tr>
+    <tr><td>Merchants need async updates</td><td>Outbox &rarr; Kafka &rarr; at-least-once webhooks for 3 days; dedupe on event.id</td></tr>
+    <tr><td>Crash must lose nothing</td><td>Synchronous / quorum replication (RPO 0); choose consistency over availability</td></tr>
+  </table></div>
+  <div class="note key"><span class="k">Six takeaways from the case study</span><ul><li>Double-entry is not optional for money.</li><li>Idempotency keys belong at the gateway: one layer, one contract, 24-hour TTL, full cached response.</li><li>Sagas replace 2PC when you do not own every participant&rsquo;s transactions.</li><li>PCI scope drives architecture: never let PANs touch application services.</li><li>Reconciliation is a feature.</li><li>The card network is not your database: authorization, clearing and settlement are separate phases spanning days.</li></ul></div>
+  <p>Next, the <a href="#payment-ledger">wallet and double-entry ledger lesson</a> zooms into the ledger itself: balances that can never go negative, hot accounts on payday, reversals, and group-expense settlement like Splitwise. For the &ldquo;never sell one seat twice&rdquo; flavour of the same correctness problem, see the <a href="#ticketing-system">ticketing lesson</a>; for checkout across inventory and payments, see <a href="#ecommerce-checkout">e-commerce checkout</a>.</p>
+</section>
+
+
+<section class="chapter" id="payment-system--timeline" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">A</div><div class="ch-label">Appendix</div><h2>Sources, part by part</h2></div>
+  <p>Every source used for this page, section by section, with where each part is covered. This lesson has no videos.</p>
+  <div class="vtools"><span>1 case study · 1 practice problem</span></div>
+  <div class="vids">
+
+  <details class="vdet" style="--hue:var(--c6)">
+    <summary><span class="vnum">1</span><span class="vtitle"><b>8.19 Design a Payment System (Stripe / PayPal)</b><small>HLD Handbook · advanced · reading · CC BY-SA 4.0</small></span></summary>
+    <div class="vbody">
+      <p>A complete case study: from &ldquo;it looks like CRUD&rdquo; to a double-entry ledger, gateway-level idempotency keys, saga orchestration across card networks, PCI tokenization and reconciliation, with Stripe, Square and Uber as real examples.</p>
+      <p class="vk">Key takeaways</p>
+      <ul><li>Three primitives: a zero-sum double-entry ledger, idempotency keys cached 24 h, sagas with compensations instead of 2PC</li><li>Consistency over availability on the ledger path</li><li>Tokenization shrinks PCI scope (SAQ A vs SAQ D); reconciliation is a feature</li></ul>
+      <div class="tbl"><table><tr><th>Section</th><th>What it covers</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/payment-system/">TL;DR, objectives</a></td><td>Three primitives; $1.4T; six learning objectives</td><td><a href="#payment-system--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/payment-system/#intuition">Intuition</a></td><td>Three things that break at 10M/day; 700-year-old idea</td><td><a href="#payment-system--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/payment-system/#clarifying-questions">Clarifying questions</a></td><td>PSP vs gateway, consistency, currency, latency, PCI level, disputes</td><td><a href="#payment-system--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/payment-system/#functional-requirements">Functional / non-functional</a></td><td>Accept, refund, disputes, webhooks, reconcile; 5,000 TPS, p99, 99.95%, 11 nines</td><td><a href="#payment-system--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/payment-system/#capacity-estimation">Capacity estimation</a></td><td>Table of TPS, volume, entries, storage, idempotency memory, webhooks; Stripe and PayPal scale</td><td><a href="#payment-system--ch4">Ch 4</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/payment-system/#api-design">API design</a></td><td>Charges, refunds, reads, ledger entries; Idempotency-Key on all writes</td><td><a href="#payment-system--ch5">Ch 5</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/payment-system/#data-model">Data model</a></td><td>accounts, journal_entries, ledger_entries; ER diagram; zero-sum invariant</td><td><a href="#payment-system--ch6">Ch 6</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/payment-system/#high-level-architecture">High-level architecture</a></td><td>Gateway, Redis dedup, orchestrator, vault, risk, network, ledger, Kafka, webhooks, CQRS, recon; write/read/async paths</td><td><a href="#payment-system--ch7">Ch 7</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/payment-system/#deep-dive-1-double-entry-ledger-and-why-update-is-forbidden">Deep dive 1</a></td><td>Zero-sum invariant, three reasons against UPDATE, TigerBeetle, Square Books, auth/capture/refund entries</td><td><a href="#payment-system--ch8">Ch 8</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/payment-system/#deep-dive-2-idempotency-keys-and-safe-retries">Deep dive 2</a></td><td>Mechanism, three cases, key choice, SET NX atomicity, client retries, gateway scope</td><td><a href="#payment-system--ch9">Ch 9</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/payment-system/#deep-dive-3-saga-orchestration-across-services-you-do-not-own">Deep dive 3</a></td><td>Why not 2PC, step/compensation table, orchestration vs choreography, state diagram, isolation caveat</td><td><a href="#payment-system--ch10">Ch 10</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/payment-system/#deep-dive-4-card-network-flow-and-pci-tokenization">Deep dive 4</a></td><td>Four-party model, auth/clearing/settlement, hold expiry, tokenization, SAQ A vs D, Level 1</td><td><a href="#payment-system--ch11">Ch 11</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/payment-system/#real-world-example">Real-world example</a></td><td>Stripe scale, gateway idempotency, Ledger, Radar, online migrations; Uber Gulfstream / LedgerStore</td><td><a href="#payment-system--ch13">Ch 13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/payment-system/#trade-offs">Trade-offs</a></td><td>Seven decisions; consistency over availability</td><td><a href="#payment-system--ch15">Ch 15</a>, <a href="#payment-system--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/payment-system/#scaling-and-failure-modes">Scaling and failure modes</a></td><td>10&times;, 100&times;, 1000&times;; network timeout, ledger failure, webhook receiver down</td><td><a href="#payment-system--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/payment-system/#common-pitfalls">Common pitfalls</a></td><td>Six warnings</td><td><a href="#payment-system--ch15">Ch 15</a>, <a href="#payment-system--ch12">Ch 12</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/payment-system/#follow-up-questions">Follow-up questions</a></td><td>Chargebacks, multi-currency, partial capture/split, regional failover, metered billing, fraud latency</td><td><a href="#payment-system--ch17">Ch 17</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/payment-system/#exercise">Exercise</a></td><td>Chargeback ledger entries</td><td><a href="#payment-system--ch8">Ch 8</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/payment-system/#key-takeaways">Key takeaways</a></td><td>Six takeaways</td><td><a href="#payment-system--ch18">Ch 18</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/payment-system/#flashcards">Flashcards</a></td><td>Ten Q&amp;A cards</td><td><a href="#payment-system--quiz">Appendix C</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/payment-system/#further-reading">Further reading, references</a></td><td>Stripe, Kleppmann, Square, Uber, saga, TigerBeetle, PayPal, PCI</td><td><a href="#payment-system--refs">Appendix D</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+
+  <details class="vdet" style="--hue:var(--c4)">
+    <summary><span class="vnum">2</span><span class="vtitle"><b>HLD-319 Global Card Payment Authorization &amp; Idempotent Retry Engine</b><small>HLD Arena · Hard · Payments &amp; Ledger · practice problem</small></span></summary>
+    <div class="vbody">
+      <p>Design a payment-intent state machine with Stripe-style idempotency keys so retries never double-charge, even through a database failover.</p>
+      <p class="vk">Spec items</p>
+      <div class="tbl"><table><tr><th>Item</th><th>Value</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/stripe-idempotent-payment-gateway">Summary</a></td><td>Idempotency-Key payment intent state machine; no double charge under DB failover</td><td><a href="#payment-system--ch16">Ch 16a</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/stripe-idempotent-payment-gateway">Consistency model</a></td><td>Strict serializable key lease/CAS; synchronous/quorum durability</td><td><a href="#payment-system--ch16">Ch 16a, c</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/stripe-idempotent-payment-gateway">Companies</a></td><td>Stripe, Shopify, Airbnb</td><td><a href="#payment-system--ch16">Ch 16</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/stripe-idempotent-payment-gateway">FR-1 to FR-4</a></td><td>POST intents, GET intent, reverse, zero duplicates + RPO 0</td><td><a href="#payment-system--ch16">Ch 16f</a>, <a href="#payment-system--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/stripe-idempotent-payment-gateway">Scale specs</a></td><td>Baseline 34k R / 7.5k W; Cyber Monday peak 88k R / 24k W; 26 GB working set</td><td><a href="#payment-system--ch16">Ch 16a, d</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/stripe-idempotent-payment-gateway">SLO and budget</a></td><td>p99 &le; 115 ms, &ge; 99.5%; $8,600/month; 1,500 points</td><td><a href="#payment-system--ch16">Ch 16e, g</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/stripe-idempotent-payment-gateway">Sample 1</a></td><td>2,000 R / 400 W, uniform, no fault; p99 &le; 230 ms</td><td><a href="#payment-system--ch16">Ch 16b, d</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/stripe-idempotent-payment-gateway">Samples 2 and 3</a></td><td>34,000 R / 7,500 W; p99 &le; 115 ms; Sample 3 adds the cost gate</td><td><a href="#payment-system--ch16">Ch 16b, d, g</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/stripe-idempotent-payment-gateway">Waves</a></td><td>Steady checkouts; 112k RPS retry storm; primary intent DB node crash</td><td><a href="#payment-system--ch16">Ch 16b, f</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/stripe-idempotent-payment-gateway">Hidden cases and hints</a></td><td>7 cases total (4 hidden, inferred from the waves); hints on CAS, quorum replicas, breakers and backoff</td><td><a href="#payment-system--ch16">Ch 16a, b</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+  </div>
+</section>
+
+<section class="chapter" id="payment-system--words" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">B</div><div class="ch-label">Appendix</div><h2>Word list</h2></div>
+  <dl class="glossary">
+    <dt>Acquirer</dt><dd>The merchant&rsquo;s bank, which accepts card payments for the merchant.</dd>
+    <dt>At-least-once</dt><dd>Delivery that retries until acknowledged; never loses, may duplicate.</dd>
+    <dt>Authorization / hold</dt><dd>The issuer&rsquo;s approval that reserves credit without moving money.</dd>
+    <dt>Capture</dt><dd>Turning a hold into a real charge.</dd>
+    <dt>Chargeback</dt><dd>A customer-initiated reversal through their bank.</dd>
+    <dt>Child key</dt><dd>An idempotency key derived from a parent (e.g. <code>auth-{intent}</code>) for calls to other systems.</dd>
+    <dt>Clearing</dt><dd>Overnight exchange of transaction files between banks.</dd>
+    <dt>Compensation</dt><dd>A step that semantically undoes an earlier saga step.</dd>
+    <dt>CQRS</dt><dd>Separate models for writes and for heavy reads.</dd>
+    <dt>Debit / credit</dt><dd>The two sides of an entry; here + and &minus;, summing to zero per journal.</dd>
+    <dt>Double-entry</dt><dd>Recording every movement as balanced debits and credits.</dd>
+    <dt>Idempotency key</dt><dd>A client-made unique id that lets the server recognise and replay a repeated request.</dd>
+    <dt>Issuer</dt><dd>The cardholder&rsquo;s bank.</dd>
+    <dt>Journal entry</dt><dd>A group of ledger entries for one business event.</dd>
+    <dt>Ledger</dt><dd>The append-only book of entries; also the currency an account belongs to.</dd>
+    <dt>Little&rsquo;s law</dt><dd>Items in a system = arrival rate &times; time in system.</dd>
+    <dt>Orchestration / choreography</dt><dd>Central controller vs services reacting to each other&rsquo;s events.</dd>
+    <dt>Outbox</dt><dd>A table written in the same transaction as business data, relayed to a broker later.</dd>
+    <dt>PAN</dt><dd>The card number.</dd>
+    <dt>PCI-DSS, SAQ A / D</dt><dd>Card security standard; short vs full self-assessment questionnaires.</dd>
+    <dt>PSP</dt><dd>Payment service provider (Stripe, Adyen, PayPal).</dd>
+    <dt>Raft / quorum</dt><dd>A consensus protocol; a write is durable once a majority of replicas have it.</dd>
+    <dt>Reconciliation</dt><dd>Matching our ledger against external records.</dd>
+    <dt>Recovery point</dt><dd>A saved checkpoint in a multi-step request, so a retry resumes there.</dd>
+    <dt>RPO / RTO</dt><dd>Data you may lose / time you may be down, in a disaster.</dd>
+    <dt>Saga</dt><dd>A long flow of local transactions with compensations.</dd>
+    <dt>Settlement</dt><dd>Actual movement of funds between banks, T+1 to T+3.</dd>
+    <dt>Strict serializability</dt><dd>Transactions appear to run one at a time in real-time order.</dd>
+    <dt>Tokenization</dt><dd>Replacing a card number with an opaque token held by a vault.</dd>
+    <dt>Two-phase commit (2PC)</dt><dd>Coordinator-driven prepare/commit across databases; blocks if the coordinator dies.</dd>
+    <dt>Webhook</dt><dd>An HTTP call we make to a merchant&rsquo;s URL to report an event.</dd>
+  </dl>
+</section>
+
+<section class="chapter" id="payment-system--quiz" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">C</div><div class="ch-label">Appendix</div><h2>Check yourself</h2></div>
+  <details class="q"><summary>What is the core invariant of a double-entry ledger?</summary><div><p>For every journal entry, the debits and credits sum to zero, so money is only moved, never created or destroyed.</p></div></details>
+  <details class="q"><summary>10M payments a day. What is the average TPS, and how many authorizations are in flight at a 5,000 TPS peak if each takes 2 s?</summary><div><p>10,000,000 &divide; 86,400 &asymp; 116 TPS. In flight: 5,000 &times; 2 = 10,000 (Little&rsquo;s law).</p></div></details>
+  <details class="q"><summary>How does an idempotency key prevent a duplicate charge?</summary><div><p>The client sends the same unique key on every retry. The server stores the key and full response (24 h at Stripe) and replays the stored response instead of charging again.</p></div></details>
+  <details class="q"><summary>Two retries with the same key arrive at two servers at once. What stops both from charging?</summary><div><p>An atomic claim: Redis <code>SET NX</code> or a database insert on a unique key. Exactly one wins; the other sees the key and returns 409 or the stored response.</p></div></details>
+  <details class="q"><summary>Same key, different amount. What should the server return?</summary><div><p>An error: Stripe rejects it; the IETF draft says 422. The server detects it by comparing a stored request fingerprint.</p></div></details>
+  <details class="q"><summary>Why is 2PC unsuitable for payment flows?</summary><div><p>Authorization takes 1&ndash;2 s and the network will not join; 2PC would hold locks on every participant that long, exhausting pools and deadlocking, and blocks if the coordinator dies. Sagas commit locally and compensate.</p></div></details>
+  <details class="q"><summary>What is a compensating transaction? Give an example.</summary><div><p>An explicit action that undoes a committed step, run in reverse order on failure and retried until it succeeds. If capture fails after authorization, the compensation is to void the authorization.</p></div></details>
+  <details class="q"><summary>Why does orchestration beat choreography for payment sagas?</summary><div><p>One observable state machine shows exactly where each payment is; choreography scatters state across services and becomes impossible to debug past five or six steps.</p></div></details>
+  <details class="q"><summary>Name the three phases of a card transaction and their timing.</summary><div><p>Authorization (1&ndash;2 s, reserves credit), clearing (overnight file exchange), settlement (T+1 to T+3, real funds move).</p></div></details>
+  <details class="q"><summary>How does tokenization reduce PCI scope?</summary><div><p>A PCI-validated vault swaps the PAN for a token before it reaches application services, so they never see card data. Merchants qualify for SAQ A instead of SAQ D.</p></div></details>
+  <details class="q"><summary>Why must webhook handlers be idempotent?</summary><div><p>Stripe retries deliveries for up to 3 days, so the same event can arrive several times (and out of order). Handlers dedupe on <code>event.id</code> before side effects.</p></div></details>
+  <details class="q"><summary>Why is a refund new entries rather than deleting the charge?</summary><div><p>Entries are immutable and append-only; opposite-sign entries keep the full audit trail that reconciliation and disputes need.</p></div></details>
+  <details class="q"><summary>A customer loses a $50 dispute with a $15 fee. Write the final journal.</summary><div><p>Debit chargeback holding +50, credit customer asset &minus;50; debit merchant liability +15, credit platform revenue &minus;15. Sum = 0. Merchant is down $65 overall.</p></div></details>
+  <details class="q"><summary>How much payment volume did Stripe process in 2024?</summary><div><p>$1.4 trillion, about 1.3% of global GDP, with 500M+ API requests per day.</p></div></details>
+</section>
+
+<section class="chapter" id="payment-system--refs" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">D</div><div class="ch-label">Appendix</div><h2>References</h2></div>
+  <ol class="refs">
+    <li><a href="https://hld.handbook.academy/curriculum/case-studies/payment-system/">8.19 Design a Payment System (Stripe / PayPal)</a><small>HLD Handbook · case study · CC BY-SA 4.0 · main source</small></li>
+    <li><a href="https://www.hldarena.com/problems/stripe-idempotent-payment-gateway">HLD-319 Global Card Payment Authorization &amp; Idempotent Retry Engine</a><small>HLD Arena · practice problem (spec only; solution is ours)</small></li>
+    <li><a href="https://hld.handbook.academy/curriculum/distributed-systems-theory/idempotency-exactly-once/">3.7 Idempotency and Exactly-Once</a><small>HLD Handbook · used for the 409/422 codes, child keys and TTL sizing</small></li>
+    <li><a href="https://hld.handbook.academy/curriculum/distributed-systems-theory/distributed-transactions/">3.6 Distributed Transactions: 2PC, Saga, and When to Avoid Both</a><small>HLD Handbook · used for &ldquo;query, then decide&rdquo; and the outbox</small></li>
+    <li><a href="https://stripe.com/blog/idempotency">Designing robust and predictable APIs with idempotency</a><small>Brandur Leach · Stripe blog · cited by 8.19</small></li>
+    <li><a href="https://brandur.org/idempotency-keys">Implementing Stripe-like Idempotency Keys in Postgres</a><small>Brandur Leach · cited by 3.7</small></li>
+    <li><a href="https://stripe.com/docs/api/idempotent_requests">Stripe API: Idempotent requests</a><small>Stripe docs · cited by 8.19</small></li>
+    <li><a href="https://docs.stripe.com/webhooks">Receive Stripe events in your webhook endpoint</a><small>Stripe docs · cited by 8.19</small></li>
+    <li><a href="https://www.ietf.org/archive/id/draft-ietf-httpapi-idempotency-key-header-07.html">The Idempotency-Key HTTP Header Field (draft-07)</a><small>IETF working-group draft · cited by 3.7</small></li>
+    <li><a href="https://microservices.io/patterns/data/saga.html">Pattern: Saga</a><small>Chris Richardson · cited by 8.19</small></li>
+    <li><a href="https://stripe.com/newsroom/news/stripe-2024-update">Stripe&rsquo;s total payment volume reaches $1.4T</a><small>Stripe newsroom · cited by 8.19</small></li>
+    <li><a href="https://www.mastercard.com/eea/switching-services/our-technology/transaction.html">Mastercard Switching explained: Authorization, Clearing, and Settlement</a><small>Mastercard · cited by 8.19</small></li>
+    <li><a href="https://martin.kleppmann.com/2011/03/07/accounting-for-computer-scientists.html">Accounting for Computer Scientists</a><small>Martin Kleppmann · cited by 8.19</small></li>
+    <li><a href="https://stripe.com/guides/pci-compliance">A guide to PCI compliance</a><small>Stripe · cited by 8.19</small></li>
+    <li><a href="https://stripe.dev/blog/ledger-stripe-system-for-tracking-and-validating-money-movement">Ledger: Stripe&rsquo;s system for tracking and validating money movement</a><small>Ilya Ganelin · Stripe dev blog · cited by 8.19</small></li>
+    <li><a href="https://developer.paypal.com/community/blog/scaling-kafka-to-support-paypals-data-growth">Scaling Kafka to Support PayPal&rsquo;s Data Growth</a><small>PayPal developer blog · cited by 8.19</small></li>
+    <li><a href="https://docs.tigerbeetle.com/coding/financial-accounting/">TigerBeetle: Financial Accounting</a><small>TigerBeetle docs · cited by 8.19</small></li>
+    <li><a href="https://docs.tigerbeetle.com/concepts/debit-credit/">TigerBeetle: Debit/Credit, the schema for OLTP</a><small>TigerBeetle docs · cited by 8.19</small></li>
+    <li><a href="https://tigerbeetle.com">TigerBeetle: Financial Transactions Database</a><small>TigerBeetle · benchmark claims · cited by 8.19</small></li>
+    <li><a href="https://developer.squareup.com/blog/books-an-immutable-double-entry-accounting-database-service">Books, an immutable double-entry accounting database service</a><small>Square developer blog · cited by 8.19</small></li>
+    <li><a href="https://stripe.com/guides/primer-on-machine-learning-for-fraud-protection">A primer on machine learning for fraud detection</a><small>Stripe · Radar · cited by 8.19</small></li>
+    <li><a href="https://stripe.com/blog/online-migrations">Online migrations at scale</a><small>Jacqueline Xu · Stripe blog · cited by 8.19</small></li>
+    <li><a href="https://www.uber.com/en-SE/blog/payments-platform/">Engineering Uber&rsquo;s Next-Gen Payments Platform</a><small>Uber engineering · cited by 8.19</small></li>
+    <li><a href="https://www.uber.com/ca/en/blog/migrating-from-dynamodb-to-ledgerstore/">Migrating a Trillion Entries of Uber&rsquo;s Ledger Data from DynamoDB to LedgerStore</a><small>Uber engineering · cited by 8.19</small></li>
+    <li><a href="https://www.plasma.to/learn/payment-settlement-process">What Happens Between Tapping Your Card and the Merchant Getting Paid?</a><small>Plasma Learn · settlement phases · cited by 8.19</small></li>
+    <li><a href="https://github.com/handbook-academy/engineering-handbook">handbook-academy/engineering-handbook</a><small>GitHub · full source text of the case study (CC BY-SA 4.0)</small></li>
+  </ol>
+</section>
+<p class="origin">Notes made from the HLD Handbook case study 8.19 (CC BY-SA 4.0) and the HLD Arena problem HLD-319, written for complete beginners. The Arena solution is our own. All credit for the original material goes to its authors. <a href="#topic-commerce">Back to Topic 4</a> ·</p>
+</main>
+</html>

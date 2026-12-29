@@ -1,0 +1,36 @@
+The visual style adapts CSS from the Panery landing page components, under this license:
+
+MIT License
+
+Copyright (c) 2026 Kedhareswer Naidu
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Geist, in fonts/, is under the SIL Open Font License. See fonts/OFL.txt.
+
+Geist Mono, in fonts/, is by the same Geist Project Authors under the same SIL Open Font License.
+
+Lesson text, diagrams, tables, questions, word lists and worked solutions are adapted from
+"System Design Notes" by coderraj07 (https://github.com/coderraj07/system-design-notes),
+which adapts "The HLD Handbook" (https://hld.handbook.academy). Both are offered under
+Creative Commons Attribution-ShareAlike 4.0 International. See LICENSE.
+Changes made: new layout and styling, reorganised into one app, new lesson summaries,
+search, question drills, merged word list and estimator added.
+HLD Arena (https://www.hldarena.com) problem specs are summarised and linked in the notes.
+The solutions are not HLD Arena's official editorials.

@@ -1,0 +1,1262 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Design an online auction</title>
+<!-- Loaded into ../index.html. Adapted from https://coderraj07.github.io/system-design-notes/commerce/online-auction.html by coderraj07, CC BY-SA 4.0 -->
+<main>
+
+
+<section class="chapter" id="online-auction--ch1" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">01</div><div class="ch-label">The problem</div><h2>A number field and a countdown, at planet scale</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What an online auction does and who uses it</li><li>Why all the difficulty sits in the last 30 seconds</li><li>The one rule that must never break</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/online-auction/#intuition">Read · HLD 8.41 Intuition</a></div>
+
+  <p>An online auction (eBay, Catawiki, StockX, NFT marketplaces) lets a <b>seller</b> list an item with a starting price and an end time. <b>Bidders</b> offer higher and higher prices. When the clock runs out, the highest bidder wins and pays. Many more people are <b>watchers</b>: they follow the price live without bidding.</p>
+  <p>It looks like a weekend project: a form with a number box and a countdown timer. The handbook asks you to add one constraint. Ten million people watch a rare Kobe Bryant rookie card. In the final 3 seconds, 50,000 of them press &ldquo;Bid&rdquo; at once. Every one of those bids must be checked against the current highest, atomically, in under 200 ms. If user A bids $500 and user B bids $499, A must win. Always. If the system ever accepts $499 because it read an old &ldquo;current highest&rdquo;, the platform loses its users&rsquo; trust for good.</p>
+  <div class="story"><p>Think of a real auction room. Hundreds of hands go up, but there is exactly one auctioneer. She hears bids one at a time, says &ldquo;I have five hundred&rdquo;, and only accepts a new bid if it beats the last one she announced. She is slow compared to a computer, but she is never confused about the current price, because there is only one of her. Our design keeps exactly that property: <b>one place, one at a time, for each auction</b>, and builds everything else (screens, notifications, robots that bid for you, the closing bell) around her.</p></div>
+
+  <h3>Why the obvious design breaks</h3>
+  <p>The first idea is a database row per auction and <code>SELECT ... FOR UPDATE</code> to lock it while checking a bid. With 10 users that works. With 10,000 bidders on one item, the handbook notes that lock contention pushes p99 latency past 100 ms and deadlocks become routine. And you cannot split (shard) that row across machines, because the bid is a read-modify-write on exactly one value: the current highest bid for this auction. Two machines each holding &ldquo;a part&rdquo; of the highest bid would both accept bids they think are highest.</p>
+  <div class="note key"><span class="k">The handbook&rsquo;s insight</span><p>Treat the bid as a single-key <b>compare-and-swap</b> in Redis. Redis runs a Lua script atomically on one thread: one key, one core, one truth. The ceiling (100&ndash;200K operations per second per shard) is physical, not a tuning problem. Accept it, turn away overflow with a retryable <code>429</code>, and build proxy bidding, live updates and fraud detection as <b>asynchronous</b> consumers of the stream of accepted bids.</p></div>
+
+  <h3>Who uses it</h3>
+  <ul>
+    <li><b>Sellers</b> create listings with a start price, end time, bid increments, an optional secret minimum (reserve) and anti-sniping settings.</li>
+    <li><b>Bidders</b> place bids, or set a maximum and let the system bid for them.</li>
+    <li><b>Watchers</b> see the price and the countdown move in real time.</li>
+    <li><b>Trust and safety teams</b> look for fake bids by sellers (shill bidding).</li>
+  </ul>
+  <div class="note interview"><span class="k">Interview angle</span><p>Say the core rule in the first two minutes: &ldquo;a lower bid must never win over a higher bid, and an accepted bid must never be lost.&rdquo; Everything you draw afterwards should visibly protect those two sentences.</p></div>
+</section>
+
+
+<section class="chapter" id="online-auction--ch2" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">02</div><div class="ch-label">Vocabulary</div><h2>Words you need first</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Auction words: English auction, increment, reserve, proxy bid, sniping, soft close, shill bidding</li><li>Systems words: CAS, Lua script, hot key, WebSocket, fan-out, sorted set, lease, quorum, RPO</li></ul></div>
+
+  <h3>Auction words</h3>
+  <dl class="glossary">
+    <dt>English auction</dt><dd>The usual kind: prices go up; highest bid at the end wins. Also called ascending.</dd>
+    <dt>Bid increment</dt><dd>The minimum step above the current bid. eBay uses a stepped table: $0.05 below $1, up to $100 above $5,000.</dd>
+    <dt>Reserve price</dt><dd>A secret minimum. If bidding ends below it, nobody wins.</dd>
+    <dt>Proxy bid</dt><dd>&ldquo;Bid for me up to $300.&rdquo; The system raises your bid automatically, one increment at a time, only when someone outbids you. eBay calls it automatic bidding.</dd>
+    <dt>Sniping</dt><dd>Bidding in the final seconds so others have no time to react.</dd>
+    <dt>Soft close</dt><dd>A late bid extends the end time, so sniping stops working.</dd>
+    <dt>Buy-It-Now (BIN)</dt><dd>A fixed price that ends the auction immediately if someone pays it.</dd>
+    <dt>Dutch auction</dt><dd>Price starts high and drops; the first person to accept wins.</dd>
+    <dt>Vickrey auction</dt><dd>Sealed bids; the highest bidder wins but pays the second-highest price.</dd>
+    <dt>Shill bidding</dt><dd>A seller bids on their own item through fake accounts to push the price up.</dd>
+    <dt>GMV</dt><dd>Gross merchandise volume: total value of everything sold.</dd>
+  </dl>
+  <h3>Systems words</h3>
+  <dl class="glossary">
+    <dt>Atomic</dt><dd>Happens as one step; nothing else can happen in the middle.</dd>
+    <dt>CAS</dt><dd><b>Compare-and-swap</b>: &ldquo;if the value is still what I expect, replace it; otherwise tell me&rdquo;, as one atomic step.</dd>
+    <dt>Redis</dt><dd>An in-memory data store. Each shard runs commands one at a time on one main thread, which makes single-key operations naturally ordered. See caching in <a href="#blocks-traffic">Building blocks 1</a> and <a href="#distributed-cache">Design a distributed cache</a>.</dd>
+    <dt>Lua script</dt><dd>A small program Redis runs inside the server, atomically: no other command runs until it finishes.</dd>
+    <dt>Hot key</dt><dd>One key receiving a huge share of traffic. It cannot be spread over machines without changing its meaning.</dd>
+    <dt>Kafka / log</dt><dd>A durable, ordered, replicated list of events that many consumers read at their own pace. See <a href="#blocks-async">Building blocks 3</a> and <a href="#message-queue">Design a message queue</a>.</dd>
+    <dt>WebSocket</dt><dd>A connection that stays open so the server can push messages to the browser. See real-time communication in <a href="#blocks-async">Building blocks 3</a>.</dd>
+    <dt>Fan-out</dt><dd>Sending one update to many receivers.</dd>
+    <dt>Sorted set (ZSET)</dt><dd>A Redis structure that keeps members ordered by a number (score), for example auction ids ordered by end time.</dd>
+    <dt>Lease</dt><dd>A lock that expires by itself unless renewed, so a crashed holder cannot keep it forever.</dd>
+    <dt>Replication, quorum</dt><dd>Copies on several machines; a quorum write waits for a majority. See <a href="#blocks-data">Building blocks 2</a>.</dd>
+    <dt>RPO</dt><dd>Recovery point objective: how much recently accepted data a crash may lose. RPO = 0 means none.</dd>
+    <dt>Idempotency key</dt><dd>A unique id on a request so a retry is recognised and not applied twice. See <a href="#blocks-async">Building blocks 3</a>.</dd>
+    <dt>Rate limiter</dt><dd>Caps requests per user per second. See <a href="#rate-limiter">Design a distributed rate limiter</a>.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="online-auction--ch3" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">03</div><div class="ch-label">Requirements</div><h2>Requirements</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The handbook&rsquo;s clarifying questions and assumed answers</li><li>Functional and non-functional requirements, plus the HLD Arena FRs</li><li>What is out of scope</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/online-auction/#requirements">Read · HLD 8.41 Requirements</a></div>
+
+  <h3>Clarifying questions</h3>
+  <div class="tbl"><table>
+    <tr><th>Question</th><th>Assumed answer</th></tr>
+    <tr><td>Which auction format?</td><td>English (ascending) first; Buy-It-Now as a concurrent fast path.</td></tr>
+    <tr><td>Proxy bidding?</td><td>Yes: users set a maximum, the system auto-increments up to it.</td></tr>
+    <tr><td>Does the clock extend on late bids?</td><td>Configurable per auction. Default: a bid in the last 30 s extends by 30 s, at most 10 times.</td></tr>
+    <tr><td>Reserve prices?</td><td>Yes, hidden; no winner if the reserve is not met.</td></tr>
+    <tr><td>Real-time updates for watchers?</td><td>WebSocket push, batched every 100 ms.</td></tr>
+    <tr><td>Shill-bidding detection?</td><td>Yes, as an asynchronous classifier, never on the bid path.</td></tr>
+    <tr><td>Payment?</td><td>Out of scope: closing emits a <code>winner_determined</code> event for the <a href="#payment-system">payment system</a>.</td></tr>
+  </table></div>
+
+  <h3>Functional requirements</h3>
+  <ol class="steps">
+    <li>List an auction with starting price, end time, bid increments, optional reserve and snipe-extension settings.</li>
+    <li>Accept bids checked against current highest plus minimum increment; reject lower ones atomically.</li>
+    <li>Proxy-bid up to a user&rsquo;s maximum, auto-incrementing when they are outbid.</li>
+    <li>End the auction at the scheduled time (or after extensions) and determine the winner.</li>
+    <li>Push bid updates to all watchers in near real time.</li>
+    <li>Detect and flag shill bidding asynchronously.</li>
+  </ol>
+  <p>The HLD Arena problem HLD-323 phrases the core as four FRs: <b>FR-1</b> <code>POST /<wbr>auctions/<wbr>{auction_<wbr>id}/<wbr>bids</code> atomically checks <code>bid &gt; current_high_bid</code> and extends the soft-close timer; <b>FR-2</b> <code>GET /auctions/{auction_id}</code> returns the authoritative high bid, bidder alias and remaining milliseconds; <b>FR-3</b> <code>DELETE /<wbr>auctions/<wbr>{auction_<wbr>id}/<wbr>bids</code> releases cancelled or expired leases or holds atomically and refreshes the cache at once; <b>FR-4</b> never accept a lower bid over a higher one, and never lose winning bids when the primary database crashes. Chapter 18 solves it.</p>
+
+  <h3>Non-functional requirements</h3>
+  <div class="tbl"><table>
+    <tr><th>Quality</th><th>Target (handbook)</th></tr>
+    <tr><td>Load</td><td>1 M bids/s at peak across all auctions; 50 K bids/s on one hot auction</td></tr>
+    <tr><td>Latency</td><td>Bid acceptance p99 &lt; 200 ms, p50 &lt; 50 ms</td></tr>
+    <tr><td>Availability</td><td>99.99% during active-auction hours</td></tr>
+    <tr><td>Consistency</td><td>Strong on the highest-bid value: no stale read may cause a wrong winner</td></tr>
+    <tr><td>Durability</td><td>Append-only bid log; zero bid loss on a single-node failure</td></tr>
+  </table></div>
+  <p>HLD Arena&rsquo;s version adds a stricter wording: linearizable (or serializable) monotonic high-bid CAS, with RPO = 0 quorum replication. Its numbers: 36,000 watch reads and 4,500 bids per second while browsing, a final-10-seconds sniping frenzy of 96,000 reads and 25,000 bids per second, an 18 GB working set, p99 &le; 110 ms (220 ms in the smoke test), availability &ge; 99.4%, and a $7,900 monthly budget.</p>
+  <h3>Out of scope</h3>
+  <ul><li>Payments and escrow (see <a href="#payment-system">payments</a>), shipping, disputes.</li><li>Search and recommendations for listings (see <a href="#search-engine">search engine</a>).</li><li>Item photos and listing pages (static, served by a CDN; see <a href="#photo-sharing">photo sharing</a>).</li></ul>
+</section>
+
+
+<section class="chapter" id="online-auction--ch4" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">04</div><div class="ch-label">Estimates</div><h2>Back-of-the-envelope numbers</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The handbook&rsquo;s capacity table, every row worked out</li><li>Extra numbers: memory, WebSocket servers, bandwidth, Kafka, the round-hour spike</li><li>One inconsistency in the source, and how to spot such things</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/online-auction/#capacity-estimation">Read · HLD 8.41 Capacity</a></div>
+
+  <div class="tbl"><table>
+    <tr><th>Metric</th><th>Value</th><th>How it is derived</th></tr>
+    <tr><td>Active listings</td><td>100 M</td><td>50 M auctions + 50 M Buy-It-Now</td></tr>
+    <tr><td>Hot-set metadata</td><td>50 GB</td><td>100 M listings &times; 500 B = 50 &times; 10<sup>9</sup> B</td></tr>
+    <tr><td>Peak bids (global)</td><td>1 M/s</td><td>Composite of eBay, Catawiki and NFT marketplaces</td></tr>
+    <tr><td>Peak bids (one auction)</td><td>50 K/s</td><td>A hot auction&rsquo;s final seconds</td></tr>
+    <tr><td>Watcher fan-out</td><td>10 M push messages/s</td><td>10 M watchers &times; 1 update/s in the final minute</td></tr>
+    <tr><td>Daily bids</td><td>86 M</td><td>1,000 average bids/s &times; 86,400 s = 86.4 M</td></tr>
+    <tr><td>Annual bid storage</td><td>100 GB</td><td>1 B bids/year &times; 100 B per record</td></tr>
+    <tr><td>Scheduler load</td><td>50 M live auctions</td><td>End times cluster at round hours</td></tr>
+  </table></div>
+  <p>Read-to-write ratio is about <b>100 : 1</b>: watchers polling or receiving pushes versus real bids. The hot set fits easily in Redis memory. Bids older than 6 months are archived to object storage (S3).</p>
+  <div class="note careful"><span class="k">Check the source&rsquo;s maths</span><p>The &ldquo;daily bids&rdquo; and &ldquo;annual storage&rdquo; rows do not agree. 86.4 M bids/day &times; 365 = ~31.5 B bids/year, and 31.5 B &times; 100 B = ~3.15 TB, not 100 GB (which assumes 1 B bids/year). Either way the conclusion holds: bid history is small for object storage. In an interview, re-multiplying your own rows like this is a strength, not a nitpick.</p></div>
+
+  <h3>Numbers the handbook leaves to you</h3>
+  <div class="tbl"><table>
+    <tr><th>Quantity</th><th>Working (assumptions labelled)</th><th>Result</th></tr>
+    <tr><td>Redis memory for live auction state</td><td>50 M auctions &times; ~200 B per hash (assumed)</td><td>~10 GB</td></tr>
+    <tr><td>Redis memory for proxy bids</td><td>50 M &times; 5 proxies each (assumed) &times; 100 B</td><td>~25 GB</td></tr>
+    <tr><td>Hot auction load on its Redis shard</td><td>50 K bids/s &divide; 100&ndash;200 K ops/s ceiling</td><td>25&ndash;50% of one shard</td></tr>
+    <tr><td>WebSocket servers</td><td>10 M connections &divide; 100 K per server (assumed)</td><td>~100 servers</td></tr>
+    <tr><td>Push messages per server</td><td>10 M msgs/s &divide; 100 servers</td><td>~100 K msgs/s each</td></tr>
+    <tr><td>Push bandwidth</td><td>10 M msgs/s &times; 150 B (assumed)</td><td>1.5 GB/s &asymp; 12 Gbit/s across the fleet</td></tr>
+    <tr><td>Kafka throughput</td><td>1 M bids/s &times; 100 B</td><td>100 MB/s; at ~10 MB/s per partition (assumed) &ge; 10 partitions, use hundreds for parallel consumers</td></tr>
+    <tr><td>Hot auction in Kafka</td><td>50 K/s &times; 100 B</td><td>5 MB/s: fits one partition (all bids of one auction stay ordered in one partition)</td></tr>
+    <tr><td>Round-hour closes</td><td>assume 1% of 50 M end at the same :00</td><td>500 K closes in one second, without jitter</td></tr>
+  </table></div>
+  <div class="note key"><span class="k">What the numbers tell us</span><p>Global load (1 M/s) is solved by spreading auctions over many Redis shards. The hard limit is the <b>single hot auction</b> (50 K/s on one key) and two bursty side jobs: <b>fan-out</b> (10 M messages/s) and <b>closing</b> (500 K auctions at :00). Those three get their own deep dives.</p></div>
+</section>
+
+
+<section class="chapter" id="online-auction--ch5" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">05</div><div class="ch-label">API</div><h2>API design</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Create, bid, read, history and subscribe endpoints, with responses and error codes</li><li>Idempotency keys and per-user rate limits on bids</li><li>The extra endpoint HLD Arena asks for</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/online-auction/#api-design">Read · HLD 8.41 API design</a></div>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>The handbook&rsquo;s API: create an auction, bid, read the live state, page through history, and subscribe to live updates.</p>
+    <div class="code"><pre><code>POST /v1/auctions
+  { "item_id": "...", "starting_price": 100, "end_time": "ISO8601",
+    "reserve_price": 500, "snipe_extension_sec": 30, "max_extensions": 10 }
+  201 { "auction_id": "abc123", "state": "active" }
+
+POST /v1/auctions/{id}/bid
+  Idempotency-Key: &lt;uuid&gt;
+  { "amount": 150, "proxy_max": 300 }
+  201 { "accepted": true, "current_highest": 150, "bidder": "you" }
+  409 { "error": "BID_TOO_LOW", "current_highest": 160 }
+  410 { "error": "AUCTION_ENDED" }
+
+GET /v1/auctions/{id}
+  200 { "highest_bid": 150, "bidder_alias": "j***n",
+        "time_remaining_ms": 28400, "reserve_met": false }
+
+GET /v1/auctions/{id}/bids?cursor=...&amp;limit=50
+  200 { "items": [...], "next_cursor": "..." }
+
+WS /v1/auctions/{id}/subscribe
+  server pushes: { "type": "bid_update", "highest": 160, "bidder": "m***k", "ts": ... }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>Idempotency-Key</dt><dd>a retried bid (lost reply, double tap) is recognised and not counted twice.</dd>
+      <dt>amount / proxy_max</dt><dd>bid now; optionally &ldquo;keep bidding for me up to 300&rdquo;.</dd>
+      <dt>409 BID_TOO_LOW</dt><dd>returns the current highest so the app can suggest the next valid amount.</dd>
+      <dt>410 AUCTION_ENDED</dt><dd>&ldquo;Gone&rdquo;: the auction closed; no retry will help.</dd>
+      <dt>bidder_alias</dt><dd>a masked name (&ldquo;j***n&rdquo;): watchers see activity without seeing identities.</dd>
+      <dt>time_remaining_ms</dt><dd>computed by the server from <code>end_ts</code> so all clients count down from the same truth, even after an extension.</dd>
+      <dt>cursor</dt><dd><b>cursor pagination</b>: &ldquo;give me 50 after this point&rdquo;, stable while new bids arrive (page numbers would shift).</dd>
+      <dt>WS subscribe</dt><dd>a WebSocket; the server pushes updates, batched every 100 ms (chapter 12).</dd>
+    </dl>
+    <p class="result"><b>Rate limit:</b> 10 bids per second per user per auction, enforced at the edge by the <a href="#rate-limiter">rate limiter</a>. (The handbook&rsquo;s pitfalls section uses 50/s as an example; pick one number and say it.)</p>
+  </div>
+  <div class="term">
+    <p class="does"><span class="tag">HLD Arena</span>HLD-323 uses slightly different paths, plus a release endpoint.</p>
+    <div class="code"><pre><code>POST   /auctions/{auction_id}/bids     { "amount_cents": 51000 }   -&gt; 201 / 409 / 410 / 429
+GET    /auctions/{auction_id}          -&gt; { "high_bid_cents": 51000, "bidder_alias": "a***a",
+                                            "remaining_ms": 28400, "seq": 1841 }
+DELETE /auctions/{auction_id}/bids     { "bid_id": "b_77" }  or  { "proxy": true }
+                                       -&gt; 200 { "high_bid_cents": 50500, "seq": 1842 }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>seq</dt><dd>a per-auction sequence number that only goes up; caches and clients use it to ignore older states.</dd>
+      <dt>DELETE .../bids</dt><dd>cancels a bidder&rsquo;s proxy maximum, an allowed retraction, or an expired bidding hold (some auctions pre-authorize a deposit). The high bid is recomputed from what remains, atomically, and the cache is refreshed before replying.</dd>
+    </dl>
+  </div>
+</section>
+
+
+<section class="chapter" id="online-auction--ch6" style="--hue:var(--c6)">
+  <div class="ch-head"><div class="ch-num">06</div><div class="ch-label">Data</div><h2>Data model: hot state in Redis, truth in a log, catalog in SQL</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The Redis hashes for live auctions and proxy bids</li><li>The Kafka bid log and the PostgreSQL catalog</li><li>The entity diagram, and a small improvement for finding the top proxies fast</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/online-auction/#data-model">Read · HLD 8.41 Data model</a></div>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>The handbook&rsquo;s storage layout: one Redis hash per live auction, one per proxy bid, an append-only Kafka topic, and a SQL table for the catalog.</p>
+    <div class="code"><pre><code>-- Redis hash (hot state, one per active auction)
+HSET auction:{id}
+  highest_bid     &lt;integer cents&gt;
+  highest_bidder  &lt;user_id&gt;
+  end_ts          &lt;unix_ms&gt;
+  state           &lt;active|extended|closed&gt;
+  extensions_used &lt;integer&gt;
+
+-- Redis hash (proxy bids)
+HSET proxy:{auction_id}:{user_id}
+  max_bid         &lt;integer cents&gt;
+  placed_at       &lt;unix_ms&gt;
+
+-- Kafka topic: bid_log (partitioned by auction_id)
+-- append-only audit trail, archived to S3 after 6 months
+
+-- PostgreSQL (catalog, cold storage)
+CREATE TABLE auctions (
+  id UUID PRIMARY KEY,
+  item_id UUID NOT NULL,
+  seller_id UUID NOT NULL,
+  starting_price BIGINT,
+  reserve_price BIGINT,
+  end_time TIMESTAMPTZ,
+  state TEXT DEFAULT 'active',
+  created_at TIMESTAMPTZ DEFAULT now()
+);</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>auction:{id}</dt><dd>everything the bid check needs, in one key, so one atomic script can read and change it. Money is in integer cents.</dd>
+      <dt>end_ts, state, extensions_used</dt><dd>the clock and the soft-close counter live next to the price, so a bid and its extension change together.</dd>
+      <dt>proxy:{auction_id}:{user_id}</dt><dd>a bidder&rsquo;s secret maximum and when it was set (the time breaks ties).</dd>
+      <dt>bid_log</dt><dd>partitioned by <code>auction_id</code>, so all bids of one auction are in one partition, in order. It is the durable record.</dd>
+      <dt>auctions table</dt><dd>the slow-changing catalog: who sells what, reserve, scheduled end.</dd>
+    </dl>
+    <p class="result"><b>Improvement:</b> to find &ldquo;the two highest proxy maximums&rdquo; without scanning every <code>proxy:*</code> key, also keep a sorted set <code>proxies:{auction_id}</code> with score = max_bid. <code>ZREVRANGE proxies:{id} 0 1 WITHSCORES</code> returns the top two in one call. With the braces, both keys share a Redis Cluster hash slot, so one script can touch both.</p>
+  </div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 300" role="img" aria-label="Entity diagram: a user creates auctions and places bids; an auction receives many bids">
+      <defs><marker id="auc-a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="90" width="170" height="120" rx="10" class="d-box"/><rect x="20" y="90" width="170" height="30" rx="10" class="d-soft"/><text x="105" y="111" text-anchor="middle" class="d-tb">USER</text>
+      <text x="35" y="142" class="d-tm">id  uuid PK</text><text x="35" y="164" class="d-tm">alias  text</text><text x="35" y="186" class="d-tm">created_at</text>
+      <rect x="430" y="10" width="250" height="140" rx="10" class="d-box"/><rect x="430" y="10" width="250" height="30" rx="10" class="d-soft"/><text x="555" y="31" text-anchor="middle" class="d-tb">AUCTION</text>
+      <text x="445" y="60" class="d-tm">id uuid PK · item_id</text><text x="445" y="80" class="d-tm">seller_id → USER</text><text x="445" y="100" class="d-tm">starting_price · reserve_price</text><text x="445" y="120" class="d-tm">end_time · state</text>
+      <rect x="430" y="170" width="250" height="120" rx="10" class="d-box"/><rect x="430" y="170" width="250" height="30" rx="10" class="d-soft"/><text x="555" y="191" text-anchor="middle" class="d-tb">BID</text>
+      <text x="445" y="220" class="d-tm">id uuid PK</text><text x="445" y="240" class="d-tm">auction_id → AUCTION</text><text x="445" y="260" class="d-tm">bidder_id → USER · amount</text><text x="445" y="280" class="d-tm">is_proxy · placed_at</text>
+      <line x1="190" y1="120" x2="428" y2="70" class="d-line" marker-end="url(#auc-a1)"/><text x="300" y="82" text-anchor="middle" class="d-ts">creates (1 → many)</text>
+      <line x1="190" y1="180" x2="428" y2="230" class="d-line" marker-end="url(#auc-a1)"/><text x="300" y="230" text-anchor="middle" class="d-ts">places (1 → many)</text>
+      <line x1="555" y1="150" x2="555" y2="168" class="d-hue" marker-end="url(#auc-a1)"/><text x="600" y="164" text-anchor="start" class="d-ts">receives</text>
+    </svg>
+    <figcaption>Redrawn from the handbook&rsquo;s entity diagram (HLD Handbook, CC BY-SA 4.0). Proxy bids are resolved on the server and stored as ordinary bids with <code>is_proxy = true</code>.</figcaption>
+  </figure>
+
+  <h3>Why these stores</h3>
+  <div class="tbl"><table>
+    <tr><th>Data</th><th>Store</th><th>Why</th></tr>
+    <tr><td>Live high bid, clock, proxies</td><td>Redis (sharded by auction id)</td><td>Sub-millisecond atomic scripts on one key; the whole hot set fits in memory</td></tr>
+    <tr><td>Every accepted bid</td><td>Kafka <code>bid_log</code>, then S3</td><td>Durable, replicated, ordered per auction; consumers replay it; cheap archive</td></tr>
+    <tr><td>Auction catalog</td><td>PostgreSQL</td><td>Relational, changes rarely, queried by seller and item</td></tr>
+    <tr><td>Bid history pages</td><td>Bids table (from the log) indexed by <code>(auction_id, placed_at)</code></td><td>Cursor pagination for <code>GET .../bids</code></td></tr>
+  </table></div>
+</section>
+
+
+<section class="chapter" id="online-auction--ch7" style="--hue:var(--c7)">
+  <div class="ch-head"><div class="ch-num">07</div><div class="ch-label">Architecture</div><h2>The big picture and the life of a bid</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The architecture: one atomic kernel, everything else around it</li><li>The write path, the asynchronous path and the close path</li><li>The full bid sequence with its three outcomes</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/online-auction/#high-level-architecture">Read · HLD 8.41 Architecture</a></div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 460" role="img" aria-label="Auction architecture: client, edge load balancer, bid service with Redis CAS, Kafka bid log feeding proxy bidder, fraud detection, S3 and WebSocket service; scheduler, payment and notifications">
+      <defs><marker id="auc-a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="190" width="80" height="60" rx="10" class="d-box"/><text x="50" y="216" text-anchor="middle" class="d-tb">Web /</text><text x="50" y="236" text-anchor="middle" class="d-tb">mobile</text>
+      <rect x="108" y="190" width="92" height="60" rx="10" class="d-box"/><text x="154" y="216" text-anchor="middle" class="d-tb">Edge LB</text><text x="154" y="236" text-anchor="middle" class="d-ts">+ auth, limits</text>
+      <rect x="225" y="180" width="110" height="80" rx="12" class="d-soft"/><text x="280" y="214" text-anchor="middle" class="d-tb">Bid</text><text x="280" y="234" text-anchor="middle" class="d-tb">service</text>
+      <line x1="90" y1="220" x2="106" y2="220" class="d-line" marker-end="url(#auc-a2)"/><line x1="200" y1="220" x2="223" y2="220" class="d-line" marker-end="url(#auc-a2)"/>
+      <rect x="90" y="40" width="120" height="44" rx="10" class="d-box"/><text x="150" y="67" text-anchor="middle" class="d-tb">Payment svc</text>
+      <rect x="230" y="40" width="130" height="44" rx="10" class="d-box"/><text x="295" y="67" text-anchor="middle" class="d-tb">Notifications</text>
+      <line x1="245" y1="180" x2="165" y2="86" class="d-line" marker-end="url(#auc-a2)"/><line x1="290" y1="180" x2="293" y2="86" class="d-line" marker-end="url(#auc-a2)"/>
+      <rect x="390" y="60" width="140" height="56" rx="10" class="d-soft"/><text x="460" y="84" text-anchor="middle" class="d-tb">Redis Lua CAS</text><text x="460" y="104" text-anchor="middle" class="d-tm">auction:{id}</text>
+      <rect x="390" y="200" width="140" height="56" rx="10" class="d-box"/><text x="460" y="224" text-anchor="middle" class="d-tb">Kafka</text><text x="460" y="244" text-anchor="middle" class="d-tm">bid_log</text>
+      <line x1="335" y1="200" x2="388" y2="104" class="d-hue" marker-end="url(#auc-a2)"/><text x="350" y="140" text-anchor="middle" class="d-ts">CAS</text>
+      <line x1="335" y1="228" x2="388" y2="228" class="d-line" marker-end="url(#auc-a2)"/><text x="362" y="220" text-anchor="middle" class="d-ts">emit</text>
+      <rect x="560" y="105" width="130" height="44" rx="10" class="d-box"/><text x="625" y="132" text-anchor="middle" class="d-tb">Proxy bidder</text>
+      <rect x="560" y="170" width="130" height="44" rx="10" class="d-box"/><text x="625" y="197" text-anchor="middle" class="d-tb">Shill detection</text>
+      <rect x="560" y="235" width="130" height="44" rx="10" class="d-box"/><text x="625" y="262" text-anchor="middle" class="d-tb">S3 archive</text>
+      <rect x="560" y="310" width="130" height="56" rx="10" class="d-box"/><text x="625" y="334" text-anchor="middle" class="d-tb">WebSocket svc</text><text x="625" y="354" text-anchor="middle" class="d-ts">sharded by auction</text>
+      <line x1="530" y1="216" x2="558" y2="130" class="d-line" marker-end="url(#auc-a2)"/><line x1="530" y1="224" x2="558" y2="194" class="d-line" marker-end="url(#auc-a2)"/><line x1="530" y1="234" x2="558" y2="256" class="d-line" marker-end="url(#auc-a2)"/><line x1="530" y1="246" x2="558" y2="330" class="d-line" marker-end="url(#auc-a2)"/>
+      <polyline points="560,120 545,120 545,165 310,165 310,178" class="d-line d-dash" marker-end="url(#auc-a2)"/><text x="430" y="158" text-anchor="middle" class="d-ts">auto-bid</text>
+      <polyline points="625,366 625,440 50,440 50,252" class="d-hue" marker-end="url(#auc-a2)"/><text x="340" y="432" text-anchor="middle" class="d-ts">delta push every 100 ms</text>
+      <rect x="225" y="320" width="110" height="70" rx="10" class="d-box"/><text x="280" y="344" text-anchor="middle" class="d-tb">Auction-end</text><text x="280" y="362" text-anchor="middle" class="d-tb">scheduler</text><text x="280" y="380" text-anchor="middle" class="d-ts">ZSET × N shards</text>
+      <line x1="280" y1="320" x2="280" y2="262" class="d-line" marker-end="url(#auc-a2)"/><text x="320" y="300" text-anchor="start" class="d-ts">close</text>
+    </svg>
+    <figcaption>Redrawn from the handbook&rsquo;s architecture (HLD Handbook, CC BY-SA 4.0). The bid path is a single Redis Lua CAS; proxies, WebSockets, scheduling and fraud detection all compose around that atomic kernel.</figcaption>
+  </figure>
+
+  <h3>Three paths</h3>
+  <div class="compare">
+    <div style="--hue:var(--c7)"><h4>Write path</h4><p>The client submits a bid. The bid service checks login and rate limits, then runs the Lua CAS on <code>auction:{id}</code>. On accept it emits <code>bid_accepted</code> to Kafka (and waits for Kafka&rsquo;s acknowledgement) before replying 201. On reject (too low, ended) it replies at once.</p></div>
+    <div style="--hue:var(--c8)"><h4>Asynchronous path</h4><p>Kafka consumers do the rest: the proxy bidder re-submits auto-bids through the <i>same</i> CAS path; the WebSocket service batches updates every 100 ms; fraud scoring and archiving to S3 run on their own.</p></div>
+    <div style="--hue:var(--c9)"><h4>Close path</h4><p>The auction-end scheduler fires <code>close_auction</code> at the scheduled time. The bid service freezes the state in Redis, determines the winner (checking the reserve), and emits events to <a href="#payment-system">payments</a> and <a href="#notification-system">notifications</a>.</p></div>
+  </div>
+
+  <h3>The life of one bid</h3>
+  <figure class="figure">
+    <svg viewBox="0 0 700 470" role="img" aria-label="Bid sequence: CAS accept emits to Kafka and returns 201, then WebSocket and proxy bidder consume; reject paths return 409 or 410">
+      <defs><marker id="auc-a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="10" width="80" height="30" rx="8" class="d-box"/><text x="60" y="30" text-anchor="middle" class="d-tb">Client</text>
+      <rect x="135" y="10" width="80" height="30" rx="8" class="d-soft"/><text x="175" y="30" text-anchor="middle" class="d-tb">Bid svc</text>
+      <rect x="250" y="10" width="80" height="30" rx="8" class="d-box"/><text x="290" y="30" text-anchor="middle" class="d-tb">Redis</text>
+      <rect x="365" y="10" width="80" height="30" rx="8" class="d-box"/><text x="405" y="30" text-anchor="middle" class="d-tb">Kafka</text>
+      <rect x="480" y="10" width="80" height="30" rx="8" class="d-box"/><text x="520" y="30" text-anchor="middle" class="d-tb">WebSocket</text>
+      <rect x="595" y="10" width="90" height="30" rx="8" class="d-box"/><text x="640" y="30" text-anchor="middle" class="d-tb">Proxy</text>
+      <line x1="60" y1="40" x2="60" y2="460" class="d-line d-dash"/><line x1="175" y1="40" x2="175" y2="460" class="d-line d-dash"/><line x1="290" y1="40" x2="290" y2="460" class="d-line d-dash"/><line x1="405" y1="40" x2="405" y2="460" class="d-line d-dash"/><line x1="520" y1="40" x2="520" y2="460" class="d-line d-dash"/><line x1="640" y1="40" x2="640" y2="460" class="d-line d-dash"/>
+      <text x="117" y="62" text-anchor="middle" class="d-ts">POST bid</text><line x1="60" y1="68" x2="173" y2="68" class="d-line" marker-end="url(#auc-a3)"/>
+      <text x="232" y="90" text-anchor="middle" class="d-ts">EVALSHA cas_bid</text><line x1="175" y1="96" x2="288" y2="96" class="d-hue" marker-end="url(#auc-a3)"/>
+      <rect x="12" y="108" width="680" height="200" rx="6" class="d-line d-dash"/><text x="22" y="124" class="d-th">ACCEPT</text>
+      <text x="232" y="136" text-anchor="middle" class="d-ts">ACCEPTED</text><line x1="290" y1="142" x2="177" y2="142" class="d-line d-dash" marker-end="url(#auc-a3)"/>
+      <text x="290" y="162" text-anchor="middle" class="d-ts">emit bid_accepted (acks)</text><line x1="175" y1="168" x2="403" y2="168" class="d-line" marker-end="url(#auc-a3)"/>
+      <text x="117" y="188" text-anchor="middle" class="d-ts">201 Created</text><line x1="175" y1="194" x2="62" y2="194" class="d-line d-dash" marker-end="url(#auc-a3)"/>
+      <text x="462" y="214" text-anchor="middle" class="d-ts">batch 100 ms</text><line x1="405" y1="220" x2="518" y2="220" class="d-line" marker-end="url(#auc-a3)"/>
+      <text x="290" y="240" text-anchor="middle" class="d-ts">delta update</text><line x1="520" y1="246" x2="62" y2="246" class="d-line d-dash" marker-end="url(#auc-a3)"/>
+      <text x="522" y="266" text-anchor="middle" class="d-ts">consume</text><line x1="405" y1="272" x2="638" y2="272" class="d-line" marker-end="url(#auc-a3)"/>
+      <text x="407" y="292" text-anchor="middle" class="d-ts">auto-bid if max &gt; new highest</text><line x1="640" y1="298" x2="177" y2="298" class="d-line d-dash" marker-end="url(#auc-a3)"/>
+      <rect x="12" y="320" width="680" height="64" rx="6" class="d-line d-dash"/><text x="22" y="336" class="d-th">TOO LOW</text>
+      <text x="232" y="348" text-anchor="middle" class="d-ts">BID_TOO_LOW</text><line x1="290" y1="354" x2="177" y2="354" class="d-line d-dash" marker-end="url(#auc-a3)"/>
+      <text x="117" y="370" text-anchor="middle" class="d-ts">409 Conflict</text><line x1="175" y1="376" x2="62" y2="376" class="d-line d-dash" marker-end="url(#auc-a3)"/>
+      <rect x="12" y="394" width="680" height="64" rx="6" class="d-line d-dash"/><text x="22" y="410" class="d-th">ENDED</text>
+      <text x="232" y="422" text-anchor="middle" class="d-ts">AUCTION_ENDED</text><line x1="290" y1="428" x2="177" y2="428" class="d-line d-dash" marker-end="url(#auc-a3)"/>
+      <text x="117" y="444" text-anchor="middle" class="d-ts">410 Gone</text><line x1="175" y1="450" x2="62" y2="450" class="d-line d-dash" marker-end="url(#auc-a3)"/>
+    </svg>
+    <figcaption>Redrawn from the handbook&rsquo;s bid sequence (HLD Handbook, CC BY-SA 4.0). One CAS rejects low bids atomically; only accepted bids go to Kafka, which feeds fan-out, proxies and fraud scoring.</figcaption>
+  </figure>
+  <ol class="steps">
+    <li>The client sends <code>POST /<wbr>v1/<wbr>auctions/<wbr>abc123/<wbr>bid</code> with an idempotency key. The edge checks the token and the per-user limit.</li>
+    <li>The bid service runs the CAS script against <code>auction:{abc123}</code> with the amount, bidder, server time and increment.</li>
+    <li>Accepted: the service writes <code>bid_accepted</code> to Kafka and waits for the acknowledgement (so the bid is durable), then answers 201.</li>
+    <li>Rejected: 409 (too low, with the current highest) or 410 (ended). Nothing is written.</li>
+    <li>The WebSocket service folds all bids of the last 100 ms into one delta per auction and pushes it to watchers.</li>
+    <li>The proxy bidder checks the auction&rsquo;s proxies; if someone&rsquo;s maximum is above the new highest, it submits one auto-bid through the same CAS.</li>
+  </ol>
+</section>
+
+
+<section class="chapter" id="online-auction--ch8" style="--hue:var(--c8)">
+  <div class="ch-head"><div class="ch-num">08</div><div class="ch-label">Deep dive</div><h2>The atomic bid: one Redis Lua compare-and-swap</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why a Lua script in Redis gives atomicity without locks or 2PC</li><li>The handbook&rsquo;s CAS script, line by line</li><li>The single-key ceiling, and why we accept it instead of sharding</li><li>Production additions: increments, idempotency, sequence numbers</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/online-auction/#atomic-bid-acceptance-via-redis-lua-cas">Read · HLD 8.41 Atomic bid acceptance</a></div>
+
+  <p>The Redis documentation is explicit: Redis guarantees a script&rsquo;s atomic execution, and while a script runs all other server activity is blocked, so its effects have either not happened yet or have fully happened. That is exactly the auctioneer from chapter 1: bids queue up in front of one thread and are judged one after another against the latest state.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 300" role="img" aria-label="Many concurrent bids are serialized by one Redis thread; with increment 5 and current 500, bids 505, 507 and 515 give accept, too low, accept">
+      <defs><marker id="auc-a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="80" y="24" text-anchor="middle" class="d-th">ARRIVING AT ONCE</text>
+      <rect x="20" y="40" width="120" height="40" rx="8" class="d-box"/><text x="80" y="65" text-anchor="middle" class="d-tm">A bids 505</text>
+      <rect x="20" y="100" width="120" height="40" rx="8" class="d-box"/><text x="80" y="125" text-anchor="middle" class="d-tm">B bids 507</text>
+      <rect x="20" y="160" width="120" height="40" rx="8" class="d-box"/><text x="80" y="185" text-anchor="middle" class="d-tm">C bids 515</text>
+      <line x1="140" y1="60" x2="218" y2="120" class="d-line" marker-end="url(#auc-a4)"/><line x1="140" y1="120" x2="218" y2="130" class="d-line" marker-end="url(#auc-a4)"/><line x1="140" y1="180" x2="218" y2="140" class="d-line" marker-end="url(#auc-a4)"/>
+      <rect x="220" y="80" width="200" height="110" rx="14" class="d-soft"/><text x="320" y="106" text-anchor="middle" class="d-tb">One Redis thread</text><text x="320" y="128" text-anchor="middle" class="d-ts">runs cas_bid one at a time</text><text x="320" y="150" text-anchor="middle" class="d-tm">start: highest = 500</text><text x="320" y="172" text-anchor="middle" class="d-tm">increment = 5</text>
+      <line x1="420" y1="110" x2="468" y2="60" class="d-good" marker-end="url(#auc-a4)"/><line x1="420" y1="135" x2="468" y2="135" class="d-bad" marker-end="url(#auc-a4)"/><line x1="420" y1="160" x2="468" y2="210" class="d-good" marker-end="url(#auc-a4)"/>
+      <rect x="470" y="35" width="215" height="50" rx="8" class="d-box"/><text x="577" y="56" text-anchor="middle" class="d-tm">1st A: 505 ≥ 500+5</text><text x="577" y="75" text-anchor="middle" class="d-ts">accepted, highest = 505</text>
+      <rect x="470" y="110" width="215" height="50" rx="8" class="d-box"/><text x="577" y="131" text-anchor="middle" class="d-tm">2nd B: 507 &lt; 505+5</text><text x="577" y="150" text-anchor="middle" class="d-ts">409 BID_TOO_LOW</text>
+      <rect x="470" y="185" width="215" height="50" rx="8" class="d-box"/><text x="577" y="206" text-anchor="middle" class="d-tm">3rd C: 515 ≥ 505+5</text><text x="577" y="225" text-anchor="middle" class="d-ts">accepted, highest = 515</text>
+      <text x="350" y="275" text-anchor="middle" class="d-ts">Whatever order the thread picks, each bid is judged against the true latest value. No lock, no stale read.</text>
+    </svg>
+    <figcaption>The order among truly simultaneous bids is decided by the single thread; correctness does not depend on which order it picks.</figcaption>
+  </figure>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>The handbook&rsquo;s CAS: accept the bid only if the auction is open, the clock has not run out, and the amount beats the current highest by the minimum increment. Short code reproduced from the HLD Handbook, CC BY-SA 4.0.</p>
+    <div class="code"><pre><code>-- KEYS[1]: auction:{id}
+-- ARGV[1]: new_bid, ARGV[2]: bidder_id, ARGV[3]: now_ts, ARGV[4]: min_increment
+local current = tonumber(redis.call('HGET', KEYS[1], 'highest_bid') or 0)
+local end_ts = tonumber(redis.call('HGET', KEYS[1], 'end_ts'))
+local state = redis.call('HGET', KEYS[1], 'state')
+if state ~= 'active' and state ~= 'extended' then
+    return {err = 'AUCTION_ENDED'}
+end
+if tonumber(ARGV[3]) &gt;= end_ts then
+    return {err = 'AUCTION_ENDED'}
+end
+if tonumber(ARGV[1]) &lt; current + tonumber(ARGV[4]) then
+    return {err = 'BID_TOO_LOW'}
+end
+redis.call('HSET', KEYS[1],
+    'highest_bid', ARGV[1],
+    'highest_bidder', ARGV[2],
+    'last_bid_ts', ARGV[3])
+return {ok = 'ACCEPTED'}</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>KEYS[1]</dt><dd>the only key the script touches. Redis requires scripts to name their keys as arguments so a cluster can route the call to the shard owning that key.</dd>
+      <dt>HGET ... or 0</dt><dd>read the current highest; a brand-new auction starts at 0 (in practice, the starting price).</dd>
+      <dt>state check</dt><dd>only <code>active</code> or <code>extended</code> auctions take bids.</dd>
+      <dt>now_ts &gt;= end_ts</dt><dd>the clock check happens inside the same atomic step, so a bid cannot slip in after the close decision.</dd>
+      <dt>new_bid &lt; current + increment</dt><dd>the &ldquo;compare&rdquo; of compare-and-swap.</dd>
+      <dt>HSET ...</dt><dd>the &ldquo;swap&rdquo;: new highest, new leader, time of the last bid.</dd>
+      <dt>{err = ...} / {ok = ...}</dt><dd>Lua tables that Redis turns into an error reply or a status reply; the service maps them to 409, 410 or 201.</dd>
+    </dl>
+    <p class="result"><b>So:</b> one round trip, sub-millisecond in Redis, and no possible interleaving. The service loads the script once (<code>SCRIPT LOAD</code>) and calls it by its SHA1 with <code>EVALSHA</code>; the script cache is not persisted, so after a restart or failover the client must reload it when it sees <code>NOSCRIPT</code>.</p>
+  </div>
+
+  <h3>Why not PostgreSQL?</h3>
+  <p><code>SELECT ... FOR UPDATE</code> on one hot row under 50 K concurrent writers causes deadlocks and p99 above 100 ms (the handbook cites Cybertec&rsquo;s &ldquo;SELECT FOR UPDATE considered harmful&rdquo;). Redis Lua on one key stays sub-millisecond. PostgreSQL is fine for prototypes and low-volume auctions (under ~100 bids/s).</p>
+
+  <h3>The ceiling, and why we accept it</h3>
+  <p>One Redis key lives on one shard and one core. The handbook quotes Redis benchmarks: about 180 K operations/s without pipelining and about 1.5 M with pipelining; the practical ceiling for one auction is <b>100&ndash;200 K bids/s</b>. Splitting the key across machines would break atomicity: two shards could each accept a bid believing it is the new highest. So:</p>
+  <ol class="steps">
+    <li>Accept the cap. At 50 K bids/s the hot auction uses 25&ndash;50% of its shard.</li>
+    <li>Rate-limit per user at the edge (10 bids/s per user per auction).</li>
+    <li>When a shard&rsquo;s queue grows too long, return a retryable <code>429</code> for the overflow. The physical ceiling becomes the system&rsquo;s natural governor.</li>
+    <li>Spread <i>different</i> auctions over many shards. Global capacity grows with shard count; only per-auction capacity is fixed.</li>
+  </ol>
+
+  <h3>What a production script adds</h3>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Our extension of the handbook script: stepped increments computed from the price, idempotent retries, and a sequence number on every accepted bid.</p>
+    <div class="code"><pre><code>-- KEYS[1] = auction:{abc123}   KEYS[2] = idem:{abc123}:&lt;idempotency-key&gt;
+-- ARGV[1] = amount_cents, ARGV[2] = bidder, ARGV[3] = now_ms
+local seen = redis.call('GET', KEYS[2])
+if seen then return seen end                       -- a retry: replay the first answer
+
+local function increment(p)                        -- illustrative eBay-style steps (cents)
+  if p &lt; 100 then return 5 elseif p &lt; 500 then return 25
+  elseif p &lt; 2500 then return 50 elseif p &lt; 10000 then return 100
+  elseif p &lt; 25000 then return 250 elseif p &lt; 50000 then return 500
+  elseif p &lt; 100000 then return 1000 elseif p &lt; 250000 then return 2500
+  elseif p &lt; 500000 then return 5000 else return 10000 end
+end
+
+local h = redis.call('HMGET', KEYS[1], 'highest_bid', 'end_ts', 'state', 'seq', 'highest_bidder')
+local cur, endts, seq = tonumber(h[1] or 0), tonumber(h[2]), tonumber(h[4] or 0)
+local res
+if (h[3] ~= 'active' and h[3] ~= 'extended') or tonumber(ARGV[3]) &gt;= endts then
+  res = 'ENDED'
+elseif tonumber(ARGV[1]) &lt; cur + increment(cur) then
+  res = 'TOO_LOW:' .. cur
+else
+  seq = seq + 1
+  redis.call('HSET', KEYS[1], 'prev_bid', cur, 'prev_bidder', h[5] or '',
+             'highest_bid', ARGV[1], 'highest_bidder', ARGV[2], 'last_bid_ts', ARGV[3], 'seq', seq)
+  res = 'OK:' .. seq
+end
+redis.call('SET', KEYS[2], res, 'EX', 86400)        -- remember the answer for 24 h
+return res</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>{abc123} in both keys</dt><dd>a Redis Cluster <b>hash tag</b>: only the text in braces decides the slot, so both keys live on the same shard and one script may touch both.</dd>
+      <dt>idem key</dt><dd>the first answer is stored; a retried request gets the same answer, never a second bid.</dd>
+      <dt>increment(p)</dt><dd>the step grows with the price (the handbook: $0.05 under $1 up to $100 above $5,000). The exact thresholds here are illustrative; take real values from eBay&rsquo;s help page.</dd>
+      <dt>prev_bid, prev_bidder</dt><dd>kept so a failed durable write can be undone precisely (chapter 9).</dd>
+      <dt>seq</dt><dd>a counter that rises by one per accepted bid; caches, logs and clients use it to order states and spot gaps.</dd>
+    </dl>
+  </div>
+  <div class="note interview"><span class="k">Interview angle</span><p>&ldquo;What happens at 300 K bids/s on one auction?&rdquo; Do not offer to shard the key. Say: the per-auction ceiling is physical; we rate-limit per user, shed overflow with 429, and, if this is common, change the product so most bids are proxy registrations resolved in memory (chapter 11), which turns many writes into one.</p></div>
+</section>
+
+
+<section class="chapter" id="online-auction--ch9" style="--hue:var(--c9)">
+  <div class="ch-head"><div class="ch-num">09</div><div class="ch-label">Deep dive</div><h2>Never lose a winning bid</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The handbook&rsquo;s durability plan: AOF, a standby, and Kafka as the source of truth</li><li>Four gaps you should be able to point out, and how to close each</li><li>Two stricter designs for RPO = 0, and which one HLD Arena&rsquo;s wording pushes you towards</li></ul></div>
+
+  <h3>The handbook&rsquo;s plan</h3>
+  <ul>
+    <li>Redis writes an <b>append-only file</b> (AOF) with <code>appendfsync everysec</code> and replicates to a standby.</li>
+    <li>The Kafka <code>bid_log</code> is the durable source of truth; Redis is the fast path. If Redis is lost, rebuild its state by replaying Kafka.</li>
+    <li>If the Redis primary crashes mid-auction, Sentinel promotes the standby. Bids in flight during the ~1 s failover get <code>503</code> and retry. No accepted bid is lost, because the Kafka write happens before the 201 reply.</li>
+  </ul>
+
+  <h3>Looking closer: four gaps</h3>
+  <div class="tbl"><table>
+    <tr><th>Gap</th><th>What can go wrong</th><th>Fix</th></tr>
+    <tr><td>1. AOF every second</td><td>A crash can lose up to ~1 s of Redis writes if the node restarts from its own file.</td><td>Never restart a crashed primary from its own AOF while the auction is live; rebuild from Kafka instead.</td></tr>
+    <tr><td>2. Asynchronous replication</td><td>The standby may not have the last bids. Redis&rsquo;s <code>WAIT</code> command waits for replica acknowledgements, but its docs say it does not make Redis strongly consistent: a synchronously replicated write can still be lost in a failover.</td><td>Treat the Kafka log, not the Redis replica, as the truth.</td></tr>
+    <tr><td>3. Promoted standby is behind</td><td>Bid 510 was accepted and logged in Kafka, but the new primary still says 505. A bid of 507 would now be accepted: a lower bid over a higher one.</td><td>On failover, put affected auctions in a <code>recovering</code> state; for each, read the tail of its Kafka partition and set Redis to the highest logged <code>seq</code> before taking bids again. The bid service also remembers the last <code>seq</code> it acknowledged per auction and refuses a Redis reply with a lower one.</td></tr>
+    <tr><td>4. CAS succeeded, Kafka write failed</td><td>Redis shows a high bid that is not durable; the client got 503.</td><td>Undo with a guarded script: &ldquo;if <code>seq</code> is still mine, restore <code>prev_bid</code> and <code>prev_bidder</code>&rdquo;. If a newer bid already landed on top, the undo is unnecessary for correctness (the newer bid is higher anyway) but the failed bid must not appear in history.</td></tr>
+  </table></div>
+  <figure class="figure">
+    <svg viewBox="0 0 700 290" role="img" aria-label="Failover gap: bid 510 is in Kafka but the promoted replica shows 505; recovery reads the log tail before reopening">
+      <defs><marker id="auc-a5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="30" width="160" height="70" rx="10" class="d-box"/><text x="100" y="56" text-anchor="middle" class="d-tb">Redis primary</text><text x="100" y="78" text-anchor="middle" class="d-tm">510, seq 42</text>
+      <line x1="25" y1="34" x2="175" y2="96" class="d-bad"/><line x1="175" y1="34" x2="25" y2="96" class="d-bad"/>
+      <rect x="20" y="170" width="160" height="70" rx="10" class="d-soft"/><text x="100" y="196" text-anchor="middle" class="d-tb">Promoted replica</text><text x="100" y="218" text-anchor="middle" class="d-tm">505, seq 41</text>
+      <line x1="100" y1="100" x2="100" y2="168" class="d-line d-dash" marker-end="url(#auc-a5)"/><text x="110" y="140" class="d-ts">async copy lagged</text>
+      <rect x="260" y="30" width="180" height="70" rx="10" class="d-box"/><text x="350" y="56" text-anchor="middle" class="d-tb">Kafka bid_log</text><text x="350" y="78" text-anchor="middle" class="d-tm">… 41: 505 · 42: 510</text>
+      <line x1="180" y1="62" x2="258" y2="62" class="d-good" marker-end="url(#auc-a5)"/><text x="219" y="54" text-anchor="middle" class="d-ts">acked</text>
+      <rect x="260" y="170" width="180" height="70" rx="10" class="d-box"/><text x="350" y="194" text-anchor="middle" class="d-tb">Recovery step</text><text x="350" y="214" text-anchor="middle" class="d-ts">state = recovering</text><text x="350" y="232" text-anchor="middle" class="d-ts">replay tail → seq 42</text>
+      <line x1="350" y1="100" x2="350" y2="168" class="d-line" marker-end="url(#auc-a5)"/>
+      <line x1="260" y1="205" x2="182" y2="205" class="d-hue" marker-end="url(#auc-a5)"/>
+      <rect x="490" y="30" width="195" height="70" rx="10" class="d-box"/><text x="587" y="56" text-anchor="middle" class="d-tb">Without recovery</text><text x="587" y="78" text-anchor="middle" class="d-ts">507 accepted over 510 ✗</text>
+      <rect x="490" y="170" width="195" height="70" rx="10" class="d-box"/><text x="587" y="196" text-anchor="middle" class="d-tb">With recovery</text><text x="587" y="218" text-anchor="middle" class="d-ts">507 → 409, needs ≥ 515 ✓</text>
+      <text x="350" y="275" text-anchor="middle" class="d-ts">The log is the truth; a replica is only a fast copy of it.</text>
+    </svg>
+    <figcaption>Gap 3 made visible. Reopening an auction only after its Redis state has caught up with the log keeps the &ldquo;never a lower bid&rdquo; rule across failovers.</figcaption>
+  </figure>
+
+  <h3>Two stricter designs for RPO = 0</h3>
+  <div class="compare">
+    <div style="--hue:var(--c9)"><h4>Log first (state machine replication)</h4><p>Every bid is first appended to the auction&rsquo;s Kafka partition (replication factor 3, <code>acks=all</code>, <code>min.insync.replicas=2</code>). One consumer per partition applies the same CAS logic in log order and answers. Replaying the log always rebuilds the same state, because the logic is deterministic. Redis becomes a read view. Cost: produce + consume adds ~10&ndash;20 ms per bid; rejected bids are logged too.</p></div>
+    <div style="--hue:var(--c10)"><h4>Single writer + quorum database</h4><p>Each auction has one owner process (holding a lease with a fencing token). It validates bids in memory and commits the winner of each few-millisecond batch with one conditional write to a database replicated by majority quorum, then replies. Throughput per auction is set by batches per second, not bids per second. Chapter 18 uses this for HLD Arena.</p></div>
+  </div>
+  <div class="note key"><span class="k">The principle</span><p>Never acknowledge a bid until it exists on a majority of machines, and never reopen bidding until the fast copy agrees with the durable one. The handbook&rsquo;s Redis + Kafka plan satisfies this once the recovery and undo steps above are added.</p></div>
+</section>
+
+
+<section class="chapter" id="online-auction--ch10" style="--hue:var(--c10)">
+  <div class="ch-head"><div class="ch-num">10</div><div class="ch-label">Deep dive</div><h2>Sniping and the soft close</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What sniping is and how eBay and Catawiki treat it</li><li>The extension logic inside the same atomic script, with a cap</li><li>A worked timeline, and why closing must re-check the clock</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/online-auction/#sniping-extensions-and-proxy-bidding">Read · HLD 8.41 Sniping and proxy bidding</a></div>
+
+  <p><b>Sniping</b> means placing a bid in the final seconds so competitors cannot react. On eBay sniping is explicitly allowed and auctions have fixed end times. Catawiki and traditional auction houses use a <b>soft close</b>: per Catawiki&rsquo;s current rules, a bid in the last 60 seconds extends the end by 90 seconds (its Live Auctions use a tighter 15-second window that adds 10 seconds).</p>
+  <div class="story"><p>In a room auction, the auctioneer does not drop the hammer while hands are still going up. &ldquo;Going once, going twice&rdquo; restarts whenever someone bids. The soft close is that rule written into code, with one difference: we cap how many times it can restart, or two stubborn bidders could keep the room open all night.</p></div>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Inside the CAS script, after accepting a bid: if the bid landed inside the extension window, push the end time out, up to a maximum number of extensions. Reproduced from the HLD Handbook, CC BY-SA 4.0.</p>
+    <div class="code"><pre><code>-- Inside the CAS script, after accepting the bid:
+local ext_window = tonumber(redis.call('HGET', KEYS[1], 'ext_window') or 0)
+if ext_window &gt; 0 and tonumber(ARGV[3]) &gt; end_ts - ext_window then
+    local used = tonumber(redis.call('HGET', KEYS[1], 'extensions_used') or 0)
+    local max_ext = tonumber(redis.call('HGET', KEYS[1], 'max_extensions') or 10)
+    if used &lt; max_ext then
+        redis.call('HSET', KEYS[1], 'end_ts', end_ts + ext_window,
+                   'extensions_used', used + 1, 'state', 'extended')
+    end
+end</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>ext_window</dt><dd>both the &ldquo;last N seconds&rdquo; window and the amount added (30 s by default). Catawiki-style rules use different numbers for the two (60 s window, 90 s added); add a second field if you need that.</dd>
+      <dt>now &gt; end_ts &minus; ext_window</dt><dd>the bid arrived inside the window.</dd>
+      <dt>used &lt; max_ext</dt><dd>the cap (10 by default) so the auction always ends.</dd>
+      <dt>end_ts + ext_window</dt><dd>extends from the current end, not from the bid time.</dd>
+    </dl>
+    <p class="result"><b>So:</b> the bid and the extension change in the same atomic step; no watcher can ever see the new price with the old deadline.</p>
+  </div>
+  <figure class="figure">
+    <svg viewBox="0 0 700 250" role="img" aria-label="Soft close timeline: end 10:00:00, a bid at 9:59:45 moves the end to 10:00:30, a bid at 10:00:20 moves it to 10:01:00">
+      <defs><marker id="auc-a6" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <line x1="30" y1="130" x2="680" y2="130" class="d-line" marker-end="url(#auc-a6)"/>
+      <rect x="150" y="115" width="150" height="30" class="d-soft"/><text x="225" y="108" text-anchor="middle" class="d-ts">last 30 s window</text>
+      <line x1="300" y1="80" x2="300" y2="180" class="d-bad d-dash"/><text x="300" y="72" text-anchor="middle" class="d-tm">end 10:00:00</text>
+      <circle cx="225" cy="130" r="7" class="d-fill"/><text x="225" y="200" text-anchor="middle" class="d-tm">bid 9:59:45</text><text x="225" y="218" text-anchor="middle" class="d-ts">ext 1 of 10</text>
+      <line x1="450" y1="80" x2="450" y2="180" class="d-hue d-dash"/><text x="450" y="72" text-anchor="middle" class="d-tm">end 10:00:30</text>
+      <circle cx="400" cy="130" r="7" class="d-fill"/><text x="400" y="200" text-anchor="middle" class="d-tm">bid 10:00:20</text><text x="400" y="218" text-anchor="middle" class="d-ts">ext 2 of 10</text>
+      <line x1="600" y1="80" x2="600" y2="180" class="d-good d-dash"/><text x="600" y="72" text-anchor="middle" class="d-tm">end 10:01:00</text>
+      <text x="600" y="200" text-anchor="middle" class="d-ts">no bid in window:</text><text x="600" y="218" text-anchor="middle" class="d-ts">hammer falls</text>
+      <text x="40" y="30" class="d-ts">5 px = 1 s · each late bid adds 30 s to the current end</text>
+    </svg>
+    <figcaption>A worked soft close with the handbook defaults (30 s window, 30 s added, cap 10). The 10:00:20 bid would have been rejected under a fixed end time.</figcaption>
+  </figure>
+  <h3>The close must be atomic too</h3>
+  <ul>
+    <li>The scheduler fires at the <i>original</i> end time. The close is itself a guarded script: &ldquo;set <code>state = closed</code> only if <code>now &ge; end_ts</code>&rdquo;. If the auction was extended, the script refuses and the scheduler re-files the auction at the new <code>end_ts</code>.</li>
+    <li>Because the bid script checks <code>now &lt; end_ts</code> and the close script checks <code>now &ge; end_ts</code> on the same key, a bid and the close can never both succeed for the same instant.</li>
+    <li>Times come from the server (the bid service&rsquo;s clock, kept in sync with NTP), never from the client.</li>
+  </ul>
+  <div class="note careful"><span class="k">Pitfall: uncapped extensions</span><p>Without a cap, two determined bidders can extend an auction forever. Cap by count (10 extensions) or by total time (1 hour). Remember the trade-off: extensions are UX policy, not correctness. Fixed end times are predictable and simple (eBay&rsquo;s historical default, also used for some legal auctions) but sniping fully defeats proxy bidders; soft close is fairer but can drag on and confuse users.</p></div>
+</section>
+
+
+<section class="chapter" id="online-auction--ch11" style="--hue:var(--c11)">
+  <div class="ch-head"><div class="ch-num">11</div><div class="ch-label">Deep dive</div><h2>Proxy bidding: robots that bid for you</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>How a maximum turns into automatic bids, and what price the winner pays</li><li>Deterministic tie-breaking by time, worked through the handbook&rsquo;s exercise</li><li>Proxy storms, and resolving all proxies in one pass with one CAS write</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/online-auction/#sniping-extensions-and-proxy-bidding">Read · HLD 8.41 Proxy bidding</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/online-auction/#exercise">Read · HLD 8.41 Exercise</a></div>
+
+  <p>With a <b>proxy bid</b> you tell the system your secret maximum, say $500. You do not have to watch. Whenever someone outbids you, the system bids again for you, one increment above them, until your maximum is used up. eBay calls this automatic bidding.</p>
+  <div class="story"><p>You cannot attend the auction, so you give a friend a note: &ldquo;Keep bidding for me, but never above $500.&rdquo; Your friend only raises a hand when someone beats you, and only by the smallest step allowed. If two friends hold notes with the same limit, the auctioneer goes with whoever handed in their note first.</p></div>
+
+  <h3>How the handbook runs it</h3>
+  <ol class="steps">
+    <li>A user sets <code>proxy_max = $500</code>; it is stored in <code>proxy:{auction_<wbr>id}:{user_<wbr>id}</code> (and, with our improvement, in the sorted set <code>proxies:{auction_id}</code>).</li>
+    <li>Another bidder places $400. The bid is accepted and <code>bid_accepted</code> goes to Kafka.</li>
+    <li>The <b>Proxy Bidder</b> consumer reads all active proxies for the auction, sees that the $500 maximum beats $400, and submits an auto-bid of $400 + increment through the <i>same</i> CAS path as a human bid.</li>
+    <li>Two proxies with identical maximums: the one with the earlier timestamp wins at the tied amount. This is deterministic tie-breaking, not a fairness heuristic.</li>
+  </ol>
+  <p><b>Increments</b> follow a stepped table; the handbook cites eBay: $0.05 at prices below $1, scaling to $100 at prices above $5,000. The CAS enforces <code>new_<wbr>bid &ge; current + increment(current)</code>.</p>
+
+  <h3>Proxy storms</h3>
+  <p>One new bid can trigger N counter-bids from N proxies. Done naively, that is N sequential CAS calls, each producing an event that wakes the proxy bidder again: a storm of writes on the hottest key. The handbook&rsquo;s fix: resolve <b>all</b> proxies in memory in one pass, work out the final leader and price, and submit <b>one</b> CAS write.</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>One-pass proxy resolution: rank proxies by maximum (highest first), then by time (earliest first); the leader pays one increment above the strongest challenger, capped at their own maximum; equal maximums go to the earlier proxy at the tied amount.</p>
+    <div class="code"><pre><code>def resolve(current, leader, proxies, inc):
+    """current: highest bid now; leader: who holds it; proxies: [(max_bid, placed_at, user)]"""
+    ranked = sorted(proxies, key=lambda p: (-p.max_bid, p.placed_at))
+    if not ranked:
+        return None
+    top = ranked[0]
+    second = ranked[1].max_bid if len(ranked) &gt; 1 else 0
+    if top.user == leader and second &lt; current + inc(current):
+        return None                          # leader already wins; nobody can challenge
+    if top.user != leader and top.max_bid &lt; current + inc(current):
+        return None                          # no proxy can beat the current bid
+    challenger = max(current, second)        # strongest rival: a real bid or a proxy max
+    if second == top.max_bid:
+        price = top.max_bid                  # tie: earlier proxy wins at the tied amount
+    else:
+        price = min(top.max_bid, challenger + inc(challenger))
+    return price, top.user                   # ONE CAS write, guarded by the seq we read</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>sorted by (-max, placed_at)</dt><dd>the contract: higher maximum first; for equal maximums, earlier time first. It never oscillates between two equal proxies.</dd>
+      <dt>challenger</dt><dd>the strongest competing amount: the current real bid (e.g. Carol&rsquo;s $400) or the second-highest proxy maximum.</dd>
+      <dt>min(top.max, challenger + inc)</dt><dd>the leader pays just enough to beat the rival, never more than their own maximum.</dd>
+      <dt>guarded by seq</dt><dd>the CAS for the resolved bid carries the <code>seq</code> the resolver read. If a new human bid landed meanwhile, the CAS fails and the resolver runs again on fresh data, so it never acts on stale state.</dd>
+    </dl>
+    <p class="result"><b>Example:</b> Dan holds $150, increment $5, Alice&rsquo;s proxy max is $300 and nobody else has a proxy. Price = min(300, 150 + 5) = $155: Alice leads at $155, not $300.</p>
+  </div>
+
+  <h3>The handbook exercise, worked</h3>
+  <p>Alice has <code>max_bid = $500</code> placed at T1; Bob has <code>max_bid = $500</code> placed at T2, later than T1. Carol bids $400. What is the final highest bid, who holds it, and why?</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 280" role="img" aria-label="Proxy resolution: Carol bids 400; Alice and Bob both have max 500; Alice was earlier, so Alice leads at 500">
+      <defs><marker id="auc-a7" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="30" width="150" height="56" rx="10" class="d-box"/><text x="95" y="54" text-anchor="middle" class="d-tb">Carol bids</text><text x="95" y="74" text-anchor="middle" class="d-tm">$400 (accepted)</text>
+      <rect x="20" y="120" width="150" height="56" rx="10" class="d-box"/><text x="95" y="144" text-anchor="middle" class="d-tb">Alice proxy</text><text x="95" y="164" text-anchor="middle" class="d-tm">max $500 · T1</text>
+      <rect x="20" y="200" width="150" height="56" rx="10" class="d-box"/><text x="95" y="224" text-anchor="middle" class="d-tb">Bob proxy</text><text x="95" y="244" text-anchor="middle" class="d-tm">max $500 · T2</text>
+      <line x1="170" y1="58" x2="248" y2="120" class="d-line" marker-end="url(#auc-a7)"/><line x1="170" y1="148" x2="248" y2="148" class="d-line" marker-end="url(#auc-a7)"/><line x1="170" y1="228" x2="248" y2="176" class="d-line" marker-end="url(#auc-a7)"/>
+      <rect x="250" y="90" width="200" height="116" rx="14" class="d-soft"/><text x="350" y="114" text-anchor="middle" class="d-tb">Proxy bidder</text><text x="350" y="136" text-anchor="middle" class="d-ts">rank: max ↓, then time ↑</text><text x="350" y="158" text-anchor="middle" class="d-tm">1 Alice 500 T1</text><text x="350" y="178" text-anchor="middle" class="d-tm">2 Bob 500 T2</text><text x="350" y="197" text-anchor="middle" class="d-ts">tie → tied amount</text>
+      <line x1="450" y1="148" x2="498" y2="148" class="d-hue" marker-end="url(#auc-a7)"/><text x="474" y="138" text-anchor="middle" class="d-ts">1 CAS</text>
+      <rect x="500" y="100" width="185" height="96" rx="12" class="d-box"/><text x="592" y="126" text-anchor="middle" class="d-tb">Result</text><text x="592" y="150" text-anchor="middle" class="d-tm">highest_bid = $500</text><text x="592" y="172" text-anchor="middle" class="d-tm">highest_bidder = Alice</text>
+      <text x="592" y="226" text-anchor="middle" class="d-ts">Bob: &#8220;outbid&#8221; notification</text><text x="592" y="246" text-anchor="middle" class="d-ts">Carol&#8217;s $400 superseded</text>
+    </svg>
+    <figcaption>Both proxies beat $400. The earlier one (Alice, T1) wins. Price = min(Alice.max, Bob.max + increment) = min(500, 500 + inc) = $500.</figcaption>
+  </figure>
+  <p>The CAS writes <code>highest_<wbr>bid = $500, highest_<wbr>bidder = Alice</code>; Bob gets an outbid notification; Carol&rsquo;s $400 was immediately superseded. The key insight from the handbook: <b>timestamp ordering is the contract</b> for proxy tie-breaking. It is deterministic, monotonic and cannot oscillate between equal maximums.</p>
+  <div class="note interview"><span class="k">Interview angle</span><p>Proxies are also the answer at extreme scale. The handbook&rsquo;s 1000&times; scenario: most &ldquo;bids&rdquo; should be proxy registrations resolved in memory, with only the final result written. Thousands of humans become one resolved CAS per change.</p></div>
+</section>
+
+
+<section class="chapter" id="online-auction--ch12" style="--hue:var(--c12)">
+  <div class="ch-head"><div class="ch-num">12</div><div class="ch-label">Deep dive</div><h2>Pushing updates to 10 million watchers</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why one push per bid is impossible, and what 100 ms batching buys</li><li>Sharding WebSocket servers by auction, and a two-tier fan-out</li><li>WebSocket push versus HTTP polling</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/online-auction/#websocket-fan-out-and-auction-end-scheduling">Read · HLD 8.41 Fan-out and scheduling</a></div>
+
+  <p>A hot auction takes 50,000 bids a second and has 10 million watchers. Pushing every bid to every watcher would be 50,000 &times; 10,000,000 = 5 &times; 10<sup>11</sup> messages a second. No system on earth does that. And no human can read 50,000 price changes a second anyway.</p>
+  <div class="story"><p>A stadium scoreboard does not flash every single pass. It updates often enough that everyone stays informed. Batching is the scoreboard rule: collect what happened in the last tenth of a second, show the latest state once.</p></div>
+  <h3>Delta batching</h3>
+  <ol class="steps">
+    <li>An aggregator per auction reads <code>bid_accepted</code> events from Kafka.</li>
+    <li>It keeps only the latest state in each 100 ms window: highest bid, masked bidder, and <code>end_ts</code> if an extension moved it.</li>
+    <li>At the end of each tick it emits <b>one delta message per auction</b> (only the fields that changed), whether 1 or 50,000 bids arrived in that window.</li>
+    <li>WebSocket servers forward the delta to every connection watching that auction.</li>
+  </ol>
+  <figure class="figure">
+    <svg viewBox="0 0 700 270" role="img" aria-label="Fan-out: thousands of bids per 100 ms collapse into one delta per auction, sent to a group of WebSocket servers dedicated to that auction, then to millions of watchers">
+      <defs><marker id="auc-a8" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="80" y="24" text-anchor="middle" class="d-th">5,000 BIDS / 100 MS</text>
+      <circle cx="40" cy="70" r="5" class="d-fill"/><circle cx="62" cy="92" r="5" class="d-fill"/><circle cx="88" cy="60" r="5" class="d-fill"/><circle cx="110" cy="100" r="5" class="d-fill"/><circle cx="50" cy="125" r="5" class="d-fill"/><circle cx="96" cy="140" r="5" class="d-fill"/><circle cx="126" cy="72" r="5" class="d-fill"/><circle cx="70" cy="165" r="5" class="d-fill"/><circle cx="120" cy="175" r="5" class="d-fill"/><circle cx="40" cy="190" r="5" class="d-fill"/>
+      <line x1="140" y1="125" x2="188" y2="125" class="d-line" marker-end="url(#auc-a8)"/>
+      <rect x="190" y="85" width="150" height="80" rx="12" class="d-soft"/><text x="265" y="112" text-anchor="middle" class="d-tb">Aggregator</text><text x="265" y="132" text-anchor="middle" class="d-ts">latest state per tick</text><text x="265" y="152" text-anchor="middle" class="d-tm">1 delta / 100 ms</text>
+      <line x1="340" y1="125" x2="398" y2="125" class="d-hue" marker-end="url(#auc-a8)"/><text x="369" y="115" text-anchor="middle" class="d-ts">pub/sub</text>
+      <rect x="400" y="40" width="130" height="40" rx="8" class="d-box"/><text x="465" y="65" text-anchor="middle" class="d-tm">WS server 1</text>
+      <rect x="400" y="105" width="130" height="40" rx="8" class="d-box"/><text x="465" y="130" text-anchor="middle" class="d-tm">WS server 2</text>
+      <rect x="400" y="170" width="130" height="40" rx="8" class="d-box"/><text x="465" y="195" text-anchor="middle" class="d-tm">… WS server 100</text>
+      <text x="465" y="232" text-anchor="middle" class="d-ts">group for this auction</text>
+      <line x1="530" y1="60" x2="588" y2="60" class="d-line" marker-end="url(#auc-a8)"/><line x1="530" y1="125" x2="588" y2="125" class="d-line" marker-end="url(#auc-a8)"/><line x1="530" y1="190" x2="588" y2="190" class="d-line" marker-end="url(#auc-a8)"/>
+      <rect x="590" y="40" width="95" height="170" rx="12" class="d-box"/><text x="637" y="110" text-anchor="middle" class="d-tb">10 M</text><text x="637" y="130" text-anchor="middle" class="d-ts">watchers</text><text x="637" y="150" text-anchor="middle" class="d-ts">~100 K each</text>
+    </svg>
+    <figcaption>Batching turns &ldquo;bids &times; watchers&rdquo; into &ldquo;ticks &times; watchers&rdquo;. Sharding by <code>auction_id</code> puts one hot auction&rsquo;s fan-out on its own group of servers.</figcaption>
+  </figure>
+  <h3>The numbers</h3>
+  <ul>
+    <li>The handbook budgets <b>10 M push messages/s</b>: 10 M watchers &times; 1 update per second in the final minute.</li>
+    <li>At a strict 100 ms tick, a watcher of a constantly changing auction could get up to 10 updates/s: 10 M &times; 10 = 100 M messages/s. To stay inside the 10 M budget for the very largest auctions, widen the tick adaptively (for example to 1 s once watchers exceed ~1 M), or accept 100 M/s on ~1,000 servers. Say which you choose.</li>
+    <li>At ~100 K connections per server (assumed), 10 M watchers need ~100 servers; at 150 B per message, 10 M msgs/s is ~1.5 GB/s of egress.</li>
+    <li>Precedent: Discord described scaling Elixir to 5 M concurrent users on a single pub/sub system with similar batching ideas.</li>
+  </ul>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>The aggregator loop: fold events into the latest state per auction, flush one delta per auction every tick.</p>
+    <div class="code"><pre><code>latest = {}                                # auction_id -&gt; newest state this tick
+for event in kafka.consume("bid_log"):    # partitioned by auction_id, so in order per auction
+    s = latest.get(event.auction_id)
+    if s is None or event.seq &gt; s.seq:    # keep only the newest
+        latest[event.auction_id] = event
+    if clock.tick_elapsed(100):           # every 100 ms
+        for aid, s in latest.items():
+            pubsub.publish(f"auction:{aid}", {"highest": s.amount, "bidder": mask(s.bidder),
+                                              "end_ts": s.end_ts, "seq": s.seq})
+        latest.clear()
+        kafka.commit()                     # commit offsets after publishing</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>event.seq &gt; s.seq</dt><dd>out-of-order or duplicate events cannot move the display backwards.</dd>
+      <dt>pubsub.publish</dt><dd>each WebSocket server subscribes only to auctions its clients watch, a two-tier fan-out (see <a href="#live-comments">live comments</a> for the same pattern).</dd>
+      <dt>seq in the message</dt><dd>clients ignore any message older than what they already show, and after a reconnect fetch <code>GET /auctions/{id}</code> to resync.</dd>
+    </dl>
+  </div>
+  <div class="compare">
+    <div style="--hue:var(--c12)"><h4>WebSocket push + delta batching</h4><p>Makes 10 M-watcher fan-out feasible with one message per auction per tick. Costs: complexity, connection state, and 100 ms granularity that is noticeable on hot auctions. Use for popular auctions with more than ~10 K watchers.</p></div>
+    <div style="--hue:var(--c1)"><h4>HTTP polling</h4><p>Simple, no sticky sessions. Inefficient at scale and a bad experience during a hot auction (stale between polls, a request storm at the end). Fine for legacy clients and quiet listings.</p></div>
+  </div>
+</section>
+
+
+<section class="chapter" id="online-auction--ch13" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">13</div><div class="ch-label">Deep dive</div><h2>Closing 50 million auctions on time</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why the scheduler is the sneaky bottleneck</li><li>Sharded Redis sorted sets, leases for failover, and jitter, with the maths</li><li>An idempotent, atomic close that respects extensions and reserves</li></ul></div>
+
+  <p>Sellers love round hours. Out of 50 M live auctions, a big slice ends at exactly 20:00:00. The handbook warns that a naive single-instance scheduler waking at :00 to process 500 K close events will fall over, long before the bid path does.</p>
+  <div class="story"><p>Imagine one clerk who must ring a bell for every auction ending at 8 pm. If 500,000 end then, the last bell rings hours late. Hire 50 clerks, give each a fixed slice of auctions, and ask sellers to accept &ldquo;around 8 pm, give or take 15 seconds&rdquo;. Now every clerk rings a few hundred bells a second, on time.</p></div>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Files each auction in one of N sorted sets by end time; each worker polls its shard every second and closes what is due. Commands from the HLD Handbook, CC BY-SA 4.0.</p>
+    <div class="code"><pre><code># at creation (end_ts already includes +/- 15 s jitter)
+ZADD scheduler:shard:{hash(auction_id) % N} {end_ts} {auction_id}
+
+# each worker, for its shard S, every second
+SET scheduler:lease:{S} {worker_id} NX PX 5000      # take or renew the lease
+ZRANGEBYSCORE scheduler:shard:{S} -inf {now} LIMIT 0 1000
+# for each returned id: close_auction(id); on success ZREM scheduler:shard:{S} id</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>ZADD ... {end_ts}</dt><dd>a sorted set ordered by end time: the earliest endings come first.</dd>
+      <dt>hash(auction_id) % N</dt><dd>spreads auctions over N shards and N workers, so no single worker owns the round-hour spike.</dd>
+      <dt>SET ... NX PX 5000</dt><dd>a <b>lease</b>: only one worker owns shard S; if it dies, the key expires after 5 s and another worker takes over. (The owner renews by re-setting only if the value is still its own id, usually in a tiny script.)</dd>
+      <dt>ZRANGEBYSCORE -inf now LIMIT 0 1000</dt><dd>&ldquo;everything due by now, up to 1,000 at a time&rdquo;.</dd>
+      <dt>ZREM after success</dt><dd>remove only after the close worked, so a crash means a retry, not a lost close (at-least-once firing; the close is idempotent).</dd>
+    </dl>
+  </div>
+  <figure class="figure">
+    <svg viewBox="0 0 700 300" role="img" aria-label="Scheduler: live auctions hashed into N Redis sorted set shards, each polled by its own worker which calls close_auction">
+      <defs><marker id="auc-a9" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="210" y="10" width="280" height="50" rx="10" class="d-box"/><text x="350" y="32" text-anchor="middle" class="d-tb">50 M live auctions</text><text x="350" y="50" text-anchor="middle" class="d-ts">end_ts clustered at round hours</text>
+      <rect x="260" y="80" width="180" height="36" rx="8" class="d-soft"/><text x="350" y="103" text-anchor="middle" class="d-tm">hash(auction_id) mod N</text>
+      <line x1="350" y1="60" x2="350" y2="78" class="d-line" marker-end="url(#auc-a9)"/>
+      <rect x="60" y="145" width="140" height="44" rx="8" class="d-box"/><text x="130" y="165" text-anchor="middle" class="d-tb">Shard 0</text><text x="130" y="181" text-anchor="middle" class="d-ts">Redis ZSET</text>
+      <rect x="280" y="145" width="140" height="44" rx="8" class="d-box"/><text x="350" y="165" text-anchor="middle" class="d-tb">Shard 1</text><text x="350" y="181" text-anchor="middle" class="d-ts">Redis ZSET</text>
+      <rect x="500" y="145" width="140" height="44" rx="8" class="d-box"/><text x="570" y="165" text-anchor="middle" class="d-tb">Shard N−1</text><text x="570" y="181" text-anchor="middle" class="d-ts">Redis ZSET</text>
+      <line x1="300" y1="116" x2="150" y2="143" class="d-line" marker-end="url(#auc-a9)"/><line x1="350" y1="116" x2="350" y2="143" class="d-line" marker-end="url(#auc-a9)"/><line x1="400" y1="116" x2="550" y2="143" class="d-line" marker-end="url(#auc-a9)"/>
+      <rect x="60" y="210" width="140" height="36" rx="8" class="d-box"/><text x="130" y="233" text-anchor="middle" class="d-tm">Worker 0 · 1 s poll</text>
+      <rect x="280" y="210" width="140" height="36" rx="8" class="d-box"/><text x="350" y="233" text-anchor="middle" class="d-tm">Worker 1</text>
+      <rect x="500" y="210" width="140" height="36" rx="8" class="d-box"/><text x="570" y="233" text-anchor="middle" class="d-tm">Worker N−1</text>
+      <line x1="130" y1="189" x2="130" y2="208" class="d-line" marker-end="url(#auc-a9)"/><line x1="350" y1="189" x2="350" y2="208" class="d-line" marker-end="url(#auc-a9)"/><line x1="570" y1="189" x2="570" y2="208" class="d-line" marker-end="url(#auc-a9)"/>
+      <rect x="260" y="262" width="180" height="32" rx="8" class="d-soft"/><text x="350" y="283" text-anchor="middle" class="d-tm">close_auction RPC</text>
+      <line x1="130" y1="246" x2="258" y2="276" class="d-line" marker-end="url(#auc-a9)"/><line x1="350" y1="246" x2="350" y2="260" class="d-line" marker-end="url(#auc-a9)"/><line x1="570" y1="246" x2="442" y2="276" class="d-line" marker-end="url(#auc-a9)"/>
+    </svg>
+    <figcaption>Redrawn from the handbook&rsquo;s scheduler diagram (HLD Handbook, CC BY-SA 4.0): sharding by <code>hash(auction_id) % N</code> keeps a round-hour spike from saturating one instance.</figcaption>
+  </figure>
+  <h3>The maths</h3>
+  <div class="tbl"><table>
+    <tr><th>Setup</th><th>Working</th><th>Result</th></tr>
+    <tr><td>One instance, no jitter</td><td>500,000 due at :00; 1,000 per poll per second</td><td>500 s: the last auction closes 8 minutes late</td></tr>
+    <tr><td>N = 50 shards, no jitter</td><td>500,000 &divide; 50 = 10,000 per shard &divide; 1,000 per second</td><td>10 s of lateness at worst</td></tr>
+    <tr><td>N = 50, &plusmn;15 s jitter</td><td>500,000 spread over 30 s = ~16,700/s; &divide; 50 = ~333 per shard per second</td><td>Every shard drains within its 1-second poll: on time</td></tr>
+  </table></div>
+  <p>The jitter is set once at creation (the page shows the jittered end), and combined with soft-close extensions it is invisible to users.</p>
+  <h3>The close itself</h3>
+  <ol class="steps">
+    <li>Run a guarded close script on <code>auction:{id}</code>: if <code>state</code> is already <code>closed</code>, return the stored result (idempotent). If <code>now &lt; end_ts</code> (it was extended), refuse and re-file with <code>ZADD</code> at the new <code>end_ts</code>.</li>
+    <li>Otherwise set <code>state = closed</code> and read the winner.</li>
+    <li>Compare the highest bid with the hidden <b>reserve</b>: met &rarr; winner; not met &rarr; no winner.</li>
+    <li>Record the result durably (bid log / database) and emit <code>winner_determined</code> through an outbox to <a href="#payment-system">payments</a> and <a href="#notification-system">notifications</a>.</li>
+  </ol>
+  <p>Worker death: the lease expires after 5 s and another worker picks up the shard. Worst case an auction closes 5 s late, invisible with a soft close. If an old worker wakes up after a pause and also fires, the idempotent close makes the double call harmless. See <a href="#job-scheduler">Design a distributed job scheduler</a> for the general pattern.</p>
+</section>
+
+
+<section class="chapter" id="online-auction--ch14" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">14</div><div class="ch-label">Beyond the core</div><h2>Fraud, abuse, other auction formats and multiple regions</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Shill bidding, retraction abuse and bid floods, and where each is stopped</li><li>Dutch, Vickrey and Buy-It-Now in the same system</li><li>Multi-region auctions and reliable winner notification (the handbook&rsquo;s follow-up questions)</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/online-auction/#follow-up-questions">Read · HLD 8.41 Follow-up questions</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/online-auction/#common-pitfalls">Read · HLD 8.41 Pitfalls</a></div>
+
+  <h3>Shill bidding</h3>
+  <p>A seller creates alternate accounts to bid on their own item and push the price up. Detection runs <b>asynchronously</b> on the Kafka bid stream, never on the bid path. Useful signals: IP and device-fingerprint correlation between bidder and seller, very young accounts, bid-then-retract patterns, and graph analysis (graph neural networks) over the bidder-seller interaction graph. The handbook points to a labelled shill-bidding dataset from real eBay auctions (Alzahrani and Sadaoui, 2018) and a GNN-based eBay fraud study (2025). Flagged auctions are held for review before payment, and accounts are actioned.</p>
+  <h3>Retraction abuse</h3>
+  <p>A bidder inflates an auction to scare off competitors, then retracts before the close. Enforce an eBay-style policy: retraction only for a clear typo or a significant change in the item description, tracked per user, with account action on repeat abuse. In our API that is the <code>DELETE .../bids</code> endpoint, guarded by policy and recorded in the log.</p>
+  <h3>A flood of fake bids</h3>
+  <ol class="steps">
+    <li>Per-user rate limit at the edge: 10 bids/s per auction (see <a href="#rate-limiter">rate limiter</a>).</li>
+    <li>CAPTCHA challenges for accounts younger than 7 days; IP-based throttling.</li>
+    <li>The CAS itself is the last defence: even if 1 M requests reach it, it handles them one by one and rejects low bids in microseconds.</li>
+  </ol>
+
+  <h3>Other auction formats</h3>
+  <div class="tbl"><table>
+    <tr><th>Format</th><th>What changes</th><th>Atomic step</th></tr>
+    <tr><td><b>Dutch</b> (price falls)</td><td>A clock lowers the price; the first bidder to accept wins at the current price.</td><td><code>HSETNX auction:{id} winner {bidder_<wbr>id}</code>: only one write can succeed, so there is no contention.</td></tr>
+    <tr><td><b>Vickrey</b> (sealed, second price)</td><td>Bids stay hidden until close; then the highest bidder wins at the second-highest price. Vickrey (1961) showed this makes bidding your true value the best strategy.</td><td>No CAS: bids are simply appended to a log without being exposed. Bids do not interact until close, so contention disappears.</td></tr>
+    <tr><td><b>Buy-It-Now</b> alongside bidding</td><td>A special bid at the BIN price that closes the auction immediately.</td><td>Inside the CAS: if <code>amount == bin_price</code>, set <code>state = closed</code> and <code>winner = bidder</code>. It races with normal bids; the CAS&rsquo;s serial order makes exactly one win.</td></tr>
+  </table></div>
+
+  <h3>Multi-region active-active</h3>
+  <p>Each auction lives in exactly one <b>authoritative region</b>, chosen at creation from the seller&rsquo;s location. Watchers everywhere connect to local WebSocket servers fed by cross-region Kafka replication. Bids from other regions are forwarded to the owning region. Remote bidders pay one cross-region round trip (~50&ndash;100 ms), but single-key atomicity is preserved: there is never more than one auctioneer per lot.</p>
+  <h3>Telling the winner, reliably</h3>
+  <p>The <code>auction_closed</code> event is consumed by the <a href="#notification-system">notification system</a> with at-least-once delivery; idempotency keys on the notification stop duplicates; channels are push, email and in-app. The same idempotency patterns are taught in <a href="#blocks-async">Building blocks 3</a>.</p>
+</section>
+
+
+<section class="chapter" id="online-auction--ch15" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">15</div><div class="ch-label">Real world</div><h2>eBay: English auctions at planetary scale</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>eBay&rsquo;s scale and how its architecture is partitioned</li><li>Strong consistency on the bid, eventual everywhere else</li><li>How NFT marketplaces split bidding from settlement</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/online-auction/#real-world-example">Read · HLD 8.41 Real-world example</a></div>
+
+  <div class="tbl"><table>
+    <tr><th>Fact (as reported in the handbook&rsquo;s sources)</th><th>Number</th></tr>
+    <tr><td>Gross merchandise volume, fiscal 2025</td><td>$79.6 B across 135 M active buyers</td></tr>
+    <tr><td>Live listings, Q1 2026 (Fast Facts)</td><td>~2.5 B worldwide; 136 M active buyers</td></tr>
+    <tr><td>Mobile GMV in one quarter (Q1 2026)</td><td>~$15 B</td></tr>
+    <tr><td>Application tier (Shoup, 2008)</td><td>~16,000 servers in 220 functional pools</td></tr>
+    <tr><td>Database tier</td><td>1,000 logical databases on 400 physical hosts</td></tr>
+    <tr><td>Custom ODM search hardware target</td><td>10,000 QPS at 10 ms per search node</td></tr>
+    <tr><td>Provision for transaction losses, 2024</td><td>$353 M (chargebacks, fraud, disputes)</td></tr>
+  </table></div>
+  <p>Most of eBay&rsquo;s GMV comes from fixed-price Buy-It-Now listings; the auction share has declined since the mid-2000s, but even a minority of $79.6 B is billions a year.</p>
+  <h3>How it is built</h3>
+  <ul>
+    <li><b>Functional partitioning:</b> selling, bidding and search run as separate application pools, each sharded horizontally. Randy Shoup&rsquo;s principle: if you cannot split it, you cannot scale it.</li>
+    <li><b>Databases sharded by primary access path</b>: user data, item data and bid data on separate shard groups.</li>
+    <li><b>No distributed transactions, ever.</b> Cross-domain consistency comes from asynchronous reconciliation (compare <a href="#ecommerce-checkout--ch12">sagas and the outbox</a>).</li>
+  </ul>
+  <div class="note key"><span class="k">The insight</span><p>eBay chose availability and partition tolerance over immediate consistency <i>between</i> domains, but the bid itself is strongly consistent: one authoritative shard per auction. The search index, recommendations and seller dashboards are eventually consistent. Our design follows exactly that split: strong on the CAS, eventual everywhere else.</p></div>
+  <h3>NFT auctions: bid off-chain, settle on-chain</h3>
+  <p>OpenSea&rsquo;s Seaport protocol separates bidding from settlement. Bidders sign orders off-chain (EIP-712 typed messages), which costs no gas; only when a seller accepts does an atomic on-chain swap run, and only the winner pays gas. The trade-offs: a bid can fail at settlement if the bidder&rsquo;s WETH balance has dropped, and on-chain execution invites front-running (MEV). Blur is another marketplace using the same off-chain-order idea.</p>
+</section>
+
+
+<section class="chapter" id="online-auction--ch16" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">16</div><div class="ch-label">Operations</div><h2>Scaling and failure modes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What changes at 10&times;, 100&times; and 1000&times; load</li><li>Each failure and how the system survives it</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/online-auction/#scaling-and-failure-modes">Read · HLD 8.41 Scaling and failure modes</a></div>
+
+  <div class="tbl"><table>
+    <tr><th>Load</th><th>What happens</th><th>What we do</th></tr>
+    <tr><td>10&times; (10 M bids/s global)</td><td>Per-auction cap unchanged (physical)</td><td>Add Redis shards for more auctions; add WebSocket servers per hot-auction group; add scheduler ZSET shards</td></tr>
+    <tr><td>100&times; (100 M bids/s)</td><td>Kafka becomes the bottleneck</td><td>Partition aggressively by <code>auction_id</code>; tier storage (hot auctions in Redis, warm in DynamoDB, cold in S3); fraud scoring moves to streaming ML (Flink) instead of batch</td></tr>
+    <tr><td>1000&times;</td><td>Individual CAS writes no longer make sense</td><td>Rethink the model: most &ldquo;bids&rdquo; become proxy registrations resolved in memory; write only the final result</td></tr>
+  </table></div>
+
+  <h3>Failure modes</h3>
+  <div class="tbl"><table>
+    <tr><th>Failure</th><th>What users see</th><th>How it is survived</th></tr>
+    <tr><td>Redis primary crash mid-auction</td><td>~1 s of 503s on that shard&rsquo;s auctions; clients retry with the same idempotency key</td><td>Sentinel promotes the standby; Kafka is the durable record and Redis can be rebuilt from it; no accepted bid is lost because the Kafka write precedes the 201. Add the recovery step from chapter 9 so a lagging standby cannot accept a lower bid.</td></tr>
+    <tr><td>Scheduler worker dies</td><td>Auctions in that shard close up to 5 s late</td><td>Lease expires after 5 s; another worker takes the shard; invisible with soft close</td></tr>
+    <tr><td>Kafka partition leader fails</td><td>~2 s election</td><td>ISR promotes a follower; producers retry with backoff. The handbook notes Redis keeps accepting on the fast path while fan-out, proxies and fraud scoring lag. Note the tension: if 201 waits for the Kafka acknowledgement, those bids wait (or get a retryable 503) for the election; pick one rule and state it.</td></tr>
+    <tr><td>WebSocket server dies</td><td>Watchers on it disconnect briefly</td><td>Clients reconnect to another server in the auction&rsquo;s group and resync with <code>GET /auctions/{id}</code>; <code>seq</code> discards stale deltas</td></tr>
+    <tr><td>Whole zone lost</td><td>Brief errors</td><td>Redis replicas, Kafka replicas and service instances spread over zones; promoted replicas go through the recovery step</td></tr>
+  </table></div>
+</section>
+
+
+<section class="chapter" id="online-auction--ch17" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">17</div><div class="ch-label">Trade-offs</div><h2>Trade-offs and pitfalls</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The handbook&rsquo;s trade-off table and its meta-decision</li><li>Our choices table: why, what we give up, the alternative</li><li>The six pitfalls, plus a few more</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/online-auction/#trade-offs">Read · HLD 8.41 Trade-offs</a></div>
+
+  <h3>The handbook&rsquo;s table</h3>
+  <div class="tbl"><table>
+    <tr><th>Approach</th><th>Pros</th><th>Cons</th><th>When to use</th></tr>
+    <tr><td>Redis Lua CAS (in memory)</td><td>Sub-ms; atomic; 100&ndash;200 K ops/s per shard</td><td>Durability risk without AOF + replicas; single-key cap</td><td>All high-volume auction platforms</td></tr>
+    <tr><td>PostgreSQL <code>SELECT FOR UPDATE</code></td><td>Simple, durable, transactional</td><td>~100 ms p99 under contention; deadlocks</td><td>Prototypes, low volume (&lt; 100 bids/s)</td></tr>
+    <tr><td>Strict end time</td><td>Predictable; simple scheduler</td><td>Sniping fully defeats proxy bidders</td><td>Legal auctions; eBay&rsquo;s historical default</td></tr>
+    <tr><td>Soft-close extension</td><td>Stops sniping abuse; fairer to proxies</td><td>Can drag; needs a cap; can confuse users</td><td>Catawiki, traditional auction houses</td></tr>
+    <tr><td>WebSocket push + delta batching</td><td>10 M-watcher fan-out feasible; one message per auction per tick</td><td>Complexity; 100 ms granularity noticeable</td><td>Popular auctions (&gt; 10 K watchers)</td></tr>
+    <tr><td>HTTP polling</td><td>Simple; no sticky sessions</td><td>Inefficient; bad UX on hot auctions</td><td>Legacy clients, quiet listings</td></tr>
+    <tr><td>Off-chain order book + on-chain settlement</td><td>Zero gas to bid; trust-minimised settlement</td><td>Front-running/MEV; bids fail if balance drops</td><td>NFT marketplaces (Seaport, Blur)</td></tr>
+  </table></div>
+  <div class="note key"><span class="k">The meta-decision</span><p><b>Accept the single-key throughput ceiling.</b> Every alternative that shards the hot row (multi-master, CRDTs, optimistic concurrency spread over replicas) sacrifices &ldquo;no user loses to a lower bid&rdquo;. Rate-limit at the edge and let the physical ceiling be the natural governor.</p></div>
+
+  <h3>Our choices</h3>
+  <div class="tbl"><table>
+    <tr><th>Choice</th><th>Why</th><th>What we give up</th><th>Alternative</th></tr>
+    <tr><td>One serialization point per auction</td><td>Linearizable high bid</td><td>Per-auction ceiling</td><td>Sharded counters (wrong answers)</td></tr>
+    <tr><td>Kafka (or quorum DB) ack before 201</td><td>RPO 0 for accepted bids</td><td>A few ms more latency</td><td>AOF everysec only (up to 1 s lost)</td></tr>
+    <tr><td>Recovery step after Redis failover</td><td>A lagging replica cannot accept a lower bid</td><td>Seconds of unavailability per affected auction</td><td>Trust the replica (correctness bug)</td></tr>
+    <tr><td>Extension inside the CAS</td><td>Price and deadline change together</td><td>Slightly longer script</td><td>Separate timer service (race-prone)</td></tr>
+    <tr><td>One-pass proxy resolution</td><td>One write instead of N</td><td>Resolver must re-run if <code>seq</code> moved</td><td>Sequential auto-bids (storms)</td></tr>
+    <tr><td>Adaptive tick fan-out</td><td>Bounded message volume</td><td>Coarser updates on giant auctions</td><td>Per-bid push (impossible at scale)</td></tr>
+    <tr><td>Sharded ZSET scheduler + jitter</td><td>On-time closes at round hours</td><td>&plusmn;15 s end-time jitter</td><td>Single cron instance</td></tr>
+  </table></div>
+
+  <h3>Pitfalls (from the handbook)</h3>
+  <ol class="steps">
+    <li><b>Single hot-key saturation.</b> A viral auction can exceed one shard&rsquo;s 100&ndash;200 K ops/s. You cannot shard the key; rate-limit per user at the edge (the handbook&rsquo;s example: 50 bids/s per user per auction) and return 429 for overflow.</li>
+    <li><b>Proxy bid storms.</b> N proxies, N sequential CASes. Resolve in one pass, write once.</li>
+    <li><b>Uncapped sniping extensions.</b> Two bidders can extend forever; cap by count (10) or duration (1 h).</li>
+    <li><b>Shill bidding via alt accounts.</b> Detect with IP correlation, device fingerprints, bid-then-retract patterns and GNN graph analysis.</li>
+    <li><b>Scheduler clustering at round hours.</b> Shard by <code>hash(auction_id) % N</code> and add &plusmn;15 s jitter.</li>
+    <li><b>Bid retraction abuse.</b> Allow retraction only for typos or major description changes; track per user.</li>
+  </ol>
+  <h3>More mistakes we see</h3>
+  <ul>
+    <li>Using client clocks for bid times or the end check. Always server time.</li>
+    <li>Closing on the original end time without re-checking <code>end_ts</code> (ignores extensions).</li>
+    <li>Floating-point money. Use integer cents.</li>
+    <li>Pushing every bid to every watcher.</li>
+    <li>Forgetting <code>NOSCRIPT</code> handling: the Redis script cache is volatile and empties on restart or failover.</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="online-auction--ch18" style="--hue:var(--c7)">
+  <div class="ch-head"><div class="ch-num">18</div><div class="ch-label">HLD Arena</div><h2>Solve it on HLD Arena: HLD-323 timed auction and sniping guard</h2></div>
+  <div class="arena"><span class="k">HLD-323 · Hard · Transactions &amp; Locking · 1,500 points · 7 test cases</span><p><b>High-Concurrency Timed Online Auction &amp; Sniping Guard.</b> Design eBay / StockX&rsquo;s live bidding backend where thousands of bidders fire last-second &ldquo;snipe&rdquo; bids on the same closing lot, with strict monotonic high-bid ordering. <a href="https://www.hldarena.com/problems/live-auction-bidding-engine">Open the problem</a>.</p><p><b>Our solution &mdash; written for these notes, not HLD Arena&rsquo;s official editorial.</b></p></div>
+
+  <h3>a) The spec in plain words</h3>
+  <ul>
+    <li><b>Scale:</b> active browsing at 36,000 watch reads and 4,500 bid writes per second; a final-10-seconds sniping frenzy of 96,000 reads and 25,000 concurrent bids per second (121,000 RPS); 18 GB of closing auction books and escrow holds; <b>extreme write serialization</b> on rare collectible lots.</li>
+    <li><b>SLO:</b> p99 &le; 110 ms, availability &ge; 99.4%; budget cap <b>$7,900/month</b>.</li>
+    <li><b>Consistency model:</b> strict linearizable (or serializable) monotonic high-bid CAS, plus RPO = 0 quorum replication.</li>
+    <li><b>Relevant practice for:</b> Amazon.</li>
+    <li><b>FR-1</b> <code>POST /<wbr>auctions/<wbr>{auction_<wbr>id}/<wbr>bids</code>: atomically validate <code>bid &gt; current_high_bid</code> and extend the soft-close timer.</li>
+    <li><b>FR-2</b> <code>GET /auctions/{auction_id}</code>: authoritative current high bid, bidder alias and remaining milliseconds.</li>
+    <li><b>FR-3</b> <code>DELETE /<wbr>auctions/<wbr>{auction_<wbr>id}/<wbr>bids</code>: release cancelled or expired leases/holds atomically and refresh the cache immediately.</li>
+    <li><b>FR-4</b> never accept a lower bid over a higher bid, and never lose winning bids when the primary database crashes.</li>
+    <li><b>Public hints:</b> isolate hot <code>auction_id</code> contention with atomic CAS / <code>SELECT ... FOR UPDATE</code> or a coordination lock plus quorum/sync replicas; survive the chaos wave with Multi-AZ sync/quorum replicas, circuit breakers, exponential backoff and connection pooling.</li>
+  </ul>
+
+  <h3>b) Test cases and waves</h3>
+  <div class="tbl"><table>
+    <tr><th>Case</th><th>Read RPS</th><th>Write RPS</th><th>Key skew</th><th>Chaos fault</th><th>Pass criteria</th></tr>
+    <tr><td>1 · Smoke &amp; API contract</td><td>2,000</td><td>400</td><td>Uniform (low)</td><td>None</td><td>p99 &le; 220 ms; &ge; 99.4%; valid Client &rarr; Compute &rarr; Storage topology</td></tr>
+    <tr><td>2 · Baseline steady state</td><td>36,000</td><td>4,500</td><td>Normal production skew</td><td>None</td><td>p99 &le; 110 ms; &ge; 99.4%</td></tr>
+    <tr><td>3 · Monthly budget gate</td><td>36,000</td><td>4,500</td><td>Baseline provisioned cost</td><td>None (cost audit)</td><td>p99 &le; 110 ms; &ge; 99.4%; &le; $7,900/month</td></tr>
+  </table></div>
+  <p>Hidden cases 4&ndash;7 most likely follow the published waves (inferred): <b>Wave 1</b> (0&ndash;20 s) steady watching and bidding; <b>Wave 2</b> (20&ndash;40 s) a closing-bell snipe storm at ~121,000 RPS concentrated on a few lots; <b>Wave 3</b> (40&ndash;60 s) the primary auction database crashes.</p>
+  <p><b>How HLD Arena grades this.</b> Its <a href="https://www.hldarena.com/rules">rules page</a> splits the 1,500 points into 60% for the write-up (900) and 40% for the simulation (600). The write-up part covers A1 coverage of every FR (22.5%), A2 plain-English explanation (10.5%), A3 data model, keys and partitioning (10.5%), A4 consistency and failure handling (9%) and A5 diagram&ndash;write-up alignment with sizing for every box (7.5%). The simulation part covers B1 p99 latency (11%), B2 throughput and burst capacity (11%), B3 resilience and availability (9%), B4 monthly cost efficiency (6%) and B5 topology clarity (3%). An accepted (AC) run must pass all 7 waves; going over the budget cap returns MLE_OVER_BUDGET, and each opt-in hint you reveal costs 5% of the marks.</p>
+
+  <h3>c) Our design: one owner per auction, quorum commit, batching</h3>
+  <p>The handbook&rsquo;s Redis CAS + Kafka plan works once chapter 9&rsquo;s recovery and undo steps are added. For this problem&rsquo;s wording (&ldquo;linearizable&rdquo;, &ldquo;RPO = 0 quorum&rdquo;, &ldquo;primary DB crash&rdquo;) we make the durable store itself the serialization point and keep Redis as a read view:</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 380" role="img" aria-label="HLD-323 topology: client, DNS, load balancer, gateway routing by auction to owner bid service instances holding leases from a consensus store, quorum SQL, Redis read view, read service, and a queue for fan-out">
+      <defs><marker id="auc-a10" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="160" width="70" height="50" rx="10" class="d-box"/><text x="45" y="190" text-anchor="middle" class="d-tb">Client</text>
+      <rect x="10" y="70" width="70" height="44" rx="10" class="d-box"/><text x="45" y="97" text-anchor="middle" class="d-tb">DNS</text>
+      <line x1="45" y1="158" x2="45" y2="116" class="d-line d-dash" marker-end="url(#auc-a10)"/>
+      <rect x="100" y="160" width="85" height="50" rx="10" class="d-box"/><text x="142" y="182" text-anchor="middle" class="d-tb">Load</text><text x="142" y="200" text-anchor="middle" class="d-ts">Balancer</text>
+      <rect x="205" y="150" width="100" height="70" rx="10" class="d-box"/><text x="255" y="176" text-anchor="middle" class="d-tb">API</text><text x="255" y="194" text-anchor="middle" class="d-ts">Gateway</text><text x="255" y="210" text-anchor="middle" class="d-ts">route by auction</text>
+      <line x1="80" y1="185" x2="98" y2="185" class="d-line" marker-end="url(#auc-a10)"/><line x1="185" y1="185" x2="203" y2="185" class="d-line" marker-end="url(#auc-a10)"/>
+      <rect x="335" y="40" width="130" height="70" rx="12" class="d-soft"/><text x="400" y="64" text-anchor="middle" class="d-tb">Service</text><text x="400" y="82" text-anchor="middle" class="d-ts">bid owners</text><text x="400" y="98" text-anchor="middle" class="d-ts">1 owner / auction</text>
+      <rect x="335" y="260" width="130" height="60" rx="12" class="d-box"/><text x="400" y="284" text-anchor="middle" class="d-tb">Service</text><text x="400" y="302" text-anchor="middle" class="d-ts">read (GET)</text>
+      <line x1="305" y1="165" x2="333" y2="90" class="d-hue" marker-end="url(#auc-a10)"/><text x="300" y="120" text-anchor="end" class="d-ts">POST/DELETE</text>
+      <line x1="305" y1="205" x2="333" y2="280" class="d-line" marker-end="url(#auc-a10)"/><text x="300" y="258" text-anchor="end" class="d-ts">GET</text>
+      <rect x="520" y="10" width="170" height="56" rx="10" class="d-box"/><text x="605" y="34" text-anchor="middle" class="d-tb">Lock / Consensus</text><text x="605" y="52" text-anchor="middle" class="d-ts">leases + fencing epoch</text>
+      <rect x="520" y="90" width="170" height="70" rx="10" class="d-soft"/><text x="605" y="114" text-anchor="middle" class="d-tb">SQL DB</text><text x="605" y="132" text-anchor="middle" class="d-ts">2 shards × 3 replicas</text><text x="605" y="148" text-anchor="middle" class="d-ts">majority commit</text>
+      <rect x="520" y="190" width="170" height="56" rx="10" class="d-box"/><text x="605" y="214" text-anchor="middle" class="d-tb">Cache</text><text x="605" y="232" text-anchor="middle" class="d-ts">Redis view (by seq)</text>
+      <rect x="520" y="280" width="170" height="56" rx="10" class="d-box"/><text x="605" y="304" text-anchor="middle" class="d-tb">Queue / Stream</text><text x="605" y="322" text-anchor="middle" class="d-ts">outbox: proxy, fan-out</text>
+      <line x1="465" y1="55" x2="518" y2="38" class="d-line d-dash" marker-end="url(#auc-a10)"/>
+      <line x1="465" y1="80" x2="518" y2="120" class="d-hue" marker-end="url(#auc-a10)"/><text x="492" y="92" text-anchor="middle" class="d-ts">1</text>
+      <line x1="465" y1="100" x2="518" y2="205" class="d-line" marker-end="url(#auc-a10)"/><text x="480" y="160" text-anchor="middle" class="d-ts">2</text>
+      <line x1="465" y1="285" x2="518" y2="230" class="d-line" marker-end="url(#auc-a10)"/>
+      <line x1="605" y1="160" x2="605" y2="188" class="d-line d-dash" marker-end="url(#auc-a10)"/>
+      <polyline points="690,125 698,125 698,308 692,308" class="d-line d-dash" marker-end="url(#auc-a10)"/>
+      <text x="250" y="362" text-anchor="middle" class="d-ts">1 quorum commit · 2 write-through to Redis + WAIT 1</text>
+    </svg>
+    <figcaption>The owner is the auctioneer; the quorum SQL commit is the durable &ldquo;sold to&rdquo;; Redis is the scoreboard. The dashed line on the right is the outbox relay to the queue.</figcaption>
+  </figure>
+  <ul>
+    <li><b>Client &rarr; DNS &rarr; Load Balancer &rarr; API Gateway:</b> TLS, auth, per-user rate limit (10 bids/s per auction), idempotency keys; bids and deletes are routed by <code>hash(auction_id)</code> to one of 1,024 partitions and on to that partition&rsquo;s owner (map cached from the consensus store).</li>
+    <li><b>Lock / Consensus</b> (3 nodes): each owner holds a lease per partition (3 s TTL, renewed every second) and a rising <b>fencing epoch</b>.</li>
+    <li><b>Service: bid owners.</b> On taking a partition, an owner loads each auction&rsquo;s state from SQL. Bids below <code>high + increment</code>, or after <code>end_ts</code>, are rejected from memory at once (the high bid only rises, so the answer can never become wrong). Valid candidates that arrive while a commit is in flight form the next batch (at most ~10 ms); the highest (earliest on ties) is committed with one conditional statement; the others are answered <code>409 OUTBID</code> (a valid linear order: winner first).</li>
+    <li><b>SQL DB:</b> <code>auctions</code> (high bid, bidder, <code>end_ts</code>, extensions, <code>seq</code>, <code>owner_epoch</code>), <code>bids</code>, <code>holds</code>, <code>outbox</code>; 2 shards by <code>auction_id</code>, each 3 replicas in 3 zones committing on a majority with automatic leader election (Raft-style distributed SQL, or PostgreSQL with synchronous quorum standbys).</li>
+    <li><b>Cache:</b> Redis hash per live auction (18 GB working set) written through after each commit with set-if-newer on <code>seq</code>, then <code>WAIT 1</code>, so replicas can serve GETs that are never older than an acknowledged bid.</li>
+    <li><b>Service: read.</b> Serves GET from Redis; computes <code>remaining_<wbr>ms = end_<wbr>ts &minus; server_<wbr>now</code>.</li>
+    <li><b>Queue / Stream:</b> outbox relay to the proxy bidder (which submits resolved bids back through the owner), WebSocket fan-out, notifications and fraud scoring.</li>
+  </ul>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>The owner&rsquo;s commit for one batch winner: a guarded update that is the CAS, the soft-close extension and the fencing check in one statement, committed on a majority of replicas.</p>
+    <div class="code"><pre><code>BEGIN;
+UPDATE auctions
+   SET high_bid = :amt, high_bidder = :uid, seq = seq + 1, owner_epoch = :epoch,
+       ext_used = ext_used + CASE WHEN :now &gt; end_ts - ext_window AND ext_used &lt; max_ext THEN 1 ELSE 0 END,
+       end_ts   = end_ts   + CASE WHEN :now &gt; end_ts - ext_window AND ext_used &lt; max_ext THEN ext_window ELSE 0 END
+ WHERE id = :aid
+   AND state IN ('active', 'extended') AND :now &lt; end_ts
+   AND :amt &gt;= high_bid + :inc
+   AND owner_epoch &lt;= :epoch
+RETURNING seq, end_ts;                       -- 0 rows: too low, ended, or a stale owner
+INSERT INTO bids (auction_id, seq, bidder_id, amount, idem_key, placed_at) VALUES (...);
+INSERT INTO outbox (aggregate_id, event_type, payload) VALUES (:aid, 'bid_accepted', ...);
+COMMIT;                                       -- acknowledged by 2 of 3 replicas</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>:amt &gt;= high_bid + :inc</dt><dd>the compare-and-swap, re-checked by the database on the committed row.</dd>
+      <dt>CASE ... ext_window</dt><dd>the soft-close extension, capped by <code>max_ext</code>, in the same atomic statement (FR-1).</dd>
+      <dt>owner_epoch &lt;= :epoch</dt><dd><b>fencing</b>: an old owner that lost its lease (say after a long pause) has a lower epoch and cannot write.</dd>
+      <dt>COMMIT on a majority</dt><dd>RPO = 0: an acknowledged bid survives any single node failure (FR-4).</dd>
+    </dl>
+    <p class="result"><b>So:</b> correctness lives in the database statement; the owner and batching only make it fast. Even two owners at once could not accept a lower bid.</p>
+  </div>
+
+  <h3>d) Sizing for every case and the peak</h3>
+  <p>Assumed capacities: service instance 3,000 RPS; gateway 15,000 RPS; Redis node 50,000 ops/s; one SQL shard leader (8 vCPU) ~6,000 write transactions/s. Closing times are known in advance, so stateless tiers are pre-scaled before big closes.</p>
+  <div class="tbl"><table>
+    <tr><th>Item</th><th>Case 1 (2,000 R / 400 W)</th><th>Cases 2&ndash;3, Wave 1 (36,000 R / 4,500 W)</th><th>Wave 2 snipe (96,000 R / 25,000 W)</th></tr>
+    <tr><td>API gateway</td><td>2</td><td>40,500 &divide; 15,000 = 2.7 &rarr; <b>3</b></td><td>121,000 &divide; 15,000 = 8.1 &rarr; <b>9</b></td></tr>
+    <tr><td>Read service</td><td>2</td><td>36,000 &divide; 3,000 = <b>12</b></td><td>96,000 &divide; 3,000 = <b>32</b></td></tr>
+    <tr><td>Bid owners</td><td>3 (one per zone)</td><td>4,500 &divide; 3,000 = 1.5 &rarr; <b>4</b> (spread 1,024 partitions)</td><td>25,000 &divide; 3,000 = 8.3 &rarr; <b>10</b>; in-memory check ~5 &micro;s/bid, so even 10,000 bids/s on one lot uses ~5% of a core</td></tr>
+    <tr><td>SQL commits</td><td>400/s on 1 shard</td><td>4,500/s (little batching when spread) over <b>2 shards</b> = 2,250 each (38%)</td><td>assume 50 hot lots &times; 500 bids/s: batching caps each lot at 100 commits/s &rarr; ~5,000 + background over 2 shards &asymp; 2,700 each (45%)</td></tr>
+    <tr><td>Redis</td><td>1 + 1</td><td>18 GB &rarr; <b>2 shards &times; 13 GB</b> + replicas; 36,000 reads over 4 nodes = 9,000 each</td><td>96,000 over 4 nodes = 24,000 each; a lot with 30% of reads (~29,000/s) splits over its primary + replica</td></tr>
+    <tr><td>Hit rate</td><td colspan="3">all live auction state is in Redis (~100%); SQL follower reads are the fallback</td></tr>
+    <tr><td>Queue / Stream</td><td colspan="3">3 brokers, RF 3, 12 partitions by <code>auction_id</code>; up to ~5,000 accepted-bid events/s</td></tr>
+    <tr><td>Lock / Consensus</td><td colspan="3">3 nodes; 1,024 leases renewed each second &asymp; 1,000 ops/s</td></tr>
+  </table></div>
+
+  <h3>e) Latency and availability</h3>
+  <div class="tbl"><table>
+    <tr><th>Hop (p99, assumed)</th><th>POST bid, accepted</th><th>POST bid, rejected</th><th>GET</th></tr>
+    <tr><td>Network in + LB + gateway (hash route)</td><td>10 + 1 + 3</td><td>10 + 1 + 3</td><td>10 + 1 + 3</td></tr>
+    <tr><td>Owner / read service logic</td><td>1</td><td>1</td><td>2</td></tr>
+    <tr><td>Batch wait (only while a commit is in flight)</td><td>&le; 10</td><td>&ndash;</td><td>&ndash;</td></tr>
+    <tr><td>SQL majority commit (cross-zone)</td><td>12</td><td>&ndash;</td><td>&ndash;</td></tr>
+    <tr><td>Redis write-through + <code>WAIT 1</code> / Redis read</td><td>2 + 5</td><td>&ndash;</td><td>2</td></tr>
+    <tr><td>Network out</td><td>10</td><td>10</td><td>10</td></tr>
+    <tr><td><b>Total (ms)</b></td><td><b>54</b></td><td><b>25</b></td><td><b>28</b></td></tr>
+  </table></div>
+  <p>All under 110 ms (and 220 ms for the smoke test). <b>Steady availability</b> (assumed figures): DNS 99.99% &times; LB 99.99% &times; gateways &asymp; 100% &times; owner layer 99.95% (lease failover windows) &times; SQL quorum 99.95% (elections) &times; consensus (2 of 3) 99.9997% &asymp; <b>99.88%</b> &ge; 99.4%.</p>
+  <p><b>Wave 3</b> (primary auction DB crashes): one of the two shards elects a new leader in ~3 s (assumed). Owners keep their pending batch and retry the commit with exponential backoff behind a circuit breaker, so most bids are only delayed. GETs keep flowing from Redis. Worst case, every bid for that shard in those 3 s fails: 4,500 &divide; 2 &times; 3 = 6,750. Total requests in the run &asymp; 20 &times; 40,500 + 20 &times; 121,000 + 20 &times; 40,500 = 4.04 M, so availability &ge; 1 &minus; 6,750 / 4.04 M = <b>99.83%</b>.</p>
+
+  <h3>f) Chaos and FR coverage</h3>
+  <div class="tbl"><table>
+    <tr><th>Fault</th><th>Step by step</th></tr>
+    <tr><td>Wave 3: primary DB crash</td><td>1. Every acknowledged bid is on 2 of 3 replicas, so nothing is lost. 2. Survivors elect a leader (~3 s). 3. Owners retry with backoff; pooled connections re-point. 4. The new leader holds exactly the committed state, and owners&rsquo; memory never runs ahead of it, so no lower bid can be accepted afterwards.</td></tr>
+    <tr><td>Wave 2: snipe storm on rare lots</td><td>1. Gateways hash each lot to its single owner. 2. The owner rejects the many too-low bids from memory in microseconds. 3. Batching turns thousands of valid bids per second into ~100 commits per second per lot. 4. Read services are pre-scaled; GETs come from Redis primaries and replicas.</td></tr>
+    <tr><td>Owner instance crash (extra)</td><td>1. Lease expires within 3 s. 2. Another instance takes the partition with a higher epoch and reloads state from SQL. 3. The old owner, if it returns, is fenced by <code>owner_epoch</code>.</td></tr>
+    <tr><td>Redis crash (extra)</td><td>GETs fall back to SQL follower reads that check <code>seq</code>; the replica is promoted and refilled from SQL.</td></tr>
+  </table></div>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>How it is met</th></tr>
+    <tr><td>FR-1</td><td>Owner rejects invalid bids from memory; the batch winner is committed with one guarded statement that checks <code>amount &ge; high + increment</code>, state and clock, and extends <code>end_ts</code> (capped) in the same atomic step; idempotency key stored with the bid.</td></tr>
+    <tr><td>FR-2</td><td>Read service returns high bid, masked alias and <code>remaining_ms</code> from Redis, which is written through (and replicated with <code>WAIT 1</code>) before any bid is acknowledged, ordered by <code>seq</code>.</td></tr>
+    <tr><td>FR-3</td><td>Routed to the owner: one transaction marks the cancelled proxy or allowed retraction, or releases an expired escrow hold; recomputes the high bid from the remaining valid bids (re-resolving proxies); bumps <code>seq</code>; outbox event voids the payment hold; Redis written through before replying.</td></tr>
+    <tr><td>FR-4</td><td>Monotonic guarded update + single owner + fencing epoch: never a lower bid over a higher one. Majority-quorum commit before acknowledging: no lost winning bid on a primary crash (RPO = 0).</td></tr>
+  </table></div>
+
+  <h3>g) Cost: fitting $7,900 a month</h3>
+  <p>HLD Arena prices a design with its own published formula (<a href="https://www.hldarena.com/rules">rules page</a>): <b>total = sum of component costs + network egress</b>. Each box has a Small / Medium / Large monthly unit price. A database costs unit &times; shards &times; (1 + replicas); a queue costs unit &times; max(instances, &lceil;partitions &divide; 8&rceil;) &times; (1 + min(2, replicas)); a cache costs (unit &times; nodes + $3 per GB above 8 GB per node) &times; (1 + replicas); autoscaling adds a 25% burst pool; multi-AZ boxes with redundancy cost 1.05&times; and a single-instance multi-AZ box 1.30&times; (DNS and Edge CDN are flat); egress is $32 per 10K average RPS behind an Edge CDN ($55 without). There is no charge for cross-AZ traffic. Two inputs are <b>assumptions</b>: the tier of each box (Small &asymp; 2 vCPU, Medium &asymp; 4 vCPU / 16&ndash;32 GB, Large &asymp; 8 vCPU / 64 GB, so the 4-vCPU service and gateway instances are Medium and the 8-vCPU SQL nodes Large), and the average RPS for egress: the 60-second test average, (40,500 + 121,000 + 40,500) &divide; 3 &asymp; 67,300 RPS. There is no Edge CDN, so egress is $55 per 10K.</p>
+  <div class="tbl"><table>
+    <tr><th>Box (tier, assumed)</th><th>Arena formula</th><th>$/month</th></tr>
+    <tr><td>DNS (small)</td><td>$25 flat</td><td>25</td></tr>
+    <tr><td>Load Balancer (small &times; 2)</td><td>$35 &times; 2</td><td>70</td></tr>
+    <tr><td>API Gateway (medium &times; 3, autoscaling to 9)</td><td>$115 &times; 3 &times; 1.25 burst pool</td><td>431</td></tr>
+    <tr><td>Service: read (medium &times; 12, autoscaling to 32)</td><td>$95 &times; 12 &times; 1.25 burst pool</td><td>1,425</td></tr>
+    <tr><td>Service: bid owners (medium &times; 4, autoscaling to 10)</td><td>$95 &times; 4 &times; 1.25 burst pool</td><td>475</td></tr>
+    <tr><td>Service: WebSocket fan-out (medium &times; 4; beyond the graded FRs)</td><td>$95 &times; 4</td><td>380</td></tr>
+    <tr><td>Cache (small, 2 nodes of 13 GB, 1 replica each)</td><td>($65 &times; 2 + 10 GB extra &times; $3) &times; (1 + 1)</td><td>320</td></tr>
+    <tr><td>SQL DB (large, 2 shards &times; RF 3)</td><td>$520 &times; 2 &times; (1 + 2)</td><td>3,120</td></tr>
+    <tr><td>Queue / Stream (small, 12 partitions, RF 3)</td><td>$60 &times; max(1, &lceil;12 &divide; 8&rceil; = 2) &times; (1 + 2)</td><td>360</td></tr>
+    <tr><td>Lock / Consensus (small &times; 3)</td><td>$55 &times; 3</td><td>165</td></tr>
+    <tr><td><b>Redundant boxes</b> (LB to Lock)</td><td>$6,746.25 &times; 1.05 multi-AZ</td><td><b>7,084</b></td></tr>
+    <tr><td>Egress (no Edge CDN)</td><td>67,300 &divide; 10,000 &times; $55</td><td>370</td></tr>
+    <tr><td><b>Total</b></td><td>25 + 7,084 + 370</td><td><b>7,479</b> &le; 7,900 ✓ (421 spare)</td></tr>
+  </table></div>
+  <ul>
+    <li>The money goes where the guarantees are: quorum SQL (RPO 0) is $3,276 after the multiplier, 44% of the bill. Never trim it below 3 replicas.</li>
+    <li>Autoscaling is priced as a 25% burst pool. Declaring the snipe-wave counts statically (9 gateways, 32 read, 10 owners) would add about $2,830 and break the cap, so pre-scaling for known closes is what makes the budget work.</li>
+    <li>Under a tighter cap: one SQL shard saves $1,560 &times; 1.05 = $1,638 and still fits the baseline (4,500 of 6,000 tx/s) but leaves no snipe headroom. Prefer dropping the WebSocket tier first (clients poll GET; &minus;$399) or the Redis replicas (&minus;$168; GETs then use only the primaries).</li>
+    <li>Pushing deltas by WebSocket instead of having 96,000 clients poll also cuts request rate at the peak, and Arena&rsquo;s egress line is priced per average RPS.</li>
+  </ul>
+
+  <h3>h) Ready-to-paste write-up</h3>
+<pre><code>### Architecture
+Client -&gt; DNS -&gt; Load Balancer -&gt; API Gateway (auth, 10 bids/s per user per
+auction, idempotency keys; routes POST/DELETE by hash(auction_id) to 1 of 1,024
+partitions and its owner) -&gt; Bid Owner Service (one owner per partition, lease +
+fencing epoch from Lock/Consensus, state loaded from SQL) -&gt; SQL DB (2 shards by
+auction_id, 3 replicas over 3 AZs, majority commit, auto leader election).
+After commit: write-through to Cache (Redis view per auction, set-if-newer on seq,
+WAIT 1) and an outbox row -&gt; Queue/Stream -&gt; proxy bidder, WebSocket fan-out,
+notifications, fraud. GETs: Read Service -&gt; Redis.
+
+### Functional requirements
+FR-1 POST /auctions/{auction_id}/bids: owner rejects bids &lt; high+increment or after
+end_ts from memory; valid ones batch while a commit is in flight (&lt;= 10 ms); the
+highest (earliest on ties) commits via one guarded UPDATE (amount &gt;= high+inc,
+state open, now &lt; end_ts, owner_epoch fence) that also extends end_ts within the
+soft-close window (capped). Others get 409 OUTBID (valid linear order).
+FR-2 GET /auctions/{auction_id}: Redis view (written through + WAIT 1 before any ack)
+returns high bid, masked alias, remaining_ms = end_ts - server time, seq.
+FR-3 DELETE /auctions/{auction_id}/bids: via the owner, one tx cancels the proxy /
+allowed retraction / expired escrow hold, recomputes the high bid from remaining
+bids, bumps seq, emits a hold-void event; Redis updated before replying.
+FR-4 Single owner + monotonic guarded update + fencing: never a lower bid over a
+higher one. Majority-quorum commit before 201: RPO=0 on primary DB crash.
+
+### Sizing
+Case 1: 2 GW, 2 read, 3 owners, Redis 1+1, 1 SQL shard. Cases 2-3 (36k R / 4.5k W):
+3 GW, 12 read, 4 owners, Redis 2x(1+1), 2 SQL shards at ~38%. Wave 2 (96k R / 25k W):
+9 GW, 32 read, 10 owners; batching caps ~100 commits/s per hot lot (~45% per shard).
+
+### Latency / availability
+p99: accepted bid 54 ms, rejected 25 ms, GET 28 ms (SLO 110 ms; smoke 220 ms).
+Steady ~99.88%; Wave 3 DB crash: ~3 s election on 1 of 2 shards -&gt; &gt;= 99.83%.
+
+### Cost (HLD Arena formula, tiers assumed)
+DNS 25 + [LB 2x35 + GW (medium) 3x115x1.25 + read 12x95x1.25 + owners 4x95x1.25
+(burst pool) + WS 4x95 + Redis (2x65 + 10 GB x $3) x 2 + SQL (large) 520x2x3
++ queue 60 x max(1, 12/8 -&gt; 2) x 3 + consensus 3x55] = 6,746.25 x 1.05 multi-AZ
+= 7,084 + egress 67.3K avg RPS / 10K x $55 = 370. Total ~$7,479/month &lt;= $7,900.</code></pre>
+</section>
+
+
+<section class="chapter" id="online-auction--ch19" style="--hue:var(--c8)">
+  <div class="ch-head"><div class="ch-num">19</div><div class="ch-label">Interview</div><h2>Interview playbook</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>A 45-minute plan and what to draw first</li><li>Twelve follow-up questions with model answers (the handbook&rsquo;s six and six more)</li></ul></div>
+
+  <div class="tbl"><table>
+    <tr><th>Minutes</th><th>Do</th><th>Say out loud</th></tr>
+    <tr><td>0&ndash;5</td><td>Clarify</td><td>&ldquo;English auction with proxy bids, soft close 30 s capped at 10, hidden reserve, WebSocket updates, fraud async, payment out of scope.&rdquo;</td></tr>
+    <tr><td>5&ndash;10</td><td>Numbers</td><td>&ldquo;1 M bids/s global, 50 K/s on one hot auction, 10 M watchers, 50 M live auctions with round-hour clustering, read:write 100:1.&rdquo;</td></tr>
+    <tr><td>10&ndash;15</td><td>API + data</td><td>The bid endpoint with idempotency key and 201/409/410; <code>auction:{id}</code> hash; Kafka <code>bid_log</code> by <code>auction_id</code>.</td></tr>
+    <tr><td>15&ndash;25</td><td>Architecture</td><td>Bid service + Redis CAS at the centre; Kafka feeding proxy bidder, WebSockets, fraud, archive; scheduler.</td></tr>
+    <tr><td>25&ndash;40</td><td>Deep dives</td><td>The Lua CAS and its ceiling; durability and failover recovery; soft close; proxy resolution; fan-out batching; sharded scheduler.</td></tr>
+    <tr><td>40&ndash;45</td><td>Failures and trade-offs</td><td>&ldquo;Accept the single-key ceiling&rdquo;; what changes at 10&times;, 100&times;, 1000&times;.</td></tr>
+  </table></div>
+  <div class="note tip"><span class="k">What to draw first</span><p>Draw the one hash <code>auction:{id}</code> with <code>highest_bid</code> and <code>end_ts</code>, and next to it the three-line rule: &ldquo;open? before end? amount &ge; highest + increment? then swap&rdquo;. Then draw everything else around it, as the handbook says: one atomic kernel, everything else composes around it.</p></div>
+
+  <h3>Likely follow-ups</h3>
+  <details class="q"><summary>Why Redis Lua instead of PostgreSQL SELECT FOR UPDATE?</summary><div><p>The bid is a read-modify-write on one value. Redis runs a Lua script atomically on one thread in sub-millisecond time. A row lock under 50 K concurrent writers causes deadlocks and p99 above 100 ms. Postgres is fine below ~100 bids/s.</p></div></details>
+  <details class="q"><summary>What is the throughput ceiling for one auction, and why not shard it?</summary><div><p>About 100&ndash;200 K ops/s on one Redis shard (one core). Sharding the key lets two shards each accept a bid they think is highest, so a lower bid could win. Accept the cap, rate-limit per user, return retryable 429s.</p></div></details>
+  <details class="q"><summary>How do you support Dutch auctions in the same system?</summary><div><p>The price ticks down; the first to accept wins. Replace the highest-bid CAS with a first-claim atomic: <code>HSETNX auction:{id} winner {bidder_<wbr>id}</code>. Only one write can succeed, so there is no contention.</p></div></details>
+  <details class="q"><summary>What changes for a sealed-bid Vickrey auction?</summary><div><p>Bids are appended to a log without being shown; at close, reveal all, award to the highest bidder at the second-highest price. No CAS during bidding, because bids do not interact until close.</p></div></details>
+  <details class="q"><summary>How does Buy-It-Now coexist with live bidding?</summary><div><p>It is a special bid at the BIN price inside the same CAS: if <code>amount == bin_price</code>, set <code>state = closed</code> and the winner. It races with normal bids; the CAS&rsquo;s serial order guarantees exactly one wins.</p></div></details>
+  <details class="q"><summary>How do you handle a DDoS flood of fake bids?</summary><div><p>Per-user rate limit at the edge (10 bids/s per auction), CAPTCHA for accounts under 7 days old, IP throttling. The CAS is the final defence: it rejects low bids in microseconds, one by one.</p></div></details>
+  <details class="q"><summary>What would multi-region active-active look like?</summary><div><p>Each auction has one authoritative region (from the seller&rsquo;s location). Watchers use local WebSocket servers fed by cross-region Kafka replication; remote bids are forwarded to the owning region, adding ~50&ndash;100 ms for remote bidders while keeping single-key atomicity.</p></div></details>
+  <details class="q"><summary>How is the winner notified reliably?</summary><div><p><code>auction_closed</code> goes through an outbox to the notification system with at-least-once delivery; idempotency keys stop duplicate pushes and emails.</p></div></details>
+  <details class="q"><summary>The Redis primary dies right after accepting a bid. Can a lower bid win afterwards?</summary><div><p>Not if you add a recovery step: the bid was written to Kafka before the 201, so before reopening bidding on the promoted replica, replay the auction&rsquo;s log tail and set Redis to the highest logged <code>seq</code>. Without that step a lagging replica could accept a lower bid.</p></div></details>
+  <details class="q"><summary>Two proxies have the same maximum. Who wins, and at what price?</summary><div><p>The earlier proxy (by <code>placed_at</code>) wins at the tied amount. Timestamp order is deterministic and cannot oscillate.</p></div></details>
+  <details class="q"><summary>How do you keep 500,000 auctions ending at 20:00 from melting the scheduler?</summary><div><p>Redis sorted sets sharded by <code>hash(auction_id) % N</code>, one leased worker per shard polling every second, and &plusmn;15 s jitter at creation. With N = 50, that is ~333 closes per shard per second.</p></div></details>
+  <details class="q"><summary>How do you push updates to 10 million watchers?</summary><div><p>Batch into one delta per auction per 100 ms tick (adaptively longer for giant audiences), publish to WebSocket servers sharded by <code>auction_id</code>, and let clients discard deltas with an older <code>seq</code>.</p></div></details>
+</section>
+
+
+<section class="chapter" id="online-auction--timeline" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">A</div><div class="ch-label">Appendix</div><h2>Sources, part by part</h2></div>
+  <p>Every source used for this page, section by section, with where each part is covered here.</p>
+  <div class="vtools"><span>1 reading · 1 practice problem</span></div>
+  <div class="vids">
+
+  <details class="vdet" style="--hue:var(--c8)">
+    <summary><span class="vnum">1</span><span class="vtitle"><b>8.41 Design an Online Auction (eBay / Catawiki)</b><small>HLD Handbook · case study · reading · CC BY-SA 4.0</small></span></summary>
+    <div class="vbody">
+      <p>An online auction compresses all its contention into the final 30 seconds. The design revolves around one Redis Lua compare-and-swap per auction; proxy bidding, sniping extensions, WebSocket fan-out and auction-end scheduling compose around that atomic kernel. The pivotal trade-off is accepting the single-key throughput ceiling rather than sharding the hot row.</p>
+      <p class="vk">Key takeaways</p>
+      <ul><li>The bid path is a single Redis Lua CAS</li><li>Accept the single-key ceiling (100&ndash;200 K ops/s per shard); rate-limit overflow</li><li>Sniping extensions are UX policy, not correctness; cap them</li><li>Proxy bidding needs deterministic tie-breaking by timestamp</li><li>The scheduler is the sneaky bottleneck at round hours</li><li>Fan-out to 10 M watchers is a batching problem</li></ul>
+      <div class="tbl"><table><tr><th>Section</th><th>What it covers</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/online-auction/#learning-objectives">Learning objectives</a></td><td>CAS, proxies, sniping, fan-out, scheduling, shill detection</td><td><a href="#online-auction--ch8">Ch 8</a>&ndash;<a href="#online-auction--ch14">14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/online-auction/#intuition">Intuition</a></td><td>Kobe Bryant card, 50,000 bids in 3 s, why SELECT FOR UPDATE fails, the CAS insight</td><td><a href="#online-auction--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/online-auction/#requirements">Requirements</a></td><td>Clarifying questions, 6 FRs, NFRs (1 M/s, 50 K/s, p99 &lt; 200 ms, 99.99%, zero bid loss)</td><td><a href="#online-auction--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/online-auction/#capacity-estimation">Capacity estimation</a></td><td>Eight-row table, 100:1 read:write, S3 archive after 6 months</td><td><a href="#online-auction--ch4">Ch 4</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/online-auction/#api-design">API design</a></td><td>Create, bid with idempotency key, get, history, WebSocket; 10 bids/s per user</td><td><a href="#online-auction--ch5">Ch 5</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/online-auction/#data-model">Data model</a></td><td>Redis hashes, proxy hash, Kafka bid_log, Postgres table, ER diagram</td><td><a href="#online-auction--ch6">Ch 6</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/online-auction/#high-level-architecture">High-level architecture</a></td><td>Diagram; write, async and close paths</td><td><a href="#online-auction--ch7">Ch 7</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/online-auction/#atomic-bid-acceptance-via-redis-lua-cas">Atomic bid via Lua CAS</a></td><td>Script, why not Postgres, 180 K / 1.5 M ops/s, durability, sequence diagram</td><td><a href="#online-auction--ch8">Ch 8</a>, <a href="#online-auction--ch9">Ch 9</a>, <a href="#online-auction--ch7">Ch 7</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/online-auction/#sniping-extensions-and-proxy-bidding">Sniping and proxy bidding</a></td><td>eBay vs Catawiki rules, extension script, proxies, increments, proxy storms</td><td><a href="#online-auction--ch10">Ch 10</a>, <a href="#online-auction--ch11">Ch 11</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/online-auction/#websocket-fan-out-and-auction-end-scheduling">Fan-out and scheduling</a></td><td>100 ms batching, Discord precedent, ZSET shards, lease, jitter, diagram</td><td><a href="#online-auction--ch12">Ch 12</a>, <a href="#online-auction--ch13">Ch 13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/online-auction/#real-world-example">Real-world example: eBay</a></td><td>GMV, buyers, listings, Shoup&rsquo;s partitioning, server counts, fraud provision</td><td><a href="#online-auction--ch15">Ch 15</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/online-auction/#trade-offs">Trade-offs</a></td><td>Seven-row table and the meta-decision</td><td><a href="#online-auction--ch17">Ch 17</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/online-auction/#scaling-and-failure-modes">Scaling and failure modes</a></td><td>10&times;, 100&times;, 1000&times;; Redis, scheduler and Kafka failures</td><td><a href="#online-auction--ch16">Ch 16</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/online-auction/#common-pitfalls">Common pitfalls</a></td><td>Hot key, proxy storms, uncapped extensions, shills, round hours, retractions</td><td><a href="#online-auction--ch17">Ch 17</a>, <a href="#online-auction--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/online-auction/#follow-up-questions">Follow-up questions</a></td><td>Dutch, Vickrey, BIN, DDoS, multi-region, winner notification</td><td><a href="#online-auction--ch14">Ch 14</a>, <a href="#online-auction--ch19">Ch 19</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/online-auction/#exercise">Exercise</a></td><td>Proxy resolution with equal maximums</td><td><a href="#online-auction--ch11">Ch 11</a></td></tr>
+        <tr><td>Key takeaways, further reading, flashcards</td><td>Six takeaways, seven readings, ten flashcards</td><td><a href="#online-auction--timeline">This appendix</a>, <a href="#online-auction--quiz">Quiz</a>, <a href="#online-auction--refs">References</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+
+  <details class="vdet" style="--hue:var(--c7)">
+    <summary><span class="vnum">2</span><span class="vtitle"><b>HLD-323 · High-Concurrency Timed Online Auction &amp; Sniping Guard</b><small>HLD Arena · Hard · Transactions &amp; Locking · 1,500 points · practice</small></span></summary>
+    <div class="vbody">
+      <p>eBay/StockX-style live bidding with last-second snipes on the same lot and strict monotonic high-bid ordering.</p>
+      <p class="vk">Spec items</p>
+      <ul><li>Consistency: strict linearizable/serializable monotonic high-bid CAS + RPO = 0 quorum replication</li><li>Companies: Amazon</li><li>FR-1 POST bids with soft-close extension · FR-2 GET authoritative state · FR-3 DELETE releases leases/holds and refreshes cache · FR-4 never a lower bid over a higher one, never lose winning bids on primary DB crash</li><li>Scale: 36,000 R / 4,500 W browsing; 96,000 R / 25,000 W snipe frenzy; 18 GB working set; extreme serialization on rare lots</li><li>SLO p99 &le; 110 ms, &ge; 99.4%; budget $7,900/month; samples: smoke 2,000 / 400 (p99 &le; 220 ms), baseline 36,000 / 4,500, budget gate; 7 cases in total</li><li>Waves: steady; closing-bell snipe storm (121,000 RPS); primary auction DB crash</li><li>Hints: atomic CAS or coordination lock plus quorum/sync replicas; circuit breakers, backoff, connection pooling</li></ul>
+      <div class="tbl"><table><tr><th>Spec item</th><th>What it asks</th><th>Where on this page</th></tr>
+        <tr><td><a href="#online-auction--ch18">FR-1 to FR-4</a></td><td>Atomic bids, reads, releases, durability</td><td><a href="#online-auction--ch8">Ch 8</a>&ndash;<a href="#online-auction--ch10">10</a>, <a href="#online-auction--ch18">Ch 18</a></td></tr>
+        <tr><td><a href="#online-auction--ch18">Test cases, waves, budget</a></td><td>Load, latency, availability, cost</td><td><a href="#online-auction--ch18">Ch 18</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+  </div>
+</section>
+
+
+<section class="chapter" id="online-auction--words" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">B</div><div class="ch-label">Appendix</div><h2>Word list</h2></div>
+  <dl class="glossary">
+    <dt>AOF</dt><dd>Append-only file: Redis&rsquo;s write log on disk; <code>everysec</code> flushes once a second.</dd>
+    <dt>Batching (group commit)</dt><dd>Collecting several operations and writing them as one, to raise throughput.</dd>
+    <dt>Bid increment</dt><dd>The minimum step above the current highest bid.</dd>
+    <dt>Buy-It-Now</dt><dd>A fixed price that ends the auction at once.</dd>
+    <dt>CAS</dt><dd>Compare-and-swap: change a value only if it still matches what you expected.</dd>
+    <dt>Delta</dt><dd>A message carrying only what changed.</dd>
+    <dt>Dutch auction</dt><dd>Descending price; first to accept wins.</dd>
+    <dt>English auction</dt><dd>Ascending price; highest bid at the end wins.</dd>
+    <dt>Fan-out</dt><dd>Delivering one update to many receivers.</dd>
+    <dt>Fencing epoch</dt><dd>A number that rises each time ownership changes; writes from an older owner are refused.</dd>
+    <dt>Hash tag</dt><dd>The part of a Redis Cluster key in braces; keys with the same tag share a slot.</dd>
+    <dt>Hot key</dt><dd>One key taking a huge share of traffic.</dd>
+    <dt>Jitter</dt><dd>A small random offset added to spread events in time.</dd>
+    <dt>Lease</dt><dd>A lock that expires unless renewed.</dd>
+    <dt>Linearizable</dt><dd>Every operation appears to happen at one instant between its start and its reply, in an order consistent with real time.</dd>
+    <dt>Lua script</dt><dd>Code run inside Redis atomically.</dd>
+    <dt>Proxy bid</dt><dd>A secret maximum; the system bids for you up to it.</dd>
+    <dt>Quorum commit</dt><dd>A write acknowledged only after a majority of replicas have it.</dd>
+    <dt>Reserve price</dt><dd>A hidden minimum; below it, no winner.</dd>
+    <dt>RPO</dt><dd>How much accepted data a crash may lose; 0 = none.</dd>
+    <dt>Sentinel</dt><dd>Redis&rsquo;s monitor that promotes a replica when a primary fails.</dd>
+    <dt>Shill bidding</dt><dd>A seller bidding on their own item through fake accounts.</dd>
+    <dt>Sniping</dt><dd>Bidding in the final seconds.</dd>
+    <dt>Soft close</dt><dd>Late bids extend the end time.</dd>
+    <dt>Sorted set (ZSET)</dt><dd>Redis set ordered by a score, such as end time.</dd>
+    <dt>Vickrey auction</dt><dd>Sealed bids; highest wins, pays the second-highest price.</dd>
+    <dt>WebSocket</dt><dd>A long-lived connection the server can push messages over.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="online-auction--quiz" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">C</div><div class="ch-label">Appendix</div><h2>Check yourself</h2></div>
+  <details class="q"><summary>Current highest is $505 and the increment is $5. In what order do bids of $507, $515 and $510 end up, if they arrive in that order?</summary><div><p>$507 &lt; 505 + 5 &rarr; rejected. $515 &ge; 510 &rarr; accepted, highest = 515. $510 &lt; 515 + 5 &rarr; rejected. Final: $515.</p></div></details>
+  <details class="q"><summary>Why can&rsquo;t you split one auction&rsquo;s highest bid over two Redis shards?</summary><div><p>Each shard would compare against its own copy; both could accept a bid believing it is the highest, so a lower bid could win. The CAS needs one serialization point.</p></div></details>
+  <details class="q"><summary>What are the non-pipelined and pipelined Redis throughput figures the handbook quotes, and the practical per-auction ceiling?</summary><div><p>~180 K ops/s non-pipelined, ~1.5 M pipelined; practical per-auction ceiling 100&ndash;200 K bids/s.</p></div></details>
+  <details class="q"><summary>A bid lands at 9:59:50 on an auction ending at 10:00:00 with a 30 s window and 3 of 10 extensions used. What changes?</summary><div><p>The bid is inside the window, so <code>end_ts</code> becomes 10:00:30, <code>extensions_used</code> becomes 4, and <code>state = extended</code>, all in the same atomic script.</p></div></details>
+  <details class="q"><summary>Alice&rsquo;s proxy max is $300, Dan holds the auction at $150, increment $5, no other proxies. What happens?</summary><div><p>The proxy bidder resolves once: price = min(300, 150 + 5) = $155. Alice leads at $155 with one CAS write.</p></div></details>
+  <details class="q"><summary>Alice and Bob both have proxy max $500, Alice first; Carol bids $400. Result?</summary><div><p>Alice leads at $500 (earlier proxy wins at the tied amount); Bob is notified he was outbid; Carol&rsquo;s $400 is superseded.</p></div></details>
+  <details class="q"><summary>500,000 auctions end at 20:00, N = 50 scheduler shards, &plusmn;15 s jitter. Closes per shard per second?</summary><div><p>500,000 over 30 s = ~16,700/s; &divide; 50 &asymp; 333 per shard per second, within one 1,000-item poll.</p></div></details>
+  <details class="q"><summary>Why does the close script re-check <code>now &ge; end_ts</code>?</summary><div><p>The scheduler fires at the original time, but a late bid may have extended the auction. If not yet due, the script refuses and the auction is re-filed at the new end time.</p></div></details>
+  <details class="q"><summary>How many messages per second would per-bid push cost for 50,000 bids/s and 10 M watchers, and what does 100 ms batching give?</summary><div><p>5 &times; 10<sup>11</sup>/s per-bid. With one delta per 100 ms tick: at most 10 per watcher per second (100 M/s), or 10 M/s at a 1 s tick, the handbook&rsquo;s budget.</p></div></details>
+  <details class="q"><summary>What happens to in-flight bids during a Redis primary failover, and what extra step keeps correctness?</summary><div><p>They get 503 for ~1 s and retry. No accepted bid is lost because Kafka was written before the 201. Before reopening, rebuild the auction&rsquo;s state from the log tail so the promoted replica cannot accept a lower bid.</p></div></details>
+  <details class="q"><summary>How does eBay get strong consistency on bids without distributed transactions?</summary><div><p>Each auction&rsquo;s bid state lives on exactly one shard (partitioned by auction), so the check is local. Cross-domain data (search, dashboards) is reconciled asynchronously and is eventually consistent.</p></div></details>
+  <details class="q"><summary>What is shill bidding, and name three detection signals.</summary><div><p>A seller bidding on their own item via fake accounts. Signals: IP/device correlation between bidder and seller, young accounts, bid-then-retract patterns, GNN analysis of the bidder-seller graph.</p></div></details>
+  <details class="q"><summary>How does OpenSea&rsquo;s Seaport handle NFT auctions differently from eBay?</summary><div><p>Bids are signed off-chain (EIP-712) at no gas cost; settlement is an on-chain atomic swap when the seller accepts, and only the winner pays gas. A bid fails at settlement if the bidder&rsquo;s WETH balance dropped.</p></div></details>
+  <details class="q"><summary>In the HLD-323 design, why is it safe for the owner to reject a bid from memory without touching the database?</summary><div><p>The committed high bid only ever rises, and the owner&rsquo;s in-memory value is never ahead of what is committed. A bid that is too low now can never become valid later, so rejecting it early cannot be wrong.</p></div></details>
+</section>
+
+
+<section class="chapter" id="online-auction--refs" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">D</div><div class="ch-label">Appendix</div><h2>References</h2></div>
+  <ol class="refs">
+    <li><a href="https://hld.handbook.academy/curriculum/case-studies/online-auction/">8.41 Design an Online Auction (eBay / Catawiki)</a><small>HLD Handbook · CC BY-SA 4.0 · main source</small></li>
+    <li><a href="https://www.hldarena.com/problems/live-auction-bidding-engine">HLD-323 High-Concurrency Timed Online Auction &amp; Sniping Guard</a><small>HLD Arena · problem spec · chapter 18</small></li>
+    <li><a href="https://redis.io/docs/latest/develop/programmability/eval-intro/">Scripting with Lua</a><small>Redis docs · atomic execution, declared keys, volatile script cache</small></li>
+    <li><a href="https://redis.io/docs/latest/commands/wait/">WAIT</a><small>Redis docs · replica acknowledgements; not strong consistency</small></li>
+    <li><a href="https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/">Redis cluster specification</a><small>Redis docs · hash slots and hash tags</small></li>
+    <li><a href="https://redis.io/docs/latest/operate/oss_and_stack/management/optimization/benchmarks/">Redis benchmark</a><small>Redis docs · cited by HLD 8.41</small></li>
+    <li><a href="https://backendbytes.com/articles/scaling-redis-high-throughput/">Scaling Redis for High-Throughput Systems</a><small>Backend Bytes, 2025 · cited by HLD 8.41</small></li>
+    <li><a href="https://investors.ebayinc.com/investor-news/press-release-details/2026/eBay-Inc--Reports-Fourth-Quarter-and-Full-Year-2025-Results/default.aspx">eBay Inc. Reports Fourth Quarter and Full Year 2025 Results</a><small>eBay Inc. · cited by HLD 8.41</small></li>
+    <li><a href="https://investors.ebayinc.com/fast-facts/default.aspx">eBay Fast Facts</a><small>eBay Inc. · cited by HLD 8.41</small></li>
+    <li><a href="https://web.archive.org/web/20250617075606/https://www.cybertec-postgresql.com/en/select-for-update-considered-harmful-postgresql/">SELECT FOR UPDATE considered harmful in PostgreSQL</a><small>Cybertec · cited by HLD 8.41</small></li>
+    <li><a href="https://www.ebay.com/help/buying/bidding/bid-sniping?id=4224">Bid sniping</a><small>eBay Help · cited by HLD 8.41</small></li>
+    <li><a href="https://www.catawiki.com/en/help/bidding-basics/why-are-bidding-times-for-some-lots-occasionally-made-longer">Why are bidding times for some lots occasionally made longer?</a><small>Catawiki Help Centre · cited by HLD 8.41</small></li>
+    <li><a href="https://www.ebay.com/help/buying/bidding/automatic-bidding?id=4014">Automatic bidding (with increment table)</a><small>eBay Help · cited by HLD 8.41</small></li>
+    <li><a href="https://climbtheladder.com/how-ebay-bids-work-proxy-bidding-and-winning-strategies/">How eBay Bids Work: Proxy Bidding and Winning Strategies</a><small>ClimbTheLadder · cited by HLD 8.41</small></li>
+    <li><a href="https://ptb.discord.com/blog/how-discord-scaled-elixir-to-5-000-000-concurrent-users">How Discord Scaled Elixir to 5,000,000 Concurrent Users</a><small>Discord blog · cited by HLD 8.41</small></li>
+    <li><a href="https://www.svix.com/resources/redis/scheduled-queue/">How to Build a Scheduled Queue in Redis</a><small>Svix · cited by HLD 8.41</small></li>
+    <li><a href="https://www.infoq.com/articles/ebay-scalability-best-practices/">Scalability Best Practices: Lessons from eBay</a><small>Randy Shoup, InfoQ 2008 · cited by HLD 8.41</small></li>
+    <li><a href="https://innovation.ebayinc.com/tech/engineering/odm/">eBay&rsquo;s Hyperscale Platforms</a><small>eBay Tech Blog, 2019 · cited by HLD 8.41</small></li>
+    <li><a href="https://www.gyanblog.com/software-design/system-design-real-time-updates-high-traffic/">System Design Patterns for Real-Time Updates at High Traffic</a><small>Gyanblog · cited by HLD 8.41</small></li>
+    <li><a href="https://docs.opensea.io/docs/seaport">Seaport</a><small>OpenSea developer docs · cited by HLD 8.41</small></li>
+    <li><a href="https://opensea.io/blog/announcements/introducing-seaport-protocol">Introducing Seaport Protocol</a><small>OpenSea blog · cited by HLD 8.41</small></li>
+    <li><a href="https://openillumi.com/en/en-opensea-gasless-bid-seaport-mechanism/">How OpenSea&rsquo;s Seaport Protocol Enables Zero-Gas NFT Bids</a><small>OpenIllumi · cited by HLD 8.41</small></li>
+    <li><a href="https://alearesearch.io/deep-dives/blur/">Blur deep dive</a><small>Alea Research, 2024 · cited by HLD 8.41</small></li>
+    <li><a href="https://ar5iv.labs.arxiv.org/html/1806.00656">Clustering and Labelling Auction Fraud Data</a><small>Alzahrani and Sadaoui, 2018 · cited by HLD 8.41</small></li>
+    <li><a href="https://doi.org/10.1016/j.ememar.2025.101277">Fraud detection at eBay (GNN-based)</a><small>Rao et al., Emerging Markets Review 2025 · cited by HLD 8.41</small></li>
+    <li><a href="https://www.ebay.com/help/policies/rules-policies-buyers/invalid-bid-retraction-policy?id=4227">Invalid bid retraction policy</a><small>eBay Help · cited by HLD 8.41</small></li>
+    <li><a href="https://onlinelibrary.wiley.com/doi/10.1111/j.1540-6261.1961.tb02789.x">Counterspeculation, Auctions, and Competitive Sealed Tenders</a><small>William Vickrey, Journal of Finance 1961 · cited by HLD 8.41</small></li>
+    <li><a href="https://github.com/handbook-academy/engineering-handbook">handbook-academy/engineering-handbook</a><small>GitHub · full source text of the HLD Handbook (CC BY-SA 4.0)</small></li>
+  </ol>
+</section>
+<p class="origin">Notes written for complete beginners from the readings under References: the HLD Handbook case study 8.41 (CC BY-SA 4.0; diagrams redrawn, text paraphrased, short code reproduced with credit), the HLD Arena problem spec (our own solution, not HLD Arena&rsquo;s editorial) and official Redis documentation. All credit for the original material goes to its authors. <a href="#topic-commerce">Back to Topic 4</a> ·</p>
+</main>
+</html>

@@ -1,0 +1,1462 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Design a web search engine</title>
+<!-- Loaded into ../index.html. Adapted from https://coderraj07.github.io/system-design-notes/search/search-engine.html by coderraj07, CC BY-SA 4.0 -->
+<main>
+
+
+<section class="chapter" id="search-engine--ch1" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">01</div><div class="ch-label">The problem</div><h2>What a search engine does, and why it is hard</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What happens when you type words into a search box</li><li>Why &ldquo;just scan every page&rdquo; cannot work at 10 billion pages</li><li>The two questions every query must answer: <em>which pages match?</em> and <em>which ten are best?</em></li><li>The one idea that unlocks the whole design: a <b>cascade</b></li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/search-engine/#intuition">Read · HLD 8.53 Intuition</a></div>
+
+  <p>You type <code>distributed consensus</code> into a search box and press Enter. Less than a fifth of a second later you see ten links, each with a title and a short snippet where your words are in bold. Behind that page sits a copy of a big part of the public web: about <b>10 billion documents</b> (web pages) in this design. A <b>web search engine</b> is the system that keeps that copy, keeps it up to date, and answers questions about it very fast.</p>
+  <p>It has three jobs:</p>
+  <ol>
+    <li><b>Collect</b> pages. A <b>crawler</b> visits pages, downloads them and follows their links (that is its own lesson: <a href="#web-crawler">Design a web crawler</a>).</li>
+    <li><b>Index</b> pages. It turns raw pages into a structure that makes lookups fast.</li>
+    <li><b>Serve</b> queries. For each question it finds the matching pages, puts them in order of usefulness (<b>ranking</b>), and builds the result page. Google calls that page the <b>SERP</b>, the search engine results page.</li>
+  </ol>
+
+  <h3>Why the obvious approach fails</h3>
+  <p>The simplest search is <code>grep</code>: read every document and keep the ones that contain your words. For 1,000 documents that is fine. For 10 billion it is hopeless. Say one machine can read 1 GB of text per second. The handbook assumes about 500 KB of text per page, so 10 billion pages hold 5 PB (5,000,000 GB). Reading 5,000,000 GB at 1 GB/s takes 5,000,000 seconds: about 58 days, for one query.</p>
+
+  <div class="story"><p>Think of a thick textbook. If you want every page that mentions &ldquo;photosynthesis&rdquo;, you do not read the book from cover to cover. You turn to the <b>index at the back</b>: &ldquo;photosynthesis &hellip; 12, 48, 213&rdquo;. Someone did the hard work once, when the book was printed, so every reader can find pages in seconds. A search engine builds the same kind of back-of-book index, only for 10 billion &ldquo;pages&rdquo;, and it must also decide which of the matching pages you will find most useful.</p></div>
+
+  <p>That back-of-book index is called an <b>inverted index</b>. It maps each word (a <b>term</b>) to the list of documents that contain it. That list is a <b>posting list</b>. Finding the documents for a term becomes one lookup instead of a full scan.</p>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 270" role="img" aria-label="Three documents are turned into an inverted index that maps each term to the documents containing it">
+      <defs><marker id="se-a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="120" y="24" text-anchor="middle" class="d-th">DOCUMENTS (forward view)</text>
+      <rect x="20" y="40" width="200" height="52" rx="10" class="d-box"/><text x="32" y="62" class="d-tb">doc 1</text><text x="32" y="82" class="d-ts">raft is a consensus protocol</text>
+      <rect x="20" y="108" width="200" height="52" rx="10" class="d-box"/><text x="32" y="130" class="d-tb">doc 2</text><text x="32" y="150" class="d-ts">paxos consensus explained</text>
+      <rect x="20" y="176" width="200" height="52" rx="10" class="d-box"/><text x="32" y="198" class="d-tb">doc 3</text><text x="32" y="218" class="d-ts">raft boats on a river</text>
+      <line x1="232" y1="134" x2="318" y2="134" class="d-hue" marker-end="url(#se-a1)"/>
+      <text x="275" y="122" text-anchor="middle" class="d-ts">indexer</text>
+      <text x="490" y="24" text-anchor="middle" class="d-th">INVERTED INDEX (term → posting list)</text>
+      <rect x="330" y="40" width="330" height="190" rx="12" class="d-soft"/>
+      <text x="350" y="70" class="d-tm">consensus</text><text x="470" y="70" class="d-t">→ doc 1, doc 2</text>
+      <text x="350" y="100" class="d-tm">paxos</text><text x="470" y="100" class="d-t">→ doc 2</text>
+      <text x="350" y="130" class="d-tm">protocol</text><text x="470" y="130" class="d-t">→ doc 1</text>
+      <text x="350" y="160" class="d-tm">raft</text><text x="470" y="160" class="d-t">→ doc 1, doc 3</text>
+      <text x="350" y="190" class="d-tm">river</text><text x="470" y="190" class="d-t">→ doc 3</text>
+      <text x="350" y="218" class="d-ts">query &ldquo;raft consensus&rdquo; = intersect lists → doc 1</text>
+      <text x="340" y="256" text-anchor="middle" class="d-ts">Built once at index time; every query is then a few list lookups and an intersection.</text>
+    </svg>
+    <figcaption>An inverted index flips &ldquo;document → words&rdquo; into &ldquo;word → documents&rdquo;. The query &ldquo;raft consensus&rdquo; only has to intersect two short lists.</figcaption>
+  </figure>
+
+  <h3>Finding is easy; ordering is hard</h3>
+  <p>The inverted index answers &ldquo;which documents match?&rdquo;. For a popular query that can be millions of pages. The user only looks at ten. So the real work is <b>ranking</b>: which ten matter most?</p>
+  <ul>
+    <li>A cheap word-counting scorer called <b>BM25</b> is fast, but it only sees words, not meaning. It cannot tell &ldquo;apple fruit&rdquo; from &ldquo;Apple Inc.&rdquo;.</li>
+    <li>A neural language model such as <b>BERT</b> understands meaning, but the handbook puts its cost at about 50 ms per document on a TPU (Google&rsquo;s AI chip). Scoring all 10 billion documents that way would take 10,000,000,000 &times; 0.05 s = 500,000,000 seconds, almost 16 years, for one query.</li>
+  </ul>
+  <p>Score nothing neurally and quality drops back to what search looked like in 1998. Score everything neurally and the query never finishes.</p>
+
+  <div class="note key"><span class="k">The idea that unlocks the design</span><p>Use a <b>cascade</b>. Each stage looks at roughly ten times fewer documents than the one before, and is allowed to spend roughly ten times more per document. Cheap BM25 runs over billions of index entries and keeps about 1,000. A blend of extra signals (PageRank, freshness, click-through rate) keeps about 100. A neural model picks the final 10. The total stays under 200 ms. The handbook&rsquo;s point: that ratio between stages, not any single model, <em>is</em> the architecture.</p></div>
+
+  <h3>Why it is hard, in one list</h3>
+  <ul>
+    <li><b>Size.</b> The index (about 1 PB) cannot fit on one machine, so it must be split into <b>shards</b> and every query must ask many machines.</li>
+    <li><b>Speed.</b> 100,000 queries per second, each answered under 200 ms at the 99th percentile.</li>
+    <li><b>The slowest machine decides.</b> If one query asks 100 machines, it must wait for the slowest one. Rare slowdowns become common (<a href="#search-engine--ch9">Chapter 9</a>).</li>
+    <li><b>Quality versus cost.</b> Better ranking costs GPUs. The cascade decides how much you pay.</li>
+    <li><b>Freshness.</b> News must be searchable in minutes, while rebuilding a 10-billion-page index takes much longer.</li>
+  </ul>
+  <div class="note interview"><span class="k">Interview angle</span><p>Open with the two questions: &ldquo;Which documents contain these terms? Which ten should rank first?&rdquo; Then say the first is solved by a sharded inverted index and the second by a ranking cascade. That one sentence shows the interviewer you know where the difficulty is.</p></div>
+</section>
+
+
+<section class="chapter" id="search-engine--ch2" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">02</div><div class="ch-label">Vocabulary</div><h2>Words you need first</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>A short glossary of every building block this lesson uses</li><li>Links to the foundations lessons where each block is taught from scratch</li></ul></div>
+  <p>Skim this list now and come back when a word feels unfamiliar. Each building block links to the foundations lesson that explains it in depth.</p>
+  <div class="tbl"><table>
+    <tr><th>Word</th><th>Plain meaning</th><th>Learn more</th></tr>
+    <tr><td><b>Document</b></td><td>One web page (its text, title, URL and some facts about it).</td><td>&mdash;</td></tr>
+    <tr><td><b>Term</b></td><td>A word after cleaning (lowercased, maybe shortened to its root, e.g. &ldquo;running&rdquo; → &ldquo;run&rdquo;).</td><td>&mdash;</td></tr>
+    <tr><td><b>Inverted index</b> / <b>posting list</b></td><td>Map from each term to the list (posting list) of documents containing it, often with how many times and at which positions.</td><td><a href="#search-engine--ch8">Ch 8</a></td></tr>
+    <tr><td><b>Shard</b></td><td>One slice of a big dataset, stored on its own machine(s). Splitting data this way is <b>sharding</b> (also called partitioning).</td><td><a href="#blocks-data">Storing data</a></td></tr>
+    <tr><td><b>Replica</b></td><td>An extra copy of a shard on another machine, so a crash loses nothing and reads can be spread out (<b>replication</b>).</td><td><a href="#blocks-data">Storing data</a></td></tr>
+    <tr><td><b>Fan-out</b> / <b>scatter-gather</b></td><td>Sending one request to many machines at once (scatter), then collecting and combining their answers (gather).</td><td><a href="#search-engine--ch9">Ch 9</a></td></tr>
+    <tr><td><b>Merger</b> (aggregator, root)</td><td>The service that gathers each shard&rsquo;s best results and keeps the global best.</td><td><a href="#search-engine--ch7">Ch 7</a></td></tr>
+    <tr><td><b>p50 / p99 latency</b></td><td>The time under which 50% / 99% of requests finish. p99 = 200 ms means only 1 request in 100 takes longer.</td><td><a href="#numbers-and-estimation">Numbers</a></td></tr>
+    <tr><td><b>QPS</b></td><td>Queries per second. Also written RPS (requests per second).</td><td><a href="#numbers-and-estimation">Numbers</a></td></tr>
+    <tr><td><b>Cache</b> / <b>TTL</b></td><td>A fast store of recent answers; TTL (time to live) is how long an entry stays before it expires.</td><td><a href="#blocks-traffic">Traffic and caching</a></td></tr>
+    <tr><td><b>Load balancer</b></td><td>Spreads incoming requests across many identical servers.</td><td><a href="#blocks-traffic">Traffic and caching</a></td></tr>
+    <tr><td><b>CDN</b> (edge cache)</td><td>Servers close to users that keep copies of popular responses.</td><td><a href="#blocks-traffic">Traffic and caching</a></td></tr>
+    <tr><td><b>Queue / stream</b> (Kafka)</td><td>A durable log where producers append messages and consumers read them later, at their own pace.</td><td><a href="#blocks-async">Async and files</a></td></tr>
+    <tr><td><b>Object store</b> (S3)</td><td>Cheap storage for huge numbers of files (blobs), addressed by a key.</td><td><a href="#blocks-async">Async and files</a></td></tr>
+    <tr><td><b>BM25</b></td><td>A classic formula that scores how well a document&rsquo;s words match the query.</td><td><a href="#search-engine--ch10">Ch 10</a></td></tr>
+    <tr><td><b>PageRank</b></td><td>A score of how &ldquo;important&rdquo; a page is, based on which pages link to it.</td><td><a href="#search-engine--ch10">Ch 10</a></td></tr>
+    <tr><td><b>CTR</b></td><td>Click-through rate: clicks divided by times shown.</td><td><a href="#search-engine--ch11">Ch 11</a></td></tr>
+    <tr><td><b>Re-ranker</b> / <b>cascade</b></td><td>A more expensive model that re-orders a short list; a chain of ever-more-expensive rankers on ever-shorter lists.</td><td><a href="#search-engine--ch11">Ch 11</a></td></tr>
+    <tr><td><b>Hedged request</b></td><td>If a reply is late, send the same request to a second copy and take whichever answers first.</td><td><a href="#search-engine--ch9">Ch 9</a></td></tr>
+    <tr><td><b>Segment</b></td><td>An immutable (never edited) chunk of an index file. New data makes new segments; old ones are merged in the background.</td><td><a href="#search-engine--ch8">Ch 8</a></td></tr>
+    <tr><td><b>Idempotent</b></td><td>Safe to repeat: doing it twice has the same effect as doing it once.</td><td><a href="#blocks-async">Async and files</a></td></tr>
+  </table></div>
+  <div class="note tip"><span class="k">Related lessons</span><p>This design sits on top of two others in this topic: <a href="#web-crawler">the web crawler</a> (which fetches the pages) and <a href="#search-autocomplete">search autocomplete</a> (which suggests queries as you type). The RAG version of search, where an LLM writes an answer from the top results, is in <a href="#enterprise-rag">Design enterprise RAG search</a>. The logging lesson uses the same inverted index and BM25 for logs: <a href="#logging-platform">Design a logging platform</a>.</p></div>
+</section>
+
+
+<section class="chapter" id="search-engine--ch3" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">03</div><div class="ch-label">Scope</div><h2>Requirements: what we build and what we skip</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The clarifying questions to ask first, with the answers we assume</li><li>Functional requirements from the handbook and from HLD Arena</li><li>Non-functional requirements as hard numbers</li><li>What is out of scope</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/search-engine/#requirements">Read · HLD 8.53 Requirements</a></div>
+
+  <h3>Clarifying questions</h3>
+  <p>Before drawing anything, ask questions. Each answer removes a whole family of designs.</p>
+  <div class="tbl"><table>
+    <tr><th>Question</th><th>Assumed answer</th><th>Why it matters</th></tr>
+    <tr><td>Web-scale (Google, Brave) or vertical (shop, legal)?</td><td>Web-scale: 10B documents, open web, all languages</td><td>Drives shard count and the whole capacity plan</td></tr>
+    <tr><td>Ranking: classical, neural or both?</td><td>A cascade: BM25 first, neural re-ranker last</td><td>Decides GPU cost and the latency budget</td></tr>
+    <tr><td>How fresh must results be?</td><td>Minutes for news, hours for general web, days for the long tail</td><td>Forces a separate fast &ldquo;hot&rdquo; index</td></tr>
+    <tr><td>Personalisation?</td><td>Only location and language; no per-user click history (privacy-first, like Brave or DuckDuckGo)</td><td>Results can be cached and shared between users</td></tr>
+    <tr><td>Query types?</td><td>Natural language, boolean, and operators such as <code>site:</code> and <code>filetype:</code></td><td>The query parser must understand operators</td></tr>
+    <tr><td>Verticals on day one?</td><td>Text only. Images, video and news are separate pipelines sharing the front end</td><td>Keeps the core design focused</td></tr>
+  </table></div>
+
+  <h3>Functional requirements</h3>
+  <p>From the handbook:</p>
+  <ol>
+    <li>Crawl and parse the open web (handled by <a href="#web-crawler">the crawler</a>).</li>
+    <li>Build and serve a sharded inverted index over 10B documents.</li>
+    <li>Answer boolean and natural-language queries with ranked results.</li>
+    <li>Rank with BM25 + PageRank + a neural re-ranker, in a cascade.</li>
+    <li>Generate a snippet per result, with the query terms highlighted.</li>
+    <li>Suggest related queries and autocomplete (see <a href="#search-autocomplete">search autocomplete</a>).</li>
+  </ol>
+  <p>HLD Arena&rsquo;s HLD-409 phrases the serving tier as four requirements, which we solve fully in <a href="#search-engine--ch16">Chapter 16</a>:</p>
+  <ul>
+    <li><b>FR-1</b> <code>GET /search?q={query_hash}</code> serves the top 10 ranked web + fresh-news results under 65 ms p99.</li>
+    <li><b>FR-2</b> <code>POST /index/fresh</code> commits breaking-news crawled documents into the real-time in-memory index.</li>
+    <li><b>FR-3</b> <code>PATCH</code> and <code>DELETE /search/{query_hash}</code> update, revoke or delete entries, with a bounded TTL or explicit cache/index invalidation.</li>
+    <li><b>FR-4</b> Survive index leaves that become 8&times; slower than normal (&ldquo;stragglers&rdquo;), using hedged or circuit-broken timeouts and multi-tier query caches.</li>
+  </ul>
+
+  <h3>Non-functional requirements</h3>
+  <div class="tbl"><table>
+    <tr><th>Quality</th><th>Target</th><th>Plain meaning</th></tr>
+    <tr><td>Load</td><td>100K QPS sustained, 300K peak</td><td>About Google&rsquo;s real volume; peaks are 3&times; the average</td></tr>
+    <tr><td>Latency</td><td>p50 &lt; 100 ms, p99 &lt; 200 ms end to end</td><td>Half the queries under 0.1 s; 99 in 100 under 0.2 s</td></tr>
+    <tr><td>Availability</td><td>99.99% on the read path</td><td>At most about 52 minutes of failed search per year (0.0001 &times; 525,600 min)</td></tr>
+    <tr><td>Freshness</td><td>&lt; 1 hour for news, &lt; 1 week for the long tail</td><td>How old the newest version of a page in the index may be</td></tr>
+    <tr><td>Shard balance</td><td>Within 10% of uniform</td><td>No shard holds much more than its fair share</td></tr>
+    <tr><td>Fault tolerance</td><td>Tolerate 1&ndash;2 slow shards without breaking the SLO</td><td>A slow machine must not slow every query</td></tr>
+  </table></div>
+  <p>An <b>SLO</b> (service level objective) is the target we promise ourselves, such as &ldquo;p99 under 200 ms&rdquo;.</p>
+
+  <h3>Out of scope</h3>
+  <ul>
+    <li>The crawler internals (URL frontier, politeness, dedup): see <a href="#web-crawler">Design a web crawler</a>.</li>
+    <li>Autocomplete internals: see <a href="#search-autocomplete">Design search autocomplete</a>.</li>
+    <li>Image, video and news verticals, ads and the knowledge graph (we touch them in the interview follow-ups).</li>
+    <li>Per-user personalisation from click history.</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="search-engine--ch4" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">04</div><div class="ch-label">Estimates</div><h2>Back-of-the-envelope numbers, worked</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Storage for 10B documents and their index</li><li>Shard and replica counts</li><li>Query load, fan-out load and peak factor</li><li>Bandwidth, cache size and the PageRank graph</li><li>One handbook number worth questioning</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/search-engine/#capacity-estimation">Read · HLD 8.53 Capacity estimation</a></div>
+  <p>Estimates tell you which parts are big enough to need special care. If you have never done this, the method is in <a href="#numbers-and-estimation">Numbers, latency and estimation</a>. Here is every handbook figure, worked out step by step.</p>
+
+  <h3>Storage</h3>
+  <ol class="steps">
+    <li><b>Documents:</b> 10 billion (the design target).</li>
+    <li><b>Text per document:</b> the handbook assumes 500 KB of compressed extracted text (HTML stripped, boilerplate such as menus removed).</li>
+    <li><b>Content store:</b> 10,000,000,000 &times; 500 KB = 5,000,000,000,000 KB = <b>5 PB</b>. This lives in object storage (S3), not in the serving index.</li>
+    <li><b>Inverted index:</b> about <b>1 PB</b>, including term positions (needed for phrase queries and snippets).</li>
+    <li><b>Shards:</b> if one shard holds 100 million documents, 10B &divide; 100M = <b>100 shards</b>. Each shard holds about 1 PB &divide; 100 = 10 TB of index.</li>
+    <li><b>Replicas:</b> 3 copies of each shard = 100 &times; 3 = <b>300 serving nodes minimum</b>. Index storage on disk: 1 PB &times; 3 = 3 PB.</li>
+  </ol>
+  <div class="note careful"><span class="k">Sanity check a number</span><p>The handbook cites Common Crawl&rsquo;s February&ndash;March 2024 crawl: 3.16 billion pages in 424 TiB. 424 TiB &divide; 3.16B &asymp; 466,000,000,000,000 bytes &divide; 3,160,000,000 &asymp; <b>147 KB per page</b>, and that is <em>raw</em> archive data. So 500 KB of <em>compressed extracted text</em> per page is very generous. Treat 5 PB as an upper bound. In an interview, saying &ldquo;this assumption looks high; the real figure is probably 3&ndash;10&times; smaller, and the design does not change&rdquo; is a senior-level move.</p></div>
+
+  <h3>Queries</h3>
+  <ol class="steps">
+    <li><b>Average QPS:</b> Google handles about 8.5 billion queries a day. 8,500,000,000 &divide; 86,400 seconds &asymp; <b>98,400 QPS</b>, so the handbook&rsquo;s round 100K QPS is right.</li>
+    <li><b>Peak:</b> 3&times; average = <b>300K QPS</b>.</li>
+    <li><b>Read : write ratio</b> about 100 : 1. Reads are queries; writes are pages the crawler re-indexes.</li>
+    <li><b>Fan-out:</b> every query is sent to every shard, so one query = <b>100 shard requests</b> (101 with the hot news shard). 100K QPS &times; 100 = 10 million shard requests per second.</li>
+    <li><b>After the result cache</b> (next step) absorbs 30%, 70K QPS reach the shards: 70,000 &times; 101 &asymp; 7.1 million shard requests per second. Each shard sees 70K QPS, so each of its 3 replicas serves about 23,300 QPS. That is a lot for one machine, which is why real fleets run far more than 3 replicas and why the handbook doubles replicas at 10&times; load (<a href="#search-engine--ch13">Chapter 13</a>).</li>
+  </ol>
+
+  <h3>Cache, bandwidth and the link graph</h3>
+  <div class="tbl"><table>
+    <tr><th>Quantity</th><th>Working</th><th>Result</th></tr>
+    <tr><td>Result cache size</td><td>Top 1% of queries (&ldquo;head queries&rdquo;) are about 30% of traffic. One cached SERP = 10 results &times; 2 KB = 20 KB. A 100 GB cache &divide; 20 KB</td><td>about <b>5 million</b> cached result pages, 5-minute TTL</td></tr>
+    <tr><td>Load the cache removes</td><td>30% of 100K QPS</td><td><b>30K QPS</b> never touch the shards</td></tr>
+    <tr><td>Egress bandwidth</td><td>100K QPS &times; 10 results &times; 2 KB per snippet</td><td><b>2 GB/s</b> out of the serving fleet (16 Gbit/s)</td></tr>
+    <tr><td>PageRank graph edges</td><td>10B pages &times; ~30 outgoing links each</td><td><b>300 billion</b> edges</td></tr>
+    <tr><td>PageRank graph size</td><td>Stored as adjacency lists, each edge is one 4-byte target id: 300B &times; 4 bytes</td><td><b>~1.2 TB</b> (fits on one big machine&rsquo;s disk; spread over a cluster to compute)</td></tr>
+    <tr><td>PageRank recompute</td><td>Weekly batch on a Pregel/Giraph-style graph cluster</td><td>~8 hours for 300B edges</td></tr>
+  </table></div>
+  <div class="note key"><span class="k">What the numbers tell us</span><ul><li>The index is too big for one machine → <b>shard</b> it (<a href="#search-engine--ch8">Ch 8</a>).</li><li>Every query touches every shard → <b>tail latency</b> is the main enemy (<a href="#search-engine--ch9">Ch 9</a>).</li><li>30% of traffic repeats → a <b>result cache</b> pays for itself.</li><li>Neural scoring is expensive → limit it with a <b>cascade</b> (<a href="#search-engine--ch11">Ch 11</a>).</li></ul></div>
+</section>
+
+
+<section class="chapter" id="search-engine--ch5" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">05</div><div class="ch-label">Interface</div><h2>API design</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The search, suggest and feedback endpoints</li><li>Pagination, rate limiting and the cache key</li><li>The extra write and admin endpoints the Arena problem asks for</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/search-engine/#api-design">Read · HLD 8.53 API design</a></div>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Runs a search and returns one page of ranked results, plus spelling suggestions and related queries.</p>
+    <div class="code"><pre><code>GET /v1/search?q=distributed+consensus&amp;page=1&amp;limit=10&amp;locale=en
+Headers: X-Request-ID: 7f3a...   X-Region: eu-west
+
+200 OK
+{
+  "results": [
+    {"url": "https://raft.github.io/", "title": "The Raft Consensus Algorithm",
+     "snippet": "Raft is a &lt;b&gt;consensus&lt;/b&gt; algorithm designed to be easy to understand...",
+     "score": 0.94}
+  ],
+  "total_estimated": 42000000,
+  "corrections": {"did_you_mean": null},
+  "related_queries": ["raft consensus", "paxos algorithm"],
+  "latency_ms": 87
+}
+Errors: 429 rate limited, 503 degraded</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>q</dt><dd>the raw query text, URL-encoded (spaces become <code>+</code>)</dd>
+      <dt>page, limit</dt><dd>which page and how many results (10 is the classic SERP)</dd>
+      <dt>locale</dt><dd>the user&rsquo;s language; it changes tokenisation and ranking</dd>
+      <dt>X-Request-ID</dt><dd>a unique id that follows the request through every service, so logs can be joined</dd>
+      <dt>X-Region</dt><dd>where the user is, for local results and to pick the nearest data centre</dd>
+      <dt>total_estimated</dt><dd>&ldquo;about 42,000,000 results&rdquo;: an estimate, never an exact count (counting exactly would mean scanning every match)</dd>
+      <dt>503 degraded</dt><dd>the system is overloaded; better to fail fast than make the user wait</dd>
+    </dl>
+    <p class="result"><b>So:</b> one call gives everything the result page needs. <code>&lt;b&gt;</code> tags in the snippet mark the highlighted query words.</p>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Suggests completions as the user types, and records clicks so the ranker can learn.</p>
+    <div class="code"><pre><code>GET /v1/suggest?q=distrib&amp;locale=en&amp;limit=10
+  → 200 {"suggestions": ["distributed systems", "distributed consensus", ...]}
+
+POST /v1/feedback
+  {"query_id": "q_81c2", "clicked_url": "https://raft.github.io/", "position": 3}
+  → 204 No Content</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>/v1/suggest</dt><dd>the autocomplete endpoint; its design is a separate lesson (<a href="#search-autocomplete">autocomplete</a>)</dd>
+      <dt>/v1/feedback</dt><dd>a click event. It becomes a <b>CTR</b> signal for offline ranker training, never used live without debiasing (<a href="#search-engine--ch11">Ch 11</a>)</dd>
+      <dt>position</dt><dd>where the clicked result was shown; needed because higher positions get more clicks whatever their quality</dd>
+    </dl>
+  </div>
+
+  <h3>Rules around the API</h3>
+  <ul>
+    <li><b>Pagination:</b> cursor-based. Page 2 and later re-run the query with an offset. No deep paging beyond page 5, because every extra page means each shard must return more candidates.</li>
+    <li><b>Rate limiting:</b> a per-IP <b>token bucket</b>, 100 QPS per client, to stop scrapers (see <a href="#rate-limiter">Design a rate limiter</a>).</li>
+    <li><b>Cache key:</b> <code>(normalized_query, locale, region)</code>. Because there is no per-user personalisation, two users in the same region asking the same normalised query get the same cached answer.</li>
+  </ul>
+
+  <h3>Write and admin endpoints (the Arena version)</h3>
+  <p>HLD-409 adds endpoints for fresh news and for managing cached results. We use them in <a href="#search-engine--ch16">Chapter 16</a>.</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Pushes breaking-news documents into the hot index, and lets operators override or remove a cached result for a query.</p>
+    <div class="code"><pre><code>POST /index/fresh
+  {"docs": [{"doc_id": "n_99812", "url": "https://news.example/quake",
+             "title": "Earthquake hits ...", "body": "...", "published_at": 1733390000}]}
+  → 202 Accepted {"accepted": 1, "visible_within_ms": 5000}
+
+PATCH /search/{query_hash}
+  {"pin": ["n_99812"], "ttl_s": 300}           → 200 {"version": 42}
+DELETE /search/{query_hash}                     → 204 (cache entry purged everywhere)</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>202 Accepted</dt><dd>&ldquo;safely stored, not yet searchable&rdquo;. The document is durable in a queue and becomes visible within 5 seconds</dd>
+      <dt>doc_id</dt><dd>the producer&rsquo;s id. Re-sending the same id overwrites rather than duplicates, so the call is <b>idempotent</b></dd>
+      <dt>query_hash</dt><dd>a hash of the normalised query + locale + region: the same thing as the cache key</dd>
+      <dt>pin, ttl_s</dt><dd>force a result into a query&rsquo;s answer, for at most <code>ttl_s</code> seconds (a bounded TTL)</dd>
+      <dt>DELETE</dt><dd>removes the cached answer from every cache tier so the next query is recomputed</dd>
+    </dl>
+  </div>
+</section>
+
+
+<section class="chapter" id="search-engine--ch6" style="--hue:var(--c6)">
+  <div class="ch-head"><div class="ch-num">06</div><div class="ch-label">Storage</div><h2>Data model: four stores, four jobs</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The inverted index per shard, and how its lists are compressed</li><li>The document store, the PageRank table and the query log</li><li>Which database fits each, its partition key, and why</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/search-engine/#data-model">Read · HLD 8.53 Data model</a></div>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Describes the four data sets the engine keeps, how each is split, and what feeds what. (Schema adapted from HLD Handbook, CC BY-SA 4.0.)</p>
+    <div class="code"><pre><code>-- 1. Inverted index (per shard, Lucene-style segments)
+term -&gt; posting_list[(doc_id, term_freq, positions[])]
+  Sharded by: doc_id range (each shard holds 100M docs)
+  Compression: PForDelta on doc_id gaps, vbyte on positions
+
+-- 2. Document store (S3 + metadata DB)
+doc_id -&gt; {url, title, crawled_html, extracted_text, lang, last_modified}
+  Partition key: doc_id
+
+-- 3. PageRank table (global, versioned)
+doc_id -&gt; {pagerank_score: float32, version: int}
+  Joined into each shard at segment-build time
+
+-- 4. Query log (Kafka topic, 30-day retention)
+{query, locale, timestamp, clicked_results[], session_id}
+  Feeds: ranker training, related-query mining, autocomplete</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>term_freq</dt><dd>how many times the term appears in that document; BM25 needs it</dd>
+      <dt>positions[]</dt><dd>word offsets of each occurrence; needed for phrase queries (&ldquo;new york&rdquo; as neighbours) and snippet highlighting</dd>
+      <dt>doc_id range</dt><dd>shard 0 holds docs 0&ndash;99,999,999, shard 1 the next 100M, and so on. In practice ids are assigned by hash so new pages spread evenly</dd>
+      <dt>float32, version</dt><dd>4 bytes per page: 10B &times; 4 B = 40 GB, small enough to copy into every index build</dd>
+      <dt>30-day retention</dt><dd>Kafka keeps the click log a month, long enough for weekly ranker training</dd>
+    </dl>
+  </div>
+
+  <h3>How a posting list gets small: gap encoding</h3>
+  <p>Posting lists are sorted by <code>doc_id</code>. Instead of storing the ids, store the <b>gaps</b> between them. Gaps are small numbers, and small numbers need few bytes.</p>
+  <div class="term">
+    <p class="does"><span class="tag">Worked example</span>Encode the posting list for one term with delta (gap) coding and variable-byte (vbyte) coding.</p>
+    <div class="code"><pre><code>doc ids:   1000   1003   1010   1500
+gaps:      1000      3      7    490     (each id minus the previous one)
+
+vbyte: 7 data bits per byte, high bit = "more bytes follow"
+  1000 = 0b1111101000  -&gt; 2 bytes
+     3                 -&gt; 1 byte
+     7                 -&gt; 1 byte
+   490 = 0b111101010   -&gt; 2 bytes
+total: 6 bytes   (vs 4 ids x 4 bytes = 16 bytes as plain int32)</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>delta coding</dt><dd>store differences, not values; long lists of common terms have tiny gaps</dd>
+      <dt>vbyte</dt><dd>variable-byte: numbers under 128 take 1 byte, under 16,384 take 2 bytes</dd>
+      <dt>PForDelta</dt><dd>&ldquo;patched frame of reference&rdquo;: packs a block of 128 gaps using the bit width most of them need, and stores the few large ones separately. Faster to decode than vbyte, which matters when scanning billions of entries</dd>
+    </dl>
+    <p class="result"><b>So:</b> 16 bytes shrink to 6. Across a 1 PB index this is the difference between &ldquo;fits on SSD with hot parts in RAM&rdquo; and &ldquo;does not fit&rdquo;.</p>
+  </div>
+
+  <h3>Why each store is what it is</h3>
+  <div class="tbl"><table>
+    <tr><th>Data</th><th>Store</th><th>Partition key</th><th>Why</th></tr>
+    <tr><td>Inverted index</td><td>Custom Lucene-style segment files on local SSD of each index node</td><td><code>doc_id</code> (range or hash)</td><td>Needs term → list lookups at memory speed; no general database is fast enough at this size</td></tr>
+    <tr><td>Documents</td><td>S3 for raw HTML and text; a key-value metadata DB (Bigtable-style) for url, title, lang</td><td><code>doc_id</code></td><td>Huge (5 PB), read by key only (snippets for the final 10), written by the crawler</td></tr>
+    <tr><td>PageRank</td><td>Versioned table, recomputed weekly</td><td><code>doc_id</code></td><td>Query-independent, so pre-joined into segments at build time: zero cost at query time</td></tr>
+    <tr><td>Query log</td><td>Kafka topic, 30 days</td><td>by session or query hash</td><td>Append-only event stream consumed by many offline jobs</td></tr>
+  </table></div>
+  <p>There is no SQL database on the hot path. Nothing here needs joins or multi-row transactions; everything is &ldquo;look up by key&rdquo; or &ldquo;scan a list&rdquo;. For the general SQL vs NoSQL choice, see <a href="#blocks-data">Storing data</a>.</p>
+</section>
+
+
+<section class="chapter" id="search-engine--ch7" style="--hue:var(--c7)">
+  <div class="ch-head"><div class="ch-num">07</div><div class="ch-label">Big picture</div><h2>High-level architecture and the life of a query</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The three halves of the system: offline indexing, streaming indexing, serving</li><li>The write path: from crawled page to searchable segment</li><li>The read path: from query to ten ranked links, step by step</li><li>The streaming path that keeps news fresh</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/search-engine/#high-level-architecture">Read · HLD 8.53 Architecture</a></div>
+
+  <div class="story"><p>Picture a newspaper. A big team spends days writing in-depth reference articles (the <em>offline</em> index). A small, fast newsroom writes breaking stories within minutes (the <em>streaming</em> index). At the front desk, a librarian takes your question, checks the folder of answers she gave today (the <em>cache</em>), and if it is not there, asks every archive room at once, then picks the best answers from what comes back (the <em>serving</em> path).</p></div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 370" role="img" aria-label="Architecture: offline indexing lane, streaming lane and serving lane of a web search engine">
+      <defs><marker id="se-a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="20" y="22" class="d-th">OFFLINE INDEXING · days fresh</text>
+      <rect x="20" y="32" width="110" height="46" rx="10" class="d-box"/><text x="75" y="52" text-anchor="middle" class="d-tb">Crawler</text><text x="75" y="69" text-anchor="middle" class="d-ts">fetch pages</text>
+      <rect x="150" y="32" width="110" height="46" rx="10" class="d-box"/><text x="205" y="52" text-anchor="middle" class="d-tb">Parser</text><text x="205" y="69" text-anchor="middle" class="d-ts">strip boilerplate</text>
+      <rect x="280" y="32" width="110" height="46" rx="10" class="d-soft"/><text x="335" y="52" text-anchor="middle" class="d-tb">Indexer</text><text x="335" y="69" text-anchor="middle" class="d-ts">build segments</text>
+      <rect x="420" y="32" width="130" height="46" rx="10" class="d-box"/><text x="485" y="52" text-anchor="middle" class="d-tb">PageRank</text><text x="485" y="69" text-anchor="middle" class="d-ts">weekly batch</text>
+      <line x1="130" y1="55" x2="148" y2="55" class="d-line" marker-end="url(#se-a2)"/>
+      <line x1="260" y1="55" x2="278" y2="55" class="d-line" marker-end="url(#se-a2)"/>
+      <line x1="420" y1="55" x2="392" y2="55" class="d-line" marker-end="url(#se-a2)"/>
+      <text x="20" y="112" class="d-th">STREAMING · minutes fresh</text>
+      <rect x="20" y="122" width="110" height="46" rx="10" class="d-box"/><text x="75" y="142" text-anchor="middle" class="d-tb">Kafka</text><text x="75" y="159" text-anchor="middle" class="d-ts">fresh URLs</text>
+      <rect x="150" y="122" width="110" height="46" rx="10" class="d-box"/><text x="205" y="142" text-anchor="middle" class="d-tb">Hot pipeline</text><text x="205" y="159" text-anchor="middle" class="d-ts">Flink</text>
+      <rect x="420" y="122" width="130" height="46" rx="10" class="d-soft"/><text x="485" y="142" text-anchor="middle" class="d-tb">Hot shard</text><text x="485" y="159" text-anchor="middle" class="d-ts">news, minutes old</text>
+      <line x1="75" y1="78" x2="75" y2="120" class="d-line" marker-end="url(#se-a2)"/>
+      <line x1="130" y1="145" x2="148" y2="145" class="d-line" marker-end="url(#se-a2)"/>
+      <line x1="260" y1="145" x2="418" y2="145" class="d-line" marker-end="url(#se-a2)"/>
+      <line x1="335" y1="78" x2="335" y2="210" class="d-hue" marker-end="url(#se-a2)"/>
+      <text x="342" y="104" class="d-ts">segments</text>
+      <text x="20" y="200" class="d-th">SERVING · every query</text>
+      <rect x="20" y="212" width="80" height="50" rx="10" class="d-box"/><text x="60" y="242" text-anchor="middle" class="d-tb">User</text>
+      <rect x="115" y="212" width="120" height="50" rx="10" class="d-box"/><text x="175" y="233" text-anchor="middle" class="d-tb">Query router</text><text x="175" y="251" text-anchor="middle" class="d-ts">spell + expand</text>
+      <rect x="265" y="212" width="135" height="50" rx="10" class="d-soft"/><text x="332" y="233" text-anchor="middle" class="d-tb">Cold shard fleet</text><text x="332" y="251" text-anchor="middle" class="d-ts">100 × 3 replicas</text>
+      <rect x="420" y="212" width="110" height="50" rx="10" class="d-box"/><text x="475" y="233" text-anchor="middle" class="d-tb">Merger</text><text x="475" y="251" text-anchor="middle" class="d-ts">global top-100</text>
+      <rect x="550" y="212" width="130" height="50" rx="10" class="d-box"/><text x="615" y="233" text-anchor="middle" class="d-tb">Re-ranker</text><text x="615" y="251" text-anchor="middle" class="d-ts">ColBERT on GPU</text>
+      <line x1="100" y1="237" x2="113" y2="237" class="d-line" marker-end="url(#se-a2)"/>
+      <line x1="235" y1="237" x2="263" y2="237" class="d-line" marker-end="url(#se-a2)"/>
+      <line x1="400" y1="237" x2="418" y2="237" class="d-line" marker-end="url(#se-a2)"/>
+      <line x1="530" y1="237" x2="548" y2="237" class="d-line" marker-end="url(#se-a2)"/>
+      <line x1="475" y1="168" x2="475" y2="210" class="d-line" marker-end="url(#se-a2)"/>
+      <path d="M175,212 V186 H440 V170" class="d-line d-dash" marker-end="url(#se-a2)"/>
+      <rect x="115" y="290" width="120" height="44" rx="10" class="d-box"/><text x="175" y="309" text-anchor="middle" class="d-tb">Result cache</text><text x="175" y="326" text-anchor="middle" class="d-ts">100 GB, 5-min TTL</text>
+      <line x1="175" y1="264" x2="175" y2="288" class="d-line d-dash" marker-start="url(#se-a2)" marker-end="url(#se-a2)"/>
+      <rect x="550" y="290" width="130" height="44" rx="10" class="d-box"/><text x="615" y="309" text-anchor="middle" class="d-tb">Snippets</text><text x="615" y="326" text-anchor="middle" class="d-ts">for the final 10</text>
+      <line x1="615" y1="262" x2="615" y2="288" class="d-line" marker-end="url(#se-a2)"/>
+      <path d="M615,334 V354 H60 V264" class="d-hue" marker-end="url(#se-a2)"/>
+      <text x="380" y="347" text-anchor="middle" class="d-ts">SERP: 10 links with snippets</text>
+    </svg>
+    <figcaption>Offline indexing builds the big cold index; streaming builds a small hot index; the serving path checks the cache, fans out to both, merges, re-ranks and adds snippets. The dashed line is the router also asking the hot shard.</figcaption>
+  </figure>
+
+  <h3>Write path: from crawled page to searchable segment</h3>
+  <ol class="steps">
+    <li>The <b>crawler fleet</b> fetches pages and stores the raw HTML in S3.</li>
+    <li>The <b>parser</b> strips boilerplate (menus, footers, ads), extracts the text and detects the language.</li>
+    <li>The <b>indexer</b> turns batches of documents into <b>segments</b>: small, immutable inverted-index files, Lucene style. It never edits an old segment; it writes new ones.</li>
+    <li>In the background, small segments are <b>merged</b> into bigger ones (Elasticsearch&rsquo;s <code>max_merged_segment</code> defaults to 5 GB). Fewer segments means fewer files to search per query.</li>
+    <li><b>PageRank</b> scores (from the weekly batch) are copied into each segment at build time, so the query path never has to fetch them.</li>
+    <li>Finished segments are shipped to the replicas of the right shard, warmed up, and opened for queries.</li>
+  </ol>
+
+  <h3>Read path: from query to ten links</h3>
+  <ol class="steps">
+    <li>The query reaches the <b>query router</b> (after DNS and a <a href="#blocks-traffic">load balancer</a>).</li>
+    <li>The router <b>understands</b> the query: spell correction, synonym expansion, operator parsing (<a href="#search-engine--ch12">Ch 12</a>).</li>
+    <li>It checks the <b>result cache</b> with the key <code>(normalized_query, locale, region)</code>. On a hit, it returns immediately (about 30% of traffic).</li>
+    <li>On a miss, it <b>fans out</b> to all 100 cold shards plus the hot shard, in parallel.</li>
+    <li>Each shard intersects posting lists, scores matches with <b>BM25</b> plus the pre-joined signals, and returns its local <b>top 100</b>.</li>
+    <li>The <b>merger</b> combines 101 lists into a global top 100, hedging slow shards (<a href="#search-engine--ch9">Ch 9</a>).</li>
+    <li>The <b>neural re-ranker</b> on GPUs re-orders those 100 and keeps the best 10.</li>
+    <li>The <b>snippet generator</b> fetches the text of those 10 and picks the passage that best matches the query, with terms in bold.</li>
+    <li>The SERP goes back to the user and into the cache.</li>
+  </ol>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 395" role="img" aria-label="Sequence diagram of one query fanning out to all shards and being merged">
+      <defs><marker id="se-a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="14" width="90" height="32" rx="8" class="d-box"/><text x="55" y="35" text-anchor="middle" class="d-tb">Client</text>
+      <rect x="120" y="14" width="90" height="32" rx="8" class="d-box"/><text x="165" y="35" text-anchor="middle" class="d-tb">Router</text>
+      <rect x="230" y="14" width="90" height="32" rx="8" class="d-box"/><text x="275" y="35" text-anchor="middle" class="d-tb">Cache</text>
+      <rect x="340" y="14" width="90" height="32" rx="8" class="d-soft"/><text x="385" y="35" text-anchor="middle" class="d-tb">Shard 1</text>
+      <rect x="450" y="14" width="90" height="32" rx="8" class="d-soft"/><text x="495" y="35" text-anchor="middle" class="d-tb">Shard 100</text>
+      <rect x="560" y="14" width="120" height="32" rx="8" class="d-box"/><text x="620" y="35" text-anchor="middle" class="d-tb">Merger+ranker</text>
+      <line x1="55" y1="46" x2="55" y2="385" class="d-line d-dash"/>
+      <line x1="165" y1="46" x2="165" y2="385" class="d-line d-dash"/>
+      <line x1="275" y1="46" x2="275" y2="385" class="d-line d-dash"/>
+      <line x1="385" y1="46" x2="385" y2="385" class="d-line d-dash"/>
+      <line x1="495" y1="46" x2="495" y2="385" class="d-line d-dash"/>
+      <line x1="620" y1="46" x2="620" y2="385" class="d-line d-dash"/>
+      <line x1="55" y1="84" x2="163" y2="84" class="d-hue" marker-end="url(#se-a3)"/><text x="110" y="77" text-anchor="middle" class="d-ts">GET /search</text>
+      <text x="172" y="116" class="d-ts">parse + spell</text>
+      <line x1="165" y1="150" x2="273" y2="150" class="d-line" marker-end="url(#se-a3)"/><text x="220" y="143" text-anchor="middle" class="d-ts">lookup key</text>
+      <line x1="275" y1="180" x2="167" y2="180" class="d-line d-dash" marker-end="url(#se-a3)"/><text x="220" y="173" text-anchor="middle" class="d-ts">miss</text>
+      <line x1="165" y1="214" x2="383" y2="214" class="d-hue" marker-end="url(#se-a3)"/><text x="330" y="207" text-anchor="middle" class="d-ts">BM25 top-100</text>
+      <line x1="165" y1="244" x2="493" y2="244" class="d-hue" marker-end="url(#se-a3)"/><text x="440" y="237" text-anchor="middle" class="d-ts">… and all 100 at once</text>
+      <line x1="385" y1="282" x2="618" y2="282" class="d-line d-dash" marker-end="url(#se-a3)"/><text x="440" y="275" text-anchor="middle" class="d-ts">local top-100</text>
+      <line x1="495" y1="310" x2="618" y2="310" class="d-line d-dash" marker-end="url(#se-a3)"/><text x="556" y="303" text-anchor="middle" class="d-ts">local top-100</text>
+      <text x="612" y="338" text-anchor="end" class="d-ts">merge, hedge stragglers, re-rank to 10</text>
+      <line x1="620" y1="370" x2="57" y2="370" class="d-hue" marker-end="url(#se-a3)"/><text x="335" y="363" text-anchor="middle" class="d-ts">ranked SERP (10 links + snippets)</text>
+    </svg>
+    <figcaption>Every query fans out to every shard. The merger cannot answer until enough shards reply, which is why the slowest shard matters so much.</figcaption>
+  </figure>
+
+  <h3>Streaming path: news in minutes</h3>
+  <ol class="steps">
+    <li>The crawler publishes freshly fetched news URLs and pages to <b>Kafka</b>.</li>
+    <li>A <b>Flink</b> streaming job parses them and adds them to a small <b>hot shard</b> within minutes.</li>
+    <li>The router queries the hot shard alongside the cold ones; the merger takes the <b>union</b> of both result sets (if a page is in both, keep the newer copy).</li>
+    <li>Later, the next batch build absorbs these pages into the cold index and they age out of the hot one.</li>
+  </ol>
+  <div class="note interview"><span class="k">What to draw first</span><p>Draw the serving path first (User → Router → Cache → Shards → Merger → Re-ranker), then add the offline lane above it, then the streaming lane. Interviewers care most about the read path because it carries 100&times; more traffic than writes.</p></div>
+</section>
+
+
+<section class="chapter" id="search-engine--ch8" style="--hue:var(--c8)">
+  <div class="ch-head"><div class="ch-num">08</div><div class="ch-label">Deep dive 1</div><h2>Sharding the inverted index</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Two ways to split an index: by document or by term</li><li>Why Google-style engines split by document</li><li>How a shard answers a query: list intersection and a local top-K</li><li>How the merger combines 100 top-K lists</li><li>Segments, merges and warmers</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/search-engine/#sharded-inverted-index-and-parallel-query">Read · HLD 8.53 Sharded index</a></div>
+  <p>A 1 PB index does not fit in one machine&rsquo;s memory, so we must split it (<a href="#blocks-data">sharding basics</a>). The question is <em>how</em>. The answer decides whether a query hits one shard or all of them.</p>
+
+  <div class="story"><p>A library has a million books. Option one: split the <em>books</em> into 100 rooms, and give each room its own small catalogue. To find &ldquo;whales&rdquo;, you ask every room at once. Option two: one giant catalogue split by <em>letter</em>: room W holds every card for every word starting with W. Searching &ldquo;whales&rdquo; needs one room&hellip; but &ldquo;the&rdquo; is on every book, so room T is mobbed, and &ldquo;blue whales&rdquo; needs rooms B and W to compare their huge lists.</p></div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 290" role="img" aria-label="Document-sharded versus term-sharded inverted index">
+      <defs><marker id="se-a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="175" y="20" text-anchor="middle" class="d-th">DOCUMENT-SHARDED (chosen)</text>
+      <rect x="125" y="32" width="100" height="30" rx="8" class="d-box"/><text x="175" y="52" text-anchor="middle" class="d-t">query</text>
+      <line x1="160" y1="62" x2="70" y2="106" class="d-hue" marker-end="url(#se-a4)"/>
+      <line x1="175" y1="62" x2="175" y2="106" class="d-hue" marker-end="url(#se-a4)"/>
+      <line x1="190" y1="62" x2="280" y2="106" class="d-hue" marker-end="url(#se-a4)"/>
+      <rect x="22" y="108" width="96" height="86" rx="10" class="d-soft"/><text x="70" y="130" text-anchor="middle" class="d-tb">Shard 1</text><text x="70" y="150" text-anchor="middle" class="d-ts">docs 0–99M</text><text x="70" y="168" text-anchor="middle" class="d-ts">all terms</text><text x="70" y="186" text-anchor="middle" class="d-ts">10 TB</text>
+      <rect x="127" y="108" width="96" height="86" rx="10" class="d-soft"/><text x="175" y="130" text-anchor="middle" class="d-tb">Shard 2</text><text x="175" y="150" text-anchor="middle" class="d-ts">next 100M</text><text x="175" y="168" text-anchor="middle" class="d-ts">all terms</text><text x="175" y="186" text-anchor="middle" class="d-ts">10 TB</text>
+      <rect x="232" y="108" width="96" height="86" rx="10" class="d-soft"/><text x="280" y="130" text-anchor="middle" class="d-tb">Shard 100</text><text x="280" y="150" text-anchor="middle" class="d-ts">last 100M</text><text x="280" y="168" text-anchor="middle" class="d-ts">all terms</text><text x="280" y="186" text-anchor="middle" class="d-ts">10 TB</text>
+      <text x="175" y="226" text-anchor="middle" class="d-t">every query asks every shard</text>
+      <text x="175" y="248" text-anchor="middle" class="d-ts">a new page touches exactly one shard</text>
+      <text x="175" y="268" text-anchor="middle" class="d-ts">shards stay the same size</text>
+      <line x1="350" y1="30" x2="350" y2="275" class="d-line d-dash"/>
+      <text x="525" y="20" text-anchor="middle" class="d-th">TERM-SHARDED (rejected)</text>
+      <rect x="475" y="32" width="100" height="30" rx="8" class="d-box"/><text x="525" y="52" text-anchor="middle" class="d-t">query</text>
+      <line x1="510" y1="62" x2="420" y2="106" class="d-hue" marker-end="url(#se-a4)"/>
+      <line x1="525" y1="62" x2="525" y2="106" class="d-hue" marker-end="url(#se-a4)"/>
+      <rect x="372" y="108" width="96" height="86" rx="10" class="d-box"/><text x="420" y="130" text-anchor="middle" class="d-tb">Shard A</text><text x="420" y="150" text-anchor="middle" class="d-ts">terms a–h</text><text x="420" y="168" text-anchor="middle" class="d-ts">&ldquo;consensus&rdquo;</text><text x="420" y="186" text-anchor="middle" class="d-ts">all docs</text>
+      <rect x="477" y="108" width="96" height="86" rx="10" class="d-box"/><text x="525" y="130" text-anchor="middle" class="d-tb">Shard B</text><text x="525" y="150" text-anchor="middle" class="d-ts">terms i–s</text><text x="525" y="168" text-anchor="middle" class="d-ts">&ldquo;raft&rdquo;</text><text x="525" y="186" text-anchor="middle" class="d-ts">all docs</text>
+      <rect x="582" y="108" width="96" height="86" rx="10" class="d-box"/><rect x="582" y="108" width="96" height="86" rx="10" class="d-bad"/><text x="630" y="130" text-anchor="middle" class="d-tb">Shard C</text><text x="630" y="150" text-anchor="middle" class="d-ts">terms t–z</text><text x="630" y="168" text-anchor="middle" class="d-ts">&ldquo;the&rdquo;: HOT</text><text x="630" y="186" text-anchor="middle" class="d-ts">all docs</text>
+      <text x="525" y="226" text-anchor="middle" class="d-t">&ldquo;raft consensus&rdquo; needs A and B</text>
+      <text x="525" y="248" text-anchor="middle" class="d-ts">lists must be joined across shards</text>
+      <text x="525" y="268" text-anchor="middle" class="d-ts">common terms make one shard hot</text>
+    </svg>
+    <figcaption>Document sharding: every query fans out, but shards are even and indexing is local. Term sharding: fewer shards per query, but cross-shard joins and hot shards for common words.</figcaption>
+  </figure>
+
+  <div class="compare">
+    <div><h4>Document-sharded (Google&rsquo;s choice)</h4><ul><li>Each shard holds a horizontal slice of documents and a complete mini-index for them.</li><li>Every query fans out to all N shards; each returns a local top-K.</li><li>Shards are uniform in size; adding a page touches one shard.</li><li>Cost: N network calls per query, and the slowest shard decides latency.</li></ul></div>
+    <div><h4>Term-sharded</h4><ul><li>All postings of a term live on one shard.</li><li>A one-word query hits one shard: fast.</li><li>Multi-word queries need cross-shard joins of possibly huge lists: slow.</li><li>Words like &ldquo;the&rdquo; and &ldquo;is&rdquo; create hot shards; one new page updates hundreds of shards.</li></ul></div>
+  </div>
+  <p>Brin and Page&rsquo;s 1998 Google paper already split postings into &ldquo;barrels&rdquo;; modern engines (and Elasticsearch) shard by document. Assigning documents to shards by <b>hash of doc_id</b> keeps shards within the required 10% of uniform without any rebalancing effort.</p>
+
+  <h3>What happens inside one shard</h3>
+  <p>For the query &ldquo;raft consensus&rdquo;, the shard reads two posting lists and walks them together like a zipper, keeping documents present in both. Because lists are sorted by doc id, this takes one pass.</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Intersects two sorted posting lists in one pass, then keeps only the best K documents with a small heap.</p>
+    <div class="code"><pre><code>import heapq
+
+def intersect(a, b):            # a, b: sorted lists of doc ids
+    i = j = 0
+    out = []
+    while i &lt; len(a) and j &lt; len(b):
+        if a[i] == b[j]:
+            out.append(a[i]); i += 1; j += 1
+        elif a[i] &lt; b[j]:
+            i += 1
+        else:
+            j += 1
+    return out
+
+def shard_top_k(query_terms, index, k=100):
+    lists = sorted((index[t] for t in query_terms), key=len)  # shortest first
+    docs = lists[0]
+    for lst in lists[1:]:
+        docs = intersect(docs, lst)
+    heap = []                                # min-heap of (score, doc)
+    for d in docs:
+        s = bm25(query_terms, d) + 0.3 * pagerank(d)   # signals pre-joined
+        if len(heap) &lt; k:
+            heapq.heappush(heap, (s, d))
+        elif s &gt; heap[0][0]:
+            heapq.heapreplace(heap, (s, d))
+    return sorted(heap, reverse=True)</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>intersect</dt><dd>the zipper walk: advance whichever pointer has the smaller id; matching ids are kept. Cost = length of both lists</dd>
+      <dt>shortest first</dt><dd>start with the rarest term&rsquo;s list; every intersection can only shrink it</dd>
+      <dt>min-heap of size k</dt><dd>keeps the best 100 seen so far; a new doc only enters if it beats the worst one in the heap. Memory stays at 100 entries no matter how many docs match</dd>
+      <dt>0.3 * pagerank</dt><dd>an illustrative weight; real engines learn these weights (<a href="#search-engine--ch11">Ch 11</a>)</dd>
+    </dl>
+    <p class="result"><b>So:</b> each shard returns at most 100 (score, doc) pairs, a few kilobytes, however many millions of pages matched.</p>
+  </div>
+  <p>Real engines add tricks such as <b>skip pointers</b> (jump ahead in a long list instead of stepping one by one) and <b>early termination</b> (stop once no remaining doc could beat the heap&rsquo;s minimum), but the zipper and the heap are the core.</p>
+
+  <h3>The merger: 100 lists into one</h3>
+  <p>The merger receives 100 (or 101) sorted lists of 100 entries. It needs the global top 100. A heap over the heads of all lists does this in about 100 &times; log<sub>2</sub>(100) &asymp; 100 &times; 7 = 700 steps: microseconds. Merging is cheap; <em>waiting</em> for the lists is the expensive part (next chapter).</p>
+  <div class="note careful"><span class="k">BM25 across shards</span><p>BM25 uses the term&rsquo;s document frequency (how many documents contain it). Each shard only knows its own count. With hash-assigned documents and 100M docs per shard, local counts are close to the global ones, so scores are comparable. Small or skewed shards need global statistics (Elasticsearch offers a &ldquo;DFS&rdquo; query phase for this).</p></div>
+
+  <h3>Segments, merges and warmers</h3>
+  <p>A shard&rsquo;s index is a set of <b>immutable segments</b>. New documents go into new small segments; deletes are marked in a bitmap and physically removed when segments merge. Immutability makes caching easy (a segment never changes) and makes writes cheap, but creates two hazards the handbook calls out:</p>
+  <ul>
+    <li><b>Merge storms.</b> A cascade of large merges eats the CPU and disk the queries need. Fix: cap merge concurrency per shard and schedule big merges off-peak.</li>
+    <li><b>Cold cache after a merge.</b> A freshly merged segment is not yet in the operating system&rsquo;s page cache, so its first queries hit disk and are slow. Fix: <b>warmers</b> that pre-read hot terms before the segment receives live traffic.</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="search-engine--ch9" style="--hue:var(--c9)">
+  <div class="ch-head"><div class="ch-num">09</div><div class="ch-label">Deep dive 2</div><h2>Tail latency and hedged requests</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why asking 100 machines makes rare slowness common: (0.99)<sup>100</sup> = 36.6%</li><li>Hedged requests: the cheap fix</li><li>Per-shard deadlines and partial results</li><li>Code for a hedged fan-out</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/search-engine/#sharded-inverted-index-and-parallel-query">Read · HLD 8.53 Tail-latency amplification</a></div>
+
+  <div class="story"><p>You organise a group dinner and wait until everyone has arrived before ordering. Each friend is late only 1 time in 100. With 3 friends you almost never wait. With 100 friends, somebody is late on most evenings. Your dinner&rsquo;s start time is set by the latest friend, not the average one.</p></div>
+
+  <h3>The maths</h3>
+  <p>Say each shard answers faster than X ms 99% of the time (its p99 is X). For a query to finish under X, <em>all</em> 100 shards must be fast:</p>
+  <ul>
+    <li>Probability all 100 are under X = 0.99<sup>100</sup> = <b>0.366</b>, so only 36.6% of queries.</li>
+    <li>So 63.4% of queries wait for at least one shard slower than its own p99.</li>
+    <li>The merger&rsquo;s p99 is set by something like each shard&rsquo;s <b>p99.9</b> or worse. Fewer shards help: 0.99<sup>4</sup> = 96.1%, 0.99<sup>8</sup> = 92.3%.</li>
+  </ul>
+  <p>Dean and Barroso&rsquo;s paper <a href="https://research.google/pubs/the-tail-at-scale/">&ldquo;The Tail at Scale&rdquo;</a> describes exactly this: in large fan-out services, rare temporary slowdowns (garbage collection, a busy disk, a noisy neighbour) dominate overall latency, and the fix is to design for tail tolerance rather than to hope every machine is fast.</p>
+
+  <h3>The fix: hedged requests</h3>
+  <p>Every shard has 3 replicas. If a shard has not answered by the time 90% of shard replies normally arrive (the <b>p90 deadline</b>), send the same request to a <em>second replica</em> and use whichever answers first.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 300" role="img" aria-label="Timeline of four shards where one replica is slow and a hedged request to another replica wins">
+      <text x="110" y="62" text-anchor="end" class="d-ts">Shard 1</text>
+      <rect x="120" y="50" width="65" height="16" rx="4" class="d-soft"/>
+      <text x="110" y="92" text-anchor="end" class="d-ts">Shard 2</text>
+      <rect x="120" y="80" width="49" height="16" rx="4" class="d-soft"/>
+      <text x="110" y="122" text-anchor="end" class="d-ts">Shard 3</text>
+      <rect x="120" y="110" width="76" height="16" rx="4" class="d-soft"/>
+      <text x="110" y="152" text-anchor="end" class="d-ts">Shard 4, copy A</text>
+      <rect x="120" y="140" width="432" height="16" rx="4" class="d-box"/><rect x="120" y="140" width="432" height="16" rx="4" class="d-bad"/>
+      <text x="560" y="153" class="d-ts">80 ms (straggler)</text>
+      <text x="110" y="182" text-anchor="end" class="d-ts">copy B (hedge)</text>
+      <rect x="201" y="170" width="65" height="16" rx="4" class="d-fill"/>
+      <text x="274" y="183" class="d-ts">27 ms</text>
+      <line x1="201" y1="38" x2="201" y2="200" class="d-hue d-dash"/>
+      <text x="205" y="34" class="d-th">p90 deadline 15 ms: send hedge</text>
+      <line x1="336" y1="104" x2="336" y2="200" class="d-line d-dash"/>
+      <text x="340" y="216" class="d-ts">hard deadline 40 ms: answer without that shard</text>
+      <line x1="120" y1="240" x2="660" y2="240" class="d-line"/>
+      <text x="120" y="258" text-anchor="middle" class="d-tm">0</text><text x="228" y="258" text-anchor="middle" class="d-tm">20</text><text x="336" y="258" text-anchor="middle" class="d-tm">40</text><text x="444" y="258" text-anchor="middle" class="d-tm">60</text><text x="552" y="258" text-anchor="middle" class="d-tm">80</text><text x="660" y="258" text-anchor="middle" class="d-tm">100 ms</text>
+      <text x="390" y="286" text-anchor="middle" class="d-t">The query finishes at 27 ms instead of 80 ms.</text>
+    </svg>
+    <figcaption>Three shards answer in 9&ndash;14 ms. Shard 4&rsquo;s first replica stalls. At the p90 deadline the merger sends the same request to replica B, which answers at 27 ms. A hard deadline caps the worst case.</figcaption>
+  </figure>
+  <h4>Why it works, in numbers</h4>
+  <ul>
+    <li>Suppose each replica is independently &ldquo;slow&rdquo; 1% of the time. With a hedge, a shard is slow only if <em>both</em> replicas are slow: 0.01 &times; 0.01 = 0.0001.</li>
+    <li>All 100 shards fast: 0.9999<sup>100</sup> &asymp; <b>0.990</b>. We went from 36.6% to 99% of queries unaffected.</li>
+    <li>Cost: a hedge is only sent for the ~10% of shard calls still pending at the p90 deadline, so about 10% extra shard load. Raising the deadline to p95 halves the extra load and still catches most stragglers.</li>
+  </ul>
+  <h4>Per-shard deadlines and partial results</h4>
+  <p>If a shard is truly stuck (both replicas slow), the merger proceeds at a <b>hard deadline</b> with 99 of 100 shards. Losing 1% of the documents for one query barely changes the top 10 (the best page is very unlikely to live only on that shard), and it is far better than a timeout. Mark such answers as partial and do <em>not</em> cache them for long.</p>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Fans a query out to all shards, hedges any shard still pending at the p90 deadline, and returns what has arrived at the hard deadline.</p>
+    <div class="code"><pre><code>import asyncio
+
+async def ask_shard(shard, query, hedge_after=0.015):
+    first = asyncio.create_task(shard.replicas[0].search(query))
+    done, _ = await asyncio.wait({first}, timeout=hedge_after)
+    if done:
+        return first.result()
+    second = asyncio.create_task(shard.replicas[1].search(query))  # the hedge
+    done, pending = await asyncio.wait({first, second},
+                                       return_when=asyncio.FIRST_COMPLETED)
+    for p in pending:
+        p.cancel()                      # tell the loser to stop working
+    return done.pop().result()
+
+async def fan_out(shards, query, hard_deadline=0.040):
+    tasks = [asyncio.create_task(ask_shard(s, query)) for s in shards]
+    done, pending = await asyncio.wait(tasks, timeout=hard_deadline)
+    for p in pending:
+        p.cancel()
+    results = [t.result() for t in done if not t.exception()]
+    partial = len(results) &lt; len(shards)
+    return merge_top_k(results, k=100), partial</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>hedge_after=0.015</dt><dd>the p90 deadline, 15 ms here. In production it is measured continuously per shard, not hard-coded</dd>
+      <dt>replicas[1]</dt><dd>a different copy of the same shard, ideally on another rack, so the cause of slowness is not shared</dd>
+      <dt>p.cancel()</dt><dd>cancel the losing request so the duplicate work stops early (Dean and Barroso call this a &ldquo;tied request&rdquo; when replicas tell each other)</dd>
+      <dt>hard_deadline=0.040</dt><dd>after 40 ms, answer with what we have</dd>
+      <dt>partial</dt><dd>flag the answer; the cache should keep partial answers only briefly, or not at all</dd>
+    </dl>
+    <p class="result"><b>So:</b> the merger&rsquo;s latency depends on the <em>second-fastest</em> replica of the slowest shard, not on the single worst machine.</p>
+  </div>
+  <div class="note careful"><span class="k">When not to hedge</span><p>Hedging is safe here because searches are read-only and cheap to repeat. Never hedge a request that writes data or costs money per call (a payment, a paid LLM call) unless it is idempotent and the cost is acceptable.</p></div>
+</section>
+
+
+<section class="chapter" id="search-engine--ch10" style="--hue:var(--c10)">
+  <div class="ch-head"><div class="ch-num">10</div><div class="ch-label">Deep dive 3</div><h2>Scoring: BM25 and PageRank, worked by hand</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The BM25 formula, piece by piece, with a full numeric example</li><li>What k1 and b do</li><li>PageRank as a random surfer, with a three-page example</li><li>Why PageRank can be gamed (link farms, Penguin)</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/search-engine/#sharded-inverted-index-and-parallel-query">Read · HLD 8.53 BM25 scoring</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/search-engine/#neural-re-ranking-cascade">Read · HLD 8.53 Signal blend</a></div>
+
+  <h3>BM25 in plain words</h3>
+  <p>BM25 (&ldquo;Best Matching 25&rdquo;, from Robertson and Sp&auml;rck Jones&rsquo;s probabilistic retrieval work) gives a document a score for a query. It rewards three things:</p>
+  <ol>
+    <li><b>Rare words matter more.</b> Matching &ldquo;raft&rdquo; tells you more than matching &ldquo;the&rdquo;. This is the <b>IDF</b> part (inverse document frequency).</li>
+    <li><b>More mentions help, with diminishing returns.</b> Saying &ldquo;raft&rdquo; 3 times beats once, but 30 times is not 10&times; better. This is <b>term-frequency saturation</b>, controlled by <b>k1</b> (typically 1.2&ndash;2.0).</li>
+    <li><b>Short documents get a fair chance.</b> A long page mentions everything a bit; a short page about exactly your words should not lose. This is <b>length normalisation</b>, controlled by <b>b</b> (typically 0.75).</li>
+  </ol>
+  <div class="term">
+    <p class="does"><span class="tag">The formula</span>BM25 score of document D for query Q (the handbook&rsquo;s form; the IDF shown is the variant Lucene and Elasticsearch use).</p>
+    <div class="code"><pre><code>score(Q, D) = sum over terms t in Q of
+              IDF(t) * tf(t,D) * (k1 + 1) / ( tf(t,D) + k1 * (1 - b + b * |D| / avgdl) )
+
+IDF(t) = ln( 1 + (N - df(t) + 0.5) / (df(t) + 0.5) )</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>tf(t,D)</dt><dd>how many times term t appears in document D</dd>
+      <dt>|D|, avgdl</dt><dd>D&rsquo;s length in words, and the average length of all documents</dd>
+      <dt>N, df(t)</dt><dd>number of documents, and how many contain t</dd>
+      <dt>k1</dt><dd>saturation: small k1 means extra mentions stop helping quickly</dd>
+      <dt>b</dt><dd>0 = ignore length, 1 = fully normalise by length</dd>
+    </dl>
+  </div>
+  <h4>Worked example</h4>
+  <p>Query &ldquo;raft consensus&rdquo; on a shard with N = 1,000,000 documents. 1,000 documents contain &ldquo;raft&rdquo;; 10,000 contain &ldquo;consensus&rdquo;. Document D has 500 words (the average is 1,000), says &ldquo;raft&rdquo; 3 times and &ldquo;consensus&rdquo; 2 times. k1 = 1.2, b = 0.75.</p>
+  <ol class="steps">
+    <li><b>IDF(raft)</b> = ln(1 + (1,000,000 &minus; 1,000 + 0.5) &divide; (1,000 + 0.5)) = ln(1 + 998.5) = ln(999.5) &asymp; <b>6.91</b>.</li>
+    <li><b>IDF(consensus)</b> = ln(1 + 990,000.5 &divide; 10,000.5) = ln(1 + 99.0) = ln(100.0) &asymp; <b>4.61</b>. Ten times more common → lower weight.</li>
+    <li><b>Length factor</b> = 1 &minus; 0.75 + 0.75 &times; 500 &divide; 1,000 = 0.25 + 0.375 = 0.625. Times k1: 1.2 &times; 0.625 = <b>0.75</b>. (A short doc gets a smaller number here, which raises its score.)</li>
+    <li><b>raft part</b> = 3 &times; 2.2 &divide; (3 + 0.75) = 6.6 &divide; 3.75 = 1.76. Times IDF: 1.76 &times; 6.91 &asymp; <b>12.16</b>.</li>
+    <li><b>consensus part</b> = 2 &times; 2.2 &divide; (2 + 0.75) = 4.4 &divide; 2.75 = 1.60. Times IDF: 1.60 &times; 4.61 &asymp; <b>7.37</b>.</li>
+    <li><b>Total</b> = 12.16 + 7.37 = <b>19.53</b>.</li>
+    <li><b>Saturation check:</b> if D said &ldquo;raft&rdquo; 30 times instead of 3: 30 &times; 2.2 &divide; 30.75 = 2.15, only 22% more than 1.76 for ten times the mentions. Keyword stuffing does not pay.</li>
+  </ol>
+  <p>BM25 costs one pass over each posting list and runs independently on each shard, so it parallelises perfectly. That is why it is the first stage.</p>
+
+  <h3>PageRank: the random surfer</h3>
+  <p><b>PageRank</b> (Brin and Page, 1998) measures a page&rsquo;s importance from the link graph. Imagine a surfer who clicks a random link on each page, but with probability 15% gets bored and jumps to a random page. PageRank is the share of time the surfer spends on each page. A link is a vote, and votes from important pages count more.</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Computes PageRank by power iteration: start equal, repeatedly let every page pass its score along its outgoing links.</p>
+    <div class="code"><pre><code>def pagerank(links, d=0.85, iters=50):
+    pages = list(links)
+    n = len(pages)
+    pr = {p: 1.0 / n for p in pages}
+    for _ in range(iters):
+        new = {p: (1 - d) / n for p in pages}       # the "bored, jump anywhere" share
+        for p, outs in links.items():
+            for q in outs:
+                new[q] += d * pr[p] / len(outs)      # p splits its vote among its links
+        pr = new
+    return pr
+
+print(pagerank({"A": ["B", "C"], "B": ["C"], "C": ["A"]}))
+# {'A': 0.388, 'B': 0.215, 'C': 0.397}</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>d=0.85</dt><dd>the <b>damping factor</b>: probability the surfer follows a link. Without the 15% random jump, pages with no outgoing links (&ldquo;rank sinks&rdquo;) would absorb all the score</dd>
+      <dt>iters</dt><dd>the web graph typically converges in 20&ndash;50 iterations</dd>
+      <dt>first round by hand</dt><dd>A gets 0.05 + 0.85 &times; (C&rsquo;s 0.333 &divide; 1) = 0.333; B gets 0.05 + 0.85 &times; (0.333 &divide; 2) = 0.192; C gets 0.05 + 0.85 &times; (0.167 + 0.333) = 0.475</dd>
+      <dt>result</dt><dd>C wins (two pages link to it); B is lowest (only half of A&rsquo;s vote). Scores sum to 1</dd>
+    </dl>
+    <p class="result"><b>So:</b> on the real web the same loop runs over 300B edges (about 1.2 TB) on a Pregel/Giraph-style cluster, about 8 hours a week. The output is one float per page, copied into the index at build time.</p>
+  </div>
+  <div class="note careful"><span class="k">PageRank can be gamed</span><p>If links are votes, spammers build <b>link farms</b>: thousands of fake pages linking to one target. Google&rsquo;s <b>Penguin</b> update (April 2012) demoted pages with manipulative link profiles. Any crowd-sourced signal needs abuse defences.</p></div>
+</section>
+
+
+<section class="chapter" id="search-engine--ch11" style="--hue:var(--c11)">
+  <div class="ch-head"><div class="ch-num">11</div><div class="ch-label">Deep dive 4</div><h2>The ranking cascade and neural re-ranking</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The four stages, the number of documents at each, and their cost</li><li>Signal blend, BERT cross-encoders and ColBERT late interaction</li><li>Learning to rank (RankNet → LambdaRank → LambdaMART)</li><li>Sizing the GPU fleet (the handbook exercise, worked)</li><li>Why raw clicks are a dangerous signal</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/search-engine/#neural-re-ranking-cascade">Read · HLD 8.53 Neural re-ranking cascade</a></div>
+
+  <div class="story"><p>Hiring for one job with 10,000 applicants: a script filters CVs by keywords (seconds each), a recruiter skims the 300 survivors (minutes each), the team interviews 10 (hours each). Nobody interviews 10,000 people, and nobody hires straight from the keyword filter. Search ranking works the same way.</p></div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 320" role="img" aria-label="Ranking cascade funnel from ten billion documents down to ten results">
+      <rect x="20" y="30" width="420" height="40" rx="8" class="d-soft"/><text x="230" y="55" text-anchor="middle" class="d-tb">10,000,000,000 docs</text>
+      <rect x="60" y="80" width="340" height="40" rx="8" class="d-soft"/><text x="230" y="105" text-anchor="middle" class="d-tb">~1,000,000 candidates</text>
+      <rect x="100" y="130" width="260" height="40" rx="8" class="d-soft"/><text x="230" y="155" text-anchor="middle" class="d-tb">~1,000</text>
+      <rect x="140" y="180" width="180" height="40" rx="8" class="d-soft"/><text x="230" y="205" text-anchor="middle" class="d-tb">~100</text>
+      <rect x="180" y="230" width="100" height="40" rx="8" class="d-soft"/><text x="230" y="255" text-anchor="middle" class="d-tb">10</text>
+      <text x="470" y="46" class="d-tb">Posting-list intersection</text><text x="470" y="63" class="d-ts">integer merges, very cheap</text>
+      <text x="470" y="96" class="d-tb">BM25 on each shard</text><text x="470" y="113" class="d-ts">microseconds per doc</text>
+      <text x="470" y="146" class="d-tb">Signal blend / LTR</text><text x="470" y="163" class="d-ts">PageRank, freshness, CTR</text>
+      <text x="470" y="196" class="d-tb">Neural re-ranker</text><text x="470" y="213" class="d-ts">ColBERT 0.5 ms · BERT 50 ms</text>
+      <text x="470" y="246" class="d-tb">MMR diversify</text><text x="470" y="263" class="d-ts">drop near-duplicates</text>
+      <text x="350" y="302" text-anchor="middle" class="d-t">Each stage: ~10× fewer documents, ~10× more cost per document.</text>
+    </svg>
+    <figcaption>The cascade. Cheap stages see many documents; expensive stages see few. The final top 10 gets snippets.</figcaption>
+  </figure>
+
+  <h3>Stage by stage</h3>
+  <div class="tbl"><table>
+    <tr><th>Stage</th><th>In → out</th><th>What it does</th><th>Where it runs</th></tr>
+    <tr><td>1. Retrieval</td><td>10B → ~1M</td><td>Posting-list intersection: which documents contain the terms at all</td><td>Every shard, CPU</td></tr>
+    <tr><td>2. BM25</td><td>~1M → ~1,000</td><td>Word-match score; each shard keeps its local top</td><td>Every shard, CPU</td></tr>
+    <tr><td>3. Signal blend</td><td>~1,000 → ~100</td><td>Adds query-independent signals pre-joined into each doc: PageRank, freshness, historical CTR. Often a learned model</td><td>Shards and merger, CPU</td></tr>
+    <tr><td>4. Neural re-ranker</td><td>~100 → ~10</td><td>Reads query and passage together and judges meaning</td><td>GPU / TPU cluster</td></tr>
+    <tr><td>5. MMR</td><td>~10 → 10</td><td>Maximal marginal relevance: swaps out near-duplicates so the page shows variety</td><td>Merger, CPU</td></tr>
+  </table></div>
+
+  <h3>Neural re-rankers: BERT and ColBERT</h3>
+  <ul>
+    <li><b>Cross-encoder (BERT).</b> Nogueira and Cho (2019) fed the query and each candidate passage <em>together</em> into BERT and re-ranked the top 1,000 BM25 results of the MS MARCO benchmark, reaching state of the art. It is accurate because every query word can look at every document word. It is slow (~50 ms per document) because that work cannot be done ahead of time. BERT-base reads at most 512 tokens, so a long page is cut to its best-matching passage.</li>
+    <li><b>Late interaction (ColBERT).</b> Khattab and Zaharia (SIGIR 2020) encode the document&rsquo;s tokens <em>offline</em>, once, and store the vectors. At query time only the short query is encoded, and a cheap <b>MaxSim</b> step matches each query token with its most similar document token. The handbook credits this with BERT-like quality at about 100&times; lower latency.</li>
+  </ul>
+  <div class="note key"><span class="k">Why the cascade is not optional</span><p>A cross-encoder at 50 ms per document on 1,000 candidates is 1,000 &times; 50 ms = 50 seconds. The latency budget is 200 ms, so that is 250&times; over. The cascade exists to keep neural scoring to about 100 documents, and to use ColBERT rather than a full cross-encoder.</p></div>
+
+  <h3>Learning to rank</h3>
+  <p>How do you combine BM25, PageRank, freshness, CTR and neural similarity into one score? You <em>learn</em> the combination from examples of good and bad results. This is <b>learning to rank</b> (LTR). Burges&rsquo;s 2010 overview traces the path:</p>
+  <ul>
+    <li><b>RankNet</b> (2005): a neural net trained on pairs (&ldquo;doc A should beat doc B&rdquo;).</li>
+    <li><b>LambdaRank</b> (2006): weights each pair by how much swapping them would change the ranking metric <b>NDCG</b> (a score that rewards putting the best results at the very top).</li>
+    <li><b>LambdaMART</b>: the same idea with gradient-boosted decision trees. It is the common production &ldquo;final blender&rdquo; that ingests all features.</li>
+  </ul>
+  <p>At Google, BERT ranking launched on 25 October 2019 and affected 1 in 10 US English queries. MUM followed in May 2021, which Google described as &ldquo;1,000 times more powerful than BERT&rdquo; for multilingual and multimodal queries.</p>
+
+  <h3>Sizing the re-ranker fleet (handbook exercise)</h3>
+  <p><b>Question.</b> 100K QPS. ColBERT scores 100 candidates per query at 0.5 ms per candidate. Each GPU handles 200 concurrent scoring requests. How many GPUs?</p>
+  <ol class="steps">
+    <li>Candidates per second: 100,000 &times; 100 = <b>10,000,000</b>.</li>
+    <li>One sequential stream at 0.5 ms per candidate: 1 &divide; 0.0005 = <b>2,000 candidates/s</b>.</li>
+    <li>One GPU with 200 concurrent streams: 200 &times; 2,000 = <b>400,000 candidates/s</b>.</li>
+    <li>GPUs needed: 10,000,000 &divide; 400,000 = <b>25</b>.</li>
+    <li>With 2&times; headroom for bursts and failover: <b>50 GPUs</b>.</li>
+    <li>With a full cross-encoder (50 ms, 100&times; slower): 25 &times; 100 = 2,500 GPUs before headroom, <b>5,000</b> with it. The handbook puts ColBERT&rsquo;s quality gap at only about 2&ndash;3% NDCG.</li>
+  </ol>
+  <p>(The result cache removes 30% of queries, so in practice about 70% of these GPUs would do; keep the headroom for cache failure.)</p>
+
+  <div class="note careful"><span class="k">Raw clicks lie</span><p>Position 1 gets more clicks than position 5 whatever its quality. Feed raw CTR straight back into ranking and the current order locks itself in. Debias with <b>interleaving</b> experiments (mix two rankers&rsquo; results and see which gets clicked) or <b>inverse propensity scoring</b> (weight each click by how likely that position was to be clicked at all).</p></div>
+  <p>Cascade depth is a business decision. Google runs four or more stages because ad revenue pays for the GPUs. A smaller engine (the handbook names Brave and Kagi) can ship BM25 plus a light LTR model and stay competitive for most queries; neural re-ranking earns its cost only with enough traffic to keep GPUs busy.</p>
+</section>
+
+
+<section class="chapter" id="search-engine--ch12" style="--hue:var(--c12)">
+  <div class="ch-head"><div class="ch-num">12</div><div class="ch-label">Deep dive 5</div><h2>Query understanding and the freshness pipeline</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Five steps that clean a query before it hits the index</li><li>Spell correction with the noisy-channel model</li><li>Hot and cold indexes, and merging them at query time</li><li>Google&rsquo;s Percolator and Caffeine</li><li>Keeping caches honest: TTLs and invalidation</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/search-engine/#query-understanding-and-freshness-pipeline">Read · HLD 8.53 Query understanding and freshness</a></div>
+
+  <h3>Query understanding</h3>
+  <p>Users type messy text. The router turns it into something that matches how the index was built:</p>
+  <ol class="steps">
+    <li><b>Tokenise and normalise:</b> Unicode NFC (so the same letter typed two ways becomes one form), lowercase, detect the language.</li>
+    <li><b>Spell correction:</b> &ldquo;distribted&rdquo; → &ldquo;distributed&rdquo;. Google has said about 15% of daily queries have never been seen before, so you cannot just look queries up in a list.</li>
+    <li><b>Synonym expansion:</b> &ldquo;NYC&rdquo; also searches &ldquo;New York City&rdquo;. Too much expansion hurts precision (you get pages about the wrong thing).</li>
+    <li><b>Entity recognition:</b> &ldquo;apple&rdquo; next to &ldquo;iphone&rdquo; means the company, not the fruit.</li>
+    <li><b>Operator parsing:</b> <code>site:github.com</code>, <code>filetype:pdf</code>, <code>-exclude</code> become filters, not search words.</li>
+  </ol>
+  <div class="term">
+    <p class="does"><span class="tag">The idea</span>The noisy-channel model of spelling: pick the correction that is both a likely word and a likely way to produce this typo.</p>
+    <div class="code"><pre><code>best correction c = argmax over candidates c of  P(typo | c) * P(c)
+
+typo "teh":
+  c = "the":  P("teh" | "the") = 0.01  (a common swap)   P("the") = 0.05    -&gt; 0.0005
+  c = "ten":  P("teh" | "ten") = 0.002 (one wrong key)   P("ten") = 0.001   -&gt; 0.000002
+  winner: "the"</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>P(c)</dt><dd>the <b>language model</b>: how common the word (or phrase) is, learned from query logs and text</dd>
+      <dt>P(typo | c)</dt><dd>the <b>error model</b>: how likely this mistake is, e.g. swapped letters or neighbouring keys</dd>
+      <dt>numbers</dt><dd>illustrative, to show the method</dd>
+    </dl>
+    <p class="result"><b>So:</b> Peter Norvig&rsquo;s famous toy corrector does this in about half a page of code; production systems add keyboard-distance weights and transformer models that use the surrounding words.</p>
+  </div>
+
+  <h3>Freshness: a hot index and a cold index</h3>
+  <p>Rebuilding a 10B-document index takes hours or days. News must be searchable in minutes. One index cannot do both cheaply, so split it:</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 290" role="img" aria-label="Crawler feeds Kafka, which feeds a hot streaming pipeline and a cold batch pipeline; the merger unions both indexes">
+      <defs><marker id="se-a5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="122" width="100" height="46" rx="10" class="d-box"/><text x="70" y="150" text-anchor="middle" class="d-tb">Crawler</text>
+      <rect x="145" y="122" width="100" height="46" rx="10" class="d-box"/><text x="195" y="142" text-anchor="middle" class="d-tb">Kafka</text><text x="195" y="159" text-anchor="middle" class="d-ts">fetched URLs</text>
+      <rect x="280" y="40" width="130" height="46" rx="10" class="d-soft"/><text x="345" y="60" text-anchor="middle" class="d-tb">Hot pipeline</text><text x="345" y="77" text-anchor="middle" class="d-ts">Flink streaming</text>
+      <rect x="280" y="204" width="130" height="46" rx="10" class="d-box"/><text x="345" y="224" text-anchor="middle" class="d-tb">Cold pipeline</text><text x="345" y="241" text-anchor="middle" class="d-ts">daily batch rebuild</text>
+      <rect x="440" y="40" width="110" height="46" rx="10" class="d-soft"/><text x="495" y="60" text-anchor="middle" class="d-tb">Hot index</text><text x="495" y="77" text-anchor="middle" class="d-ts">minutes fresh</text>
+      <rect x="440" y="204" width="110" height="46" rx="10" class="d-box"/><text x="495" y="224" text-anchor="middle" class="d-tb">Cold index</text><text x="495" y="241" text-anchor="middle" class="d-ts">days fresh</text>
+      <rect x="580" y="110" width="100" height="46" rx="10" class="d-box"/><text x="630" y="130" text-anchor="middle" class="d-tb">Merger</text><text x="630" y="147" text-anchor="middle" class="d-ts">fan out + union</text>
+      <rect x="580" y="196" width="100" height="40" rx="10" class="d-soft"/><text x="630" y="221" text-anchor="middle" class="d-tb">Top 10</text>
+      <line x1="120" y1="145" x2="143" y2="145" class="d-line" marker-end="url(#se-a5)"/>
+      <line x1="245" y1="135" x2="278" y2="70" class="d-hue" marker-end="url(#se-a5)"/>
+      <line x1="245" y1="155" x2="278" y2="220" class="d-line" marker-end="url(#se-a5)"/>
+      <line x1="410" y1="63" x2="438" y2="63" class="d-hue" marker-end="url(#se-a5)"/>
+      <line x1="410" y1="227" x2="438" y2="227" class="d-line" marker-end="url(#se-a5)"/>
+      <line x1="550" y1="70" x2="590" y2="108" class="d-hue" marker-end="url(#se-a5)"/>
+      <line x1="550" y1="215" x2="578" y2="150" class="d-line" marker-end="url(#se-a5)"/>
+      <line x1="630" y1="156" x2="630" y2="194" class="d-line" marker-end="url(#se-a5)"/>
+      <text x="345" y="132" text-anchor="middle" class="d-ts">same stream, two speeds</text>
+    </svg>
+    <figcaption>News goes through the streaming pipeline into a small hot index within minutes; the long tail lives in the big cold index rebuilt in batches. The merger unions both at query time, keeping the newest copy of any page.</figcaption>
+  </figure>
+  <ul>
+    <li>The <b>hot index</b> is small (hours of news), lives in memory, and is updated continuously.</li>
+    <li>The <b>cold index</b> is huge, built in batches, and changes slowly.</li>
+    <li>The router asks both; the merger unions results and deduplicates by doc id.</li>
+    <li>A single batch-only index returns day-old news. A streaming-only index for all 10B pages costs too much. The split gives each part the freshness it needs.</li>
+  </ul>
+  <h4>Percolator and Caffeine</h4>
+  <p>Until 2010 Google rebuilt its index in big MapReduce batches. It then switched to <b>Percolator</b>, which applies small incremental updates as transactions on Bigtable, powering the new <b>Caffeine</b> index. The Percolator paper reports processing the same number of documents per day while cutting the average age of documents in results by 50%; Google&rsquo;s Caffeine announcement claimed &ldquo;50 percent fresher results&rdquo;, nearly 100 million gigabytes (about 100 PB) of storage, and hundreds of thousands of pages indexed per second.</p>
+
+  <h3>Keeping cached results honest</h3>
+  <p>The result cache holds answers for 5 minutes. A fresh news story will not appear for cached queries until the entry expires. Two tools fix that:</p>
+  <ul>
+    <li><b>Short, bounded TTLs</b> for queries that look newsy (an intent classifier can mark them), e.g. 30 seconds instead of 5 minutes.</li>
+    <li><b>Explicit invalidation:</b> when the hot index gets a burst of documents for a topic, publish an event that deletes cached entries for the matching queries. The Arena problem asks for exactly this (FR-3, <a href="#search-engine--ch16">Ch 16</a>).</li>
+  </ul>
+  <p>For the general patterns (TTL, write-through, invalidation, stampede protection) see <a href="#blocks-traffic">caching basics</a> and <a href="#distributed-cache">Design a distributed cache</a>.</p>
+</section>
+
+
+<section class="chapter" id="search-engine--ch13" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">13</div><div class="ch-label">Scale and failure</div><h2>Scaling 10&times;, 100&times;, 1,000&times;, and surviving failures</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What breaks first at each step up in load</li><li>Two-level merge trees</li><li>Four failure modes and how the system degrades gracefully</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/search-engine/#scaling-and-failure-modes">Read · HLD 8.53 Scaling and failure modes</a></div>
+
+  <h3>Growing the load</h3>
+  <div class="tbl"><table>
+    <tr><th>Load</th><th>What breaks</th><th>What we do</th></tr>
+    <tr><td><b>10&times;</b> (1M QPS)</td><td>Shard replicas run hot; re-ranker GPUs saturate</td><td>Result cache absorbs head queries; replicas per shard 3 → 6; grow the GPU fleet or <b>distil</b> the model into a smaller one (MiniLM, TinyBERT)</td></tr>
+    <tr><td><b>100&times;</b> (10M QPS)</td><td>One merger cannot gather from enough shards; index outgrows 100 shards</td><td>Shards 100 → 1,000; the merger becomes a <b>two-level tree</b> (10 super-shards each fanning out to 100 sub-shards); head queries cached at the CDN edge; PageRank moves from weekly batch to incremental (Percolator style)</td></tr>
+    <tr><td><b>1,000&times;</b> (100M QPS)</td><td>The origin cannot serve every query</td><td>Rewrite as CDN-first: pre-rendered SERPs for the top 10M queries served at the edge; the origin handles only long-tail and fresh queries; the index may split into per-language clusters with their own shard fleets</td></tr>
+  </table></div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 260" role="img" aria-label="Two-level merge tree: a root merger fans out to ten super-shard mergers, each fanning out to one hundred leaf shards">
+      <defs><marker id="se-a6" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="280" y="16" width="140" height="40" rx="10" class="d-soft"/><text x="350" y="41" text-anchor="middle" class="d-tb">Root merger</text>
+      <rect x="40" y="100" width="130" height="40" rx="10" class="d-soft"/><text x="105" y="125" text-anchor="middle" class="d-tb">Super-shard 1</text>
+      <rect x="220" y="100" width="130" height="40" rx="10" class="d-soft"/><text x="285" y="125" text-anchor="middle" class="d-tb">Super-shard 2</text>
+      <text x="420" y="125" text-anchor="middle" class="d-tb">&hellip;</text>
+      <rect x="500" y="100" width="150" height="40" rx="10" class="d-soft"/><text x="575" y="125" text-anchor="middle" class="d-tb">Super-shard 10</text>
+      <line x1="320" y1="56" x2="110" y2="98" class="d-hue" marker-end="url(#se-a6)"/>
+      <line x1="340" y1="56" x2="290" y2="98" class="d-hue" marker-end="url(#se-a6)"/>
+      <line x1="380" y1="56" x2="570" y2="98" class="d-hue" marker-end="url(#se-a6)"/>
+      <rect x="20" y="190" width="56" height="32" rx="6" class="d-box"/><text x="48" y="211" text-anchor="middle" class="d-ts">leaf 1</text>
+      <text x="105" y="211" text-anchor="middle" class="d-ts">&hellip;</text>
+      <rect x="134" y="190" width="66" height="32" rx="6" class="d-box"/><text x="167" y="211" text-anchor="middle" class="d-ts">leaf 100</text>
+      <line x1="90" y1="140" x2="50" y2="188" class="d-line" marker-end="url(#se-a6)"/>
+      <line x1="120" y1="140" x2="165" y2="188" class="d-line" marker-end="url(#se-a6)"/>
+      <rect x="490" y="190" width="56" height="32" rx="6" class="d-box"/><text x="518" y="211" text-anchor="middle" class="d-ts">leaf 901</text>
+      <text x="575" y="211" text-anchor="middle" class="d-ts">&hellip;</text>
+      <rect x="600" y="190" width="76" height="32" rx="6" class="d-box"/><text x="638" y="211" text-anchor="middle" class="d-ts">leaf 1000</text>
+      <line x1="560" y1="140" x2="520" y2="188" class="d-line" marker-end="url(#se-a6)"/>
+      <line x1="590" y1="140" x2="636" y2="188" class="d-line" marker-end="url(#se-a6)"/>
+      <text x="350" y="250" text-anchor="middle" class="d-ts">Each merger gathers at most 100 replies; hedging happens at both levels.</text>
+    </svg>
+    <figcaption>At 1,000 shards one merger would wait on 1,000 replies. A tree keeps every merger&rsquo;s fan-out at 100 or less and lets each level hedge its own stragglers.</figcaption>
+  </figure>
+
+  <h3>Failure modes</h3>
+  <ul>
+    <li><b>Regional outage.</b> Shard replicas span regions. The router fails over to the nearest healthy replica set. While capacity recovers, serve from the result cache even if entries are up to 5 minutes stale.</li>
+    <li><b>Neural re-ranker GPU failure.</b> Skip stage 4 and return the signal-blend ranking (BM25 + PageRank). Quality drops roughly 15&ndash;20% NDCG but latency actually improves. Watch online NDCG and alert on the drop.</li>
+    <li><b>Segment merge storm.</b> Large merges starve queries of CPU. Cap merge concurrency per shard, merge off-peak, and warm new segments before they serve traffic.</li>
+    <li><b>PageRank version drift.</b> During the weekly recompute, old and new scores coexist and rankings can jump. Blend during the rollout (for example 80% new + 20% old) to avoid churn.</li>
+  </ul>
+  <figure class="figure">
+    <svg viewBox="0 0 680 300" role="img" aria-label="Degradation ladder from full quality down to cache-only service">
+      <defs><marker id="se-a7" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="16" width="300" height="44" rx="10" class="d-soft"/><text x="170" y="43" text-anchor="middle" class="d-tb">Full: cascade + hot + cold</text>
+      <rect x="20" y="86" width="300" height="44" rx="10" class="d-soft"/><text x="170" y="113" text-anchor="middle" class="d-tb">Skip neural re-ranker</text>
+      <rect x="20" y="156" width="300" height="44" rx="10" class="d-soft"/><text x="170" y="183" text-anchor="middle" class="d-tb">Partial results (99 of 100 shards)</text>
+      <rect x="20" y="226" width="300" height="44" rx="10" class="d-box"/><rect x="20" y="226" width="300" height="44" rx="10" class="d-bad"/><text x="170" y="253" text-anchor="middle" class="d-tb">Cache only (stale ≤ 5 min)</text>
+      <line x1="170" y1="60" x2="170" y2="84" class="d-line" marker-end="url(#se-a7)"/>
+      <line x1="170" y1="130" x2="170" y2="154" class="d-line" marker-end="url(#se-a7)"/>
+      <line x1="170" y1="200" x2="170" y2="224" class="d-line" marker-end="url(#se-a7)"/>
+      <text x="345" y="43" class="d-ts">normal day</text>
+      <text x="345" y="106" class="d-ts">trigger: GPU pool down or over budget</text><text x="345" y="122" class="d-ts">cost: about 15–20% NDCG</text>
+      <text x="345" y="176" class="d-ts">trigger: a shard misses the hard deadline</text><text x="345" y="192" class="d-ts">cost: 1% of docs missing for that query</text>
+      <text x="345" y="246" class="d-ts">trigger: region loss or overload</text><text x="345" y="262" class="d-ts">cost: no fresh news; then 503 for misses</text>
+    </svg>
+    <figcaption>Each failure moves the system one rung down instead of off a cliff. Users still get results; quality or freshness drops a little.</figcaption>
+  </figure>
+  <div class="note interview"><span class="k">Interview angle</span><p>When asked &ldquo;what if X fails?&rdquo;, always answer in three parts: how you <em>detect</em> it (health checks, latency metrics, online NDCG), how you <em>degrade</em> (the ladder above), and how you <em>recover</em> (replica rebuild from segment snapshots in object storage, cache warm-up).</p></div>
+</section>
+
+
+<section class="chapter" id="search-engine--ch14" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">14</div><div class="ch-label">Real world</div><h2>Google and Brave in real life</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Google from 24 million pages (1998) to about 100 PB (2010)</li><li>Brave Search as an independent index</li><li>The insight most people miss about why Google dominates</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/search-engine/#real-world-example">Read · HLD 8.53 Real-world example</a></div>
+  <h3>Google: from a Stanford cluster to 100 PB</h3>
+  <ul>
+    <li><b>1998.</b> Brin and Page described a system indexing 24 million pages on commodity machines at Stanford. It already had the pieces of this lesson: a <b>lexicon</b> (the list of terms), <b>barrels</b> (shards of posting lists), a <b>repository</b> of raw HTML, and <b>hit lists</b> recording where each word appeared. PageRank ran on a single workstation.</li>
+    <li><b>2010.</b> Batch MapReduce could no longer keep results fresh. <b>Caffeine</b>, built on Percolator&rsquo;s incremental transactions on Bigtable, cut the average age of indexed documents by about 50% and was announced with &ldquo;nearly 100 million gigabytes&rdquo; of storage.</li>
+    <li><b>Today.</b> Queries fan out across a shard fleet backed by Bigtable/Colossus, ranking blends classical features with BERT on TPU pods. About 99,000 QPS (8.5B queries a day) and roughly 90% global market share as of 2025.</li>
+    <li><b>Money.</b> Alphabet reported $46 billion of &ldquo;Google Search &amp; other&rdquo; revenue in Q1 2024. On 5 August 2024 a US District Court ruled that Google illegally monopolised general search; the ruling reportedly found Google paid about $26 billion a year for default-search placements.</li>
+  </ul>
+  <h3>Brave Search: proof an independent index is possible</h3>
+  <ul>
+    <li>A self-built index of about 30 billion pages.</li>
+    <li>1.19 billion organic queries in December 2024.</li>
+    <li>Fully independent of Bing since April 2023.</li>
+    <li>Privacy-first: no per-user query logs, so no personalisation. It shows a competitive engine can work without tracking users.</li>
+  </ul>
+  <div class="note key"><span class="k">The insight non-experts miss</span><p>The handbook argues Google&rsquo;s lead is not mainly the algorithm. It is <b>distribution</b> (being the default in Chrome, Android and Safari) plus a 25-year <b>feedback loop</b> of click data that no newcomer can copy without building its own index from scratch. Architecture is necessary but not sufficient.</p></div>
+</section>
+
+
+<section class="chapter" id="search-engine--ch15" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">15</div><div class="ch-label">Judgement</div><h2>Trade-offs and common mistakes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Every big decision: what we chose, why, what it costs, the alternative</li><li>The six classic mistakes</li><li>The key takeaways in six lines</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/search-engine/#trade-offs">Read · HLD 8.53 Trade-offs</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/search-engine/#common-pitfalls">Read · HLD 8.53 Pitfalls</a></div>
+  <div class="tbl"><table>
+    <tr><th>Choice</th><th>Why</th><th>What we give up</th><th>Alternative</th></tr>
+    <tr><td>Inverted index</td><td>BM25 needs term → documents lookups</td><td>Slower to update than a plain table</td><td>Forward index (doc → terms), only good for tag filters</td></tr>
+    <tr><td>Shard by doc_id</td><td>Even shard sizes; a new doc touches one shard</td><td>Every query hits every shard; tail latency</td><td>Shard by term: hot shards and cross-shard joins</td></tr>
+    <tr><td>Ranking cascade</td><td>About 100&times; cheaper for the same top-10 quality</td><td>More moving parts; errors in early stages cannot be fixed later</td><td>One deep model on everything: impossible at 10B docs</td></tr>
+    <tr><td>BM25 first stage</td><td>Nothing beats posting-list intersection at 10B docs</td><td>Misses synonyms and meaning</td><td>Dense retrieval (DPR, Karpukhin et al. 2020): fails on rare terms such as part numbers</td></tr>
+    <tr><td>ColBERT re-ranker</td><td>About 100&times; lower latency; document vectors precomputed</td><td>~2&ndash;3% NDCG and storage for token vectors</td><td>Full cross-encoder: best quality, 100&times; the GPUs</td></tr>
+    <tr><td>Hot + cold indexes</td><td>News in minutes, long tail in days, each at a fair cost</td><td>Two pipelines; union and dedup at query time</td><td>One index, batch rebuild: stale news</td></tr>
+    <tr><td>Snippets at query time</td><td>Query-aware highlighting is more relevant; only 10 docs need it</td><td>A little latency at the end</td><td>Precomputed snippets: fast but not query-specific</td></tr>
+    <tr><td>Hedged requests</td><td>Cuts the tail from the worst replica to the second best</td><td>~5&ndash;10% extra shard load</td><td>More replicas only; wasteful and still slow</td></tr>
+  </table></div>
+  <p>The biggest meta-decision is <b>cascade depth versus quality</b>: how many expensive stages your traffic and revenue can pay for.</p>
+
+  <h3>Common mistakes</h3>
+  <div class="note careful"><span class="k">Mistake 1: ignoring tail-latency amplification</span><p>With 100 shards only 36.6% of queries see every shard under its p99. Always design hedged requests and per-shard deadlines.</p></div>
+  <div class="note careful"><span class="k">Mistake 2: scoring every candidate neurally</span><p>50 ms &times; 1,000 candidates = 50 s, 250&times; over budget. Limit neural scoring to ~100 documents.</p></div>
+  <div class="note careful"><span class="k">Mistake 3: term-sharding the index</span><p>&ldquo;the&rdquo; and &ldquo;is&rdquo; make massively hot shards. Shard by document.</p></div>
+  <div class="note careful"><span class="k">Mistake 4: trusting raw CTR</span><p>Position bias creates a lock-in loop. Debias with interleaving or inverse propensity scoring.</p></div>
+  <div class="note careful"><span class="k">Mistake 5: single-tier freshness</span><p>Batch-only means day-old news; streaming-only is too expensive for the long tail. Split hot from cold.</p></div>
+  <div class="note careful"><span class="k">Mistake 6: cold cache after a segment merge</span><p>New merged segments are not in the page cache; first queries hit disk. Warm them before routing traffic.</p></div>
+
+  <div class="note key"><span class="k">Key takeaways</span><ul>
+    <li><b>Shard by doc_id, not by term.</b> Every query hits every shard, but balance beats term skew.</li>
+    <li><b>Ranking is a cascade, not a model.</b> BM25 on billions, neural on about 100.</li>
+    <li><b>Pre-join query-independent signals</b> (PageRank, freshness, CTR) into the shard; never fetch them on the hot path.</li>
+    <li><b>Tail latency is what you pay.</b> Hedge at the p90 deadline or miss the SLO.</li>
+    <li><b>Split hot from cold</b> for freshness, and merge at query time.</li>
+    <li><b>The cascade ratio sets the GPU bill.</b> 10&times; fewer candidates per stage = 10&times; fewer GPUs.</li>
+  </ul></div>
+</section>
+
+
+<section class="chapter" id="search-engine--ch16" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">16</div><div class="ch-label">Practice</div><h2>Solve it on HLD Arena: HLD-409</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The HLD-409 spec in plain words: scale, SLO, budget, points</li><li>All three sample test cases, the three waves, and what the four hidden cases probably are</li><li>Our solution: components, topology diagram, read, write and admin paths</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://www.hldarena.com/problems/global-search-inverted-index">Open · HLD-409 on HLD Arena</a></div>
+  <div class="arena">
+    <span class="k">HLD Arena · HLD-409 · Expert · Search &amp; Indexing · 2,000 points</span>
+    <p><b>Planet-Scale Web Search Inverted Index &amp; Query Aggregator.</b> Design the real-time serving tier of a Google- or Bing-style web search: tiered result caches, term- or document-partitioned inverted-index leaves, and a fresh index that ingests breaking news.</p>
+    <p><b>Our solution &mdash; written for these notes, not HLD Arena&rsquo;s official editorial.</b> The editorial is paid content; we did not read or use it.</p>
+  </div>
+
+  <h3>a) The spec, restated plainly</h3>
+  <div class="tbl"><table>
+    <tr><th>Item</th><th>Spec</th><th>Plain meaning</th></tr>
+    <tr><td>Difficulty / category / points</td><td>Expert · Search &amp; Indexing · max 2,000 points</td><td>Top difficulty tier</td></tr>
+    <tr><td>Relevant practice for</td><td>Google</td><td>Asked in this form at Google-style interviews</td></tr>
+    <tr><td>Baseline scale</td><td>92,000 query RPS / 7,000 fresh-index write RPS</td><td>A normal day</td></tr>
+    <tr><td>Peak scale</td><td>240,000 query RPS / 16,000 fresh write RPS (&ldquo;breaking global event&rdquo;)</td><td>2.6&times; reads and 2.3&times; writes when big news breaks</td></tr>
+    <tr><td>Active working set</td><td>64 GB of hot query-result cache and fresh posting lists</td><td>What must sit in RAM to be fast</td></tr>
+    <tr><td>SLO</td><td>p99 &le; 65 ms, availability &ge; 99.6%</td><td>Applies to the baseline, budget and (presumably) hidden cases</td></tr>
+    <tr><td>Monthly budget cap</td><td>$11,800</td><td>Estimated cluster and egress cost must fit</td></tr>
+    <tr><td>Consistency model</td><td>Near-real-time (&lt; 5 s) fresh-index visibility; aggressive result caching absorbs trending queries</td><td>A news doc posted now is searchable within 5 s; hot queries may be served from cache</td></tr>
+    <tr><td>FR-1</td><td><code>GET /search?q={query_hash}</code> top-10 ranked web + fresh-news results under 65 ms p99</td><td>The main read; merges cold and fresh results</td></tr>
+    <tr><td>FR-2</td><td><code>POST /index/fresh</code> commits breaking-news documents into the real-time memory index</td><td>The write path into the hot index</td></tr>
+    <tr><td>FR-3</td><td><code>PATCH</code> &amp; <code>DELETE /search/{query_hash}</code> with bounded TTL or explicit cache/index invalidation</td><td>Admins change or remove what a query returns; every cache tier forgets within a bounded time</td></tr>
+    <tr><td>FR-4</td><td>Survive 8&times; slow index-leaf stragglers via hedged/circuit-broken timeouts and multi-tier caches</td><td>A leaf may become 8 times slower; p99 must still hold</td></tr>
+    <tr><td>Public hints (paraphrased)</td><td>Buffer write spikes in a partitioned queue/stream and shard on salted <code>query_hash</code>; for the chaos wave pair multi-AZ replicas with circuit breakers, backoff and connection pooling</td><td>Our design uses all of these</td></tr>
+    <tr><td>Related problems</td><td>HLD-202 Typeahead (Medium), HLD-224 Top-K trending (Medium), HLD-417 Cloud data warehouse (Expert)</td><td>See <a href="#search-autocomplete">autocomplete</a> and <a href="#ad-click-aggregation">top-K</a></td></tr>
+  </table></div>
+
+  <h3>b) Test cases and waves</h3>
+  <p>7 test cases in total: 3 samples you can run, 4 hidden ones (#4&ndash;#7) that run on Submit. Each sample runs for 20 seconds.</p>
+  <div class="tbl"><table>
+    <tr><th>Case</th><th>Read RPS</th><th>Write RPS</th><th>Key skew</th><th>Chaos fault</th><th>Pass criteria</th></tr>
+    <tr><td>1 · Smoke &amp; API contract</td><td>2,000</td><td>400</td><td>Uniform (low skew)</td><td>None</td><td>p99 &le; 130 ms; availability &ge; 99.6%; valid Client → Compute → Storage topology</td></tr>
+    <tr><td>2 · Baseline steady state</td><td>92,000</td><td>7,000</td><td>Normal production skew</td><td>None</td><td>p99 &le; 65 ms; availability &ge; 99.6%</td></tr>
+    <tr><td>3 · Monthly budget gate</td><td>92,000</td><td>7,000</td><td>Baseline provisioned cost</td><td>None (cost audit)</td><td>p99 &le; 65 ms; &ge; 99.6%; estimated cluster + egress cost &le; $11,800/month</td></tr>
+  </table></div>
+  <p>The problem also defines a 60-second run in three <b>waves</b>:</p>
+  <div class="tbl"><table>
+    <tr><th>Wave</th><th>Time</th><th>Type</th><th>What it stresses</th></tr>
+    <tr><td>1 · Global web search queries</td><td>0&ndash;20 s</td><td>baseline</td><td>Steady 92K read / 7K write</td></tr>
+    <tr><td>2 · Breaking-news trending query surge</td><td>20&ndash;40 s</td><td>burst + skew</td><td>Reads jump toward the 240K peak (the wave title says 256K RPS), concentrated on a few trending queries; fresh writes toward 16K</td></tr>
+    <tr><td>3 · Index-leaf storage 8&times; tail straggler</td><td>40&ndash;60 s</td><td>chaos</td><td>Leaf storage tail latency becomes 8&times; worse (a brownout, not a crash)</td></tr>
+  </table></div>
+  <p><b>Hidden-case plan (inferred, not stated):</b> the four hidden cases very likely exercise the waves: the peak burst with trending skew (Wave 2), the 8&times; straggler (Wave 3), the full three-wave run end to end, and the peak under the budget or SLO check. We size for every one of them below.</p>
+  <h3>c) Our solution: components and topology</h3>
+  <p>Names in bold are HLD Arena&rsquo;s whiteboard inventory.</p>
+  <ul>
+    <li><b>Client</b> → <b>DNS</b> (latency-based routing) → <b>Edge CDN</b>: caches <code>GET /search</code> responses for 10&ndash;30 s; only helps when keys repeat.</li>
+    <li><b>Load Balancer</b> (L7, health checks every 5 s) → <b>API Gateway</b>: per-IP rate limits, auth for write/admin endpoints, request ids.</li>
+    <li><b>Service: Query Aggregator</b> (stateless): parses, checks its in-process L1 cache, then the <b>Cache</b>, then fans out with hedging and merges.</li>
+    <li><b>Cache</b> (Redis): L2 result cache, 2 shards, keyed by (salted) <code>query_hash</code>, TTL 60 s with &plusmn;10% jitter, request coalescing.</li>
+    <li><b>Search Index</b>, cold leaves: document-partitioned, 2 shards &times; 4 replicas spread over 3 AZs, postings held in RAM, snippets stored with each hit.</li>
+    <li><b>Search Index</b>, fresh leaf: in-memory index of the last 15&ndash;30 minutes of news, 3 replicas, refreshed every second.</li>
+    <li><b>Service: Ingest/Admin</b>: handles <code>POST /index/fresh</code>, <code>PATCH</code> and <code>DELETE</code>.</li>
+    <li><b>Queue / Stream</b> (Kafka): durable buffer for fresh docs and invalidation events, RF 3.</li>
+    <li><b>Service: Fresh Indexer</b>: consumes the stream and updates the fresh leaf; every 5 minutes hands sealed segments to the cold leaves.</li>
+    <li><b>NoSQL / KV</b>: query overrides (pins, tombstones) and document metadata.</li>
+    <li><b>Object Store</b>: raw documents and segment snapshots for rebuilding a leaf.</li>
+    <li><b>Lock / Consensus</b> (etcd/ZooKeeper, 3 nodes): the shard map and the leader for segment hand-off.</li>
+    <li>No <b>SQL DB</b>: nothing needs joins or multi-row transactions.</li>
+  </ul>
+  <figure class="figure">
+    <svg viewBox="0 0 700 440" role="img" aria-label="HLD-409 solution topology with read path through CDN, gateway, aggregator, cache and index leaves, and write path through ingest service, stream and fresh indexer">
+      <defs><marker id="se-a8" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="20" width="80" height="44" rx="10" class="d-box"/><text x="60" y="47" text-anchor="middle" class="d-tb">Client</text>
+      <rect x="115" y="20" width="70" height="44" rx="10" class="d-box"/><text x="150" y="47" text-anchor="middle" class="d-tb">DNS</text>
+      <rect x="200" y="20" width="100" height="44" rx="10" class="d-box"/><text x="250" y="40" text-anchor="middle" class="d-tb">Edge CDN</text><text x="250" y="56" text-anchor="middle" class="d-ts">10–30 s TTL</text>
+      <rect x="315" y="20" width="100" height="44" rx="10" class="d-box"/><text x="365" y="47" text-anchor="middle" class="d-tb">LB</text>
+      <rect x="430" y="20" width="130" height="44" rx="10" class="d-box"/><text x="495" y="40" text-anchor="middle" class="d-tb">API Gateway</text><text x="495" y="56" text-anchor="middle" class="d-ts">rate limit, auth</text>
+      <line x1="100" y1="42" x2="113" y2="42" class="d-line" marker-end="url(#se-a8)"/>
+      <line x1="185" y1="42" x2="198" y2="42" class="d-line" marker-end="url(#se-a8)"/>
+      <line x1="300" y1="42" x2="313" y2="42" class="d-line" marker-end="url(#se-a8)"/>
+      <line x1="415" y1="42" x2="428" y2="42" class="d-line" marker-end="url(#se-a8)"/>
+      <rect x="20" y="110" width="130" height="44" rx="10" class="d-box"/><text x="85" y="130" text-anchor="middle" class="d-tb">Cache</text><text x="85" y="146" text-anchor="middle" class="d-ts">Redis L2, TTL 60 s</text>
+      <rect x="180" y="110" width="160" height="44" rx="10" class="d-soft"/><text x="260" y="130" text-anchor="middle" class="d-tb">Query Aggregator</text><text x="260" y="146" text-anchor="middle" class="d-ts">Service · L1 · hedging</text>
+      <rect x="370" y="110" width="120" height="44" rx="10" class="d-box"/><text x="430" y="130" text-anchor="middle" class="d-tb">NoSQL / KV</text><text x="430" y="146" text-anchor="middle" class="d-ts">overrides, meta</text>
+      <rect x="520" y="110" width="160" height="44" rx="10" class="d-box"/><text x="600" y="130" text-anchor="middle" class="d-tb">Ingest / Admin</text><text x="600" y="146" text-anchor="middle" class="d-ts">Service</text>
+      <line x1="450" y1="64" x2="300" y2="108" class="d-hue" marker-end="url(#se-a8)"/>
+      <line x1="540" y1="64" x2="590" y2="108" class="d-line" marker-end="url(#se-a8)"/>
+      <line x1="178" y1="132" x2="152" y2="132" class="d-line" marker-start="url(#se-a8)" marker-end="url(#se-a8)"/>
+      <line x1="340" y1="132" x2="368" y2="132" class="d-line" marker-end="url(#se-a8)"/>
+      <line x1="520" y1="132" x2="492" y2="132" class="d-line" marker-end="url(#se-a8)"/>
+      <text x="318" y="80" class="d-ts">read</text><text x="572" y="88" class="d-ts">write, admin</text>
+      <rect x="20" y="200" width="130" height="44" rx="10" class="d-box"/><text x="85" y="220" text-anchor="middle" class="d-tb">Lock/Consensus</text><text x="85" y="236" text-anchor="middle" class="d-ts">shard map</text>
+      <rect x="180" y="200" width="230" height="150" rx="12" class="d-soft"/>
+      <text x="295" y="222" text-anchor="middle" class="d-tb">Search Index</text>
+      <rect x="196" y="234" width="198" height="50" rx="8" class="d-box"/><text x="295" y="254" text-anchor="middle" class="d-t">Cold leaves</text><text x="295" y="272" text-anchor="middle" class="d-ts">2 shards × 4 replicas</text>
+      <rect x="196" y="292" width="198" height="46" rx="8" class="d-box"/><text x="295" y="312" text-anchor="middle" class="d-t">Fresh leaf</text><text x="295" y="328" text-anchor="middle" class="d-ts">last 30 min, in RAM, × 3</text>
+      <line x1="150" y1="222" x2="178" y2="222" class="d-line d-dash"/>
+      <line x1="260" y1="154" x2="260" y2="198" class="d-hue" marker-end="url(#se-a8)"/>
+      <text x="268" y="182" class="d-ts">fan-out + hedge</text>
+      <rect x="520" y="200" width="150" height="44" rx="10" class="d-box"/><text x="595" y="220" text-anchor="middle" class="d-tb">Queue / Stream</text><text x="595" y="236" text-anchor="middle" class="d-ts">Kafka, RF 3</text>
+      <rect x="520" y="292" width="150" height="46" rx="10" class="d-box"/><text x="595" y="312" text-anchor="middle" class="d-tb">Fresh Indexer</text><text x="595" y="328" text-anchor="middle" class="d-ts">Service</text>
+      <rect x="520" y="380" width="150" height="44" rx="10" class="d-box"/><text x="595" y="400" text-anchor="middle" class="d-tb">Object Store</text><text x="595" y="416" text-anchor="middle" class="d-ts">docs, snapshots</text>
+      <line x1="595" y1="154" x2="595" y2="198" class="d-line" marker-end="url(#se-a8)"/>
+      <line x1="595" y1="244" x2="595" y2="290" class="d-line" marker-end="url(#se-a8)"/>
+      <line x1="520" y1="315" x2="396" y2="315" class="d-line" marker-end="url(#se-a8)"/>
+      <line x1="595" y1="338" x2="595" y2="378" class="d-line" marker-end="url(#se-a8)"/>
+      <text x="458" y="307" text-anchor="middle" class="d-ts">apply, 1 s refresh</text>
+      <text x="295" y="380" text-anchor="middle" class="d-ts">replicas spread over 3 AZs</text>
+    </svg>
+    <figcaption>Read path (blue): Gateway → Aggregator → L1 → Redis → hedged fan-out to 2 cold shards + the fresh leaf. Write path: Gateway → Ingest → Kafka → Fresh Indexer → fresh leaf (and Object Store). Admin calls update KV and publish invalidations.</figcaption>
+  </figure>
+
+  <h4>Read path (FR-1)</h4>
+  <ol class="steps">
+    <li>Edge CDN: if it holds a fresh copy of this <code>query_hash</code>, return it (about 10 ms).</li>
+    <li>Gateway → Aggregator. The Aggregator checks its in-process L1 cache (5 s TTL, tiny), then Redis (60 s TTL). In parallel it reads the override for this <code>query_hash</code> from KV (cached in L1).</li>
+    <li>On a miss, <b>request coalescing</b>: if another request for the same key is already being computed on this node, wait for it instead of starting a second fan-out (stops a trending query from stampeding the leaves).</li>
+    <li>Fan out (over pooled connections) to one replica of each of the 2 cold shards and to the fresh leaf. Hedge any shard still pending at its p90 deadline (~12 ms) to another replica. Hard deadline 30 ms.</li>
+    <li>Merge the five top-100 lists, apply overrides (pins, tombstones), re-rank with a CPU learning-to-rank model, keep 10. Snippets come back stored with each hit, so no extra hop.</li>
+    <li>Write the result to Redis (unless partial) and return with <code>Cache-Control: max-age=10&ndash;30</code> for the CDN.</li>
+  </ol>
+  <h4>Write path (FR-2)</h4>
+  <ol class="steps">
+    <li><code>POST /index/fresh</code> → Gateway (authenticated producer) → Ingest service validates and writes each doc to Kafka keyed by <code>doc_id</code>, <code>acks=all</code>, and stores the raw doc in Object Store.</li>
+    <li>Once Kafka acknowledges (~10 ms), return <code>202 Accepted</code>. The doc is durable.</li>
+    <li>Fresh Indexer consumers apply docs to all 3 fresh-leaf replicas; each refreshes every 1 s (the same near-real-time model as Elasticsearch&rsquo;s default 1-second refresh). Visible in about 1&ndash;2 s, well inside 5 s.</li>
+    <li>Same <code>doc_id</code> again = overwrite, so producer retries are idempotent.</li>
+    <li>Every 5 minutes, the indexer seals the oldest 5 minutes into a segment, uploads it to Object Store, and the cold leaves load it (leader chosen via Lock/Consensus); the fresh leaf then drops it.</li>
+  </ol>
+  <h4>Admin path (FR-3)</h4>
+  <ol class="steps">
+    <li><code>PATCH /search/{query_hash}</code> writes an override (pin list, version, <code>expires_at</code> = now + ttl_s, capped at 1 hour) to KV.</li>
+    <li><code>DELETE</code> writes a tombstone to KV and, for a revoked document, adds its id to the leaves&rsquo; deleted-docs bitmap via the stream.</li>
+    <li>Both publish an invalidation event on Kafka. Every Aggregator consumes it and deletes the key from L1 and Redis; the Ingest service calls the CDN purge API.</li>
+    <li><b>Bounded staleness</b> even if an event is lost: CDN TTL &le; 30 s, Redis TTL 60 s, L1 5 s. Worst case 60 s; typical under 2 s.</li>
+  </ol>
+</section>
+
+
+<section class="chapter" id="search-engine--ch17" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">17</div><div class="ch-label">Practice, continued</div><h2>HLD-409: sizing, latency budget, cost, chaos and the write-up</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Instance counts for every sample case, each wave and the peak, with every assumption labelled</li><li>A p99 budget per hop for the 65 ms SLO, and the availability maths</li><li>A cost table that fits the $11,800 cap</li><li>How each fault is survived; FR-by-FR mapping; a ready-to-paste write-up</li></ul></div>
+  <div class="arena"><span class="k">Our solution &mdash; written for these notes, not HLD Arena&rsquo;s official editorial</span><p>Per-node capacities and hit rates below are our assumptions, labelled as such. HLD Arena&rsquo;s capacity model is not public, so swap in its numbers if the simulator shows different ones. Costs use HLD Arena&rsquo;s published price formula (<a href="https://www.hldarena.com/rules">rules page</a>); only the tier per box and the average RPS for egress are assumed.</p></div>
+
+  <h3>d) Sizing</h3>
+  <div class="tbl"><table>
+    <tr><th>Label</th><th>Assumption</th><th>Type</th></tr>
+    <tr><td>A1</td><td>Edge CDN hit rate (10&ndash;30 s TTL): 50% under normal production skew, 75% in the trending surge, ~0% with uniform keys</td><td>assumed</td></tr>
+    <tr><td>A2</td><td>Redis L2 hit rate on CDN misses: 60% normal, 75% trending (request coalescing collapses duplicates)</td><td>assumed</td></tr>
+    <tr><td>A3</td><td>One Aggregator node (4 vCPU) handles 10,000 queries/s (async scatter-gather; merging is cheap)</td><td>assumed</td></tr>
+    <tr><td>A4</td><td>One leaf node (8 vCPU, 64 GB, index in RAM) serves 8,000 shard-calls/s at &le; 60% CPU</td><td>assumed</td></tr>
+    <tr><td>A5</td><td>A fresh doc is 5 KB on the stream and ~2 KB of in-memory postings once indexed</td><td>assumed</td></tr>
+    <tr><td>A6</td><td>One Kafka partition takes 10 MB/s; one Fresh Indexer node applies 5,000 docs/s; one Ingest or Gateway node handles 10,000&ndash;25,000 req/s</td><td>assumed</td></tr>
+    <tr><td>A7</td><td>Hedging adds 10% shard calls (hedge at p90)</td><td>derived</td></tr>
+  </table></div>
+  <h4>Baseline (Sample 2 and 3: 92,000 read, 7,000 write), worked</h4>
+  <ol class="steps">
+    <li><b>Edge CDN</b> absorbs 50% (A1): 92,000 &times; 0.5 = <b>46,000 req/s</b> reach the origin.</li>
+    <li><b>Aggregators:</b> 46,000 &divide; 10,000 (A3) = 4.6 → <b>5 nodes</b> (autoscaled, spread over 3 AZs).</li>
+    <li><b>Redis</b> answers 60% of those (A2): 46,000 &times; 0.4 = <b>18,400 misses/s</b> go to the leaves.</li>
+    <li><b>Cold leaves:</b> 2 document shards, so 18,400 &times; 2 &times; 1.1 = 40,480 shard-calls/s &divide; 8,000 (A4) = 5.1 → we run <b>2 shards &times; 4 replicas = 8 leaves</b> (about 5,060 calls/s each). Two shards (not more) keep the fan-out small: 0.99<sup>2</sup> = 98% of calls avoid any shard&rsquo;s p99 tail.</li>
+    <li><b>Fresh leaf:</b> every miss also asks it: 18,400 &times; 1.1 = 20,240 calls/s over <b>3 replicas</b> &asymp; 6,750 each. Memory: 7,000 docs/s &times; 2 KB (A5) &times; 1,800 s (a 30-minute window) = <b>25 GB</b> per replica; sealed 5-minute segments roll into the cold leaves.</li>
+    <li><b>Working set check:</b> ~40 GB of hot result cache in Redis + ~25 GB of fresh postings &asymp; 64 GB, which matches the spec&rsquo;s active working set.</li>
+    <li><b>Redis:</b> ~46,000 GETs + ~10,000 SETs/s; <b>2 shards &times; (primary + replica)</b>, 32 GB each, keys spread by hashing <code>query_hash</code> (a trending key is salted into a few copies so one shard does not melt).</li>
+    <li><b>Stream:</b> 7,000 &times; 5 KB = 35 MB/s; peak 16,000 &times; 5 KB = 80 MB/s &divide; 10 MB/s = 8 → <b>12 partitions</b>, <b>3 brokers</b>, RF 3, <code>min.insync.replicas=2</code>.</li>
+    <li><b>Fresh Indexers:</b> 7,000 &divide; 5,000 = 1.4 → <b>2</b>. <b>Ingest:</b> 3 nodes. <b>API Gateway:</b> 46,000 + 7,000 = 53,000 req/s &divide; 25,000 → <b>3</b>.</li>
+  </ol>
+  <h4>Peak (Wave 2: 240,000 read, 16,000 write, trending skew), worked</h4>
+  <ol class="steps">
+    <li>CDN absorbs 75% (A1): 240,000 &times; 0.25 = <b>60,000 req/s</b> at the origin (64,000 at the wave&rsquo;s 256K). Aggregators scale 5 → <b>7</b>.</li>
+    <li>Redis absorbs 75% (A2): 60,000 &times; 0.25 = <b>15,000 misses/s</b>, fewer than at baseline: skew helps caching.</li>
+    <li>Cold leaves: 15,000 &times; 2.2 = 33,000 calls/s &divide; 8 = 4,125 each. Fresh leaf: 16,500 &divide; 3 = 5,500 each. <b>No leaf scaling needed.</b></li>
+    <li>Fresh writes 16,000/s: indexers scale 2 → <b>4</b>; the fresh window shrinks to 15 minutes (16,000 &times; 2 KB &times; 900 s = 29 GB) by rolling segments faster.</li>
+    <li>Gateway 60,000 + 16,000 = 76,000 req/s → <b>4</b>; Ingest stays 3 (16,000 &divide; 10,000 = 1.6).</li>
+    <li><b>If Redis were lost at peak</b>, 60,000 misses would mean 132,000 shard-calls/s, far over 8 leaves. That is why the CDN keeps serving stale copies, coalescing collapses identical trending queries to one fan-out per Aggregator, and Redis has a replica per shard.</li>
+  </ol>
+  <h4>Every case at a glance</h4>
+  <div class="tbl"><table>
+    <tr><th>Case / wave</th><th>Origin req/s</th><th>Leaf-bound misses/s</th><th>Cold leaves (calls each)</th><th>Aggregators</th><th>Indexers</th><th>Meets</th></tr>
+    <tr><td>Sample 1 (2K / 400, uniform)</td><td>2,000 (no CDN hits)</td><td>~1,600 (20% Redis hits)</td><td>8 (~440)</td><td>3 (min)</td><td>2</td><td>p99 ~45 ms &le; 130</td></tr>
+    <tr><td>Sample 2 / Wave 1 (92K / 7K)</td><td>46,000</td><td>18,400</td><td>8 (~5,060)</td><td>5</td><td>2</td><td>p99 ~56 ms &le; 65</td></tr>
+    <tr><td>Sample 3 (cost audit)</td><td colspan="5">Same fleet as Sample 2</td><td>$10,114.37 &le; $11,800</td></tr>
+    <tr><td>Wave 2 peak (240&ndash;256K / 16K)</td><td>60,000&ndash;64,000</td><td>15,000&ndash;16,000</td><td>8 (~4,400)</td><td>7</td><td>4</td><td>p99 ~56 ms</td></tr>
+    <tr><td>Wave 3 chaos (92K, 8&times; straggler)</td><td>46,000</td><td>18,400</td><td>8 (~5,560 with extra hedges)</td><td>5</td><td>2</td><td>hedges + breakers keep p99 &le; 65</td></tr>
+  </table></div>
+
+  <h3>e) p99 latency budget (SLO 65 ms)</h3>
+  <div class="tbl"><table>
+    <tr><th>Hop</th><th>p99 budget</th><th>Why it fits</th></tr>
+    <tr><td>Client → Edge CDN</td><td>8 ms</td><td>Nearby POP, reused TLS. An edge hit ends here (~10 ms total)</td></tr>
+    <tr><td>Edge → Load Balancer</td><td>3 ms</td><td>Same region</td></tr>
+    <tr><td>LB → API Gateway</td><td>2 ms</td><td>In-memory rate-limit check, pooled connections</td></tr>
+    <tr><td>Gateway → Aggregator</td><td>1 ms</td><td>Same AZ</td></tr>
+    <tr><td>Aggregator: parse, L1, Redis, KV override</td><td>3 ms</td><td>Redis ~1 ms; override usually in L1</td></tr>
+    <tr><td>Fan-out to 2 cold shards + fresh leaf</td><td>30 ms (hard cap)</td><td>Leaf p50 ~6 ms; hedge at ~12 ms; hedge reply by ~25 ms</td></tr>
+    <tr><td>Merge + CPU learning-to-rank on 100</td><td>4 ms</td><td>Gradient-boosted trees</td></tr>
+    <tr><td>Snippets</td><td>0 ms</td><td>Stored with each hit</td></tr>
+    <tr><td>Serialise + return</td><td>5 ms</td><td>~20 KB, compressed</td></tr>
+    <tr><td><b>Total (cache miss)</b></td><td><b>56 ms</b></td><td>9 ms under the 65 ms SLO; hits are far faster</td></tr>
+  </table></div>
+  <p>No GPU neural re-ranker: the 65 ms SLO leaves no room for a ~15 ms GPU hop plus queueing, and the budget has no room for GPUs. CPU learning-to-rank is the trade.</p>
+  <h4>Availability maths (target 99.6%)</h4>
+  <ul>
+    <li>Managed DNS and load balancer: 99.99% each (assumed provider figures).</li>
+    <li>5 Aggregators, each up 99.5%: all down = 0.005<sup>5</sup> &asymp; 3 &times; 10<sup>-12</sup>.</li>
+    <li>One shard with 4 replicas, each 99% up: all down = 0.01<sup>4</sup> = 10<sup>-8</sup>; two shards in series &asymp; 99.999998%. A missing shard gives a partial answer, not an error.</li>
+    <li>Redis, CDN and the fresh leaf <b>fail open</b> (answer without them).</li>
+    <li>Total &asymp; 0.9999 &times; 0.9999 &asymp; <b>99.98%</b>, well above 99.6%. The 0.4% error budget covers failover detection (2 failed 5-second health checks) and one client retry on idempotent GETs.</li>
+  </ul>
+
+  <h3>f) Chaos faults, step by step</h3>
+  <div class="tbl"><table>
+    <tr><th>Fault</th><th>What happens</th></tr>
+    <tr><td>Wave 3: one leaf&rsquo;s storage 8&times; slower (FR-4)</td><td>1. Postings live in RAM, so only page-cache misses hit the slow storage; most calls are unaffected. 2. Slow calls pass the p90 deadline (~12 ms) and are hedged to another of the 4 replicas; reply by ~25 ms. 3. A per-replica <b>circuit breaker</b> ejects any replica whose p99 is &gt; 3&times; its peers for 10 s (30 s cool-down), so hedges fall back to ~10%. 4. Pooled, pre-warmed connections mean hedges pay no connect cost. 5. If both copies are slow, the 30 ms hard deadline returns a partial answer (not cached). 6. Retries to an ejected replica use exponential backoff with jitter.</td></tr>
+    <tr><td>Wave 2: trending surge</td><td>Edge CDN serves most copies; Redis serves the rest; salted hot keys spread over Redis shards; coalescing means at most one fan-out per key per Aggregator per refresh. Aggregators and Indexers autoscale; leaves see fewer misses than at baseline.</td></tr>
+    <tr><td>Fresh-write burst</td><td>Kafka absorbs 80 MB/s easily; indexers scale on lag (alert &gt; 2 s); visibility stays ~2 s.</td></tr>
+    <tr><td>Leaf node crash</td><td>Fast failure → immediate retry on another replica; Lock/Consensus drops it from the shard map; a replacement loads segments from Object Store.</td></tr>
+    <tr><td>Whole AZ lost</td><td>Each shard keeps at least 2 of 4 replicas (spread 2/1/1 or similar); 40,480 calls over 5 survivors &asymp; 8,100 each, at the A4 limit, so hedging is relaxed to p95 until replacements warm up. Kafka keeps min ISR 2.</td></tr>
+    <tr><td>Redis shard down</td><td>Its replica is promoted in seconds; meanwhile those keys miss (fail open) and coalescing limits the extra fan-out.</td></tr>
+    <tr><td>Kafka broker loss</td><td>Leaders move to in-sync replicas; producers retry; nothing acknowledged is lost (<code>acks=all</code>).</td></tr>
+  </table></div>
+  <h4>FR mapping</h4>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>Satisfied by</th></tr>
+    <tr><td>FR-1 top-10 under 65 ms p99</td><td>Edge CDN + L1 + Redis; hedged fan-out to 2 cold shards and the fresh leaf; CPU LTR; stored snippets; 56 ms miss budget</td></tr>
+    <tr><td>FR-2 fresh commit</td><td>Ingest → Kafka (<code>acks=all</code>, 202) → Fresh Indexer → in-memory fresh leaf, 1 s refresh, visible in ~2 s (&lt; 5 s)</td></tr>
+    <tr><td>FR-3 PATCH/DELETE with bounded TTL or invalidation</td><td>Overrides and tombstones in KV with capped <code>expires_at</code>; invalidation events purge L1, Redis and CDN; TTLs bound staleness to 60 s if events are lost; deleted-docs bitmap in leaves</td></tr>
+    <tr><td>FR-4 survive 8&times; stragglers</td><td>RAM-resident postings, p90 hedging, per-replica circuit breakers, 30 ms hard deadline with partial results, multi-tier caches</td></tr>
+  </table></div>
+
+  <h3>g) Cost: fitting $11,800 a month</h3>
+  <div class="note key"><span class="k">How HLD Arena grades</span><p>Every problem splits its marks 60/40 (<a href="https://www.hldarena.com/rules">HLD Arena rules</a>). <b>Part A, 60%, is the write-up</b>: A1 every FR covered end to end (22.5%), A2 plain-English explanation (10.5%), A3 data model, keys and partitioning (10.5%), A4 consistency and failure handling (9%), A5 diagram and write-up matching one to one, with sizing for every box (7.5%). <b>Part B, 40%, is the simulation</b>: B1 latency against the SLO (11%), B2 throughput and burst goodput (11%), B3 resilience and availability (9%), B4 monthly cost efficiency (6%), B5 topology clarity (3%). For this Expert problem that is 1,200 + 800 of the 2,000 points. A design over the budget cap gets the verdict <code>MLE_OVER_BUDGET</code>, and each opt-in hint you reveal costs 5% of the maximum.</p></div>
+  <p>HLD Arena publishes its exact cost formula on its <a href="https://www.hldarena.com/rules">rules page</a>: each drawn box costs a Small, Medium or Large unit price times its scaling formula, times a Multi-AZ multiplier, plus network egress. Only these inputs are ours (<b>assumed</b>):</p>
+  <ul>
+    <li><b>Tier per box</b>, mapped from our sizing: about 2 vCPU = Small, 4 vCPU = Medium, 8 vCPU = Large. Redis nodes are Small plus $3 per GB above the 8 GB included per node; the leaves (8 vCPU, 64 GB) are Large, priced as shards &times; (1 + replicas); the Kafka brokers are Medium; the small on-demand KV store is Small with the 0.55 serverless factor and RF 3. The Load Balancer is two Medium instances (53K origin RPS), DNS one Small node, the Object Store one Small instance.</li>
+    <li><b>Multi-AZ multiplier per box</b>: 1.05 for a box with more than one instance or at least one replica, 1.30 for a single-instance box, 1.0 for the global Edge CDN.</li>
+    <li><b>Average RPS for egress</b> = the baseline load the budget gate audits, 92,000 + 7,000 = 99,000 RPS, rounded up to whole 10K blocks. With the Edge CDN drawn, egress is $32 per 10K instead of $55.</li>
+    <li><b>Auto-scaling</b>: where our design scales a tier up for the peak, we tick HLD Arena&rsquo;s Auto-scaling option on that box, which adds 25% to its cost. The rules page says only &ldquo;+25% burst pool&rdquo;; we read it as the price of elastic capacity, not a promise of exactly 25% more instances.</li>
+  </ul>
+  <div class="tbl"><table>
+    <tr><th>Box</th><th>Our sizing &rarr; tier (assumed)</th><th>Arena formula, worked</th><th>$/month</th></tr>
+    <tr><td>Anycast DNS</td><td>1 node &rarr; Small</td><td>$25 &times; 1 &times; 1.30</td><td>32.50</td></tr>
+    <tr><td>Edge CDN</td><td>1 &rarr; Small</td><td>$75 &times; 1</td><td>75</td></tr>
+    <tr><td>Load Balancer</td><td>2 instances &rarr; Medium (53K origin RPS)</td><td>$80 &times; 2 &times; 1.05</td><td>168</td></tr>
+    <tr><td>API Gateway</td><td>3 &times; 4 vCPU &rarr; Medium; Auto-scaling on (3 &rarr; 4)</td><td>$115 &times; 3 &times; 1.25 &times; 1.05</td><td>452.81</td></tr>
+    <tr><td>Service: Query Aggregator</td><td>5 &times; 4 vCPU &rarr; Medium; Auto-scaling on (5 &rarr; 7)</td><td>$95 &times; 5 &times; 1.25 &times; 1.05</td><td>623.44</td></tr>
+    <tr><td>Cache (Redis)</td><td>2 shards &times; 32 GB, 1 replica each &rarr; Small</td><td>($65 &times; 2 + 48 GB &times; $3) &times; (1+1) &times; 1.05</td><td>575.40</td></tr>
+    <tr><td>Search Index: cold leaves</td><td>2 shards &times; 4 copies (8 vCPU, 64 GB) &rarr; Large</td><td>$490 &times; 2 &times; (1+3) &times; 1.05</td><td>4,116</td></tr>
+    <tr><td>Search Index: fresh leaf</td><td>1 shard &times; 3 copies (8 vCPU, 64 GB) &rarr; Large</td><td>$490 &times; 1 &times; (1+2) &times; 1.05</td><td>1,543.50</td></tr>
+    <tr><td>Service: Ingest / Admin</td><td>3 &times; 4 vCPU &rarr; Medium</td><td>$95 &times; 3 &times; 1.05</td><td>299.25</td></tr>
+    <tr><td>Queue / Stream (Kafka)</td><td>3 brokers (80 MB/s peak), 12 partitions, RF 3 &rarr; Medium</td><td>$135 &times; max(3, &lceil;12/8&rceil;) &times; (1+2) &times; 1.05</td><td>1,275.75</td></tr>
+    <tr><td>Service: Fresh Indexer</td><td>2 &times; 4 vCPU &rarr; Medium; Auto-scaling on (2 &rarr; 4)</td><td>$95 &times; 2 &times; 1.25 &times; 1.05</td><td>249.38</td></tr>
+    <tr><td>NoSQL / KV (on-demand)</td><td>1 shard, RF 3, serverless &rarr; Small &times; 0.55</td><td>$95 &times; 0.55 &times; 1 &times; (1+2) &times; 1.05</td><td>164.59</td></tr>
+    <tr><td>Lock / Consensus (etcd)</td><td>3 nodes &rarr; Small</td><td>$55 &times; 3 &times; 1.05</td><td>173.25</td></tr>
+    <tr><td>Object Store</td><td>1 instance &rarr; Small</td><td>$35 &times; 1 &times; 1.30</td><td>45.50</td></tr>
+    <tr><td>Network egress</td><td>avg 99,000 RPS (assumed = baseline read + write), Edge CDN rate</td><td>&lceil;99,000/10,000&rceil; = 10 &times; $32</td><td>320</td></tr>
+    <tr><td><b>Total</b></td><td></td><td></td><td><b>10,114.37</b> (cap $11,800; headroom $1,685.63)</td></tr>
+  </table></div>
+  <p>The Auto-scaling ticks pay for the Wave 2 scale-out (Aggregators 5 &rarr; 7, Indexers 2 &rarr; 4, Gateway 3 &rarr; 4). Provisioning that whole peak fleet always on instead, with no ticks, would add $254.62 and total $10,368.99, still under the cap, so the design does not depend on how the simulator&rsquo;s autoscaler behaves.</p>
+  <ul>
+    <li>Biggest lever: cache hit rate. Every 10 points of hit rate removed from the leaves saves roughly one or two leaf nodes ($514.50 each after the multiplier).</li>
+    <li>Two shards with four replicas beat four shards with three: fewer total calls per query, same resilience, and in the formula 8 leaf units ($4,116) instead of 12 ($6,174).</li>
+    <li>No GPUs; no SQL database.</li>
+    <li>Honest caveat: the formula charges egress by request rate ($320 here). On a real cloud bill, CDN request and egress pricing for ~92K RPS sustained for a month would by itself exceed $11,800.</li>
+  </ul>
+
+  <h3>h) Ready-to-paste write-up</h3>
+<pre><code>### Architecture
+Client -&gt; DNS -&gt; Edge CDN (caches GET /search 10-30 s, serves stale on origin trouble) -&gt; Load
+Balancer -&gt; API Gateway (rate limit, auth for writes, pooled connections) -&gt; Query Aggregator
+Service (stateless, 5 baseline / 7 peak, 3 AZs). Aggregator: L1 in-process cache (5 s) -&gt;
+Cache/Redis (2 shards x primary+replica, key = salted query_hash, TTL 60 s +/-10% jitter,
+request coalescing) -&gt; on miss, hedged scatter-gather to Search Index leaves: 2 document-
+partitioned cold shards x 4 replicas (postings in RAM, stored snippets) + in-memory fresh leaf
+(last 15-30 min of news, 3 replicas). Merge top-100s, apply overrides from NoSQL/KV, CPU
+learning-to-rank, return top-10.
+Write path: API Gateway -&gt; Ingest/Admin Service -&gt; Queue/Stream (Kafka, 12 partitions keyed by
+doc_id, RF 3, acks=all, min.insync=2) -&gt; Fresh Indexer Service (2 -&gt; 4 on lag) -&gt; fresh leaf
+(1 s refresh). Raw docs and sealed 5-minute segments -&gt; Object Store; cold leaves load them.
+Lock/Consensus (etcd x3) holds the shard map and the segment hand-off leader.
+
+### FR-1 GET /search?q={query_hash} top-10 under 65 ms p99
+CDN 50-75% hits, Redis 60-75% of the rest. Miss budget: edge 8 + LB 3 + gateway 2 + hop 1 +
+cache/override 3 + fan-out 30 (hard cap, hedge at p90 ~12 ms) + merge/LTR 4 + return 5 = 56 ms.
+
+### FR-2 POST /index/fresh
+Ingest writes to Kafka with acks=all and returns 202 once durable. Fresh Indexer applies to all
+fresh-leaf replicas; 1 s refresh gives visibility in ~2 s (&lt; 5 s). doc_id makes retries
+idempotent.
+
+### FR-3 PATCH and DELETE /search/{query_hash}
+Override (pin, version, expires_at capped at 1 h) or tombstone in NoSQL/KV; invalidation event
+on Kafka -&gt; every Aggregator deletes L1 + Redis key; CDN purge API. Bounded staleness without
+events: CDN &lt;= 30 s, Redis 60 s, L1 5 s. Revoked doc ids -&gt; deleted-docs bitmap in leaves.
+
+### FR-4 survive 8x slow index leaves (Wave 3)
+Postings in RAM; hedge to another replica at the p90 deadline; per-replica circuit breaker
+ejects replicas with p99 &gt; 3x peers for 30 s; exponential backoff with jitter; 30 ms hard
+deadline returns partial results (not cached); multi-tier caches keep hot queries off leaves.
+
+### Sizing
+Baseline 92K/7K: 46K origin -&gt; 18.4K misses -&gt; 40.5K shard calls on 8 leaves (assumed 8K/node).
+Peak 240K/16K (Wave 2): 60K origin -&gt; 15K misses; scale Aggregators 5-&gt;7, Indexers 2-&gt;4.
+Working set: ~40 GB result cache + ~25 GB fresh postings = 64 GB.
+
+### Availability and cost
+Multi-AZ replicas, fail-open caches, partial results: ~99.98% (target 99.6%).
+Cost $10,114.37/month by HLD Arena's price formula, egress included, with Auto-scaling on
+the Gateway, Aggregators and Indexers (cap $11,800).</code></pre>
+</section>
+
+
+<section class="chapter" id="search-engine--ch18" style="--hue:var(--c6)">
+  <div class="ch-head"><div class="ch-num">18</div><div class="ch-label">Interview</div><h2>Interview playbook</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>A 45-minute plan</li><li>What to draw first</li><li>Twelve follow-up questions with model answers</li></ul></div>
+  <p>For the general framework (clarify, estimate, sketch, deep-dive, trade off), see <a href="#how-to-approach">How to approach a design question</a>.</p>
+  <div class="tbl"><table>
+    <tr><th>Minutes</th><th>Do this</th></tr>
+    <tr><td>0&ndash;5</td><td>Clarify: web-scale or vertical, freshness, personalisation, ranking approach. State 10B docs, 100K QPS, p99 200 ms.</td></tr>
+    <tr><td>5&ndash;10</td><td>Estimates: 5 PB content, 1 PB index, 100 shards &times; 3 replicas, 100 RPCs per query, 30% cache hits.</td></tr>
+    <tr><td>10&ndash;20</td><td>Draw the serving path, then offline and streaming lanes. Walk one query end to end.</td></tr>
+    <tr><td>20&ndash;35</td><td>Deep dives: doc vs term sharding; tail latency and hedging; the ranking cascade with numbers.</td></tr>
+    <tr><td>35&ndash;42</td><td>Freshness (hot/cold), failure modes and the degradation ladder, scaling 10&times;/100&times;.</td></tr>
+    <tr><td>42&ndash;45</td><td>Trade-offs summary and what you would build first.</td></tr>
+  </table></div>
+  <div class="note interview"><span class="k">What to draw first</span><p>User → Router → Result cache → Shard fleet (100 &times; 3) → Merger → Re-ranker → Snippets. Write &ldquo;fan-out 100&rdquo; on the arrow into the shard fleet. That arrow invites the tail-latency discussion, which is where strong candidates shine.</p></div>
+
+  <h3>Likely follow-ups</h3>
+  <details class="q"><summary>How would you add vertical search (images, video, news)?</summary><div><p>Each vertical gets its own index and ranker. A &ldquo;universal search&rdquo; blender in the front end classifies query intent and interleaves vertical results with web results. The latency budget is shared: if the image vertical is slow, leave it out rather than delay the page.</p></div></details>
+  <details class="q"><summary>How do you build answer-first results (knowledge graph, featured snippets)?</summary><div><p>A parallel pipeline extracts facts as entity&ndash;attribute&ndash;value triples into a knowledge graph. At query time an intent classifier spots factual questions and looks them up in the graph, in parallel with the main cascade. Featured snippets take the best passage from the top-ranked document. The RAG extension is in <a href="#enterprise-rag">enterprise RAG</a>.</p></div></details>
+  <details class="q"><summary>How do you onboard a new language?</summary><div><p>Add a tokenizer for it (jieba for Chinese, kuromoji for Japanese), a stopword list and a stemmer; retrain the spell corrector on that locale&rsquo;s query logs. BM25 works across languages once tokenisation is right. The neural re-ranker needs multilingual fine-tuning (mBERT or XLM-R).</p></div></details>
+  <details class="q"><summary>How do ads fit in?</summary><div><p>The ad auction runs in parallel with organic ranking, with its own budget (about 50 ms). A blender places ads in fixed slots (top 1&ndash;3, bottom 2). If ads time out, serve organic only. Ad latency must never block the organic path.</p></div></details>
+  <details class="q"><summary>What changes for a privacy-first engine like Brave or DuckDuckGo?</summary><div><p>No per-user query logs and no personalisation features; ranking is query-independent signals plus BM25 (and models trained without user histories). Freshness comes from the crawler, not user behaviour. The handbook estimates ~5% lower NDCG on queries that would benefit from personalisation, in exchange for no regulatory surface and no click position bias.</p></div></details>
+  <details class="q"><summary>How would you add an AI-written direct answer (RAG)?</summary><div><p>After the cascade, pass the top 3 documents and the query to an LLM to write an answer with source links, shown above the blue links. Budget about 500 ms and load it asynchronously after the SERP so organic results are never delayed.</p></div></details>
+  <details class="q"><summary>Why not shard by term? One-word queries would hit only one shard.</summary><div><p>Multi-word queries would need cross-shard joins of large lists, common terms would make a few shards very hot, and indexing one new page would touch hundreds of shards. Document sharding keeps shards even and indexing local; we handle its fan-out cost with hedging and caching.</p></div></details>
+  <details class="q"><summary>Hedging sends duplicate requests. Doesn&rsquo;t that overload the shards?</summary><div><p>Only requests still pending at the p90 deadline are hedged, so about 10% extra load (5% at p95). Cancelling the losing request trims it further. In exchange, the chance that a query waits on a slow replica falls from 63% to about 1% in our 100-shard example.</p></div></details>
+  <details class="q"><summary>How do you remove a page quickly (legal takedown)?</summary><div><p>Write its doc id to a deleted-docs list that every shard checks during scoring (a bitmap, applied immediately), purge cached SERPs containing it via an invalidation event, and let the next segment merge physically drop it. Segments stay immutable; deletes are marks until merge.</p></div></details>
+  <details class="q"><summary>How do you know a ranking change is better?</summary><div><p>Offline: NDCG on a labelled query set. Online: interleaving or A/B tests measuring clicks with position bias corrected, plus guard metrics such as latency and abandonment. Monitor online NDCG continuously so a GPU outage (which drops the re-ranker) shows up as a quality alert.</p></div></details>
+  <details class="q"><summary>What would you do at 10&times; the traffic?</summary><div><p>Lean on the result cache, double replicas per shard (3 → 6), grow or distil the re-ranker (MiniLM, TinyBERT). At 100&times;, move to 1,000 shards with a two-level merge tree and edge-cached head queries.</p></div></details>
+  <details class="q"><summary>A news query shows stale results from the cache. Fix it.</summary><div><p>Give news-intent queries a short TTL (seconds), invalidate cache entries for topics that just received fresh documents, and always fan out to the hot shard on a miss. Accept that non-news head queries can be up to 5 minutes stale.</p></div></details>
+</section>
+
+
+<section class="chapter" id="search-engine--timeline" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">A</div><div class="ch-label">Appendix</div><h2>Sources, part by part</h2></div>
+  <p>Every source used for this page, section by section, with where each part is covered here.</p>
+  <div class="vtools"><span>1 reading · 1 practice problem</span></div>
+  <div class="vids">
+
+  <details class="vdet" style="--hue:var(--c3)">
+    <summary><span class="vnum">1</span><span class="vtitle"><b>8.53 Design a Search Engine (Google-Scale / Brave Search)</b><small>HLD Handbook · case study · advanced · CC BY-SA 4.0</small></span></summary>
+    <div class="vbody">
+      <p>A web-scale search engine over 10B documents serving 100K QPS at under 200 ms p99: a 100-shard document-partitioned inverted index, a BM25 → signal blend → neural re-ranking cascade, query understanding, and hot/cold freshness pipelines.</p>
+      <p class="vk">Key takeaways</p>
+      <ul><li>Shard by doc_id; every query fans out, so hedge against the tail</li><li>The cascade ratio is the architecture and sets the GPU bill</li><li>Pre-join PageRank, freshness and CTR into shards</li><li>Split a minutes-fresh hot index from a days-fresh cold index and union them</li></ul>
+      <div class="tbl"><table><tr><th>Section</th><th>What it covers</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/search-engine/">TL;DR, objectives</a></td><td>Two questions per query; cascade; 8.5B queries/day; cost vs quality vs latency</td><td><a href="#search-engine--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/search-engine/#intuition">Intuition</a></td><td>grep fails; inverted index; BERT 50 ms/doc; cascade insight</td><td><a href="#search-engine--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/search-engine/#clarifying-questions">Clarifying questions</a></td><td>Scale, ranking, freshness, personalisation, query types, verticals</td><td><a href="#search-engine--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/search-engine/#functional-requirements">Functional / non-functional</a></td><td>Six FRs; 100K/300K QPS, p50/p99, 99.99%, freshness, balance, fault tolerance</td><td><a href="#search-engine--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/search-engine/#capacity-estimation">Capacity estimation</a></td><td>5 PB, 1 PB index, 100 shards, 300 nodes, 100 RPCs, 300B edges, 1.2 TB, Common Crawl, 2 GB/s, 100 GB cache</td><td><a href="#search-engine--ch4">Ch 4</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/search-engine/#api-design">API design</a></td><td>search, suggest, feedback; cursor pagination; 100 QPS token bucket; cache key</td><td><a href="#search-engine--ch5">Ch 5</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/search-engine/#data-model">Data model</a></td><td>Posting lists, PForDelta/vbyte, document store, PageRank table, query log</td><td><a href="#search-engine--ch6">Ch 6</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/search-engine/#high-level-architecture">High-level architecture</a></td><td>Offline, serving and streaming lanes; write, read and streaming paths; 5 GB merged segments</td><td><a href="#search-engine--ch7">Ch 7</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/search-engine/#sharded-inverted-index-and-parallel-query">Sharded inverted index and parallel query</a></td><td>Doc vs term sharding; (0.99)<sup>100</sup>; hedged requests; BM25 formula, k1, b</td><td><a href="#search-engine--ch8">Ch 8</a>, <a href="#search-engine--ch9">Ch 9</a>, <a href="#search-engine--ch10">Ch 10</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/search-engine/#neural-re-ranking-cascade">Neural re-ranking cascade</a></td><td>Funnel; signal blend; PageRank 0.85, Penguin; BERT re-ranker; ColBERT; LambdaMART; BERT 2019, MUM 2021</td><td><a href="#search-engine--ch10">Ch 10</a>, <a href="#search-engine--ch11">Ch 11</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/search-engine/#query-understanding-and-freshness-pipeline">Query understanding and freshness pipeline</a></td><td>Five steps; noisy channel; 15% new queries; Percolator/Caffeine; hot/cold split</td><td><a href="#search-engine--ch12">Ch 12</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/search-engine/#real-world-example">Real-world example</a></td><td>Google 1998 → 2010; revenue; 2024 ruling; Brave Search; distribution insight</td><td><a href="#search-engine--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/search-engine/#trade-offs">Trade-offs</a></td><td>Seven decisions; cascade depth vs quality</td><td><a href="#search-engine--ch15">Ch 15</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/search-engine/#scaling-and-failure-modes">Scaling and failure modes</a></td><td>10&times;/100&times;/1,000&times;; regional outage, GPU failure, merge storm, PageRank drift</td><td><a href="#search-engine--ch13">Ch 13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/search-engine/#common-pitfalls">Common pitfalls</a></td><td>Six pitfalls</td><td><a href="#search-engine--ch15">Ch 15</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/search-engine/#follow-up-questions">Follow-up questions</a></td><td>Verticals, answer-first, new language, ads, privacy-first, RAG</td><td><a href="#search-engine--ch18">Ch 18</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/search-engine/#exercise">Exercise</a></td><td>Sizing the ColBERT GPU fleet: 25 → 50 GPUs</td><td><a href="#search-engine--ch11">Ch 11</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/search-engine/#key-takeaways">Key takeaways</a></td><td>Six takeaways</td><td><a href="#search-engine--ch15">Ch 15</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/search-engine/#flashcards">Flashcards</a></td><td>Eleven cards</td><td><a href="#search-engine--quiz">Appendix C</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/search-engine/#further-reading">Further reading, references</a></td><td>Papers and articles</td><td><a href="#search-engine--refs">Appendix D</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+
+  <details class="vdet" style="--hue:var(--c4)">
+    <summary><span class="vnum">2</span><span class="vtitle"><b>HLD-409 Planet-Scale Web Search Inverted Index &amp; Query Aggregator</b><small>HLD Arena · Expert · Search &amp; Indexing · practice problem</small></span></summary>
+    <div class="vbody">
+      <p>The serving tier of a web search engine: tiered result caches, partitioned index leaves and a breaking-news fresh index. Solved in full in Chapters 16&ndash;17 with our own design (the paid editorial was not used).</p>
+      <p class="vk">Spec items</p>
+      <div class="tbl"><table><tr><th>Item</th><th>Spec</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/global-search-inverted-index">Summary</a></td><td>Google/Bing real-time serving tier</td><td><a href="#search-engine--ch16">Ch 16</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/global-search-inverted-index">Consistency</a></td><td>Fresh visibility &lt; 5 s; aggressive result caching</td><td><a href="#search-engine--ch16">Ch 16</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/global-search-inverted-index">Companies</a></td><td>Google</td><td><a href="#search-engine--ch16">Ch 16</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/global-search-inverted-index">FR-1 to FR-4</a></td><td>Search 65 ms p99; fresh commit; PATCH/DELETE with bounded TTL; 8&times; stragglers</td><td><a href="#search-engine--ch16">Ch 16</a>, <a href="#search-engine--ch17">Ch 17</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/global-search-inverted-index">Scale specs</a></td><td>Baseline 92K query / 7K fresh-write RPS; peak 240K / 16K; 64 GB working set; 8&times; leaf brownout</td><td><a href="#search-engine--ch16">Ch 16</a>, <a href="#search-engine--ch17">Ch 17</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/global-search-inverted-index">SLO, budget, points</a></td><td>p99 &le; 65 ms, &ge; 99.6%; $11,800/month cap; 2,000 points</td><td><a href="#search-engine--ch17">Ch 17</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/global-search-inverted-index">Sample cases 1&ndash;3</a></td><td>Smoke 2K/400 (130 ms); baseline 92K/7K (65 ms); budget gate 92K/7K (&le; $11,800)</td><td><a href="#search-engine--ch16">Ch 16</a>, <a href="#search-engine--ch17">Ch 17</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/global-search-inverted-index">Waves</a></td><td>Baseline 0&ndash;20 s; trending surge (256K) 20&ndash;40 s; 8&times; straggler chaos 40&ndash;60 s</td><td><a href="#search-engine--ch16">Ch 16</a>, <a href="#search-engine--ch17">Ch 17</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/global-search-inverted-index">Hints; hidden cases</a></td><td>Partitioned stream, salted query_hash, multi-AZ replicas + breakers; #4&ndash;#7 on Submit (contents inferred from the waves)</td><td><a href="#search-engine--ch16">Ch 16</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/global-search-inverted-index">Related</a></td><td>HLD-202, HLD-224, HLD-417</td><td><a href="#search-engine--ch16">Ch 16</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+  </div>
+</section>
+
+
+<section class="chapter" id="search-engine--words" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">B</div><div class="ch-label">Appendix</div><h2>Word list</h2></div>
+  <dl class="glossary">
+    <dt>BM25</dt><dd>Classic word-match scoring formula: rare terms weigh more, repeats saturate (k1), length is normalised (b).</dd>
+    <dt>Cascade</dt><dd>A chain of rankers, each cheaper-per-doc stages first, each seeing fewer documents.</dd>
+    <dt>Circuit breaker</dt><dd>Stops sending traffic to a component that keeps failing or is very slow, for a cool-down period.</dd>
+    <dt>ColBERT</dt><dd>Neural re-ranker with &ldquo;late interaction&rdquo;: document token vectors precomputed, cheap MaxSim at query time.</dd>
+    <dt>Cross-encoder</dt><dd>A model that reads query and document together; accurate but slow.</dd>
+    <dt>CTR</dt><dd>Click-through rate: clicks &divide; impressions.</dd>
+    <dt>Damping factor</dt><dd>In PageRank, the probability (0.85) of following a link instead of jumping to a random page.</dd>
+    <dt>Document sharding</dt><dd>Splitting the index by document; each shard has a full mini-index for its docs.</dd>
+    <dt>Fan-out / scatter-gather</dt><dd>Sending a request to many shards and combining their replies.</dd>
+    <dt>Hedged request</dt><dd>A duplicate request sent to another replica when the first is late; the first reply wins.</dd>
+    <dt>Hot / cold index</dt><dd>Small streaming index of fresh pages / large batch-built index of everything else.</dd>
+    <dt>IDF</dt><dd>Inverse document frequency: how rare a term is across documents.</dd>
+    <dt>Inverted index</dt><dd>Map from term to the list of documents containing it.</dd>
+    <dt>LambdaMART</dt><dd>Gradient-boosted trees that learn to rank by optimising NDCG.</dd>
+    <dt>MMR</dt><dd>Maximal marginal relevance: re-orders results to reduce near-duplicates.</dd>
+    <dt>NDCG</dt><dd>A ranking-quality metric that rewards putting the best results at the top.</dd>
+    <dt>PageRank</dt><dd>Importance score of a page computed from the link graph.</dd>
+    <dt>Percolator / Caffeine</dt><dd>Google&rsquo;s incremental indexing system (2010) and the index it powered.</dd>
+    <dt>Posting list</dt><dd>The sorted list of documents (with counts and positions) for one term.</dd>
+    <dt>p99</dt><dd>The latency 99% of requests beat.</dd>
+    <dt>Request coalescing</dt><dd>Letting concurrent requests for the same key share one computation.</dd>
+    <dt>Segment</dt><dd>An immutable index file; new data makes new segments, merges combine them.</dd>
+    <dt>SERP</dt><dd>Search engine results page.</dd>
+    <dt>Shard / replica</dt><dd>A slice of the data / a copy of a slice.</dd>
+    <dt>Straggler</dt><dd>A shard or replica that answers much later than the rest.</dd>
+    <dt>Term sharding</dt><dd>Splitting the index by term; rejected because of hot shards and cross-shard joins.</dd>
+    <dt>Warmer</dt><dd>A job that pre-reads a new segment so its first queries are not slow.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="search-engine--quiz" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">C</div><div class="ch-label">Appendix</div><h2>Check yourself</h2></div>
+  <details class="q"><summary>About how many queries per second does Google Search handle, and what is its market share?</summary><div><p>About 99,000 QPS (8.5 billion a day &divide; 86,400 s) and roughly 90% of the global market as of 2025.</p></div></details>
+  <details class="q"><summary>Why shard by doc_id rather than by term?</summary><div><p>Document shards stay uniform and a new page touches one shard. Term shards get hot on common words and need cross-shard joins for multi-word queries.</p></div></details>
+  <details class="q"><summary>With 100 shards, what share of queries see every shard under its own p99? What fixes it?</summary><div><p>0.99<sup>100</sup> = 36.6%. Hedged requests at the p90 deadline plus per-shard hard deadlines; with hedging, about 99% of queries avoid the tail in our example.</p></div></details>
+  <details class="q"><summary>What do BM25&rsquo;s k1 and b control?</summary><div><p>k1 (1.2&ndash;2.0) controls term-frequency saturation; b (about 0.75) controls how strongly long documents are normalised.</p></div></details>
+  <details class="q"><summary>Why a cascade instead of scoring every candidate with BERT?</summary><div><p>A cross-encoder costs ~50 ms per document, so 1,000 candidates take 50 s. BM25 cheaply cuts billions down so only ~100 reach the neural stage.</p></div></details>
+  <details class="q"><summary>How does ColBERT get BERT-like quality at lower latency?</summary><div><p>Late interaction: document tokens are encoded offline once; at query time only the query is encoded, and a cheap MaxSim compares token vectors. About 100&times; faster than a full cross-encoder.</p></div></details>
+  <details class="q"><summary>What did Caffeine (2010) change?</summary><div><p>It replaced batch MapReduce indexing with Percolator&rsquo;s incremental transactions on Bigtable, cutting the average age of indexed documents by about 50%.</p></div></details>
+  <details class="q"><summary>What is PageRank&rsquo;s damping factor and why is it needed?</summary><div><p>d &asymp; 0.85: the chance the random surfer follows a link rather than teleporting. Without it, pages with no outlinks (rank sinks) would absorb all the score.</p></div></details>
+  <details class="q"><summary>How does the hot/cold split keep news fresh?</summary><div><p>A streaming job (Flink) indexes news into a small hot shard within minutes; the cold index is rebuilt in batches. The router queries both and the merger unions the results.</p></div></details>
+  <details class="q"><summary>What triggered Google&rsquo;s Penguin update in April 2012?</summary><div><p>Link farms inflating PageRank. Penguin demotes pages whose link profiles look manipulative.</p></div></details>
+  <details class="q"><summary>What is LambdaMART and where does it sit?</summary><div><p>Gradient-boosted trees optimising NDCG through lambda gradients; it is the final blender combining BM25, PageRank, freshness, CTR and neural features.</p></div></details>
+  <details class="q"><summary>ColBERT at 0.5 ms/candidate, 100 candidates/query, 100K QPS, 200 concurrent streams per GPU. How many GPUs with 2&times; headroom?</summary><div><p>10M candidates/s &divide; (200 &times; 2,000) = 25 GPUs; 50 with headroom.</p></div></details>
+  <details class="q"><summary>HLD-409 baseline: 92K reads, 50% CDN hits, 60% Redis hits on the rest, 2 shards, 10% hedges. How many shard calls per second reach the leaves?</summary><div><p>92,000 &times; 0.5 = 46,000 at the origin; &times; 0.4 = 18,400 misses; &times; 2 shards &times; 1.1 = 40,480 shard calls/s.</p></div></details>
+  <details class="q"><summary>In HLD-409, how does a DELETE stay correct if the invalidation event is lost?</summary><div><p>Every cache tier has a bounded TTL (CDN &le; 30 s, Redis 60 s, L1 5 s), so the stale answer disappears within 60 s anyway; the tombstone in KV is applied on the next recompute.</p></div></details>
+</section>
+
+
+<section class="chapter" id="search-engine--refs" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">D</div><div class="ch-label">Appendix</div><h2>References</h2></div>
+  <ol class="refs">
+    <li><a href="https://hld.handbook.academy/curriculum/case-studies/search-engine/">8.53 Design a Search Engine (Google-Scale / Brave Search)</a><small>HLD Handbook · case study · CC BY-SA 4.0 · main source of chapters 1&ndash;15 and 18</small></li>
+    <li><a href="https://www.hldarena.com/problems/global-search-inverted-index">HLD-409 Planet-Scale Web Search Inverted Index &amp; Query Aggregator</a><small>HLD Arena · problem spec · chapters 16&ndash;17</small></li>
+    <li><a href="https://research.google/pubs/the-tail-at-scale/">The Tail at Scale</a><small>Dean and Barroso, Communications of the ACM, 2013 · chapter 9</small></li>
+    <li><a href="https://www.elastic.co/docs/manage-data/data-store/near-real-time-search">Elasticsearch: Near real-time search</a><small>Elastic docs · default 1-second refresh · chapter 16</small></li>
+    <li><a href="http://infolab.stanford.edu/~backrub/google.html">The Anatomy of a Large-Scale Hypertextual Web Search Engine</a><small>Brin and Page, 1998 · cited by the handbook</small></li>
+    <li><a href="https://nlp.stanford.edu/IR-book/">Introduction to Information Retrieval</a><small>Manning, Raghavan, Sch&uuml;tze · cited by the handbook</small></li>
+    <li><a href="https://www-nlp.stanford.edu/IR-book/html/htmledition/okapi-bm25-a-non-binary-model-1.html">Okapi BM25: a non-binary model</a><small>Stanford IR book · cited by the handbook</small></li>
+    <li><a href="https://en.wikipedia.org/wiki/Okapi_BM25">Okapi BM25</a><small>Wikipedia · cited by the handbook</small></li>
+    <li><a href="https://arxiv.org/abs/1901.04085">Passage Re-ranking with BERT</a><small>Nogueira and Cho, 2019 · cited by the handbook</small></li>
+    <li><a href="https://arxiv.org/abs/2004.12832">ColBERT: Efficient and Effective Passage Search via Contextualized Late Interaction over BERT</a><small>Khattab and Zaharia, SIGIR 2020 · cited by the handbook</small></li>
+    <li><a href="https://arxiv.org/abs/2004.04906">Dense Passage Retrieval for Open-Domain Question Answering</a><small>Karpukhin et al., EMNLP 2020 · cited by the handbook</small></li>
+    <li><a href="https://www.microsoft.com/en-us/research/publication/from-ranknet-to-lambdarank-to-lambdamart-an-overview/">From RankNet to LambdaRank to LambdaMART: An Overview</a><small>Burges, 2010 · cited by the handbook</small></li>
+    <li><a href="https://www.microsoft.com/en-us/research/publication/learning-to-rank-using-gradient-descent/">Learning to Rank using Gradient Descent (RankNet)</a><small>Burges et al., ICML 2005 · cited by the handbook</small></li>
+    <li><a href="https://www.microsoft.com/en-us/research/publication/learning-to-rank-with-non-smooth-cost-functions/">Learning to Rank with Non-Smooth Cost Functions (LambdaRank)</a><small>Burges, NIPS 2006 · cited by the handbook</small></li>
+    <li><a href="https://research.google/pubs/large-scale-incremental-processing-using-distributed-transactions-and-notifications/">Large-scale Incremental Processing Using Distributed Transactions and Notifications (Percolator)</a><small>Peng and Dabek, OSDI 2010 · cited by the handbook</small></li>
+    <li><a href="https://developers.google.com/search/blog/2010/06/our-new-search-index-caffeine">Our new search index: Caffeine</a><small>Google, June 2010 · cited by the handbook</small></li>
+    <li><a href="https://blog.google/products-and-platforms/products/search/search-language-understanding-bert/">Understanding searches better than ever before (BERT in Search)</a><small>Google, October 2019 · cited by the handbook</small></li>
+    <li><a href="https://blog.google/products/search/introducing-mum/">A new AI milestone for understanding information (MUM)</a><small>Google, May 2021 · cited by the handbook</small></li>
+    <li><a href="http://norvig.com/spell-correct.html">How to Write a Spelling Corrector</a><small>Peter Norvig · cited by the handbook</small></li>
+    <li><a href="https://elastic.co/docs/reference/elasticsearch/index-settings/merge">Elasticsearch: merge settings</a><small>Elastic docs · cited by the handbook</small></li>
+    <li><a href="https://commoncrawl.org/blog/february-march-2024-crawl-archive-now-available">February/March 2024 Crawl Archive Now Available</a><small>Common Crawl · cited by the handbook</small></li>
+    <li><a href="https://en.wikipedia.org/wiki/Google_Search">Google Search</a><small>Wikipedia · market share and volume · cited by the handbook</small></li>
+    <li><a href="https://en.wikipedia.org/wiki/Google_Penguin">Google Penguin</a><small>Wikipedia · cited by the handbook</small></li>
+    <li><a href="https://www.goodwinlaw.com/en/insights/publications/2024/08/alerts-technology-antc-google-is-an-illegal-monopoly">Google is an Illegal Monopoly, Federal Court Rules</a><small>Goodwin, August 2024 · cited by the handbook</small></li>
+    <li><a href="https://brave.com/search/api/">Brave Search API</a><small>Brave · cited by the handbook</small></li>
+    <li><a href="https://brave.com/blog/2025-search-ads-update/">Brave Search Ads growth report (2024 figures)</a><small>Brave, February 2025 · cited by the handbook</small></li>
+    <li><a href="https://brave.com/search-independence">Brave Search removes last remnant of Bing from search results page</a><small>Brave, April 2023 · cited by the handbook</small></li>
+  </ol>
+</section>
+<p class="origin">Notes written for complete beginners from the HLD Handbook case study 8.53 (CC BY-SA 4.0; this page paraphrases and adapts it under the same licence) and the HLD Arena problem HLD-409. The Arena solution is our own; HLD Arena&rsquo;s paid editorial was not used. All credit for the original material goes to its authors.</p>
+</main>
+</html>

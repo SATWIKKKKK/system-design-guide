@@ -1,0 +1,1385 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Design a CI/CD platform</title>
+<!-- Loaded into ../index.html. Adapted from https://coderraj07.github.io/system-design-notes/platform/cicd-platform.html by coderraj07, CC BY-SA 4.0 -->
+<main>
+
+
+<section class="chapter" id="cicd-platform--ch1" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">01</div><div class="ch-label">The problem</div><h2>What a CI/CD platform does, and why it is hard</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>CI and CD in one paragraph each</li><li>Why &ldquo;a server that runs shell commands&rdquo; collapses at scale</li><li>The three tensions: untrusted code, huge data, greedy tenants</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#intuition">Read · HLD 8.51 Intuition</a></div>
+  <p><b>Continuous integration (CI)</b> means: every time someone pushes code, a machine automatically builds it and runs the tests, and reports pass or fail on the pull request. <b>Continuous delivery / deployment (CD)</b> means: when code passes, a machine automatically ships it to staging or production. GitHub Actions, GitLab CI, CircleCI and Buildkite are platforms that run these steps for you.</p>
+  <p>Teams describe what to run in a <b>workflow</b> file written in YAML: &ldquo;on every push, run job <i>build</i>; then run <i>test</i> on Linux and macOS; when both pass, run <i>deploy</i>&rdquo;. Each run of that file is a <b>workflow run</b>. Each run has <b>jobs</b>, and each job has <b>steps</b> (shell commands).</p>
+  <p>At 10 users, one Jenkins server in a cupboard is enough. Accept a webhook, run some shell commands, report the result. The handbook explains why it collapses at 10 million runs per day, for three reasons.</p>
+  <ol class="steps">
+    <li><b>User code is untrusted.</b> A pull request from a stranger&rsquo;s fork can contain an attack on the machine itself. Containers share the host&rsquo;s operating-system kernel, so one kernel bug lets an attacker break out. CVE-2019-5736 (in runc, 2019) let a malicious container overwrite the host&rsquo;s runc program through <code>/proc/self/exe</code> and gain root on the host, exposing every other customer on that machine. You need hardware-grade isolation, but classic virtual machines take tens of seconds to boot.</li>
+    <li><b>Data dominates.</b> Source checkouts, dependency caches, container layers, test reports and release binaries add up to about <b>5 petabytes (PB) a day</b>. Storing each run&rsquo;s files separately would mean about 500 PB. Storing identical files once (content-addressed storage) saves 5&ndash;10&times;.</li>
+    <li><b>One customer will try to eat the whole fleet.</b> Monday mornings and sprint ends concentrate 600&ndash;1,200 runs per second on a fleet sized for 116 per second on average. Without per-customer limits, a free-tier flood starves paying enterprise customers.</li>
+  </ol>
+  <div class="story"><p>Think of a laundrette that serves a whole city. Every customer gets a brand-new washing machine that is thrown away after one wash, so nobody&rsquo;s dye can stain the next person&rsquo;s clothes (isolation). Detergent bottles that thousands of people bring are identical, so the shop keeps one shelf copy of each instead of a copy per customer (content-addressed storage). And there is a doorman with a ticket system so one hotel chain cannot book every machine on Monday morning while families wait (fair queueing). The magic trick that makes this affordable: a machine that can be built in a tenth of a second.</p></div>
+  <p>That trick is real. <b>Firecracker microVMs</b> boot in under 125 ms with under 5 MB of memory overhead per VM. That makes &ldquo;one fresh VM per job&rdquo; economically possible. Pair it with a job-graph scheduler, a content-addressed blob store and a fair queue, and you have a platform that scales to GitHub Actions&rsquo; 150,000 cores at peak.</p>
+  <div class="note key"><span class="k">Remember this</span><p>A hosted CI/CD platform is <b>a DAG scheduler bolted onto an ephemeral compute fleet and two caches</b>. Webhook arrives &rarr; YAML becomes a job graph &rarr; a fair priority queue dispatches ready jobs &rarr; a fresh microVM runs each job against artifact and dependency caches &rarr; results upload &rarr; the VM is destroyed. The hard parts are isolation, data and fairness, not parsing YAML.</p></div>
+  <p>Related lessons: <a href="#job-scheduler">distributed job scheduler</a> (leases, retries, cron), <a href="#message-queue">message queues</a>, <a href="#multi-tenant-saas">multi-tenant SaaS</a> (noisy neighbours, metering), <a href="#logging-platform">logging platform</a> (live logs), <a href="#file-sync">file sync</a> (content-addressed chunks) and <a href="#feature-flags">feature flags</a> (safe rollouts).</p>
+</section>
+
+
+<section class="chapter" id="cicd-platform--ch2" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">02</div><div class="ch-label">Vocabulary</div><h2>Words you need first</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The CI words: workflow, run, job, step, DAG, matrix, runner, artifact</li><li>The isolation and security words: container, microVM, kernel, OIDC, SLSA</li><li>The building blocks: queues, leases, token buckets, sharding, caches</li></ul></div>
+  <h3>CI/CD words</h3>
+  <dl class="glossary">
+    <dt>Workflow</dt><dd>A YAML file that says when to run (triggers) and what to run (jobs).</dd>
+    <dt>Trigger</dt><dd>The event that starts a run: push, pull request (PR), tag, cron schedule, webhook, or a manual button.</dd>
+    <dt>Run</dt><dd>One execution of a workflow for one commit.</dd>
+    <dt>Job</dt><dd>A unit of work that runs on one machine, e.g. &ldquo;test on Linux&rdquo;. Jobs can depend on other jobs.</dd>
+    <dt>Step</dt><dd>One command inside a job, e.g. <code>npm test</code>. Steps in a job run in order.</dd>
+    <dt>DAG</dt><dd><b>Directed acyclic graph</b>: boxes (jobs) joined by arrows (&ldquo;needs&rdquo;) with no loops. A job can start only when every job it needs has succeeded.</dd>
+    <dt>Matrix</dt><dd>A shortcut that expands one job into many: <code>os: [linux, mac]</code> &times; <code>node: [18, 20]</code> = 4 jobs.</dd>
+    <dt>Runner</dt><dd>The machine (or VM) that executes a job. <b>Hosted</b> runners belong to the platform; <b>self-hosted</b> runners belong to the customer.</dd>
+    <dt>Ephemeral runner</dt><dd>A runner created for one job and destroyed afterwards. Nothing leaks to the next job.</dd>
+    <dt>Artifact</dt><dd>A file a job produces and keeps: a built binary, a test report, a container image.</dd>
+    <dt>Dependency cache</dt><dd>Saved downloaded libraries (node_modules, pip, Maven) reused across runs to save time.</dd>
+    <dt>Merge queue</dt><dd>A line that tests pull requests in the order they will be merged, so main never breaks.</dd>
+    <dt>Approval gate</dt><dd>A pause before a protected environment (e.g. production) until a human approves.</dd>
+    <dt>Flaky test</dt><dd>A test that sometimes passes and sometimes fails on the same code.</dd>
+  </dl>
+  <h3>Isolation and security words</h3>
+  <dl class="glossary">
+    <dt>Kernel</dt><dd>The core of the operating system that controls hardware. Tens of millions of lines of code, so it has bugs.</dd>
+    <dt>Container</dt><dd>A process boxed in with its own files and limits, but sharing the host&rsquo;s kernel (Docker, Kubernetes). Starts in about a second.</dd>
+    <dt>Virtual machine (VM)</dt><dd>A whole simulated computer with its own kernel, isolated by the CPU&rsquo;s hardware virtualisation. Classic VMs boot in tens of seconds.</dd>
+    <dt>MicroVM / Firecracker</dt><dd>A stripped-down VM with almost no virtual devices, so it boots in about 125 ms. Firecracker is the open-source one AWS uses for Lambda and Fargate.</dd>
+    <dt>KVM</dt><dd>The Linux feature that uses the CPU&rsquo;s virtualisation hardware to run VMs.</dd>
+    <dt>OIDC</dt><dd><b>OpenID Connect</b>: a standard way to prove &ldquo;I am this workload&rdquo; with a signed token (a JWT). Lets a CI job get cloud access without stored passwords.</dd>
+    <dt>JWT</dt><dd>JSON Web Token: a signed, tamper-proof bundle of claims such as &ldquo;repo = org/app, environment = prod&rdquo;.</dd>
+    <dt>SLSA</dt><dd>&ldquo;Supply-chain Levels for Software Artifacts&rdquo;: a security checklist for build systems. Build Level 3 needs isolated builds and signing keys user code cannot touch.</dd>
+    <dt>Provenance / attestation</dt><dd>A signed record saying which source, which workflow and which builder produced an artifact.</dd>
+  </dl>
+  <h3>Building blocks</h3>
+  <dl class="glossary">
+    <dt>Message queue</dt><dd>A buffer where producers drop work and consumers take it. See <a href="#blocks-async">queues and streams</a> and <a href="#message-queue">Design a message queue</a>.</dd>
+    <dt>Priority queue</dt><dd>A queue where more important items are taken first.</dd>
+    <dt>Lease</dt><dd>A time-limited claim: &ldquo;runner R owns job J until 10:05&rdquo;. If R dies, the lease expires and J can be retried. See <a href="#job-scheduler">job scheduler</a>.</dd>
+    <dt>Token bucket</dt><dd>A rate limiter: a bucket refills at a steady rate; each action takes a token; empty bucket means wait. See <a href="#rate-limiter">rate limiter</a> and <a href="#blocks-async">rate limiting</a>.</dd>
+    <dt>Content-addressed storage (CAS)</dt><dd>Files stored under the hash of their content, so identical files are stored once. See <a href="#blocks-async">blob storage</a>.</dd>
+    <dt>SHA-256</dt><dd>A hash function: any file &rarr; a 64-hex-character fingerprint. Different files practically never share one.</dd>
+    <dt>Sharding / replication</dt><dd>Splitting data by a key across machines, and keeping copies. See <a href="#blocks-data">storing data</a>.</dd>
+    <dt>Cache / CDN</dt><dd>Fast copies near the reader. See <a href="#blocks-traffic">caching and CDNs</a>.</dd>
+    <dt>Idempotent</dt><dd>Doing it twice has the same effect as once. See <a href="#blocks-async">idempotency</a>.</dd>
+    <dt>Spot instance</dt><dd>Spare cloud capacity sold cheaply that can be taken back at short notice.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="cicd-platform--ch3" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">03</div><div class="ch-label">Scope</div><h2>Requirements: what we build and what we skip</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The six clarifying questions and the handbook&rsquo;s assumed answers</li><li>Functional requirements from the handbook and HLD Arena</li><li>Non-functional targets with numbers, and what is out of scope</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#clarifying-questions">Read · HLD 8.51 Clarifying Questions</a></div>
+  <p>Ask before you draw (<a href="#how-to-approach">How to approach a design question</a>).</p>
+  <div class="tbl"><table>
+    <tr><th>Question</th><th>Assumed answer</th><th>Why it matters</th></tr>
+    <tr><td>Hosted runners, self-hosted, or both?</td><td>Both. Hosted by default; self-hosted via a Kubernetes operator (actions-runner-controller) on the customer&rsquo;s cluster</td><td>Self-hosted moves isolation to the customer</td></tr>
+    <tr><td>Which operating systems?</td><td>Linux x64 first; macOS ARM, Windows x64, GPU classes for ML</td><td>Separate pools; macOS and GPUs need full VMs</td></tr>
+    <tr><td>Pricing?</td><td>Per runner-minute with OS multipliers: Linux $0.006, Windows $0.010, macOS $0.062 per minute (GitHub Actions rates; roughly 1&times;, 1.7&times;, 10&times;)</td><td>Metering must be exact to the minute</td></tr>
+    <tr><td>Queue-to-start target?</td><td>Jobs start within 30 s of the trigger at p99, even in Monday spikes</td><td>Forces warm pools and fair queueing</td></tr>
+    <tr><td>Secrets?</td><td>OIDC short-lived tokens preferred; encrypted environment variables as fallback</td><td>Removes long-lived keys from CI</td></tr>
+    <tr><td>Supply-chain provenance?</td><td>SLSA Build L3 achievable via reusable workflows with isolated signing keys</td><td>Needs isolation plus key separation</td></tr>
+  </table></div>
+  <h3>Functional requirements</h3>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#functional-requirements">Read · HLD 8.51 Functional Requirements</a></div>
+  <ul>
+    <li>Declare workflows as YAML; trigger on push, PR, tag, cron, webhook or manual dispatch.</li>
+    <li>Execute DAGs honouring <code>needs:</code> dependencies, with matrix expansion (OS &times; language).</li>
+    <li>Upload and download artifacts between jobs; a cross-run dependency cache scoped per branch.</li>
+    <li>Approval gates for protected environments; stale approvals expire after 24 hours.</li>
+    <li>Live log streaming to the UI; status checks reported back to the source-control system (SCM: GitHub, GitLab).</li>
+  </ul>
+  <p>HLD Arena&rsquo;s HLD-218 zooms into the queue and dispatcher (full details in <a href="#cicd-platform--ch18">chapter 18</a>):</p>
+  <div class="tbl"><table>
+    <tr><th>Arena FR</th><th>What it asks</th></tr>
+    <tr><td>FR-1</td><td><code>POST /pipelines/{repo_id}/runs</code> enqueues a commit&rsquo;s workflow steps or cancels superseded runs</td></tr>
+    <tr><td>FR-2</td><td><code>GET /pipelines/{repo_id}/runs</code> polls live step status for PR checks and runner heartbeats</td></tr>
+    <tr><td>FR-3</td><td><code>DELETE /pipelines/{repo_id}/runs</code> releases cancelled or expired leases/holds atomically and immediately refreshes cached availability</td></tr>
+    <tr><td>FR-4</td><td>Cancelled superseded runs must immediately stop dispatching (read-after-write) and survive a primary database crash</td></tr>
+  </table></div>
+  <h3>Non-functional requirements</h3>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#non-functional-requirements">Read · HLD 8.51 Non-Functional Requirements</a></div>
+  <div class="tbl"><table>
+    <tr><th>Quality</th><th>Target</th><th>Plain meaning</th></tr>
+    <tr><td>Load</td><td>10 M runs/day (~116/s average, 1,200/s Monday peak); 40,000 concurrent runners</td><td>GitHub-Actions-like scale</td></tr>
+    <tr><td>Latency</td><td>Runner start &lt; 30 s p99; log delivery &lt; 2 s end to end</td><td>Click to running in half a minute; live logs feel live</td></tr>
+    <tr><td>Availability</td><td>99.9% run success, excluding failures in the user&rsquo;s own code</td><td>The platform itself fails at most 1 run in 1,000</td></tr>
+    <tr><td>Isolation</td><td>One run cannot observe or affect another (hardware-grade)</td><td>No shared kernels between tenants</td></tr>
+    <tr><td>Durability</td><td>Artifacts kept 90 days; logs 90 days hot, 2 years cold</td><td>Tiered storage</td></tr>
+  </table></div>
+  <h3>Out of scope</h3>
+  <ul>
+    <li>The source-control system itself (Git hosting, pull request UI).</li>
+    <li>Building a YAML language: we accept the format and parse it.</li>
+    <li>Billing UI and invoices (we produce metering events, see <a href="#multi-tenant-saas">multi-tenant SaaS</a>).</li>
+    <li>Test-selection intelligence inside a build tool (mentioned as a follow-up).</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="cicd-platform--ch4" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">04</div><div class="ch-label">Estimates</div><h2>Back-of-the-envelope numbers</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Runs per second, average and peak</li><li>Concurrent runners with Little&rsquo;s law</li><li>Artifact, log and cache volumes, and what the compute costs</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#capacity-estimation">Read · HLD 8.51 Capacity Estimation</a></div>
+  <p>The method is in <a href="#numbers-and-estimation">Numbers, latency and estimation</a>. One day has 86,400 seconds and 1,440 minutes.</p>
+  <h3>1. Runs per second</h3>
+  <p>10,000,000 runs &divide; 86,400 s = <b>116 runs/s</b> on average. Monday 9 AM UTC is about 10&times; that: <b>~1,200 runs/s</b>. The priority queue must take 1,200 enqueues per second at peak without one tier blocking another.</p>
+  <h3>2. Concurrent runners: Little&rsquo;s law</h3>
+  <p><b>Little&rsquo;s law</b> says: items in the system = arrival rate &times; time each item stays. A shop where 2 customers arrive per minute and each stays 10 minutes has 2 &times; 10 = 20 customers inside on average.</p>
+  <p>Runs arrive at 116/s and each holds a runner for 6 minutes (360 s) on average: 116 &times; 360 = 41,760 &asymp; <b>40,000 concurrent runners</b>. The handbook does the same sum per day: 10 M runs &times; 6 min = 60 M runner-minutes &divide; 1,440 min = 41,667.</p>
+  <h3>3. Artifacts</h3>
+  <ul>
+    <li>Artifact traffic: 10 M runs &times; 500 MB uploaded + downloaded = 5,000 TB = <b>5 PB/day</b>.</li>
+    <li>Kept for 90 days: 5 PB &times; 90 &asymp; 450 PB, call it <b>~500 PB raw</b>. With content-addressed deduplication at 5&times;: 500 &divide; 5 = <b>~100 PB stored</b>.</li>
+    <li>Downloads outnumber uploads <b>5:1</b> (all matrix jobs download the one build artifact). A CDN absorbs 90%+ of those reads.</li>
+  </ul>
+  <h3>4. Logs and caches</h3>
+  <ul>
+    <li>Logs: 10 M runs &times; 10 MB = <b>100 TB/day</b>.</li>
+    <li>Dependency cache target: <b>&gt; 80% hit rate</b> for node_modules, pip, cargo, Maven.</li>
+  </ul>
+  <h3>5. The money</h3>
+  <p>Runner-minutes dominate cost. 60 M minutes/day &times; $0.006 per minute (GitHub&rsquo;s 2-core Linux rate) = <b>$360,000 per day</b> of compute before margin. Bigger runners, Windows and macOS push that much higher. Every second saved per job is real money: saving 30 s on each of 10 M runs saves 10 M &times; 0.5 min &times; $0.006 = $30,000 a day.</p>
+  <div class="tbl"><table>
+    <tr><th>Metric</th><th>Value</th><th>How</th></tr>
+    <tr><td>Run rate (average)</td><td>116/s</td><td>10 M &divide; 86,400</td></tr>
+    <tr><td>Run rate (peak)</td><td>1,200/s</td><td>Monday 9 AM UTC, ~10&times; average</td></tr>
+    <tr><td>Concurrent runners</td><td>40,000</td><td>10 M &times; 6 min &divide; 1,440</td></tr>
+    <tr><td>Artifact I/O</td><td>5 PB/day</td><td>10 M &times; 500 MB</td></tr>
+    <tr><td>Artifact storage after CAS</td><td>100 PB</td><td>~500 PB raw &divide; 5</td></tr>
+    <tr><td>Logs</td><td>100 TB/day</td><td>10 M &times; 10 MB</td></tr>
+    <tr><td>Dependency cache hit target</td><td>&gt; 80%</td><td>Common package managers</td></tr>
+    <tr><td>Runner-minutes</td><td>60 M/day</td><td>10 M &times; 6 min</td></tr>
+  </table></div>
+</section>
+
+
+<section class="chapter" id="cicd-platform--ch5" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">05</div><div class="ch-label">Interfaces</div><h2>API design</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Starting a run from a webhook, reading its status</li><li>Artifact downloads via signed URLs, approvals, live logs</li><li>Rate limits at the gateway</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#api-design">Read · HLD 8.51 API Design</a></div>
+  <div class="term">
+    <p class="does"><span class="tag">Trigger</span>The SCM sends a webhook on push. The platform answers fast with a run ID; the work happens later.</p>
+    <div class="code"><pre><code>POST /v1/workflows/run
+X-GitHub-Event: push
+{ "repo": "org/repo", "ref": "refs/heads/main", "commit_sha": "abc123" }
+
+202 Accepted
+{ "run_id": "r_7f3a", "status": "queued" }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>202 Accepted</dt><dd>&ldquo;received and queued&rdquo;, not &ldquo;done&rdquo;: the run may take minutes</dd>
+      <dt>X-GitHub-Event</dt><dd>which kind of event fired (push, pull_request, ...)</dd>
+      <dt>commit_sha</dt><dd>the exact code version to build; together with the delivery ID it makes retries idempotent</dd>
+    </dl>
+  </div>
+  <div class="term">
+    <p class="does"><span class="tag">Status</span>Read a run and its jobs. Polled by the UI and by PR status checks.</p>
+    <div class="code"><pre><code>GET /v1/runs/{id}
+200 OK
+{ "run_id": "r_7f3a", "status": "in_progress",
+  "jobs": [ {"id": "j1", "status": "completed"}, {"id": "j2", "status": "in_progress"} ] }</code></pre><button class="copy" type="button">Copy</button></div>
+  </div>
+  <div class="term">
+    <p class="does"><span class="tag">Artifacts &amp; approvals</span>Download an artifact through a short-lived signed URL; approve a job waiting at a protected environment.</p>
+    <div class="code"><pre><code>GET /v1/runs/{id}/artifacts/{name}
+302 Found  -&gt;  signed S3/CDN URL (expires in 5 minutes)
+
+POST /v1/runs/{id}/jobs/{job_id}/approve
+{ "approver": "user_id", "environment": "production" }
+200 OK   { "status": "approved" }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>302 to a signed URL</dt><dd>the API never streams big files itself; the CDN does, and the link dies after 5 minutes</dd>
+      <dt>approve</dt><dd>re-queues the parked downstream job (<a href="#cicd-platform--ch13">chapter 13</a>)</dd>
+    </dl>
+  </div>
+  <div class="term">
+    <p class="does"><span class="tag">Live logs</span>A WebSocket streams log lines as the job prints them.</p>
+    <div class="code"><pre><code>WS /v1/runs/{id}/logs
+{ "job_id": "j1", "line": 42, "text": "npm test passed", "ts": "2026-12-05T09:00:03Z" }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>line</dt><dd>a cursor: after a reconnect the client says &ldquo;resume after line 42&rdquo; and nothing is lost or duplicated</dd>
+    </dl>
+    <p class="result"><b>Limits:</b> 1,000 requests/s per organisation at the API gateway. Artifact downloads go through signed URLs with CDN edge caching. Logs use WebSockets with automatic reconnection and cursor-based replay.</p>
+  </div>
+</section>
+
+
+<section class="chapter" id="cicd-platform--ch6" style="--hue:var(--c6)">
+  <div class="ch-head"><div class="ch-num">06</div><div class="ch-label">Data</div><h2>Data model</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Runs and jobs in PostgreSQL, sharded by organisation</li><li>The DAG stored as edges on each job</li><li>Artifact manifests pointing at content-addressed blobs</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#data-model">Read · HLD 8.51 Data Model</a></div>
+  <p>Run and job state is small, relational and needs transactions (&ldquo;mark job done <i>and</i> queue its dependents, all or nothing&rdquo;). So it goes in PostgreSQL. Big files go in object storage. See <a href="#blocks-data">SQL vs NoSQL</a>.</p>
+  <div class="term">
+    <p class="does"><span class="tag">Schema</span>The handbook&rsquo;s three tables.</p>
+    <div class="code"><pre><code>-- Run state (PostgreSQL, sharded by org_id)
+CREATE TABLE runs (
+  run_id        UUID PRIMARY KEY,
+  org_id        UUID NOT NULL,
+  repo_id       UUID NOT NULL,
+  trigger       TEXT,          -- push | pr | cron | manual | webhook
+  workflow_yaml TEXT,          -- resolved at trigger time
+  status        TEXT DEFAULT 'queued',
+  created_at    TIMESTAMP,
+  started_at    TIMESTAMP,
+  completed_at  TIMESTAMP
+);
+
+-- Job state (PostgreSQL, partitioned by run_id)
+CREATE TABLE jobs (
+  job_id        UUID PRIMARY KEY,
+  run_id        UUID REFERENCES runs(run_id),
+  name          TEXT,
+  needs         UUID[],        -- DAG edges
+  matrix_values JSONB,         -- {"os": "linux", "lang": "py"}
+  status        TEXT DEFAULT 'pending',
+  runner_id     UUID,
+  started_at    TIMESTAMP,
+  completed_at  TIMESTAMP
+);
+
+-- Artifact CAS: blobs in S3 keyed by SHA-256; manifests reference them per run
+CREATE TABLE artifact_manifests (
+  run_id        UUID,
+  artifact_name TEXT,
+  blob_hash     CHAR(64),      -- SHA-256 in hex
+  size_bytes    BIGINT,
+  PRIMARY KEY (run_id, artifact_name)
+);</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>workflow_yaml</dt><dd>the YAML is frozen at trigger time, so editing the file later does not change a running run</dd>
+      <dt>needs UUID[]</dt><dd>the DAG: each job lists the jobs it waits for</dd>
+      <dt>matrix_values</dt><dd>which combination this expanded job is (linux + python)</dd>
+      <dt>sharded by org_id</dt><dd>one organisation&rsquo;s runs live together; queries like &ldquo;my org&rsquo;s runs&rdquo; hit one shard</dd>
+      <dt>blob_hash</dt><dd>the manifest points at content; many runs can point at the same blob</dd>
+    </dl>
+    <p class="result"><b>Status values</b> move one way: pending &rarr; queued &rarr; in_progress &rarr; completed / failed / cancelled / skipped. Every transition is a guarded <code>UPDATE ... WHERE status = 'old'</code>, so two actors cannot both move the same job.</p>
+  </div>
+  <div class="note tip"><span class="k">Where else data lives</span><ul><li><b>Logs:</b> streamed to Kafka, then stored in object storage (90 days hot, 2 years cold). See <a href="#logging-platform">logging platform</a>.</li><li><b>Dependency caches:</b> object storage keyed by <code>hash(lockfile)</code> plus branch scope.</li><li><b>Queue state:</b> per-org token buckets and tier queues (in memory / Redis, rebuilt from the database). HLD-218 in <a href="#cicd-platform--ch18">chapter 18</a> shows a design where the dispatch queue lives in the database itself.</li></ul></div>
+</section>
+
+
+<section class="chapter" id="cicd-platform--ch7" style="--hue:var(--c7)">
+  <div class="ch-head"><div class="ch-num">07</div><div class="ch-label">Architecture</div><h2>High-level architecture and the life of a run</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The boxes from webhook to microVM</li><li>The write path, the execution path and the coordination path</li><li>A sequence diagram of one run</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#high-level-architecture">Read · HLD 8.51 High-Level Architecture</a></div>
+  <figure class="figure">
+    <svg viewBox="0 0 700 400" role="img" aria-label="Architecture: SCM webhook to ingress, YAML parser and DAG builder, priority queue with token buckets, runner pool manager, Firecracker microVM, artifact CAS, dependency cache, log pipeline, billing, PostgreSQL">
+      <defs><marker id="ci-a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="30" width="120" height="50" rx="10" class="d-box"/><text x="80" y="52" text-anchor="middle" class="d-tb">SCM</text><text x="80" y="70" text-anchor="middle" class="d-ts">GitHub / GitLab</text>
+      <rect x="170" y="30" width="120" height="50" rx="10" class="d-box"/><text x="230" y="52" text-anchor="middle" class="d-tb">Webhook</text><text x="230" y="70" text-anchor="middle" class="d-ts">ingress, dedup</text>
+      <rect x="320" y="30" width="150" height="50" rx="10" class="d-soft"/><text x="395" y="52" text-anchor="middle" class="d-tb">YAML parser</text><text x="395" y="70" text-anchor="middle" class="d-ts">+ DAG builder</text>
+      <rect x="500" y="22" width="180" height="66" rx="12" class="d-fill"/><text x="590" y="48" text-anchor="middle" class="d-tw">Priority queue</text><text x="590" y="70" text-anchor="middle" class="d-tw">per-org buckets</text>
+      <line x1="140" y1="55" x2="166" y2="55" class="d-line" marker-end="url(#ci-a1)"/><text x="153" y="20" text-anchor="middle" class="d-tm">webhook</text>
+      <line x1="290" y1="55" x2="316" y2="55" class="d-line" marker-end="url(#ci-a1)"/>
+      <line x1="470" y1="55" x2="496" y2="55" class="d-line" marker-end="url(#ci-a1)"/>
+      <rect x="500" y="130" width="180" height="50" rx="10" class="d-soft"/><text x="590" y="152" text-anchor="middle" class="d-tb">Runner pool</text><text x="590" y="170" text-anchor="middle" class="d-ts">manager, warm pool</text>
+      <line x1="590" y1="88" x2="590" y2="126" class="d-line" marker-end="url(#ci-a1)"/>
+      <rect x="290" y="210" width="190" height="70" rx="12" class="d-fill"/><text x="385" y="238" text-anchor="middle" class="d-tw">Firecracker microVM</text><text x="385" y="260" text-anchor="middle" class="d-tw">one job, then destroyed</text>
+      <path d="M560,180 C540,200 510,220 484,232" class="d-hue" marker-end="url(#ci-a1)"/><text x="560" y="214" class="d-th">dispatch</text>
+      <rect x="20" y="320" width="150" height="56" rx="10" class="d-box"/><text x="95" y="342" text-anchor="middle" class="d-tb">Artifact CAS</text><text x="95" y="361" text-anchor="middle" class="d-ts">S3 + CDN</text>
+      <rect x="195" y="320" width="150" height="56" rx="10" class="d-box"/><text x="270" y="342" text-anchor="middle" class="d-tb">Dep cache</text><text x="270" y="361" text-anchor="middle" class="d-ts">per-branch LRU</text>
+      <rect x="370" y="320" width="150" height="56" rx="10" class="d-box"/><text x="445" y="342" text-anchor="middle" class="d-tb">Log pipeline</text><text x="445" y="361" text-anchor="middle" class="d-ts">Kafka to S3</text>
+      <rect x="545" y="320" width="135" height="56" rx="10" class="d-box"/><text x="612" y="342" text-anchor="middle" class="d-tb">Billing</text><text x="612" y="361" text-anchor="middle" class="d-ts">metering</text>
+      <line x1="320" y1="280" x2="120" y2="316" class="d-line" marker-end="url(#ci-a1)"/>
+      <line x1="360" y1="280" x2="290" y2="316" class="d-line" marker-end="url(#ci-a1)"/>
+      <line x1="410" y1="280" x2="440" y2="316" class="d-line" marker-end="url(#ci-a1)"/>
+      <line x1="460" y1="280" x2="580" y2="316" class="d-line d-dash" marker-end="url(#ci-a1)"/>
+      <path d="M680,70 C698,140 698,260 660,316" class="d-line d-dash" marker-end="url(#ci-a1)"/>
+      <rect x="20" y="140" width="200" height="60" rx="10" class="d-soft"/><text x="120" y="164" text-anchor="middle" class="d-tb">PostgreSQL</text><text x="120" y="184" text-anchor="middle" class="d-ts">run + job state</text>
+      <line x1="370" y1="80" x2="190" y2="136" class="d-line" marker-end="url(#ci-a1)"/>
+      <line x1="500" y1="160" x2="224" y2="168" class="d-line" marker-end="url(#ci-a1)"/>
+      <path d="M20,350 L9,350 L9,55 L16,55" class="d-good" marker-end="url(#ci-a1)"/><text x="14" y="282" class="d-ts">status</text>
+    </svg>
+    <figcaption>The handbook&rsquo;s architecture, redrawn. A push webhook flows through parse, schedule, dispatch and execute. Billing taps both the queue and the runner lifecycle (dashed). Results and status checks flow back to the SCM.</figcaption>
+  </figure>
+  <h3>Write path: from push to queued jobs</h3>
+  <ol class="steps">
+    <li>The SCM fires a webhook on push or PR.</li>
+    <li>The <b>ingress</b> deduplicates on the webhook&rsquo;s <code>delivery_id</code> (idempotency: SCMs retry deliveries) and creates a run row in PostgreSQL.</li>
+    <li>The <b>parser</b> resolves reusable workflows, expands matrix strategies, builds the DAG and inserts job rows.</li>
+    <li>It enqueues the <b>root jobs</b> (no <code>needs:</code>) into the priority queue, keyed by <code>{org_id, tier_weight}</code>.</li>
+  </ol>
+  <h3>Execution path: a job on a fresh VM</h3>
+  <ol class="steps">
+    <li>The <b>runner pool manager</b> dequeues jobs while respecting per-org token buckets (<a href="#cicd-platform--ch12">chapter 12</a>).</li>
+    <li>It takes a pre-warmed Firecracker microVM from the warm pool, attaches a scratch disk and network interface, and starts it.</li>
+    <li>Inside, the job executor clones the repo, restores the dependency cache, runs the steps in order, streams logs to Kafka and uploads artifacts to the CAS.</li>
+    <li>The VM exits and is destroyed. A <b>metering event</b> records the runner-minutes.</li>
+  </ol>
+  <h3>Coordination path: what runs next</h3>
+  <p>When a job completes, the pool manager updates its row and tells the scheduler. The scheduler checks the job&rsquo;s dependents: if all their <code>needs:</code> succeeded, they are enqueued. If a job failed and <code>fail-fast</code> is set, its remaining matrix siblings are cancelled.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 400" role="img" aria-label="Sequence of one run: SCM webhook, ingress creates run, parser builds DAG and enqueues root, pool manager dispatches to microVM, VM runs and uploads, completion triggers next job, status back to SCM">
+      <defs><marker id="ci-a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="15" y="14" width="90" height="32" rx="8" class="d-box"/><text x="60" y="35" text-anchor="middle" class="d-tb">SCM</text>
+      <rect x="125" y="14" width="100" height="32" rx="8" class="d-box"/><text x="175" y="35" text-anchor="middle" class="d-tb">Ingress</text>
+      <rect x="245" y="14" width="110" height="32" rx="8" class="d-soft"/><text x="300" y="35" text-anchor="middle" class="d-tb">Scheduler</text>
+      <rect x="375" y="14" width="90" height="32" rx="8" class="d-box"/><text x="420" y="35" text-anchor="middle" class="d-tb">Queue</text>
+      <rect x="485" y="14" width="95" height="32" rx="8" class="d-box"/><text x="532" y="35" text-anchor="middle" class="d-tb">Pool mgr</text>
+      <rect x="600" y="14" width="85" height="32" rx="8" class="d-fill"/><text x="642" y="35" text-anchor="middle" class="d-tw">microVM</text>
+      <line x1="60" y1="46" x2="60" y2="392" class="d-line d-dash"/><line x1="175" y1="46" x2="175" y2="392" class="d-line d-dash"/><line x1="300" y1="46" x2="300" y2="392" class="d-line d-dash"/><line x1="420" y1="46" x2="420" y2="392" class="d-line d-dash"/><line x1="532" y1="46" x2="532" y2="392" class="d-line d-dash"/><line x1="642" y1="46" x2="642" y2="392" class="d-line d-dash"/>
+      <line x1="60" y1="72" x2="171" y2="72" class="d-hue" marker-end="url(#ci-a2)"/><text x="117" y="65" text-anchor="middle" class="d-ts">push webhook</text>
+      <line x1="175" y1="98" x2="296" y2="98" class="d-line" marker-end="url(#ci-a2)"/><text x="237" y="91" text-anchor="middle" class="d-ts">run row + YAML</text>
+      <line x1="300" y1="124" x2="416" y2="124" class="d-line" marker-end="url(#ci-a2)"/><text x="360" y="117" text-anchor="middle" class="d-ts">enqueue roots</text>
+      <line x1="420" y1="150" x2="528" y2="150" class="d-line" marker-end="url(#ci-a2)"/><text x="476" y="143" text-anchor="middle" class="d-ts">dequeue (bucket ok)</text>
+      <line x1="532" y1="176" x2="638" y2="176" class="d-hue" marker-end="url(#ci-a2)"/><text x="587" y="169" text-anchor="middle" class="d-ts">start warm VM</text>
+      <rect x="560" y="190" width="125" height="64" rx="8" class="d-soft"/><text x="622" y="210" text-anchor="middle" class="d-ts">clone, restore cache</text><text x="622" y="228" text-anchor="middle" class="d-ts">run steps, logs</text><text x="622" y="246" text-anchor="middle" class="d-ts">upload artifacts</text>
+      <line x1="642" y1="276" x2="536" y2="276" class="d-line" marker-end="url(#ci-a2)"/><text x="587" y="270" text-anchor="middle" class="d-ts">exit 0, destroyed</text>
+      <line x1="532" y1="302" x2="304" y2="302" class="d-line" marker-end="url(#ci-a2)"/><text x="418" y="296" text-anchor="middle" class="d-ts">job done (update row)</text>
+      <line x1="300" y1="328" x2="416" y2="328" class="d-good" marker-end="url(#ci-a2)"/><text x="360" y="322" text-anchor="middle" class="d-ts">enqueue dependents</text>
+      <line x1="300" y1="370" x2="64" y2="370" class="d-good" marker-end="url(#ci-a2)"/><text x="180" y="363" text-anchor="middle" class="d-ts">status check: success / failure</text>
+    </svg>
+    <figcaption>One run end to end. The scheduler only ever reacts to events (a webhook, a job completing); it never waits on a VM.</figcaption>
+  </figure>
+</section>
+
+
+<section class="chapter" id="cicd-platform--ch8" style="--hue:var(--c8)">
+  <div class="ch-head"><div class="ch-num">08</div><div class="ch-label">Deep dive</div><h2>From YAML to a job graph, and running it</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>How a workflow file becomes a DAG, with matrix expansion</li><li>The scheduler&rsquo;s one rule: run a job when everything it needs has succeeded</li><li>Fail-fast, skipped jobs, and cross-workflow triggers</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#high-level-architecture">Read · HLD 8.51 High-Level Architecture</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#follow-up-questions">Read · HLD 8.51 Follow-up Questions</a></div>
+  <p>The handbook&rsquo;s point is that the YAML parser is the easy part. It is still worth seeing exactly what it produces, because everything downstream works on that graph.</p>
+  <div class="term">
+    <p class="does"><span class="tag">YAML</span>A typical workflow: build once, test on 2 operating systems &times; 2 Node versions, deploy after an approval.</p>
+    <div class="code"><pre><code>on: [push]
+jobs:
+  build:
+    runs-on: linux
+    steps: [ { run: npm ci }, { run: npm run build } ]
+  test:
+    needs: build
+    strategy:
+      fail-fast: true
+      matrix: { os: [linux, macos], node: [18, 20] }
+    runs-on: ${{ matrix.os }}
+    steps: [ { run: npm test } ]
+  deploy:
+    needs: test
+    environment: production       # approval gate
+    runs-on: linux
+    steps: [ { run: ./deploy.sh } ]</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>needs</dt><dd>the arrows of the DAG</dd>
+      <dt>matrix</dt><dd>2 &times; 2 = 4 test jobs, each with its own <code>matrix_values</code></dd>
+      <dt>runs-on</dt><dd>the runner label; picks the pool (Linux or macOS)</dd>
+      <dt>environment: production</dt><dd>a protected environment: needs a human approval before it starts</dd>
+    </dl>
+    <p class="result"><b>Parser output:</b> 1 + 4 + 1 = 6 job rows. The parser also rejects cycles (A needs B, B needs A) with a topological sort before anything is queued.</p>
+  </div>
+  <figure class="figure">
+    <svg viewBox="0 0 700 260" role="img" aria-label="DAG: build feeds four matrix test jobs, all feed deploy behind an approval gate">
+      <defs><marker id="ci-a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="30" y="105" width="120" height="50" rx="10" class="d-fill"/><text x="90" y="128" text-anchor="middle" class="d-tw">build</text><text x="90" y="146" text-anchor="middle" class="d-tw">linux</text>
+      <rect x="250" y="20" width="170" height="40" rx="10" class="d-soft"/><text x="335" y="45" text-anchor="middle" class="d-t">test linux &middot; node 18</text>
+      <rect x="250" y="80" width="170" height="40" rx="10" class="d-soft"/><text x="335" y="105" text-anchor="middle" class="d-t">test linux &middot; node 20</text>
+      <rect x="250" y="140" width="170" height="40" rx="10" class="d-soft"/><text x="335" y="165" text-anchor="middle" class="d-t">test macos &middot; node 18</text>
+      <rect x="250" y="200" width="170" height="40" rx="10" class="d-soft"/><text x="335" y="225" text-anchor="middle" class="d-t">test macos &middot; node 20</text>
+      <line x1="150" y1="122" x2="246" y2="42" class="d-line" marker-end="url(#ci-a3)"/><line x1="150" y1="127" x2="246" y2="100" class="d-line" marker-end="url(#ci-a3)"/><line x1="150" y1="133" x2="246" y2="160" class="d-line" marker-end="url(#ci-a3)"/><line x1="150" y1="138" x2="246" y2="218" class="d-line" marker-end="url(#ci-a3)"/>
+      <rect x="470" y="105" width="70" height="50" rx="10" class="d-box"/><text x="505" y="127" text-anchor="middle" class="d-ts">approval</text><text x="505" y="143" text-anchor="middle" class="d-ts">gate</text>
+      <line x1="420" y1="40" x2="466" y2="122" class="d-line" marker-end="url(#ci-a3)"/><line x1="420" y1="100" x2="466" y2="127" class="d-line" marker-end="url(#ci-a3)"/><line x1="420" y1="160" x2="466" y2="133" class="d-line" marker-end="url(#ci-a3)"/><line x1="420" y1="220" x2="466" y2="138" class="d-line" marker-end="url(#ci-a3)"/>
+      <rect x="575" y="105" width="105" height="50" rx="10" class="d-fill"/><text x="627" y="128" text-anchor="middle" class="d-tw">deploy</text><text x="627" y="146" text-anchor="middle" class="d-tw">prod</text>
+      <line x1="540" y1="130" x2="571" y2="130" class="d-line" marker-end="url(#ci-a3)"/>
+      <text x="90" y="185" text-anchor="middle" class="d-ts">root job</text>
+      <text x="505" y="185" text-anchor="middle" class="d-ts">runner released</text><text x="505" y="201" text-anchor="middle" class="d-ts">while waiting</text>
+    </svg>
+    <figcaption>The DAG the parser builds. Only <i>build</i> is queued at first. The four test jobs become ready together when it succeeds; deploy waits for all four and a human.</figcaption>
+  </figure>
+  <h3>The scheduler&rsquo;s reaction to a finished job</h3>
+  <div class="term">
+    <p class="does"><span class="tag">Pseudocode</span>Run in one database transaction whenever a job reports its result.</p>
+    <div class="code"><pre><code>on_job_complete(job_id, lease_token, result):            # result: success | failure
+    BEGIN
+      ok = UPDATE jobs SET status = result, completed_at = now()
+           WHERE job_id = :job_id AND status = 'in_progress'
+             AND runner_lease = :lease_token              # a stale runner cannot complete it
+      if not ok: ROLLBACK; return                          # duplicate or late report: ignore
+      for d in dependents(job_id):                         # jobs whose needs[] contains job_id
+          if result == 'failure' and not d.if_always:
+              UPDATE jobs SET status = 'skipped' WHERE job_id = d.id AND status = 'pending'
+          elif all(status(n) == 'success' for n in d.needs):
+              UPDATE jobs SET status = 'queued' WHERE job_id = d.id AND status = 'pending'
+              enqueue(d)                                   # via outbox in the same transaction
+      if result == 'failure' and fail_fast(job_id):
+          cancel_siblings(matrix_group(job_id))            # queued ones never start; running ones get a kill signal
+      maybe_finish_run(job.run_id)
+    COMMIT</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>status = 'in_progress' guard</dt><dd>makes the report idempotent: a retried report changes nothing</dd>
+      <dt>runner_lease</dt><dd>a <b>fencing token</b>: if a runner&rsquo;s lease expired and the job was retried elsewhere, the old runner&rsquo;s late answer is rejected</dd>
+      <dt>if_always</dt><dd>cleanup jobs (<code>if: always()</code>) run even after a failure</dd>
+      <dt>outbox</dt><dd>the enqueue is written as a row in the same transaction, then published, so a crash cannot lose it (see <a href="#message-queue">transactional outbox</a>)</dd>
+    </dl>
+  </div>
+  <p><b>Cross-workflow dependencies</b> (workflow B waits for A on the same commit) use a <code>workflow_run</code> trigger: the scheduler stores completion events per <code>{repo, ref, workflow_name}</code> and evaluates waiting triggers each time one completes.</p>
+</section>
+
+
+<section class="chapter" id="cicd-platform--ch9" style="--hue:var(--c9)">
+  <div class="ch-head"><div class="ch-num">09</div><div class="ch-label">Deep dive</div><h2>Ephemeral runners with Firecracker microVMs</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why containers are not enough for strangers&rsquo; code</li><li>What makes Firecracker boot in 125 ms, and a runner&rsquo;s life from warm pool to destruction</li><li>Pre-warming, macOS/GPU pools and SLSA Build L3</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#ephemeral-runner-isolation-with-firecracker-microvms">Read · HLD 8.51 Ephemeral runner isolation with Firecracker microVMs</a></div>
+  <p>The threat model is simple: user code is arbitrary. A fork PR can contain a kernel exploit. Containers share the host kernel (tens of millions of lines of code), so one bug such as CVE-2019-5736 compromises every co-tenant on that host.</p>
+  <div class="story"><p>Containers are rooms in one house: separate doors and locks, but one shared foundation, plumbing and wiring. Someone who cuts into the wiring in their room can reach every room. A microVM is a separate tiny house on its own plot: it has its own foundation (its own kernel), and the only shared thing is the ground (the CPU&rsquo;s virtualisation hardware), which is far smaller and harder to dig through.</p></div>
+  <figure class="figure">
+    <svg viewBox="0 0 700 280" role="img" aria-label="Isolation stacks: containers share one host kernel; microVMs each have a guest kernel on top of KVM and Firecracker">
+      <text x="170" y="22" text-anchor="middle" class="d-th">CONTAINERS</text>
+      <text x="520" y="22" text-anchor="middle" class="d-th">FIRECRACKER MICROVMS</text>
+      <rect x="30" y="36" width="80" height="44" rx="8" class="d-soft"/><text x="70" y="63" text-anchor="middle" class="d-ts">job A</text>
+      <rect x="130" y="36" width="80" height="44" rx="8" class="d-soft"/><text x="170" y="63" text-anchor="middle" class="d-ts">job B</text>
+      <rect x="230" y="36" width="80" height="44" rx="8" class="d-soft"/><text x="270" y="63" text-anchor="middle" class="d-ts">job C</text>
+      <rect x="30" y="96" width="280" height="40" rx="8" class="d-box"/><text x="170" y="121" text-anchor="middle" class="d-ts">container runtime (runc)</text>
+      <rect x="30" y="150" width="280" height="50" rx="8" class="d-fill"/><text x="170" y="180" text-anchor="middle" class="d-tw">ONE shared host kernel</text>
+      <rect x="30" y="214" width="280" height="36" rx="8" class="d-box"/><text x="170" y="237" text-anchor="middle" class="d-ts">hardware</text>
+      <rect x="380" y="36" width="90" height="44" rx="8" class="d-soft"/><text x="425" y="63" text-anchor="middle" class="d-ts">job A</text>
+      <rect x="480" y="36" width="90" height="44" rx="8" class="d-soft"/><text x="525" y="63" text-anchor="middle" class="d-ts">job B</text>
+      <rect x="580" y="36" width="90" height="44" rx="8" class="d-soft"/><text x="625" y="63" text-anchor="middle" class="d-ts">job C</text>
+      <rect x="380" y="86" width="90" height="34" rx="8" class="d-box"/><text x="425" y="108" text-anchor="middle" class="d-ts">guest kernel</text>
+      <rect x="480" y="86" width="90" height="34" rx="8" class="d-box"/><text x="525" y="108" text-anchor="middle" class="d-ts">guest kernel</text>
+      <rect x="580" y="86" width="90" height="34" rx="8" class="d-box"/><text x="625" y="108" text-anchor="middle" class="d-ts">guest kernel</text>
+      <rect x="380" y="126" width="90" height="30" rx="8" class="d-box"/><text x="425" y="146" text-anchor="middle" class="d-ts">Firecracker</text>
+      <rect x="480" y="126" width="90" height="30" rx="8" class="d-box"/><text x="525" y="146" text-anchor="middle" class="d-ts">Firecracker</text>
+      <rect x="580" y="126" width="90" height="30" rx="8" class="d-box"/><text x="625" y="146" text-anchor="middle" class="d-ts">Firecracker</text>
+      <rect x="380" y="162" width="290" height="38" rx="8" class="d-soft"/><text x="525" y="186" text-anchor="middle" class="d-ts">Jailer + seccomp + KVM (small surface)</text>
+      <rect x="380" y="214" width="290" height="36" rx="8" class="d-box"/><text x="525" y="237" text-anchor="middle" class="d-ts">hardware</text>
+      <text x="170" y="270" text-anchor="middle" class="d-ts">kernel bug = every tenant exposed</text>
+      <text x="525" y="270" text-anchor="middle" class="d-ts">kernel bug stays inside one VM</text>
+    </svg>
+    <figcaption>Containers share the host kernel; a microVM gives each job its own guest kernel, and the host exposes only a tiny, sandboxed virtual machine monitor.</figcaption>
+  </figure>
+  <h3>What Firecracker is</h3>
+  <ul>
+    <li>A minimal <b>KVM-based virtual machine monitor</b> written in Rust. It leaves out every device a CI job does not need.</li>
+    <li>Thread-specific <b>seccomp filters</b> limit which system calls each Firecracker thread may make.</li>
+    <li>Each Firecracker process runs inside the <b>Jailer</b>: cgroups and namespaces, with privileges dropped.</li>
+    <li>Default microVM: 1 vCPU, 128 MiB RAM. Boot to init in <b>under 125 ms</b>, under 5 MB overhead per VM, up to 150 microVMs created per host per second.</li>
+    <li>AWS runs Firecracker for Lambda and Fargate at &ldquo;trillions of requests per month&rdquo;.</li>
+  </ul>
+  <h3>The life of one runner</h3>
+  <figure class="figure">
+    <svg viewBox="0 0 700 250" role="img" aria-label="State machine: WarmPool, Allocated, Booting, Initializing, Running, Uploading, Metering, Destroying; Running can go to Failed then Metering">
+      <defs><marker id="ci-a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="30" width="110" height="44" rx="22" class="d-soft"/><text x="75" y="57" text-anchor="middle" class="d-tb">WarmPool</text>
+      <rect x="190" y="30" width="110" height="44" rx="22" class="d-box"/><text x="245" y="57" text-anchor="middle" class="d-tb">Allocated</text>
+      <rect x="360" y="30" width="110" height="44" rx="22" class="d-box"/><text x="415" y="57" text-anchor="middle" class="d-tb">Booting</text>
+      <rect x="530" y="30" width="150" height="44" rx="22" class="d-box"/><text x="605" y="57" text-anchor="middle" class="d-tb">Initializing</text>
+      <line x1="130" y1="52" x2="186" y2="52" class="d-line" marker-end="url(#ci-a4)"/><text x="158" y="22" text-anchor="middle" class="d-ts">dispatch</text>
+      <line x1="300" y1="52" x2="356" y2="52" class="d-line" marker-end="url(#ci-a4)"/><text x="328" y="22" text-anchor="middle" class="d-ts">start</text>
+      <line x1="470" y1="52" x2="526" y2="52" class="d-line" marker-end="url(#ci-a4)"/><text x="498" y="22" text-anchor="middle" class="d-ts">&lt;125 ms</text>
+      <rect x="530" y="130" width="150" height="44" rx="22" class="d-fill"/><text x="605" y="157" text-anchor="middle" class="d-tw">Running</text>
+      <line x1="605" y1="74" x2="605" y2="126" class="d-line" marker-end="url(#ci-a4)"/><text x="612" y="104" class="d-ts">clone + cache</text>
+      <rect x="360" y="130" width="110" height="44" rx="22" class="d-box"/><text x="415" y="157" text-anchor="middle" class="d-tb">Uploading</text>
+      <line x1="530" y1="152" x2="474" y2="152" class="d-line" marker-end="url(#ci-a4)"/>
+      <rect x="190" y="130" width="110" height="44" rx="22" class="d-box"/><text x="245" y="157" text-anchor="middle" class="d-tb">Metering</text>
+      <line x1="360" y1="152" x2="304" y2="152" class="d-line" marker-end="url(#ci-a4)"/>
+      <rect x="20" y="130" width="110" height="44" rx="22" class="d-box"/><text x="75" y="157" text-anchor="middle" class="d-tb">Destroying</text>
+      <line x1="190" y1="152" x2="134" y2="152" class="d-line" marker-end="url(#ci-a4)"/>
+      <rect x="360" y="196" width="110" height="40" rx="20" class="d-box"/><text x="415" y="221" text-anchor="middle" class="d-tb">Failed</text>
+      <path d="M560,174 C540,200 500,214 474,216" class="d-bad" marker-end="url(#ci-a4)"/><text x="560" y="214" class="d-ts">non-zero exit</text>
+      <path d="M360,216 C300,214 260,200 250,178" class="d-line" marker-end="url(#ci-a4)"/>
+      <text x="75" y="204" text-anchor="middle" class="d-ts">nothing survives</text><text x="75" y="220" text-anchor="middle" class="d-ts">to the next job</text>
+    </svg>
+    <figcaption>Each microVM is created, runs exactly one job and is destroyed (handbook state diagram, redrawn). Failures still go through metering so the minutes are billed.</figcaption>
+  </figure>
+  <h3>Pre-warming and special pools</h3>
+  <ul>
+    <li><b>Warm pool:</b> keep <b>10&ndash;20% idle headroom</b> based on historical demand curves; scale up ahead of Monday 9 AM UTC and sprint-end merges. Sizing is worked in <a href="#cicd-platform--ch17">chapter 17</a>.</li>
+    <li><b>Custom images:</b> GitHub runs 4,500 concurrent 32-core larger runners at peak (~150,000 cores) and cut a typical workflow from 50 minutes to 12 by baking dependencies into the VM image.</li>
+    <li><b>Label routing:</b> jobs say <code>runs-on: [gpu-a100]</code>; the pool manager keeps a warm pool per label. GPU runners use full VMs (Firecracker has no GPU passthrough); macOS and Windows also need full VMs with longer cold starts. Prices per minute follow the hardware.</li>
+  </ul>
+  <h3>SLSA Build L3</h3>
+  <p>SLSA Build Level 3 requires that the build platform &ldquo;prevents runs from influencing one another&rdquo; and that secret material used to sign provenance is inaccessible to user-defined build steps. One Firecracker VM per job satisfies the first (hardware isolation); keeping the signing key inside a platform-run reusable workflow step that user code cannot reach satisfies the second.</p>
+</section>
+
+
+<section class="chapter" id="cicd-platform--ch10" style="--hue:var(--c10)">
+  <div class="ch-head"><div class="ch-num">10</div><div class="ch-label">Deep dive</div><h2>Content-addressed artifacts and dependency caches</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Storing each unique file once, keyed by its SHA-256</li><li>Bazel&rsquo;s Action Cache + CAS, and per-branch dependency caches</li><li>Deleting safely: manifest-aware garbage collection</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#content-addressed-artifact-storage-and-dependency-caching">Read · HLD 8.51 Content-addressed artifact storage and dependency caching</a></div>
+  <p>At 5 PB/day of artifact traffic, storing every run&rsquo;s files separately is economically impossible. <b>Content-addressed storage (CAS)</b> names each file by the SHA-256 hash of its bytes. Before uploading, the client asks &ldquo;do you already have this hash?&rdquo; (an HTTP HEAD). If yes, it skips the upload and the run&rsquo;s manifest just points at the existing object.</p>
+  <div class="story"><p>A library does not shelve a new copy of a popular book every time someone donates one. It checks the ISBN; if the book is already on the shelf, it just adds a card to the donor&rsquo;s list saying &ldquo;you gave us ISBN 978-...&rdquo;. The SHA-256 is the ISBN of a file, and it is computed from the content itself, so two identical files always get the same one.</p></div>
+  <figure class="figure">
+    <svg viewBox="0 0 700 270" role="img" aria-label="Three run manifests point at shared blobs in a content-addressed store; identical node_modules tarball stored once">
+      <defs><marker id="ci-a5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="110" y="22" text-anchor="middle" class="d-th">RUN MANIFESTS (Postgres)</text>
+      <text x="520" y="22" text-anchor="middle" class="d-th">BLOBS (object store, by SHA-256)</text>
+      <rect x="20" y="36" width="180" height="60" rx="10" class="d-box"/><text x="110" y="58" text-anchor="middle" class="d-tb">run 101</text><text x="110" y="78" text-anchor="middle" class="d-ts">deps.tgz, app.bin</text>
+      <rect x="20" y="110" width="180" height="60" rx="10" class="d-box"/><text x="110" y="132" text-anchor="middle" class="d-tb">run 102</text><text x="110" y="152" text-anchor="middle" class="d-ts">deps.tgz, app.bin</text>
+      <rect x="20" y="184" width="180" height="60" rx="10" class="d-box"/><text x="110" y="206" text-anchor="middle" class="d-tb">run 103</text><text x="110" y="226" text-anchor="middle" class="d-ts">deps.tgz, report.xml</text>
+      <rect x="400" y="40" width="240" height="44" rx="10" class="d-fill"/><text x="520" y="67" text-anchor="middle" class="d-tw">9f2c&hellip; deps.tgz (400 MB)</text>
+      <rect x="400" y="110" width="240" height="44" rx="10" class="d-soft"/><text x="520" y="137" text-anchor="middle" class="d-tm">a71e&hellip; app.bin (101, 102)</text>
+      <rect x="400" y="180" width="240" height="44" rx="10" class="d-soft"/><text x="520" y="207" text-anchor="middle" class="d-tm">c03b&hellip; report.xml</text>
+      <line x1="200" y1="60" x2="396" y2="60" class="d-hue" marker-end="url(#ci-a5)"/>
+      <line x1="200" y1="132" x2="396" y2="68" class="d-hue" marker-end="url(#ci-a5)"/>
+      <line x1="200" y1="206" x2="396" y2="76" class="d-hue" marker-end="url(#ci-a5)"/>
+      <line x1="200" y1="76" x2="396" y2="126" class="d-line" marker-end="url(#ci-a5)"/>
+      <line x1="200" y1="150" x2="396" y2="134" class="d-line" marker-end="url(#ci-a5)"/>
+      <line x1="200" y1="226" x2="396" y2="202" class="d-line" marker-end="url(#ci-a5)"/>
+      <text x="520" y="256" text-anchor="middle" class="d-ts">deps.tgz stored once instead of 3 times: 400 MB, not 1.2 GB</text>
+    </svg>
+    <figcaption>Manifests are per run; blobs are shared. Identical dependency tarballs, release binaries and container layers repeat across runs, which is where the 5&ndash;10&times; saving comes from.</figcaption>
+  </figure>
+  <div class="term">
+    <p class="does"><span class="tag">Pseudocode</span>Uploading an artifact into the CAS, and checking it on download.</p>
+    <div class="code"><pre><code>upload(run_id, name, path):
+    h = sha256(path)                                   # 64 hex chars
+    if HEAD /cas/{h} == 404:                           # not stored yet
+        PUT /cas/{h} &lt;- bytes(path)                    # server re-hashes and rejects a mismatch
+    INSERT INTO artifact_manifests (run_id, artifact_name, blob_hash, size_bytes)
+         VALUES (:run_id, :name, :h, size(path))
+         ON CONFLICT DO NOTHING                        # retried upload is idempotent
+
+download(run_id, name):
+    h = SELECT blob_hash FROM artifact_manifests WHERE run_id = :run_id AND artifact_name = :name
+    data = GET signed_url(/cas/{h})                    # via CDN
+    assert sha256(data) == h                           # corruption is detected, never silently used</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>HEAD before PUT</dt><dd>skip uploads of bytes the store already has</dd>
+      <dt>server re-hashes</dt><dd>a client cannot store wrong bytes under a hash</dd>
+      <dt>assert on download</dt><dd>verify on both upload and download paths (the handbook&rsquo;s prevention for corrupted blobs)</dd>
+    </dl>
+  </div>
+  <p>Bazel&rsquo;s remote caching formalises this with two maps: an <b>Action Cache</b> (hash of an action&rsquo;s inputs and command &rarr; its result) and a <b>CAS</b> (blob hash &rarr; bytes). If the action hash is already in the Action Cache, the build step is skipped entirely. Dagger&rsquo;s engine cache has the same shape over BuildKit.</p>
+  <h3>Dependency caches and cache poisoning</h3>
+  <ul>
+    <li>Key: <code>hash(package-lock.json)</code> or a key the user supplies, so the cache changes exactly when dependencies change.</li>
+    <li>Scope: LRU per <b>branch</b>. Main and release branches have a separate, write-restricted scope.</li>
+    <li>Fork PRs get <b>read-only</b> access. Otherwise a stranger&rsquo;s PR could write a poisoned <code>node_modules</code> that the next main-branch build trusts.</li>
+    <li>The trade-off: a lower hit rate than one shared cache per repo, accepted for safety. Target hit rate stays &gt; 80%.</li>
+  </ul>
+  <h3>Garbage collection</h3>
+  <p>Deleting a run (after 90 days) removes its <b>manifest</b>, never the blob directly, because other runs may point at the same blob. A background garbage collector counts references; blobs with zero references that are older than 7 days are deleted. The 7-day delay closes the race where a new run is just about to reference a blob that looks unreferenced.</p>
+  <div class="term">
+    <p class="does"><span class="tag">SQL</span>Finding blobs safe to delete (sketch).</p>
+    <div class="code"><pre><code>SELECT b.blob_hash
+FROM   cas_blobs b
+LEFT JOIN artifact_manifests m ON m.blob_hash = b.blob_hash
+WHERE  m.blob_hash IS NULL                      -- nothing references it
+  AND  b.last_referenced_at &lt; now() - interval '7 days';</code></pre><button class="copy" type="button">Copy</button></div>
+  </div>
+</section>
+
+
+<section class="chapter" id="cicd-platform--ch11" style="--hue:var(--c11)">
+  <div class="ch-head"><div class="ch-num">11</div><div class="ch-label">Deep dive</div><h2>OIDC workload identity: deploying without stored secrets</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why long-lived cloud keys in CI are the number-one supply-chain risk</li><li>The token exchange, step by step, with a real trust-policy shape</li><li>Claim spoofing and the fallback when the identity provider is down</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#oidc-workload-identity-and-secrets-injection">Read · HLD 8.51 OIDC workload identity and secrets injection</a></div>
+  <p>The old way: paste an AWS access key into the repository&rsquo;s secrets. If any runner is ever compromised, the attacker copies a key that stays valid for months. CircleCI&rsquo;s January 2023 incident showed the scale of this: a compromised engineer laptop led to unauthorised access to customer secrets, every customer had to rotate all their environment variables, and CircleCI recommended OIDC tokens as best practice.</p>
+  <div class="story"><p>Instead of giving the courier a permanent key to your office, the courier company gives each courier a signed note for one delivery: &ldquo;Courier 41, delivering for Acme, today only.&rdquo; Your doorman checks the company&rsquo;s signature and the details, and hands over a visitor badge that expires in an hour. Nothing permanent can be stolen.</p></div>
+  <figure class="figure">
+    <svg viewBox="0 0 700 300" role="img" aria-label="OIDC sequence: runner job requests JWT from CI OIDC provider, exchanges it with AWS STS AssumeRoleWithWebIdentity, gets short-lived credentials, calls AWS service">
+      <defs><marker id="ci-a6" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="14" width="130" height="32" rx="8" class="d-fill"/><text x="85" y="35" text-anchor="middle" class="d-tw">Runner job</text>
+      <rect x="195" y="14" width="150" height="32" rx="8" class="d-box"/><text x="270" y="35" text-anchor="middle" class="d-tb">CI OIDC provider</text>
+      <rect x="390" y="14" width="120" height="32" rx="8" class="d-box"/><text x="450" y="35" text-anchor="middle" class="d-tb">AWS STS</text>
+      <rect x="555" y="14" width="125" height="32" rx="8" class="d-box"/><text x="617" y="35" text-anchor="middle" class="d-tb">AWS service</text>
+      <line x1="85" y1="46" x2="85" y2="290" class="d-line d-dash"/><line x1="270" y1="46" x2="270" y2="290" class="d-line d-dash"/><line x1="450" y1="46" x2="450" y2="290" class="d-line d-dash"/><line x1="617" y1="46" x2="617" y2="290" class="d-line d-dash"/>
+      <line x1="85" y1="76" x2="266" y2="76" class="d-hue" marker-end="url(#ci-a6)"/><text x="177" y="69" text-anchor="middle" class="d-ts">request JWT</text>
+      <line x1="270" y1="104" x2="89" y2="104" class="d-line" marker-end="url(#ci-a6)"/><text x="177" y="97" text-anchor="middle" class="d-ts">signed JWT, expires 15 min</text>
+      <line x1="85" y1="136" x2="446" y2="136" class="d-hue" marker-end="url(#ci-a6)"/><text x="265" y="129" text-anchor="middle" class="d-ts">AssumeRoleWithWebIdentity(JWT)</text>
+      <rect x="380" y="150" width="140" height="40" rx="8" class="d-soft"/><text x="450" y="167" text-anchor="middle" class="d-ts">check signature,</text><text x="450" y="182" text-anchor="middle" class="d-ts">sub and audience</text>
+      <line x1="450" y1="212" x2="89" y2="212" class="d-line" marker-end="url(#ci-a6)"/><text x="265" y="205" text-anchor="middle" class="d-ts">short-lived credentials (1 hour)</text>
+      <line x1="85" y1="246" x2="613" y2="246" class="d-good" marker-end="url(#ci-a6)"/><text x="350" y="239" text-anchor="middle" class="d-ts">API call with scoped credentials</text>
+      <text x="617" y="276" text-anchor="middle" class="d-ts">expire at job end</text>
+    </svg>
+    <figcaption>The token exchange (handbook sequence, redrawn). The job mints a JWT with claims such as repo, ref and environment; the cloud swaps it for credentials scoped to this one job.</figcaption>
+  </figure>
+  <ol class="steps">
+    <li>At job start, the runner asks the platform&rsquo;s OIDC provider (for GitHub, <code>token.actions.githubusercontent.com</code>) for a JWT. Its claims include <code>repo</code>, <code>ref</code>, <code>environment</code>, <code>job_workflow_ref</code> and <code>run_id</code>.</li>
+    <li>The job sends the JWT to the cloud (AWS STS, Azure, GCP).</li>
+    <li>The cloud checks the signature against the provider&rsquo;s public keys, and checks that the subject and audience match its trust policy.</li>
+    <li>It returns a session token scoped to the job&rsquo;s duration. Nothing long-lived is ever stored in CI.</li>
+  </ol>
+  <div class="term">
+    <p class="does"><span class="tag">Trust policy</span>The condition part of an AWS role that only the production deploy job of one repository may assume (shape as in GitHub&rsquo;s OIDC docs).</p>
+    <div class="code"><pre><code>"Condition": {
+  "StringEquals": {
+    "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+    "token.actions.githubusercontent.com:sub": "repo:org/repo:environment:prod"
+  }
+}</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>aud</dt><dd>audience: the token was minted for AWS STS, not reused from elsewhere</dd>
+      <dt>sub</dt><dd>subject: only repo <code>org/repo</code>, only its <code>prod</code> environment. No other repo, branch or environment</dd>
+    </dl>
+    <p class="result"><b>Result:</b> a compromised runner yields at most one job&rsquo;s worth of access, for at most an hour.</p>
+  </div>
+  <div class="note careful"><span class="k">Claim spoofing</span><p>Reusable workflows must validate <code>job_workflow_ref</code> carefully, or a downstream repository can impersonate an upstream trusted workflow. Mitigation: pin reusable workflow references to a specific <b>commit SHA</b>, not a branch name that someone could move.</p></div>
+  <p><b>If the OIDC provider is down</b> (JWT mint failures spike): fall back to encrypted environment-variable secrets, accept the weaker security posture temporarily, and alert loudly. The provider is multi-AZ, so a total outage is rare, but the fallback path must exist and be tested.</p>
+</section>
+
+
+<section class="chapter" id="cicd-platform--ch12" style="--hue:var(--c12)">
+  <div class="ch-head"><div class="ch-num">12</div><div class="ch-label">Deep dive</div><h2>Fair queueing across 100,000 organisations</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Two separate controls: isolation and fairness</li><li>Tier weights over per-org token buckets, with the bucket code</li><li>A worked example of who gets the next runner, and back-pressure with 429</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#multi-tenant-fair-queueing">Read · HLD 8.51 Multi-tenant fair queueing</a></div>
+  <p>Two orthogonal controls stop one tenant from monopolising the fleet.</p>
+  <ul>
+    <li><b>Isolation:</b> each job runs in its own microVM on a tenant-tagged host; egress is blocked to non-allowlisted hosts by firewall rules; the Jailer drops all capabilities.</li>
+    <li><b>Fairness:</b> jobs enter a priority queue with <b>tier weights</b> (free = 1, paid = 10, enterprise = 100) layered over <b>per-org token buckets</b>. On dequeue, the scheduler picks from the highest-weighted org still under its bucket rate. Big orgs empty their own bucket and their extra jobs wait; no free-tier flood can starve a paid tier. Over the limit, the API returns <b>429</b> with a <code>Retry-After</code> header.</li>
+  </ul>
+  <div class="story"><p>A theme park ride has three lines: express, priority and general. The operator fills most seats from express, some from priority, a few from general. But each family also has a wristband that allows only so many rides per hour, so one huge school group with express passes cannot take every seat all day.</p></div>
+  <figure class="figure">
+    <svg viewBox="0 0 700 300" role="img" aria-label="Fair queueing: tier queues enterprise, paid, free feed a weighted dequeue that checks per-org token buckets before dispatching to the runner pool">
+      <defs><marker id="ci-a7" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="100" y="22" text-anchor="middle" class="d-th">TIER QUEUES</text>
+      <rect x="20" y="36" width="160" height="50" rx="10" class="d-fill"/><text x="100" y="66" text-anchor="middle" class="d-tw">Enterprise w=100</text>
+      <rect x="20" y="106" width="160" height="50" rx="10" class="d-soft"/><text x="100" y="136" text-anchor="middle" class="d-tb">Paid w=10</text>
+      <rect x="20" y="176" width="160" height="50" rx="10" class="d-box"/><text x="100" y="206" text-anchor="middle" class="d-tb">Free w=1</text>
+      <rect x="250" y="96" width="150" height="70" rx="12" class="d-soft"/><text x="325" y="126" text-anchor="middle" class="d-tb">Weighted</text><text x="325" y="146" text-anchor="middle" class="d-tb">dequeue</text>
+      <line x1="180" y1="61" x2="246" y2="112" class="d-line" marker-end="url(#ci-a7)"/><line x1="180" y1="131" x2="246" y2="131" class="d-line" marker-end="url(#ci-a7)"/><line x1="180" y1="201" x2="246" y2="150" class="d-line" marker-end="url(#ci-a7)"/>
+      <text x="530" y="22" text-anchor="middle" class="d-th">PER-ORG TOKEN BUCKETS</text>
+      <rect x="460" y="36" width="140" height="44" rx="10" class="d-box"/><text x="530" y="63" text-anchor="middle" class="d-ts">Org A: 50/min</text>
+      <rect x="460" y="108" width="140" height="44" rx="10" class="d-box"/><text x="530" y="135" text-anchor="middle" class="d-ts">Org B: 200/min</text>
+      <rect x="460" y="180" width="140" height="44" rx="10" class="d-box"/><text x="530" y="207" text-anchor="middle" class="d-ts">Org C: 10/min</text>
+      <line x1="400" y1="120" x2="456" y2="60" class="d-line" marker-end="url(#ci-a7)"/><line x1="400" y1="131" x2="456" y2="131" class="d-line" marker-end="url(#ci-a7)"/><line x1="400" y1="142" x2="456" y2="200" class="d-line" marker-end="url(#ci-a7)"/>
+      <rect x="620" y="96" width="70" height="70" rx="12" class="d-fill"/><text x="655" y="126" text-anchor="middle" class="d-tw">Runner</text><text x="655" y="146" text-anchor="middle" class="d-tw">pool</text>
+      <line x1="600" y1="58" x2="630" y2="94" class="d-good" marker-end="url(#ci-a7)"/><line x1="600" y1="131" x2="616" y2="131" class="d-good" marker-end="url(#ci-a7)"/><line x1="600" y1="202" x2="630" y2="168" class="d-good" marker-end="url(#ci-a7)"/>
+      <rect x="250" y="236" width="350" height="44" rx="10" class="d-box"/><text x="425" y="256" text-anchor="middle" class="d-ts">bucket empty: job waits in its tier queue;</text><text x="425" y="272" text-anchor="middle" class="d-ts">queue too deep: API answers 429 + Retry-After</text>
+    </svg>
+    <figcaption>Weighted priority picks which tier to serve; per-org buckets stop any single organisation inside a tier from taking everything (handbook diagram, redrawn).</figcaption>
+  </figure>
+  <div class="term">
+    <p class="does"><span class="tag">Lua</span>An atomic per-org token bucket in Redis: take one token if available (our sketch; the same pattern as in the <a href="#rate-limiter">rate limiter</a> lesson).</p>
+    <div class="code"><pre><code>-- KEYS[1] = bucket:{org_id}   ARGV[1] = rate_per_sec  ARGV[2] = capacity  ARGV[3] = now_ms
+local b = redis.call('HMGET', KEYS[1], 'tokens', 'ts')
+local rate, cap, now = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3])
+local tokens = tonumber(b[1]) or cap
+local ts     = tonumber(b[2]) or now
+tokens = math.min(cap, tokens + (now - ts) / 1000 * rate)   -- refill since last call
+if tokens &lt; 1 then
+  redis.call('HSET', KEYS[1], 'tokens', tokens, 'ts', now)
+  return 0                                                   -- no token: leave job queued
+end
+redis.call('HSET', KEYS[1], 'tokens', tokens - 1, 'ts', now)
+redis.call('PEXPIRE', KEYS[1], 3600000)
+return 1                                                     -- dispatch allowed</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>refill</dt><dd>tokens grow continuously at the org&rsquo;s rate, up to a cap that allows short bursts</dd>
+      <dt>one script</dt><dd>read-modify-write in one atomic step, so two dispatchers cannot both take the last token</dd>
+      <dt>Org B: 200/min</dt><dd>rate = 200 &divide; 60 = 3.33 tokens per second</dd>
+    </dl>
+  </div>
+  <h3>Worked example: who gets the next 111 runners?</h3>
+  <p>Suppose all three tiers have jobs waiting and every org has tokens. With weights 100 : 10 : 1 and weighted round-robin dequeue, out of every 111 dispatches about 100 go to enterprise, 10 to paid and 1 to free. Now suppose enterprise Org A has a 50-per-minute bucket and 5,000 queued jobs: after 50 dispatches in a minute its bucket is empty, so the next enterprise slots go to other enterprise orgs, and if none are waiting, to paid and free. Org A&rsquo;s extra jobs wait their turn; nobody else is starved. If the queue gets very deep, new free-tier triggers get 429 with <code>Retry-After</code>.</p>
+  <div class="note tip"><span class="k">Product, not maths</span><p>The handbook puts it well: fair queueing is a product decision. One org <i>will</i> try to run half your fleet. The weights and bucket sizes are pricing-plan settings; the mechanism just enforces them.</p></div>
+</section>
+
+
+<section class="chapter" id="cicd-platform--ch13" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">13</div><div class="ch-label">Deep dive</div><h2>Safe deploys: approvals, GitOps, merge queues and flaky tests</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Approval gates that do not hold runners hostage</li><li>Push deploys vs pull (GitOps) deploys</li><li>Merge queues, flaky-test quarantine and progressive rollouts</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#trade-offs">Read · HLD 8.51 Trade-offs</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#common-pitfalls">Read · HLD 8.51 Common Pitfalls</a></div>
+  <h3>Approval gates</h3>
+  <p>A manual approval can take hours. If the job waiting for approval keeps its runner, that VM sits idle and paid for. The fix: <b>park the DAG state in PostgreSQL, release the runner, and re-queue the downstream job when a human approves</b>. Approvals older than 24 hours expire, so nobody approves a deploy of yesterday&rsquo;s stale build by accident.</p>
+  <h3>Push vs pull deploys</h3>
+  <figure class="figure">
+    <svg viewBox="0 0 700 260" role="img" aria-label="Push deploy: CI holds cluster credentials and runs kubectl. Pull deploy: CI commits manifest to Git; Argo CD inside the cluster pulls and applies">
+      <defs><marker id="ci-a8" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="170" y="22" text-anchor="middle" class="d-th">PUSH (CI deploys)</text>
+      <text x="525" y="22" text-anchor="middle" class="d-th">PULL (GitOps)</text>
+      <rect x="30" y="50" width="120" height="50" rx="10" class="d-box"/><text x="90" y="72" text-anchor="middle" class="d-tb">CI job</text><text x="90" y="90" text-anchor="middle" class="d-ts">holds cluster creds</text>
+      <rect x="200" y="140" width="120" height="60" rx="10" class="d-fill"/><text x="260" y="175" text-anchor="middle" class="d-tw">Cluster</text>
+      <path d="M150,80 C200,90 240,110 255,136" class="d-bad" marker-end="url(#ci-a8)"/><text x="215" y="96" class="d-ts">kubectl apply</text>
+      <text x="170" y="236" text-anchor="middle" class="d-ts">outbound credentials live in CI</text>
+      <line x1="350" y1="36" x2="350" y2="240" class="d-line d-dash"/>
+      <rect x="380" y="50" width="110" height="50" rx="10" class="d-box"/><text x="435" y="72" text-anchor="middle" class="d-tb">CI job</text><text x="435" y="90" text-anchor="middle" class="d-ts">commits manifest</text>
+      <rect x="560" y="50" width="120" height="50" rx="10" class="d-soft"/><text x="620" y="80" text-anchor="middle" class="d-tb">Git repo</text>
+      <rect x="560" y="150" width="120" height="70" rx="10" class="d-fill"/><text x="620" y="178" text-anchor="middle" class="d-tw">Cluster</text><text x="620" y="198" text-anchor="middle" class="d-tw">+ Argo CD</text>
+      <line x1="490" y1="75" x2="556" y2="75" class="d-line" marker-end="url(#ci-a8)"/>
+      <line x1="620" y1="146" x2="620" y2="104" class="d-good" marker-end="url(#ci-a8)"/><text x="630" y="130" class="d-ts">pull</text>
+      <text x="525" y="244" text-anchor="middle" class="d-ts">no cluster creds in CI; Git is the audit log</text>
+    </svg>
+    <figcaption>The handbook picks pull (GitOps with Argo CD): the cluster pulls the desired state from Git, so CI never holds outbound cluster credentials and every change is a reviewed commit.</figcaption>
+  </figure>
+  <h3>Merge queues</h3>
+  <p>Two PRs can each pass CI alone and break main together. A <b>merge queue</b> tests each PR on top of everything ahead of it in line, and merges only if that combined state passes. Tools went from Bors to GitHub&rsquo;s merge queue; testing PRs in <b>batches</b> reduced waiting by about 33% in Mergify&rsquo;s account. The danger is flaky tests: one test that fails one run in ten forces the queue to throw away whole batches and re-run them, wasting runner-hours.</p>
+  <h3>Flaky tests</h3>
+  <ul>
+    <li>Track pass/fail history per test.</li>
+    <li>If a test&rsquo;s flake rate exceeds <b>5%</b>, auto-quarantine it: it still runs, but no longer blocks the merge queue.</li>
+    <li>Retries are bounded: at most <b>2</b>.</li>
+    <li>A test that fails consistently across <b>3+ runs on the same commit</b> is a regression, not a flake.</li>
+  </ul>
+  <h3>Progressive rollouts</h3>
+  <p>Even a passing build can be bad in production. The usual last line of defence (general practice, not from the handbook): deploy to a small <b>canary</b> slice first (say 1% of servers or traffic), watch error rate and latency against the service&rsquo;s objectives for a few minutes, then widen in steps (5%, 25%, 100%), and roll back automatically if the numbers degrade. Risky features additionally ship dark behind a <a href="#feature-flags">feature flag</a> so they can be turned off without a redeploy.</p>
+</section>
+
+
+<section class="chapter" id="cicd-platform--ch14" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">14</div><div class="ch-label">Real world</div><h2>How GitHub, CircleCI, Buildkite and Shopify do it</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>GitHub building GitHub.com on GitHub Actions: the public numbers</li><li>CircleCI on Nomad, and Buildkite&rsquo;s hybrid self-hosted model</li><li>Monorepo CI at Shopify</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#real-world-example">Read · HLD 8.51 Real-World Example</a></div>
+  <h3>GitHub Actions at GitHub.com scale</h3>
+  <div class="tbl"><table>
+    <tr><th>Number</th><th>Value</th></tr>
+    <tr><td>Concurrent 32-core larger runners at peak</td><td>4,500</td></tr>
+    <tr><td>CI jobs per hour</td><td>~15,000</td></tr>
+    <tr><td>Build-minutes per hour</td><td>125,000</td></tr>
+    <tr><td>Cores in the peak envelope</td><td>~150,000 (4,500 &times; 32 = 144,000)</td></tr>
+  </table></div>
+  <ul>
+    <li><b>Custom VM images over layer caching.</b> GitHub.com&rsquo;s dependency tree is too deep to restore at runtime, so dependencies are baked into custom VM images: a typical workflow went from <b>50 to 12 minutes</b>. The handbook calls it the &ldquo;bootstrap cache&rdquo; pattern: the root filesystem <i>is</i> the cache.</li>
+    <li><b>Outcome reuse.</b> If the same Git tree ID has already passed CI, skip re-running it. This saves 300&ndash;500 workflow runs a day for GitHub engineers. (Same idea as Bazel&rsquo;s Action Cache, at whole-workflow level.)</li>
+    <li><b>OIDC everywhere.</b> Runners reach private services through an internal gateway that validates OIDC claims before proxying into the private network, not by network rules alone.</li>
+    <li><b>Reusable workflows</b> (<code>workflow_call</code>) centralise runner selection and security policy across hundreds of repositories instead of copy-pasted YAML.</li>
+    <li><b>Artifact attestations</b> signed with Sigstore Fulcio give SLSA v1.0 Build L3, with signing keys unreachable from user steps.</li>
+  </ul>
+  <p>The key insight: at GitHub&rsquo;s scale the YAML parser is the easy part. The hard problems are runner-image management, cache hit rates, and stopping one team&rsquo;s monorepo from starving another team&rsquo;s deploy pipeline.</p>
+  <h3>CircleCI on Nomad</h3>
+  <p>A HashiCorp Nomad server cluster is the scheduling control plane; Nomad clients (one per VM) run outside it. CI jobs are submitted as Nomad jobs and Nomad&rsquo;s bin-packing scheduler places them. CircleCI reported 7,500 concurrent jobs across 750 Nomad clients: 10 jobs per client on average.</p>
+  <h3>Buildkite&rsquo;s hybrid model (self-hosted runners)</h3>
+  <p>The hosted control plane dispatches jobs; the agent runs on the customer&rsquo;s own machines and <b>pulls</b> work over HTTPS. Source code never leaves the customer&rsquo;s network. The agent authenticates with a registration token scoped to the organisation. Runner isolation becomes the customer&rsquo;s job. GitHub&rsquo;s equivalent for Kubernetes is actions-runner-controller.</p>
+  <h3>Monorepo CI at Shopify</h3>
+  <p>With 170,000+ tests, running everything on every change is too slow. Shopify combined test selection (run only what a change affects; tools like Bazel, Nx and Turborepo do affected-graph analysis), splitting the suite across many parallel workers, and Docker I/O tuning to bring p95 CI time from <b>45 to 18 minutes</b>. Shopify also manages flaky tests separately from regressions (<a href="#cicd-platform--ch13">chapter 13</a>).</p>
+</section>
+
+
+<section class="chapter" id="cicd-platform--ch15" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">15</div><div class="ch-label">Operations</div><h2>Scaling, failures and security</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What breaks at 10&times;, 100&times; and 1,000&times;</li><li>Runner exhaustion, corrupted blobs and identity outages, step by step</li><li>The security checklist for running strangers&rsquo; code</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#scaling-and-failure-modes">Read · HLD 8.51 Scaling and Failure Modes</a></div>
+  <div class="tbl"><table>
+    <tr><th>Scale</th><th>What breaks</th><th>What you do</th></tr>
+    <tr><td>10&times; (120K runs/hour)</td><td>The priority queue</td><td>Partition the queue by region (us-east, us-west, eu-central) with local runner pools; add regional S3 buckets for the CAS with cross-region replication of shared blobs.</td></tr>
+    <tr><td>100&times; (1.2M runs/hour)</td><td>Single-region pools miss the 30 s start target</td><td>Multi-region fleets with geo-routing via autoscaler executors (GitLab-style docker-autoscaler, kubernetes, instance). The scheduler becomes a distributed service, hash-range sharded by <code>org_id</code> (as in <a href="#job-scheduler">the job scheduler</a>). Log ingestion at 1 PB/day needs dedicated Kafka clusters per region.</td></tr>
+    <tr><td>1,000&times;</td><td>A central control plane</td><td>Edge-first: lightweight scheduler agents in each region dispatch locally and forward only billing and status events to a central control plane; the CAS becomes a global CDN-backed object store with write-through to a primary region.</td></tr>
+  </table></div>
+  <h3>Failure: runner pool exhausted during the Monday spike</h3>
+  <ol class="steps">
+    <li><b>Detect:</b> queue depth over 10,000 jobs and p99 start time over 60 s.</li>
+    <li><b>Respond:</b> emergency scale-up with spot instances; degrade the free tier to 429 with <code>Retry-After: 120</code>; serve enterprise and paid first.</li>
+    <li><b>Recover:</b> spot capacity arrives in 2&ndash;5 minutes; the queue drains.</li>
+  </ol>
+  <h3>Failure: corrupted blob in the CAS</h3>
+  <ol class="steps">
+    <li><b>Detect:</b> SHA-256 mismatch on download.</li>
+    <li><b>Respond:</b> quarantine the blob; re-upload from the producing run&rsquo;s cache if still warm, or fail the consuming job with a clear error.</li>
+    <li><b>Prevent:</b> verify the hash on both upload and download paths.</li>
+  </ol>
+  <h3>Failure: OIDC provider unavailable</h3>
+  <p>JWT mint failures spike. Fall back to encrypted environment-variable secrets (weaker, alerted). The provider is multi-AZ, so a full outage is rare, but the fallback must exist.</p>
+  <h3>Failure: control-plane database crash</h3>
+  <p>Run and job state lives in PostgreSQL. Losing the primary must neither lose a queued run nor let a cancelled run start. <a href="#cicd-platform--ch18">Chapter 18</a> designs exactly this for HLD Arena: synchronous standby, a queue to absorb writes during failover, and a dispatch gate.</p>
+  <h3>Security checklist</h3>
+  <ul>
+    <li><b>Isolation:</b> one microVM per job for untrusted code (no shared kernels); egress allowlists; Jailer with dropped capabilities.</li>
+    <li><b>Secrets:</b> OIDC short-lived credentials; trust policies pinned to repo + environment; reusable workflows pinned by commit SHA.</li>
+    <li><b>Fork PRs:</b> no secrets, read-only cache access, maybe a required approval before the first run.</li>
+    <li><b>Supply chain:</b> sign artifacts with Sigstore Cosign (keyless) and attach SLSA in-toto attestations from isolated reusable workflows; consumers verify with <code>cosign verify-attestation</code>.</li>
+    <li><b>Abuse:</b> free-tier crypto-mining and fleet hogging are blocked by per-org buckets, quotas and egress rules.</li>
+    <li><b>Self-hosted:</b> the agent pulls work over HTTPS with an org-scoped registration token; isolation is the customer&rsquo;s responsibility.</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="cicd-platform--ch16" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">16</div><div class="ch-label">Judgement</div><h2>Trade-offs and common mistakes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The seven big decisions, each with what we give up</li><li>The six pitfalls from the handbook</li><li>The key takeaways in one list</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#trade-offs">Read · HLD 8.51 Trade-offs</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#common-pitfalls">Read · HLD 8.51 Common Pitfalls</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#key-takeaways">Read · HLD 8.51 Key Takeaways</a></div>
+  <div class="tbl"><table>
+    <tr><th>Decision</th><th>Our choice and why</th><th>What we give up</th><th>Alternative</th></tr>
+    <tr><td>Runner isolation</td><td>microVM (Firecracker): hardware-grade isolation, CVE-2019-5736-class escapes blocked, &lt; 125 ms boot</td><td>More moving parts than Docker; no GPU passthrough</td><td>Containers (~1 s start, shared kernel)</td></tr>
+    <tr><td>Queue fairness</td><td>Weighted priority + per-org buckets: SLAs hold under free-tier floods</td><td>More complex dequeue logic</td><td>FIFO: simple, starves paid tiers</td></tr>
+    <tr><td>Artifact storage</td><td>Content-addressed (SHA-256): 5&ndash;10&times; savings at 5 PB/day</td><td>Manifest-aware garbage collection</td><td>S3 blobs per run: simple, ~500 PB</td></tr>
+    <tr><td>Cache scope</td><td>Per-branch, fork PRs read-only: no cache poisoning</td><td>Lower hit rate</td><td>One shared cache per repo</td></tr>
+    <tr><td>Secrets</td><td>OIDC short-lived tokens: nothing long-lived to steal; compromise = one job&rsquo;s access</td><td>Trust-policy setup per cloud</td><td>Static environment variables</td></tr>
+    <tr><td>Log delivery</td><td>WebSocket stream: live-tail UX; sticky connections handled by the load balancer</td><td>Stateful connections</td><td>HTTP polling</td></tr>
+    <tr><td>Deployment model</td><td>Pull (GitOps, Argo CD): no outbound cluster creds in CI, better audit trail</td><td>Another system to run</td><td>Push: CI runs kubectl with creds</td></tr>
+  </table></div>
+  <p>The single biggest trade-off: <b>isolation versus cold-start latency</b>. Containers start in about a second but share a kernel; full VMs isolate but booted in 30+ seconds. Firecracker collapses the gap to under 125 ms, so for Linux the trade-off disappears. macOS and Windows runners still need full VMs with longer cold starts.</p>
+  <h3>Common mistakes</h3>
+  <ol class="steps">
+    <li><b>Shared-kernel container escape.</b> Untrusted CI jobs in plain Docker (without gVisor or Firecracker) expose every co-tenant to kernel exploits like CVE-2019-5736.</li>
+    <li><b>Cache poisoning from fork PRs.</b> A fork writes the repo-wide cache and the next main build inherits attacker code. Fix: per-branch scope, read-only for forks.</li>
+    <li><b>Approval gates holding runners hostage.</b> Fix: park the DAG in PostgreSQL, release the runner, re-queue on approval; expire after 24 hours.</li>
+    <li><b>Flaky tests poisoning the merge queue.</b> Fix: quarantine high-flake tests, bounded retries, track flakiness separately from regressions.</li>
+    <li><b>Thundering herd of Monday-morning runs.</b> Fix: pre-warm on historical curves, 10&ndash;20% idle headroom, spot for bursts, 429 for the free tier.</li>
+    <li><b>Unsigned artifacts.</b> A compromised runner publishes a malicious binary that consumers trust. Fix: Sigstore keyless signing plus SLSA attestations from isolated reusable workflows.</li>
+  </ol>
+  <div class="note key"><span class="k">Key takeaways</span><ul>
+    <li><b>The core is a DAG scheduler plus a VM pool.</b> Scheduling, isolation and caching are the hard problems.</li>
+    <li><b>Firecracker makes strong isolation affordable:</b> sub-125 ms boot, &lt; 5 MB overhead.</li>
+    <li><b>CAS is mandatory at 5 PB/day:</b> 100 PB instead of 500 PB.</li>
+    <li><b>Fair queueing is a product decision.</b> Per-org buckets with tier weights are non-negotiable.</li>
+    <li><b>OIDC removes the number-one CI security risk.</b></li>
+    <li><b>Approvals must not hold runners.</b></li>
+  </ul></div>
+</section>
+
+
+<section class="chapter" id="cicd-platform--ch17" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">17</div><div class="ch-label">Practice</div><h2>Exercise: sizing the warm pool</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The handbook&rsquo;s exercise, worked carefully with Little&rsquo;s law</li><li>Why the warm pool is about lead time, not total concurrency</li><li>The cost of idle VMs and the usual hybrid</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#exercise">Read · HLD 8.51 Exercise</a></div>
+  <p><b>Setup.</b> 50,000 organisations. Monday 9 AM UTC peak is 8&times; the daily average of 116 runs/s. Each run averages 6 minutes. Firecracker boots in 125 ms, but full initialisation of a new VM (clone + cache restore) takes 25 seconds. How many pre-warmed VMs do you need to keep the 30 s start target at peak?</p>
+  <details class="q"><summary>Hint</summary><div><p>First find the peak concurrent runners. Then ask: during the 25 seconds it takes to make a new VM ready, how many jobs arrive that need an already-warm VM?</p></div></details>
+  <details class="q"><summary>Solution</summary><div>
+    <p><b>Peak arrival rate:</b> 116 &times; 8 = 928 runs/s; round up to ~1,000/s for safety.</p>
+    <p><b>Concurrent runners at a sustained peak (Little&rsquo;s law):</b> arrival rate &times; time in system = 1,000 &times; 360 s = <b>360,000</b> runners busy at once, if the peak lasted long enough. Check the formula on the average: 116 &times; 360 = 41,760, which matches the 40,000 in the requirements. (The handbook&rsquo;s own worked answer stumbles here and ends with &ldquo;~6,000&rdquo;; the Little&rsquo;s-law figure is the consistent one. In practice peaks ramp up over tens of minutes, which is what gives the autoscaler time to add hosts.)</p>
+    <p><b>Warm pool:</b> a warm pool does not have to cover all 360,000; the autoscaler adds capacity continuously. It has to cover the <b>lead time</b>: while a fresh VM takes 25 s to get ready, 1,000 &times; 25 = <b>25,000</b> jobs arrive. Add 20% headroom: <b>30,000 pre-warmed VMs</b>.</p>
+    <p><b>Cost of that pool:</b> 30,000 &times; 128 MiB = 3,840,000 MiB &asymp; 3.7 TiB of RAM reserved (the handbook says ~3.75 TB). At $0.008 per VM-minute, idle cost is 30,000 &times; $0.008 = <b>$240 per minute</b> if billed.</p>
+    <p><b>The usual answer:</b> a hybrid. Keep about 60% of that pool pre-warmed and cover 40% reactively with spot instances, accepting slower starts during the first ~60 seconds of a spike. And attack the 25 s itself: pre-baked images (GitHub&rsquo;s 50 &rarr; 12 minute win) shrink initialisation, which shrinks the pool you need proportionally.</p>
+  </div></details>
+</section>
+
+
+<section class="chapter" id="cicd-platform--ch18" style="--hue:var(--c6)">
+  <div class="ch-head"><div class="ch-num">18</div><div class="ch-label">HLD Arena</div><h2>Solve it on HLD Arena: HLD-218, the pipeline queue and runner dispatcher</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The HLD-218 spec in plain words, all three sample cases, the load waves and the budget</li><li>Our design using the Arena whiteboard pieces: schema, the supersede-cancel transaction, dispatch with SKIP LOCKED</li><li>Sizing for every case, a p99 budget, availability maths, chaos survival, FR mapping and a cost table under $6,500</li><li>A write-up ready to paste</li></ul></div>
+  <div class="arena">
+    <span class="k">HLD Arena · HLD-218 · Medium · 1,000 points</span>
+    <p><b>CI/CD Pipeline Queue &amp; Ephemeral Runner Dispatcher</b> (category: Messaging &amp; Queues). <a href="https://www.hldarena.com/problems/ci-build-runner-queue">Open the problem</a>.</p>
+    <p><b>Our solution &mdash; written for these notes, not HLD Arena&rsquo;s official editorial.</b> The editorial is paid and we have not read it. Every number below that is not from the public spec is our own assumption and is labelled.</p>
+  </div>
+
+  <h3>a) The spec, restated plainly</h3>
+  <p><b>Summary.</b> Design the build scheduling and worker-lease service of a CI platform: it matches queued workflow steps to autoscaled Linux and macOS runner pools, and it must cancel builds instantly. The microVMs themselves (<a href="#cicd-platform--ch9">chapter 9</a>) are not tested; the queue, the leases and the state around them are.</p>
+  <div class="tbl"><table>
+    <tr><th>Item</th><th>Spec</th><th>Plain meaning</th></tr>
+    <tr><td>FR-1</td><td><code>POST /pipelines/{repo_id}/runs</code> enqueues commit workflow steps or cancels superseded runs</td><td>&ldquo;New commit on this PR: queue its jobs, and cancel the older run of the same PR.&rdquo;</td></tr>
+    <tr><td>FR-2</td><td><code>GET /pipelines/{repo_id}/runs</code> polls live step status for PR checks and runner heartbeats</td><td>The PR&rsquo;s check list asks &ldquo;how far along?&rdquo;; runners ask &ldquo;should I keep going?&rdquo;</td></tr>
+    <tr><td>FR-3</td><td><code>DELETE /pipelines/{repo_id}/runs</code> releases cancelled or expired leases/holds atomically and immediately refreshes cached availability</td><td>Free the runner slots of cancelled or timed-out jobs in one step, and update the cached &ldquo;free runners&rdquo; numbers right away</td></tr>
+    <tr><td>FR-4</td><td>Cancelled superseded runs must immediately stop dispatching (read-after-write) and survive a primary DB crash</td><td>Once a cancel is acknowledged, no runner ever picks up a job of that run, even if the database primary dies a moment later</td></tr>
+    <tr><td>Consistency</td><td>Read-after-write for pipeline state and cancellation transitions; zero lost commit runs</td><td>No stale status after a change; no accepted run ever disappears</td></tr>
+    <tr><td>SLO</td><td>p99 &le; 65 ms; availability &ge; 99.5%</td><td>Case 1 is looser: p99 &le; 130 ms</td></tr>
+    <tr><td>Budget</td><td>$6,500 per month</td><td>Cluster plus egress, checked by Sample 3</td></tr>
+    <tr><td>Scale</td><td>Baseline 22,000 read / 8,500 queue-write RPS; release-freeze rush 62,000 read / 26,000 write RPS; working set 16 GB of queued workflow DAGs and runner leases; skewed commit storms on large monorepo <code>repo_id</code> queues</td><td>Peak is 88,000 / 30,500 = 2.9&times; baseline; one monorepo is much hotter than the rest</td></tr>
+    <tr><td>Relevant for</td><td>No companies listed on the page</td><td>Any company running CI at scale</td></tr>
+    <tr><td>Related problems</td><td>HLD-221 (online coding judge and sandbox execution queue), HLD-216 (price-drop watchlist matcher), HLD-236 (skill-based support ticket SLA router)</td><td>All are &ldquo;match queued work to workers fairly and fast&rdquo;</td></tr>
+  </table></div>
+
+  <h3>b) The test cases</h3>
+  <p>3 sample cases are public; hidden cases #4&ndash;#7 run on Submit (7 in total). Each sample case lasts 20 seconds.</p>
+  <div class="tbl"><table>
+    <tr><th>Case</th><th>Read RPS</th><th>Write RPS</th><th>Key skew</th><th>Chaos fault</th><th>Pass criteria</th></tr>
+    <tr><td>1 &middot; Smoke &amp; API contract</td><td>2,000</td><td>400</td><td>Uniform (low skew)</td><td>None (healthy cluster)</td><td>p99 &le; 130 ms; availability &ge; 99.5%; valid end-to-end Client &rarr; Compute &rarr; Storage topology</td></tr>
+    <tr><td>2 &middot; Baseline steady state</td><td>22,000</td><td>8,500</td><td>Normal production skew</td><td>None</td><td>p99 &le; 65 ms; availability &ge; 99.5%</td></tr>
+    <tr><td>3 &middot; Monthly budget gate</td><td>22,000</td><td>8,500</td><td>Baseline provisioned cost</td><td>None (cost audit)</td><td>p99 &le; 65 ms; availability &ge; 99.5%; estimated cluster + egress cost &le; $6,500/month</td></tr>
+    <tr><td>4&ndash;7 &middot; hidden, <i>inferred</i></td><td>up to 62,000</td><td>up to 26,000</td><td>Commit storms on a large monorepo</td><td>Primary pipeline state DB crash</td><td>Same SLO, probably still under budget</td></tr>
+  </table></div>
+  <div class="tbl"><table>
+    <tr><th>Wave (from the spec)</th><th>Seconds</th><th>Type</th><th>What we design for</th></tr>
+    <tr><td>1 &middot; Commit hooks &amp; runner job leases</td><td>0&ndash;20</td><td>Baseline</td><td>22,000 / 8,500 RPS with headroom</td></tr>
+    <tr><td>2 &middot; Pre-release merge queue rush (88k RPS)</td><td>20&ndash;40</td><td>Burst + skew</td><td>62,000 / 26,000 RPS, monorepo hot keys</td></tr>
+    <tr><td>3 &middot; Primary pipeline state DB crash</td><td>40&ndash;60</td><td>Chaos</td><td>A database primary dies: no lost runs, no cancelled run dispatched, availability &ge; 99.5%</td></tr>
+  </table></div>
+  <div class="note tip"><span class="k">Hints (public on the problem page)</span><p>Hint 1: traffic surges about 2.9&times; to 88,000 RPS; offload read skew with caching/CDN or autoscaling rather than provisioning peak compute all month. Hint 2: on updates and deletes, explicitly invalidate or write through the cache so readers never see stale <code>repo_id</code> records; hash-partition the durable store on <b>salted</b> <code>repo_id</code> with Multi-AZ failover replicas. Our design follows both.</p></div>
+
+  <h3>c) Our solution: components and how they connect</h3>
+  <p>The core idea: <b>the queue lives inside the sharded SQL database, so cancelling a run and dispatching its jobs are decided by the same transactions; a cache in front serves the polling; a durable stream absorbs writes if a shard primary dies.</b></p>
+  <div class="tbl"><table>
+    <tr><th>Arena piece</th><th>Our use</th><th>Tier and count (our choice)</th></tr>
+    <tr><td><b>Client</b></td><td>Three kinds: SCM webhooks and developers (FR-1, FR-2, FR-3), and runners from the Linux and macOS pools (heartbeats, lease requests, completion reports). The runner fleet is billed per runner-minute and is not part of this problem&rsquo;s cost</td><td>free</td></tr>
+    <tr><td><b>DNS</b></td><td>Anycast DNS: resolves the API name to the regional load balancer</td><td>Small, 1 node</td></tr>
+    <tr><td><b>Load Balancer</b></td><td>Spreads traffic over gateway nodes in 3 AZs; health checks</td><td>Medium &times; 2</td></tr>
+    <tr><td><b>API Gateway</b></td><td>Webhook signature check, runner registration tokens, per-org rate limits (429 + Retry-After), idempotency keys</td><td>Medium &times; 5, auto-scaling</td></tr>
+    <tr><td><b>Service</b> &middot; Run API</td><td>Stateless: FR-1 to FR-3, the dispatcher endpoint runners long-poll, write coalescing (2 ms per shard), cache write-through, a 1-second in-process near cache for hot monorepo lists (part of this box)</td><td>Medium &times; 12, auto-scaling</td></tr>
+    <tr><td><b>SQL DB</b></td><td>PostgreSQL, 6 shards by <code>hash(repo_id : ref)</code>. Each shard: primary + synchronous standby in another AZ with <code>synchronous_commit = remote_apply</code>. Tables: groups, runs, jobs, outbox. The ready-queue is a partial index</td><td>Small, 6 shards, 1 replica</td></tr>
+    <tr><td><b>Lock / Consensus</b></td><td>etcd: leader keys for Patroni (one primary per shard, automatic promotion), and leader election for the lease reaper</td><td>Small &times; 3</td></tr>
+    <tr><td><b>Cache</b></td><td>Redis, 2 nodes (12 GB each) each with a replica: run status with versions, active runs per group, recent runs per repo, pool availability per runner label</td><td>Medium, 2 nodes &times; 12 GB, 1 replica</td></tr>
+    <tr><td><b>Queue / Stream</b></td><td>Kafka: <code>intake</code> (6 partitions, one per SQL shard: writes accepted while a shard is failing over) and <code>run-events</code> (12 partitions: status to SCM checks, logs, billing)</td><td>Small, 3 brokers, 18 partitions, 2 replicas</td></tr>
+    <tr><td><b>Service</b> &middot; Workers</td><td>Outbox relay, intake materializer, lease reaper (single leader), availability reconciler</td><td>Small &times; 3</td></tr>
+    <tr><td>Not drawn</td><td><b>Object Store</b> and <b>Edge CDN</b> belong to the full platform (logs, artifacts, downloads; <a href="#cicd-platform--ch10">chapter 10</a>) but are off this problem&rsquo;s tested path, and status is dynamic and read-after-write, so it is never CDN-cached. Leaving them off keeps every drawn box on a request path and helps the &ldquo;topology clarity&rdquo; score</td><td>&mdash;</td></tr>
+  </table></div>
+  <figure class="figure">
+    <svg viewBox="0 0 700 410" role="img" aria-label="HLD-218 topology: clients including runners, DNS, load balancer, gateway, Run API, Redis cache, six PostgreSQL shards with sync standbys, etcd, Kafka intake and events, workers">
+      <defs><marker id="ci-b1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="24" width="120" height="50" rx="10" class="d-box"/><text x="80" y="45" text-anchor="middle" class="d-tb">Client</text><text x="80" y="63" text-anchor="middle" class="d-ts">SCM, devs, runners</text>
+      <rect x="20" y="96" width="120" height="34" rx="10" class="d-box"/><text x="80" y="118" text-anchor="middle" class="d-tb">DNS</text>
+      <rect x="165" y="24" width="115" height="50" rx="10" class="d-box"/><text x="222" y="45" text-anchor="middle" class="d-tb">Load</text><text x="222" y="63" text-anchor="middle" class="d-tb">Balancer</text>
+      <rect x="305" y="24" width="115" height="50" rx="10" class="d-box"/><text x="362" y="45" text-anchor="middle" class="d-tb">API Gateway</text><text x="362" y="63" text-anchor="middle" class="d-ts">429, signatures</text>
+      <rect x="445" y="16" width="235" height="66" rx="12" class="d-soft"/><text x="562" y="40" text-anchor="middle" class="d-tb">Service: Run API</text><text x="562" y="60" text-anchor="middle" class="d-ts">Medium &times; 12 + auto-scaling, 3 AZs</text>
+      <line x1="140" y1="49" x2="161" y2="49" class="d-line" marker-end="url(#ci-b1)"/>
+      <line x1="80" y1="74" x2="80" y2="92" class="d-line" marker-end="url(#ci-b1)"/>
+      <line x1="280" y1="49" x2="301" y2="49" class="d-line" marker-end="url(#ci-b1)"/>
+      <line x1="420" y1="49" x2="441" y2="49" class="d-line" marker-end="url(#ci-b1)"/>
+      <rect x="500" y="112" width="180" height="56" rx="10" class="d-box"/><text x="590" y="134" text-anchor="middle" class="d-tb">Cache (Redis)</text><text x="590" y="153" text-anchor="middle" class="d-ts">status + version</text>
+      <line x1="610" y1="82" x2="610" y2="108" class="d-line" marker-end="url(#ci-b1)"/>
+      <rect x="200" y="180" width="280" height="120" rx="14" class="d-soft"/>
+      <text x="340" y="204" text-anchor="middle" class="d-tb">SQL DB: PostgreSQL</text>
+      <text x="340" y="223" text-anchor="middle" class="d-ts">Small, 6 shards by hash(repo_id : ref)</text>
+      <rect x="215" y="234" width="38" height="22" rx="4" class="d-fill"/><rect x="259" y="234" width="38" height="22" rx="4" class="d-fill"/><rect x="303" y="234" width="38" height="22" rx="4" class="d-fill"/><rect x="347" y="234" width="38" height="22" rx="4" class="d-fill"/><rect x="391" y="234" width="38" height="22" rx="4" class="d-fill"/><rect x="435" y="234" width="38" height="22" rx="4" class="d-fill"/>
+      <text x="340" y="276" text-anchor="middle" class="d-ts">+ sync standby each (remote_apply)</text>
+      <text x="340" y="292" text-anchor="middle" class="d-ts">groups, runs, jobs, outbox</text>
+      <path d="M470,82 C440,120 420,150 410,176" class="d-hue" marker-end="url(#ci-b1)"/><text x="430" y="150" class="d-th">txn</text>
+      <rect x="20" y="180" width="160" height="56" rx="10" class="d-box"/><text x="100" y="202" text-anchor="middle" class="d-tb">Lock / Consensus</text><text x="100" y="221" text-anchor="middle" class="d-ts">etcd: Patroni leaders</text>
+      <line x1="180" y1="208" x2="196" y2="208" class="d-line d-dash" marker-end="url(#ci-b1)"/>
+      <rect x="520" y="196" width="160" height="78" rx="12" class="d-soft"/><text x="600" y="220" text-anchor="middle" class="d-tb">Queue / Stream</text><text x="600" y="240" text-anchor="middle" class="d-ts">Kafka: intake (6)</text><text x="600" y="258" text-anchor="middle" class="d-ts">run-events (12)</text>
+      <path d="M672,82 C694,120 694,170 672,192" class="d-line d-dash" marker-end="url(#ci-b1)"/><text x="690" y="182" text-anchor="end" class="d-ts">failover</text>
+      <rect x="200" y="330" width="280" height="50" rx="10" class="d-box"/><text x="340" y="351" text-anchor="middle" class="d-tb">Service: workers</text><text x="340" y="369" text-anchor="middle" class="d-ts">outbox relay, materializer, lease reaper</text>
+      <line x1="340" y1="300" x2="340" y2="326" class="d-line" marker-start="url(#ci-b1)" marker-end="url(#ci-b1)"/>
+      <path d="M480,355 C540,355 590,320 600,278" class="d-line" marker-start="url(#ci-b1)" marker-end="url(#ci-b1)"/>
+      <rect x="20" y="270" width="160" height="70" rx="10" class="d-box"/><text x="100" y="292" text-anchor="middle" class="d-tb">Client: runners</text><text x="100" y="311" text-anchor="middle" class="d-ts">Linux pool (autoscaled)</text><text x="100" y="328" text-anchor="middle" class="d-ts">macOS pool</text>
+      <path d="M20,305 L9,305 L9,113 L16,113" class="d-good d-dash" marker-end="url(#ci-b1)"/><text x="14" y="256" class="d-ts">long-poll</text>
+      <text x="350" y="400" text-anchor="middle" class="d-ts">solid = request path &middot; dashed = failover, coordination, polling</text>
+    </svg>
+    <figcaption>Our HLD-218 topology. In normal operation every state change is one SQL transaction on one shard; the cache is written through after commit; Kafka&rsquo;s intake topic only takes writes while a shard primary is failing over.</figcaption>
+  </figure>
+
+  <h4>Why <code>hash(repo_id : ref)</code> is the right &ldquo;salt&rdquo;</h4>
+  <p>The hint says to salt <code>repo_id</code>. A random salt would scatter one PR&rsquo;s runs over several shards, and then &ldquo;cancel the older run of this PR&rdquo; would need a cross-shard transaction. Instead we salt with the <b>ref</b> (branch or PR): superseding only ever happens inside a <b>concurrency group</b> (<code>repo_id : ref : workflow</code>), so each group stays on one shard and its cancel is a single local transaction. A monorepo with 1,000 open PRs still spreads over all 6 shards, because each PR is a different ref. Only the monorepo&rsquo;s <code>main</code> branch merge queue sits on one shard, and its rate is a few runs per minute.</p>
+
+  <h4>The schema</h4>
+  <div class="term">
+    <p class="does"><span class="tag">SQL</span>Per-shard tables (our design). The ready-queue is a partial index, so dispatch never scans finished jobs.</p>
+    <div class="code"><pre><code>CREATE TABLE groups (                       -- one row per concurrency group
+  group_key   TEXT PRIMARY KEY,             -- 'repo_42:refs/pull/7:ci'
+  last_seq    BIGINT NOT NULL DEFAULT 0
+);
+CREATE TABLE runs (
+  run_id      UUID PRIMARY KEY,
+  repo_id     BIGINT NOT NULL,
+  group_key   TEXT NOT NULL,
+  run_seq     BIGINT NOT NULL,              -- order within the group
+  commit_sha  CHAR(40) NOT NULL,
+  state       TEXT NOT NULL,                -- QUEUED, RUNNING, SUCCEEDED, FAILED, CANCELLED
+  version     BIGINT NOT NULL DEFAULT 1,
+  UNIQUE (group_key, commit_sha)            -- a retried webhook cannot create a second run
+);
+CREATE TABLE jobs (
+  job_id      UUID PRIMARY KEY,
+  run_id      UUID NOT NULL REFERENCES runs,
+  org_id      BIGINT NOT NULL,
+  label       TEXT NOT NULL,                -- linux-x64, macos-arm
+  priority    INT  NOT NULL,                -- tier weight
+  state       TEXT NOT NULL,                -- PENDING, QUEUED, RUNNING, DONE, CANCELLED
+  lease_token UUID,                         -- fencing token of the current runner
+  lease_until TIMESTAMPTZ,
+  attempts    INT NOT NULL DEFAULT 0
+);
+CREATE INDEX jobs_ready ON jobs (label, priority DESC, job_id) WHERE state = 'QUEUED';
+CREATE TABLE outbox (id BIGSERIAL PRIMARY KEY, topic TEXT, payload JSONB, published BOOLEAN DEFAULT false);</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>UNIQUE (group_key, commit_sha)</dt><dd>FR-1 is idempotent: the SCM retries webhooks</dd>
+      <dt>run_seq</dt><dd>a newer run in the group supersedes older ones</dd>
+      <dt>lease_token</dt><dd>only the runner holding the current token may report completion</dd>
+      <dt>jobs_ready (partial index)</dt><dd>contains only QUEUED jobs; cancelling a job removes it from the index in the same transaction</dd>
+    </dl>
+  </div>
+
+  <h4>FR-1 and FR-4: enqueue and cancel superseded runs in one transaction</h4>
+  <div class="term">
+    <p class="does"><span class="tag">SQL</span>One transaction on the group&rsquo;s shard, committed only when the synchronous standby has applied it.</p>
+    <div class="code"><pre><code>SET LOCAL synchronous_commit = remote_apply;
+BEGIN;
+  UPDATE groups SET last_seq = last_seq + 1 WHERE group_key = :g RETURNING last_seq;   -- :seq
+  INSERT INTO runs (run_id, repo_id, group_key, run_seq, commit_sha, state)
+       VALUES (:run_id, :repo, :g, :seq, :sha, 'QUEUED')
+       ON CONFLICT (group_key, commit_sha) DO NOTHING;                                  -- retry: no-op
+  WITH old AS (
+    UPDATE runs SET state = 'CANCELLED', version = version + 1
+     WHERE group_key = :g AND run_seq &lt; :seq AND state IN ('QUEUED', 'RUNNING')
+    RETURNING run_id)
+  UPDATE jobs SET state = 'CANCELLED', lease_token = NULL
+   WHERE run_id IN (SELECT run_id FROM old) AND state IN ('PENDING', 'QUEUED', 'RUNNING');
+  INSERT INTO jobs (...) VALUES (...);              -- root jobs QUEUED, the rest PENDING
+  INSERT INTO outbox (topic, payload) VALUES ('run-events', ...), ('cancel', ...);
+COMMIT;</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>remote_apply</dt><dd>the commit returns only after the standby has applied it, so it survives a primary crash and is visible to standby reads</dd>
+      <dt>old runs and jobs</dt><dd>cancelled in the same transaction that queues the new run</dd>
+      <dt>lease_token = NULL</dt><dd>a runner still executing a cancelled job can no longer complete it (its token no longer matches)</dd>
+      <dt>outbox</dt><dd>&ldquo;cancel&rdquo; and status events are published after commit by the relay; nothing is lost if the service dies</dd>
+    </dl>
+    <p class="result"><b>After COMMIT:</b> write through the cache (version-checked), publish a cancel signal on Redis pub/sub to the runners of the cancelled jobs (they stop within milliseconds; the next heartbeat is the backstop), reply <code>202</code> with <code>run_id</code> and <code>version</code>.</p>
+  </div>
+  <figure class="figure">
+    <svg viewBox="0 0 700 290" role="img" aria-label="Supersede-cancel: concurrency group key hashes to shard 3; one transaction cancels run 901 and its queued job and inserts run 902; dispatcher with SKIP LOCKED only sees queued jobs">
+      <defs><marker id="ci-b2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="30" width="170" height="56" rx="10" class="d-box"/><text x="105" y="52" text-anchor="middle" class="d-tb">new commit on PR 7</text><text x="105" y="72" text-anchor="middle" class="d-tm">repo_42:pull/7:ci</text>
+      <line x1="190" y1="58" x2="236" y2="58" class="d-line" marker-end="url(#ci-b2)"/><text x="213" y="50" text-anchor="middle" class="d-ts">hash</text>
+      <rect x="240" y="20" width="300" height="200" rx="14" class="d-soft"/><text x="390" y="42" text-anchor="middle" class="d-tb">Shard 3 &middot; one transaction</text>
+      <rect x="255" y="56" width="270" height="30" rx="6" class="d-box"/><text x="390" y="76" text-anchor="middle" class="d-tm">run 901 seq 5: RUNNING &rarr; CANCELLED</text>
+      <rect x="255" y="94" width="270" height="30" rx="6" class="d-box"/><text x="390" y="114" text-anchor="middle" class="d-tm">job 901-b: QUEUED &rarr; CANCELLED</text>
+      <rect x="255" y="132" width="270" height="30" rx="6" class="d-box"/><text x="390" y="152" text-anchor="middle" class="d-tm">job 901-a: RUNNING, token &rarr; NULL</text>
+      <rect x="255" y="170" width="270" height="30" rx="6" class="d-fill"/><text x="390" y="190" text-anchor="middle" class="d-tw">run 902 seq 6: QUEUED (new)</text>
+      <rect x="565" y="70" width="120" height="70" rx="10" class="d-box"/><text x="625" y="94" text-anchor="middle" class="d-tb">Dispatcher</text><text x="625" y="113" text-anchor="middle" class="d-ts">SKIP LOCKED</text><text x="625" y="129" text-anchor="middle" class="d-ts">QUEUED only</text>
+      <line x1="565" y1="185" x2="529" y2="185" class="d-good" marker-end="url(#ci-b2)"/><text x="600" y="190" class="d-ts">sees 902</text>
+      <line x1="565" y1="109" x2="529" y2="109" class="d-bad"/><text x="547" y="100" text-anchor="middle" class="d-ts">x</text>
+      <rect x="20" y="130" width="170" height="70" rx="10" class="d-box"/><text x="105" y="152" text-anchor="middle" class="d-tb">Runner of 901-a</text><text x="105" y="171" text-anchor="middle" class="d-ts">cancel via pub/sub;</text><text x="105" y="187" text-anchor="middle" class="d-ts">late report rejected</text>
+      <line x1="255" y1="147" x2="194" y2="160" class="d-line d-dash" marker-end="url(#ci-b2)"/>
+      <rect x="240" y="236" width="300" height="40" rx="10" class="d-box"/><text x="390" y="261" text-anchor="middle" class="d-ts">commit waits for the sync standby (remote_apply)</text>
+    </svg>
+    <figcaption>Why FR-4 holds. Cancelling the old run and queueing the new one happen in one transaction on one shard. The dispatcher only ever selects QUEUED rows, so a cancelled job is invisible to it from the instant of commit.</figcaption>
+  </figure>
+
+  <h4>Dispatch: runners take jobs with SKIP LOCKED</h4>
+  <div class="term">
+    <p class="does"><span class="tag">SQL</span>A runner long-polls the Run API; the API checks the org&rsquo;s token bucket (<a href="#cicd-platform--ch12">chapter 12</a>) and then leases the best ready job for the runner&rsquo;s label.</p>
+    <div class="code"><pre><code>WITH next AS (
+  SELECT job_id FROM jobs
+   WHERE label = :label AND state = 'QUEUED'
+   ORDER BY priority DESC, job_id
+   LIMIT 1
+   FOR UPDATE SKIP LOCKED)                 -- many dispatchers, no waiting on each other
+UPDATE jobs j
+   SET state = 'RUNNING', lease_token = gen_random_uuid(),
+       lease_until = now() + interval '60 seconds', attempts = attempts + 1
+  FROM next
+ WHERE j.job_id = next.job_id
+RETURNING j.job_id, j.run_id, j.lease_token;</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>SKIP LOCKED</dt><dd>rows another dispatcher is locking are skipped, not waited for. PostgreSQL&rsquo;s docs call this suitable for queue-like tables and warn it gives an inconsistent view for general queries</dd>
+      <dt>lease_until</dt><dd>runners extend it with heartbeats; the reaper re-queues jobs whose lease expired (attempt limit applies)</dd>
+      <dt>round-robin shards</dt><dd>the API tries the shards in turn for the runner&rsquo;s label, so an empty or failing shard never blocks a runner</dd>
+    </dl>
+  </div>
+
+  <h4>FR-2: reads from the cache, never stale for the writer</h4>
+  <ul>
+    <li>Keys: <code>run:{run_id}</code> (state, steps, <code>v</code>), <code>grp:{repo:ref}</code> (active runs, latest seq), <code>recent:{repo}</code> (sorted set of the last 200 runs), <code>avail:{label}</code> (free slots, warm VMs, queued jobs).</li>
+    <li>Every write returns a version. The client sends it back as <code>X-Min-Version</code>. If the cached version is lower, the API reads the shard&rsquo;s synchronous standby (safe because of <code>remote_apply</code>) or primary and re-caches.</li>
+    <li>Write-through uses a version-checked script: set only if the new version is higher, so a slow, older update can never overwrite a newer one. If the write-through fails after commit, the API deletes the key; a 60 s TTL is the last backstop.</li>
+    <li>Runner heartbeats (every 10 s) read <code>run:{run_id}</code>; the response says <code>cancel: true</code> if the run was cancelled.</li>
+    <li>Hot monorepo lists: <code>recent:{monorepo}</code> is also cached for 1 s in each API node, used only when the request carries no newer <code>X-Min-Version</code>.</li>
+  </ul>
+
+  <h4>FR-3: releasing leases and refreshing availability</h4>
+  <p><code>DELETE /pipelines/{repo_id}/runs?run_id=...</code> (or the reaper for expired leases) runs one transaction: set the jobs to CANCELLED or back to QUEUED (expired lease, attempts left), clear <code>lease_token</code>, bump versions, write outbox rows. After commit it writes through <code>run:</code> and adjusts <code>avail:{label}</code> with <code>HINCRBY free_slots</code>, so dashboards and the autoscaler see the freed capacity immediately. A reconciler recomputes <code>avail:</code> from the pool manager every 5 seconds to correct any drift. Releasing an already-released lease is a no-op.</p>
+
+  <h3>d) Sizing for every case</h3>
+  <p>One whiteboard is graded against every case, so we draw one topology (the tiers in the table above) and check its utilisation per case. Assumptions (ours, labelled): a Medium Run API node serves <b>5,000 mixed requests/s at 60% CPU</b> and ~7,500 at 90%; a Medium gateway node ~20,000 requests/s; auto-scaling adds a 25% burst pool (HLD Arena&rsquo;s rule), so 12 Run API nodes can grow to 15 and 5 gateways to ~6; the API coalesces writes for the same shard that arrive within <b>2 ms</b> into one transaction; a Small PostgreSQL shard comfortably commits ~1,500 small transactions/s with synchronous replication; a Medium Redis node ~100,000 operations/s; cache hit rate 90%.</p>
+  <div class="tbl"><table>
+    <tr><th>Item</th><th>Case 1 (2,000 / 400)</th><th>Cases 2&ndash;3 (22,000 / 8,500)</th><th>Wave 2 peak (62,000 / 26,000)</th></tr>
+    <tr><td>Total RPS</td><td>2,400</td><td>30,500</td><td>88,000</td></tr>
+    <tr><td>API Gateway (5 Medium, up to ~6)</td><td>2,400 &divide; 5 = 480 per node</td><td>30,500 &divide; 5 = 6,100 per node (31%)</td><td>88,000 &divide; 6.25 &asymp; 14,100 per node (70%)</td></tr>
+    <tr><td>Run API (12 Medium, up to 15)</td><td>2,400 &divide; 12 = 200 per node</td><td>30,500 &divide; 12 &asymp; 2,540 per node (~30% CPU); lose an AZ and 8 nodes carry ~3,800 each</td><td>88,000 &divide; 15 &asymp; 5,870 per node (~70% CPU), pre-scaled before known release cut-offs</td></tr>
+    <tr><td>Writes per SQL shard</td><td>400 &divide; 6 &asymp; 67/s &rarr; ~67 transactions/s</td><td>8,500 &divide; 6 &asymp; 1,417/s; 1,417 &times; 0.002 &asymp; 3 per batch &rarr; <b>~470 transactions/s</b></td><td>26,000 &divide; 6 &asymp; 4,333/s; &asymp; 9 per batch &rarr; <b>~500 transactions/s</b> (a third of the assumed 1,500)</td></tr>
+    <tr><td>SQL reads (cache misses)</td><td>~200/s total</td><td>22,000 &times; 10% = 2,200/s &divide; 6 &asymp; 370 per shard</td><td>6,200/s &divide; 6 &asymp; 1,030 per shard, mostly on standbys</td></tr>
+    <tr><td>Redis ops per primary</td><td>~1,600</td><td>(22,000 + 8,500 &times; 2) &divide; 2 &asymp; <b>19,500</b></td><td>(62,000 + 26,000 &times; 2) &divide; 2 &asymp; <b>57,000</b>; version-safe replica reads bring the primaries under ~45,000</td></tr>
+    <tr><td>Memory</td><td colspan="3">16 GB working set: Redis 2 shards &times; 8 GB on 16 GB nodes (no persistence, it is rebuildable, so no snapshot fork overhead); PostgreSQL hot set 16 &divide; 6 &asymp; 2.7 GB per shard, fits in RAM</td></tr>
+    <tr><td>Kafka</td><td colspan="3"><code>run-events</code>: 12 partitions, 8,500 &divide; 12 &asymp; 710 events/s each at baseline, ~2,170 at peak. <code>intake</code>: 6 partitions, idle except during failover (1,417 writes/s for one shard at baseline)</td></tr>
+    <tr><td>Replication</td><td colspan="3">SQL: 2 copies per shard (primary + sync standby, different AZs). Redis: primary + replica. Kafka: replication factor 3, <code>acks=all</code>, <code>min.insync.replicas=2</code></td></tr>
+  </table></div>
+
+  <h3>e) p99 latency budget and availability</h3>
+  <div class="tbl"><table>
+    <tr><th>Hop (assumed p99)</th><th>Read (FR-2)</th><th>Write (FR-1/FR-3)</th></tr>
+    <tr><td>Client &rarr; LB &rarr; gateway</td><td>2 ms</td><td>2 ms</td></tr>
+    <tr><td>Gateway (signature, rate limit)</td><td>2 ms</td><td>2 ms</td></tr>
+    <tr><td>Run API compute</td><td>3 ms</td><td>4 ms</td></tr>
+    <tr><td>Write coalescing window</td><td>&mdash;</td><td>2 ms</td></tr>
+    <tr><td>Redis (hit / write-through)</td><td>1 ms</td><td>1 ms</td></tr>
+    <tr><td>PostgreSQL (miss read on standby / commit with remote_apply)</td><td>4 ms on a miss only</td><td>8 ms</td></tr>
+    <tr><td>Response network</td><td>2 ms</td><td>2 ms</td></tr>
+    <tr><td>Queueing headroom at &le; 60% utilisation</td><td>8 ms</td><td>10 ms</td></tr>
+    <tr><td><b>Total</b></td><td><b>~18 ms</b> hit, ~22 ms miss (target 65)</td><td><b>~31 ms</b> (target 65)</td></tr>
+  </table></div>
+  <p><b>Availability.</b> Load balancer 99.99% &times; gateway 99.95% &times; Run API 99.95% &times; data layer 99.95% (reads: cache or standby; writes: SQL primary or Kafka intake) = 0.9999 &times; 0.9995 &times; 0.9995 &times; 0.9995 &asymp; <b>99.84%</b>, above 99.5%.</p>
+
+  <h3>f) Surviving the chaos, and mapping every FR</h3>
+  <h4>Wave 3: a pipeline-state primary crashes</h4>
+  <figure class="figure">
+    <svg viewBox="0 0 700 270" role="img" aria-label="Chaos timeline: shard 3 primary crashes at 40 s; writes go to Kafka intake until promotion near 51 s; reads from Redis and standby throughout; dispatch for shard 3 paused until intake drained near 53 s; runners use other shards">
+      <line x1="70" y1="220" x2="680" y2="220" class="d-line"/>
+      <text x="70" y="240" text-anchor="middle" class="d-tm">40 s</text><text x="192" y="240" text-anchor="middle" class="d-tm">44</text><text x="314" y="240" text-anchor="middle" class="d-tm">48</text><text x="436" y="240" text-anchor="middle" class="d-tm">52</text><text x="558" y="240" text-anchor="middle" class="d-tm">56</text><text x="680" y="240" text-anchor="middle" class="d-tm">60</text>
+      <text x="375" y="262" text-anchor="middle" class="d-ts">seconds into the run (1 s = 30.5 px)</text>
+      <line x1="70" y1="20" x2="70" y2="220" class="d-bad d-dash"/><text x="76" y="32" class="d-ts">shard 3 primary dies</text>
+      <line x1="406" y1="20" x2="406" y2="220" class="d-good d-dash"/><text x="412" y="32" class="d-ts">standby promoted (~11 s, assumed)</text>
+      <text x="64" y="66" text-anchor="end" class="d-ts">reads</text><rect x="70" y="52" width="610" height="20" rx="4" class="d-soft"/><text x="375" y="67" text-anchor="middle" class="d-ts">Redis (90%) + standby, version-checked: no errors</text>
+      <text x="64" y="106" text-anchor="end" class="d-ts">writes</text><rect x="70" y="92" width="336" height="20" rx="4" class="d-fill"/><text x="238" y="107" text-anchor="middle" class="d-tw">Kafka intake, 202</text><rect x="406" y="92" width="274" height="20" rx="4" class="d-soft"/><text x="543" y="107" text-anchor="middle" class="d-ts">SQL again</text>
+      <text x="64" y="146" text-anchor="end" class="d-ts">drain</text><rect x="406" y="132" width="61" height="20" rx="4" class="d-box"/><text x="480" y="147" class="d-ts">materializer replays intake in order</text>
+      <text x="64" y="186" text-anchor="end" class="d-ts">dispatch</text><rect x="70" y="172" width="397" height="20" rx="4" class="d-box"/><text x="268" y="187" text-anchor="middle" class="d-ts">shard 3 paused; runners lease from shards 1, 2, 4, 5, 6</text><rect x="467" y="172" width="213" height="20" rx="4" class="d-soft"/><text x="573" y="187" text-anchor="middle" class="d-ts">resumed</text>
+    </svg>
+    <figcaption>Wave 3 on one shard. Writes never fail (they land in the intake stream), reads never go stale, and the dispatch gate stays closed until every accepted write, including cancels, has been applied.</figcaption>
+  </figure>
+  <ol class="steps">
+    <li><b>t = 40 s.</b> Shard 3&rsquo;s primary dies. In-flight transactions get connection errors; the API&rsquo;s circuit breaker for shard 3 opens after 3 failures in 200 ms. In-flight requests are retried through the intake path (safe: runs are unique on <code>group_key + commit_sha</code>, so a commit that did land is a no-op on replay).</li>
+    <li><b>Writes</b> for shard 3 are appended to Kafka <code>intake</code> partition 3 with <code>acks=all</code> and answered <code>202</code> with a run ID. The API also writes the cache (state QUEUED-pending, new version) and publishes cancel signals for the group&rsquo;s active runs, so the writer reads its own write and running superseded jobs stop.</li>
+    <li><b>Reads</b> come from Redis (90%) or the standby; because every commit used <code>remote_apply</code>, the standby has every acknowledged change.</li>
+    <li><b>Dispatch</b> for shard 3 is paused (its primary is gone anyway). Runners keep leasing from the other five shards, so no runner sits idle and no request fails.</li>
+    <li><b>t &asymp; 51 s.</b> Patroni, using etcd as its lock, promotes the synchronous standby (detection and promotion take about 10&ndash;15 s with tuned settings, our assumption). No acknowledged transaction is lost: the standby had applied all of them.</li>
+    <li>The materializer replays intake partition 3 <b>in order</b> into the new primary (about 15,000 records at baseline, 1,417/s &times; ~11 s, drained in 2&ndash;3 s with batched inserts). Supersede-cancels are applied in that same order.</li>
+    <li><b>Dispatch gate:</b> shard 3 reopens only when intake lag for partition 3 is zero. That is what makes FR-4 hold through the crash: a cancel accepted during failover is applied before any job of that shard can be leased.</li>
+  </ol>
+  <p><b>The arithmetic.</b> Errors: essentially only requests in flight at the crash instant, about 1,417 writes/s &times; 10 ms &asymp; 14 requests, and those are retried. Even if they failed, 14 out of 30,500 &times; 20 = 610,000 requests in the wave is 0.002%, far inside the 0.5% allowance. Latency: intake writes cost ~5 ms more than SQL writes, so p99 does not move. <b>Zero lost runs:</b> every acknowledgement means &ldquo;on two database nodes&rdquo; or &ldquo;on at least two Kafka brokers&rdquo;.</p>
+  <p><b>Other likely hidden faults (inferred):</b> a Run API node dies (stateless, N+1 per AZ); an AZ is lost (12 API nodes become 8, still 60,000 RPS at 90%; standbys in surviving AZs promoted); a Redis primary dies (replica promoted; meanwhile reads fall back to SQL standbys, ~2,200 to 6,200 extra reads/s, within capacity); a Kafka broker dies (replication factor 3).</p>
+
+  <h4>FR mapping</h4>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>How we satisfy it</th></tr>
+    <tr><td>FR-1 enqueue / cancel superseded</td><td>One transaction per concurrency group on its shard: new run + jobs, older runs and their jobs cancelled, outbox events; idempotent on <code>group_key + commit_sha</code>; 202 with run ID and version</td></tr>
+    <tr><td>FR-2 poll status and heartbeats</td><td>Redis with versions (90% hits), standby or primary on miss or when <code>X-Min-Version</code> is newer; heartbeat responses carry <code>cancel</code>; hot monorepo lists near-cached for 1 s when no min-version is given</td></tr>
+    <tr><td>FR-3 release leases, refresh availability</td><td>One transaction clears leases and moves jobs to CANCELLED or back to QUEUED; version-checked write-through; <code>avail:{label}</code> adjusted in the same request; 5 s reconciler; idempotent</td></tr>
+    <tr><td>FR-4 immediate stop, survives primary crash</td><td>Cancel and dispatch decided in the same shard by transactions; dispatcher sees only QUEUED rows; lease token cleared so late completions are rejected; pub/sub cancel to runners; <code>remote_apply</code> sync standby; Kafka intake + ordered replay + dispatch gate during failover</td></tr>
+  </table></div>
+
+  <h3>g) Cost under the $6,500 cap</h3>
+  <p>HLD Arena computes the monthly cost deterministically from the drawn boxes with the price schedule on its <a href="https://www.hldarena.com/rules">rules page</a>: total = sum of component costs + network egress; over the cap fails with <code>MLE_OVER_BUDGET</code>. Unit prices and formulas below are the published ones; only the tier and count per box, and the average RPS used for egress, are our choices (labelled). Redundant boxes across AZs take the 1.05&times; Multi-AZ multiplier; the single flat-priced DNS node is left outside it.</p>
+  <div class="tbl"><table>
+    <tr><th>Box</th><th>Tier and count (our choice)</th><th>Published formula</th><th>Monthly</th></tr>
+    <tr><td>Client (incl. runners)</td><td>&mdash;</td><td>external traffic source, free</td><td>$0</td></tr>
+    <tr><td>Load Balancer</td><td>Medium &times; 2</td><td>$80 &times; 2</td><td>$160.00</td></tr>
+    <tr><td>API Gateway</td><td>Medium &times; 5, auto-scaling</td><td>$115 &times; 5 &times; 1.25 (auto-scaling burst pool)</td><td>$718.75</td></tr>
+    <tr><td>Service: Run API</td><td>Medium &times; 12, auto-scaling</td><td>$95 &times; 12 &times; 1.25</td><td>$1,425.00</td></tr>
+    <tr><td>Service: Workers</td><td>Small &times; 3</td><td>$45 &times; 3</td><td>$135.00</td></tr>
+    <tr><td>SQL DB</td><td>Small, 6 shards, 1 replica</td><td>$115 &times; 6 shards &times; (1 + 1)</td><td>$1,380.00</td></tr>
+    <tr><td>Cache</td><td>Medium, 2 nodes &times; 12 GB, 1 replica</td><td>($145 &times; 2 + (24 &minus; 16) GB &times; $3) &times; (1 + 1)</td><td>$628.00</td></tr>
+    <tr><td>Queue / Stream</td><td>Small, 3 instances, 18 partitions, 2 replicas</td><td>$60 &times; max(3, ceil(18 &divide; 8) = 3) &times; (1 + min(2, 2))</td><td>$540.00</td></tr>
+    <tr><td>Lock / Consensus</td><td>Small &times; 3</td><td>$55 &times; 3</td><td>$165.00</td></tr>
+    <tr><td colspan="3">Subtotal of redundant boxes</td><td>$5,151.75</td></tr>
+    <tr><td colspan="3">&times; 1.05 Multi-AZ multiplier</td><td>$5,409.34</td></tr>
+    <tr><td>Anycast DNS</td><td>Small, 1 node</td><td>$25 flat per DNS node</td><td>$25.00</td></tr>
+    <tr><td>Network egress</td><td>average goodput &asymp; baseline 30,500 RPS (our assumption)</td><td>$55 per 10,000 average RPS: 3.05 &times; $55</td><td>$167.75</td></tr>
+    <tr><td colspan="3"><b>Total</b></td><td><b>$5,602.09</b> (about $900 under the cap)</td></tr>
+  </table></div>
+  <ul>
+    <li><b>The cache RAM surcharge.</b> The 16 GB working set plus overhead needs ~24 GB across 2 nodes; 8 GB per node is included, so 8 GB extra at $3/GB, doubled by the replica.</li>
+    <li><b>Do not draw the peak as fixed capacity.</b> Twenty fixed Medium Run API nodes ($1,900) and 6 fixed gateways ($690) would replace $1,425 + $718.75 and push the total to about $6,071: under the cap, but $470 more for capacity that idles most of the month. Auto-scaling with pre-scaling before release cut-offs is the hint&rsquo;s point.</li>
+    <li><b>Why the SQL shards are Small.</b> Write coalescing keeps each shard near 500 commits/s even at the 26,000 writes/s peak, so six Small shards with standbys ($1,380) beat three Medium ones ($245 &times; 3 &times; 2 = $1,470) and halve the blast radius of a crash.</li>
+    <li><b>What we would not cut:</b> the synchronous standbys (FR-4 and zero lost runs depend on them) and the two Kafka replicas.</li>
+    <li><b>Headroom use, if a hidden case is hotter:</b> 3 more auto-scaling Run API nodes cost $95 &times; 3 &times; 1.25 &times; 1.05 &asymp; $374 and still fit.</li>
+  </ul>
+  <div class="note tip"><span class="k">How the score is split</span><p>The rules page splits every problem 60% for the write-up (A1 FR coverage, A2 plain-English explanation, A3 data model and partitioning, A4 consistency and failure handling, A5 diagram&ndash;write-up alignment and sizing) and 40% for the simulation (B1 latency, B2 throughput, B3 resilience, B4 cost efficiency, B5 topology clarity). The write-up below therefore names a tier and count for every drawn box and mentions no box that is not drawn.</p></div>
+
+  <h3>h) Design write-up (ready to paste)</h3>
+  <pre><code>### Architecture
+Clients (SCM webhooks, developers polling PR checks, and runners from the Linux and
+macOS pools) resolve the API through one Small anycast DNS node and reach two Medium
+load balancers across three availability zones. Five Medium API Gateway nodes with
+auto-scaling check webhook signatures and runner tokens, enforce per-org rate limits
+with 429 and Retry-After, and pass idempotency keys. The Run API service, twelve Medium
+stateless nodes with auto-scaling, handles FR-1 to FR-3, serves the dispatcher endpoint
+that runners long-poll, coalesces writes per shard for 2 ms and writes through the
+cache after every commit. The SQL database is PostgreSQL with six Small shards keyed by
+hash(repo_id : ref), the concurrency group, and each shard has one synchronous standby
+in another zone with synchronous_commit = remote_apply. A Medium Redis Cache of two
+12 GB nodes, each with a replica, holds versioned run status, active runs per group,
+recent runs per repo and pool availability. A Small Queue/Stream (Kafka, three brokers,
+two replicas) has an intake topic with six partitions, one per shard, used during
+failover, and a run-events topic with twelve partitions. A Small three-node
+Lock/Consensus cluster (etcd) elects one PostgreSQL primary per shard through Patroni
+and the single lease-reaper leader. Three Small Workers service nodes run the outbox
+relay, the intake materializer, the lease reaper and the availability reconciler.
+
+### Data model and partitioning
+Each shard stores groups (group_key = repo_id:ref:workflow, last_seq), runs (run_id,
+group_key, run_seq, commit_sha, state, version; unique on group_key + commit_sha), jobs
+(job_id, run_id, label, priority, state, lease_token, lease_until, attempts) and an
+outbox. The ready queue is a partial index on QUEUED jobs. Sharding by the concurrency
+group keeps every supersede-cancel on one shard, while the many pull requests of a
+large monorepo still spread over all six shards.
+
+### FR-1 POST /pipelines/{repo_id}/runs
+The Run API runs one transaction on the group's shard: it bumps the group sequence,
+inserts the run (a retried webhook is a no-op because of the unique key), cancels older
+queued or running runs of the same group together with their jobs, clears their lease
+tokens, inserts the new root jobs as QUEUED and writes outbox rows. After the commit,
+which waits for the standby, it writes the new state through to the cache, publishes a
+cancel signal to affected runners and answers 202 with the run_id and version.
+
+### FR-2 GET /pipelines/{repo_id}/runs
+The Run API answers from the cache when the cached version is at least the client's
+X-Min-Version, which happens for about 90% of requests; otherwise it reads the shard's
+synchronous standby or primary and refreshes the cache. Runner heartbeat responses
+include cancel:true when the run was cancelled.
+
+### FR-3 DELETE /pipelines/{repo_id}/runs
+One transaction releases the leases of cancelled or expired jobs, moving them to
+CANCELLED or back to QUEUED when attempts remain, clears lease tokens, bumps versions and
+writes outbox rows. Right after the commit the Run API writes the run status through to
+the cache and increments the free-slot count in avail:{label}, so cached availability is
+fresh at once; a reconciler re-checks it every five seconds and repeated calls are
+harmless.
+
+### FR-4 Cancelled runs stop immediately and survive a primary DB crash
+Runners obtain work only through SELECT ... FOR UPDATE SKIP LOCKED on QUEUED rows of the
+same shard where the cancel was committed, so a cancelled job is invisible to dispatch
+from the moment of commit, and a cleared lease token rejects any late completion. Every
+acknowledged change is already applied on the standby. When a shard primary crashes,
+the Run API writes new requests for that shard to the Kafka intake topic with acks=all
+and returns 202, reads come from the cache or standby, and dispatch for that shard
+pauses while runners take jobs from the other shards. After Patroni promotes the
+standby, the materializer replays the intake in order and dispatch resumes only when
+the intake lag is zero, so no run is lost and no cancelled run starts.
+
+### Sizing, latency, availability and cost
+At the 30,500 requests per second baseline each Run API node serves about 2,540 and
+each shard commits about 470 coalesced transactions per second; at the 88,000 peak the
+burst pool of fifteen nodes serves about 5,870 each and each shard about 500 commits.
+The p99 budget is about 22 ms for reads and 31 ms for writes against 65 ms, availability
+is about 99.84%, and the published cost formula gives $5,602 per month against the
+$6,500 cap.</code></pre>
+</section>
+
+
+<section class="chapter" id="cicd-platform--ch19" style="--hue:var(--c7)">
+  <div class="ch-head"><div class="ch-num">19</div><div class="ch-label">Interview</div><h2>Interview playbook</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>A 45-minute plan, minute by minute</li><li>What to draw first</li><li>Twelve follow-up questions with model answers, including all six from the handbook</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#follow-up-questions">Read · HLD 8.51 Follow-up Questions</a></div>
+  <div class="tbl"><table>
+    <tr><th>Minutes</th><th>What you do</th><th>What you say or draw</th></tr>
+    <tr><td>0&ndash;5</td><td>Clarify</td><td>Hosted or self-hosted? Which OSes? Start-time target? Secrets model? Provenance? Pricing?</td></tr>
+    <tr><td>5&ndash;10</td><td>Estimate</td><td>116/s average, 1,200/s peak; 40,000 concurrent runners by Little&rsquo;s law; 5 PB/day artifacts, 100 PB after CAS; $360K/day compute</td></tr>
+    <tr><td>10&ndash;15</td><td>API and data</td><td>Webhook &rarr; 202 run ID; run status; signed artifact URLs; approvals; log WebSocket; runs/jobs tables with <code>needs[]</code></td></tr>
+    <tr><td>15&ndash;25</td><td>Architecture</td><td>Ingress &rarr; parser/DAG &rarr; fair queue &rarr; pool manager &rarr; microVM &rarr; CAS, cache, logs, billing</td></tr>
+    <tr><td>25&ndash;38</td><td>Deep dives (pick 2&ndash;3)</td><td>Firecracker isolation; CAS + per-branch caches; fair queueing; OIDC; DAG scheduler transaction</td></tr>
+    <tr><td>38&ndash;45</td><td>Failures and trade-offs</td><td>Monday spike; DB crash with cancels; cache poisoning; approvals; 10&times;/100&times; growth</td></tr>
+  </table></div>
+  <div class="note interview"><span class="k">What to draw first</span><p>Draw one horizontal pipeline: <b>Webhook &rarr; Parser (YAML &rarr; DAG) &rarr; Fair queue &rarr; Pool manager &rarr; microVM</b>, then hang three boxes under the microVM: <b>Artifact CAS</b>, <b>Dep cache</b>, <b>Logs</b>. Write &ldquo;one job, then destroyed&rdquo; on the microVM and &ldquo;per-org buckets&rdquo; on the queue. That picture already answers isolation, data and fairness.</p></div>
+  <h3>Follow-up questions</h3>
+  <details class="q"><summary>1. How do you support custom runner classes (GPU A100, 64-core ARM, Windows Server)?</summary><div><p>Label-based routing: jobs declare <code>runs-on: [gpu-a100]</code>, the pool manager keeps a warm pool per label, GPU runners use full VMs (Firecracker has no GPU passthrough), and the per-minute price follows the hardware.</p></div></details>
+  <details class="q"><summary>2. How does workflow B wait for workflow A on the same commit?</summary><div><p>A <code>workflow_run</code> trigger. The scheduler stores completion events per <code>{repo, ref, workflow_name}</code> and evaluates waiting triggers whenever one completes.</p></div></details>
+  <details class="q"><summary>3. What is the security model for self-hosted runners?</summary><div><p>Buildkite&rsquo;s hybrid model: the hosted control plane dispatches; the customer-owned agent pulls work over HTTPS; code never leaves the customer&rsquo;s network; the agent uses an org-scoped registration token; isolation is the customer&rsquo;s job. CircleCI&rsquo;s 2023 incident (a compromised laptop exposed customer secrets) is why OIDC instead of stored secrets matters.</p></div></details>
+  <details class="q"><summary>4. How do you retry flaky tests without masking real regressions?</summary><div><p>Track per-test history; quarantine tests over 5% flake rate from blocking the merge queue; at most 2 retries; a test failing consistently on 3+ runs of the same commit is a regression, not a flake.</p></div></details>
+  <details class="q"><summary>5. How do you add SLSA Build L3 provenance?</summary><div><p>Run the build in an isolated reusable workflow; the platform injects signing material that user steps cannot reach; emit an in-toto attestation signed by Sigstore Fulcio with the OIDC identity as certificate subject; consumers verify with <code>cosign verify-attestation</code>.</p></div></details>
+  <details class="q"><summary>6. How do you handle monorepo CI with 170,000+ tests?</summary><div><p>Affected-graph analysis (Bazel, Nx, Turborepo) to run only what changed, parallel test splitting across many workers, I/O tuning. Shopify went from 45 to 18 minutes p95 this way.</p></div></details>
+  <details class="q"><summary>7. Why not just run jobs in Docker containers?</summary><div><p>Containers share the host kernel. A kernel or runtime exploit (CVE-2019-5736 in runc) lets one tenant take over the host and every co-tenant. Firecracker microVMs give each job its own kernel with ~125 ms boot, so strong isolation no longer costs startup time on Linux.</p></div></details>
+  <details class="q"><summary>8. A new commit lands on a PR while the old run is executing. What happens?</summary><div><p>In one transaction on the concurrency group&rsquo;s shard: the new run is queued and the old run and its jobs are cancelled, clearing lease tokens. The dispatcher only sees QUEUED rows, so nothing of the old run starts; running jobs get a pub/sub cancel and their late reports are rejected by the fencing token (<a href="#cicd-platform--ch18">chapter 18</a>).</p></div></details>
+  <details class="q"><summary>9. How do you keep one enterprise customer from taking the whole fleet?</summary><div><p>Tier weights (enterprise 100, paid 10, free 1) decide which tier is served; per-org token buckets cap each org inside its tier; extra jobs wait; very deep queues return 429 with Retry-After.</p></div></details>
+  <details class="q"><summary>10. Your artifact storage bill is exploding. What do you do?</summary><div><p>Content-addressed storage with HEAD-before-PUT so identical blobs are stored once (5&ndash;10&times;), manifest-aware garbage collection with a 7-day grace, lifecycle tiers for old blobs, and a CDN for the 5:1 download-heavy reads.</p></div></details>
+  <details class="q"><summary>11. A deploy job needs AWS access. How do you avoid storing keys?</summary><div><p>OIDC: the job mints a short-lived JWT (repo, ref, environment claims); AWS STS validates signature, audience and subject against a trust policy such as <code>repo:org/repo:environment:prod</code> and returns credentials that expire within the hour. Pin reusable workflows by SHA to prevent claim spoofing.</p></div></details>
+  <details class="q"><summary>12. How do you size the warm pool for Monday morning?</summary><div><p>Cover the lead time, not total concurrency: arrivals &times; time to make a fresh VM ready, e.g. 1,000/s &times; 25 s = 25,000, plus 20% = 30,000. Then cut cost with a 60/40 warm/spot hybrid and shrink the 25 s with pre-baked images.</p></div></details>
+</section>
+
+
+<section class="chapter" id="cicd-platform--timeline" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">A</div><div class="ch-label">Appendix</div><h2>Sources, part by part</h2></div>
+  <p>Every source used for this page, section by section, with where each part is covered. This lesson has no videos.</p>
+  <div class="vtools"><span>1 case study · 1 practice problem · 0 videos</span></div>
+  <div class="vids">
+  <details class="vdet" style="--hue:var(--c9)">
+    <summary><span class="vnum">1</span><span class="vtitle"><b>8.51 Design a CI/CD Platform (GitHub Actions / GitLab CI / CircleCI)</b><small>HLD Handbook · case study · advanced · CC BY-SA 4.0 · reading</small></span></summary>
+    <div class="vbody">
+      <p>A CI/CD platform for 100,000 organisations and 10 million runs a day: a DAG scheduler bolted onto an ephemeral compute fleet and two caches. Covers YAML-to-DAG execution, Firecracker microVM runners, content-addressed artifacts and per-branch dependency caches, OIDC workload identity, per-org fair queueing, GitHub&rsquo;s own Actions numbers, and the Monday-morning herd.</p>
+      <p class="vk">Key takeaways</p>
+      <ul><li>Scheduling, isolation and caching are the hard parts, not YAML</li><li>Firecracker makes one-VM-per-job affordable</li><li>CAS turns 500 PB into 100 PB; GC by manifests</li><li>Per-org buckets with tier weights; OIDC instead of stored secrets; approvals must not hold runners</li></ul>
+      <div class="tbl"><table><tr><th>Section</th><th>What it covers</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#learning-objectives">Learning Objectives</a></td><td>DAG scheduling, 40K-runner pool sizing, CAS dedup, isolation trade-offs, fair queueing, OIDC</td><td><a href="#cicd-platform--ch1">Ch 1</a>&ndash;<a href="#cicd-platform--ch12">12</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#intuition">Intuition</a></td><td>Untrusted code (CVE-2019-5736), 5 PB/day data, greedy tenants; Firecracker&rsquo;s 125 ms boot; 150,000 cores</td><td><a href="#cicd-platform--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#clarifying-questions">Clarifying Questions</a></td><td>Hosted/self-hosted, OSes, pricing per minute, 30 s start SLA, secrets, SLSA L3</td><td><a href="#cicd-platform--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#functional-requirements">Functional Requirements</a></td><td>Triggers, DAG + matrix, artifacts/caches, approvals with 24 h expiry, logs and status checks</td><td><a href="#cicd-platform--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#non-functional-requirements">Non-Functional Requirements</a></td><td>10 M runs/day, 40K runners, &lt; 30 s start, &lt; 2 s logs, 99.9%, hardware isolation, retention</td><td><a href="#cicd-platform--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#capacity-estimation">Capacity Estimation</a></td><td>116/s, 1,200/s, 40K concurrent, 5 PB/day, 100 PB, 100 TB/day logs, &gt; 80% cache, 60 M minutes, $360K/day, 5:1 reads</td><td><a href="#cicd-platform--ch4">Ch 4</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#api-design">API Design</a></td><td>Trigger, status, artifacts via signed URL, approve, log WebSocket, 1,000 req/s per org</td><td><a href="#cicd-platform--ch5">Ch 5</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#data-model">Data Model</a></td><td><code>runs</code>, <code>jobs</code> with <code>needs[]</code>, <code>artifact_manifests</code></td><td><a href="#cicd-platform--ch6">Ch 6</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#high-level-architecture">High-Level Architecture</a></td><td>Diagram; write, execution and coordination paths</td><td><a href="#cicd-platform--ch7">Ch 7</a>, <a href="#cicd-platform--ch8">Ch 8</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#ephemeral-runner-isolation-with-firecracker-microvms">Ephemeral runner isolation with Firecracker</a></td><td>Threat model, Firecracker/Jailer, lifecycle state machine, pre-warming, SLSA L3</td><td><a href="#cicd-platform--ch9">Ch 9</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#content-addressed-artifact-storage-and-dependency-caching">Content-addressed artifact storage and dependency caching</a></td><td>HEAD-before-PUT, Bazel AC + CAS, Dagger, per-branch caches, fork read-only, GC with 7-day grace</td><td><a href="#cicd-platform--ch10">Ch 10</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#oidc-workload-identity-and-secrets-injection">OIDC workload identity and secrets injection</a></td><td>JWT claims, STS exchange, fine-grained trust, claim spoofing and SHA pinning</td><td><a href="#cicd-platform--ch11">Ch 11</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#multi-tenant-fair-queueing">Multi-tenant fair queueing</a></td><td>Isolation vs fairness, tier weights 1/10/100, per-org buckets, 429</td><td><a href="#cicd-platform--ch12">Ch 12</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#real-world-example">Real-World Example</a></td><td>GitHub.com on Actions: 4,500 runners, 15K jobs/h, 125K min/h, custom images, outcome reuse, OIDC, reusable workflows, attestations</td><td><a href="#cicd-platform--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#trade-offs">Trade-offs</a></td><td>Seven decisions incl. push vs pull deploys; isolation vs cold start</td><td><a href="#cicd-platform--ch13">Ch 13</a>, <a href="#cicd-platform--ch16">Ch 16</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#scaling-and-failure-modes">Scaling and Failure Modes</a></td><td>10&times;/100&times;/1000&times;; pool exhaustion, CAS corruption, OIDC outage</td><td><a href="#cicd-platform--ch15">Ch 15</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#common-pitfalls">Common Pitfalls</a></td><td>Container escape, cache poisoning, approvals holding runners, flaky tests, Monday herd, unsigned artifacts</td><td><a href="#cicd-platform--ch13">Ch 13</a>, <a href="#cicd-platform--ch16">Ch 16</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#follow-up-questions">Follow-up Questions</a></td><td>Runner classes, cross-workflow deps, self-hosted security, flaky retries, SLSA L3, monorepo CI</td><td><a href="#cicd-platform--ch8">Ch 8</a>, <a href="#cicd-platform--ch14">Ch 14</a>, <a href="#cicd-platform--ch19">Ch 19</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#exercise">Exercise</a></td><td>Warm-pool sizing: 25,000 + 20% = 30,000 VMs, 3.75 TB RAM, $240/min, 60/40 hybrid</td><td><a href="#cicd-platform--ch17">Ch 17</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#key-takeaways">Key Takeaways</a></td><td>Six takeaways</td><td><a href="#cicd-platform--ch16">Ch 16</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#further-reading">Further Reading</a></td><td>Firecracker paper, GitHub blog, Shopify, SLSA, GitHub OIDC, Bazel, Argo CD, Mergify</td><td><a href="#cicd-platform--refs">App. D</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/#flashcards">Flashcards</a></td><td>11 cards (incl. CircleCI on Nomad)</td><td><a href="#cicd-platform--quiz">App. C</a>, <a href="#cicd-platform--ch14">Ch 14</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+  <details class="vdet" style="--hue:var(--c6)">
+    <summary><span class="vnum">2</span><span class="vtitle"><b>HLD-218 CI/CD Pipeline Queue &amp; Ephemeral Runner Dispatcher</b><small>HLD Arena · Medium · Messaging &amp; Queues · 1,000 points · practice problem</small></span></summary>
+    <div class="vbody">
+      <p>The scheduling and lease service of a CI platform: match queued workflow steps to autoscaled Linux/macOS runner pools with instant cancellation, read-after-write state transitions and zero lost runs. Solved in <a href="#cicd-platform--ch18">chapter 18</a> with our own design.</p>
+      <p class="vk">Spec items used</p>
+      <div class="tbl"><table><tr><th>Spec item</th><th>Value</th><th>Where</th></tr>
+        <tr><td>FR-1 &hellip; FR-4</td><td>enqueue/cancel superseded; poll status + heartbeats; release leases + refresh availability; immediate stop surviving DB crash</td><td><a href="#cicd-platform--ch18">Ch 18 a, c, f</a></td></tr>
+        <tr><td>Consistency</td><td>RAW for state/cancellation; zero lost commit runs</td><td><a href="#cicd-platform--ch18">Ch 18 c</a></td></tr>
+        <tr><td>Scale specs</td><td>22,000 / 8,500 baseline; 62,000 / 26,000 rush; 16 GB working set; monorepo skew</td><td><a href="#cicd-platform--ch18">Ch 18 d</a></td></tr>
+        <tr><td>SLO</td><td>p99 &le; 65 ms; availability &ge; 99.5%</td><td><a href="#cicd-platform--ch18">Ch 18 e</a></td></tr>
+        <tr><td>Budget</td><td>$6,500 / month</td><td><a href="#cicd-platform--ch18">Ch 18 g</a></td></tr>
+        <tr><td>Waves</td><td>Baseline 0&ndash;20 s; merge-queue rush 88k RPS 20&ndash;40 s; primary DB crash 40&ndash;60 s</td><td><a href="#cicd-platform--ch18">Ch 18 b, f</a></td></tr>
+        <tr><td>Sample cases</td><td>Smoke 2,000/400 (p99 &le; 130); baseline 22,000/8,500; budget gate 22,000/8,500 &le; $6,500</td><td><a href="#cicd-platform--ch18">Ch 18 b, d, g</a></td></tr>
+        <tr><td>Hidden cases</td><td>#4&ndash;#7 (7 total)</td><td><a href="#cicd-platform--ch18">Ch 18 b</a></td></tr>
+        <tr><td>Hints</td><td>Autoscale/cache rather than provision peak; write-through/invalidate; salted repo_id with Multi-AZ replicas</td><td><a href="#cicd-platform--ch18">Ch 18 b, c, g</a></td></tr>
+        <tr><td>Related</td><td>HLD-221, HLD-216, HLD-236 (no companies listed)</td><td><a href="#cicd-platform--ch18">Ch 18 a</a></td></tr>
+        <tr><td>Rules page (cost and rubric)</td><td>Published per-box prices and scaling formulas, 1.05&times; Multi-AZ, +25% auto-scaling, egress per 10,000 RPS; 60% write-up (A1&ndash;A5) / 40% simulation (B1&ndash;B5)</td><td><a href="#cicd-platform--ch18">Ch 18 g</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+  </div>
+</section>
+
+
+<section class="chapter" id="cicd-platform--words" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">B</div><div class="ch-label">Appendix</div><h2>Word list</h2></div>
+  <dl class="glossary">
+    <dt>Action Cache</dt><dd>Bazel&rsquo;s map from an action&rsquo;s hash to its result, so unchanged steps are skipped.</dd>
+    <dt>Approval gate</dt><dd>A pause before a protected environment until a human approves.</dd>
+    <dt>Artifact</dt><dd>A file a job produces and keeps.</dd>
+    <dt>CAS</dt><dd>Content-addressed storage: files stored under the hash of their content.</dd>
+    <dt>Concurrency group</dt><dd>Runs that supersede each other, e.g. one PR&rsquo;s runs of one workflow.</dd>
+    <dt>DAG</dt><dd>Directed acyclic graph: jobs and their &ldquo;needs&rdquo; arrows, without loops.</dd>
+    <dt>Ephemeral runner</dt><dd>A runner made for one job and destroyed after it.</dd>
+    <dt>Fencing token</dt><dd>A value that changes on every new lease, so a stale holder&rsquo;s actions are rejected.</dd>
+    <dt>Firecracker</dt><dd>A minimal KVM-based microVM monitor booting in ~125 ms.</dd>
+    <dt>GitOps</dt><dd>Deploying by committing desired state to Git and letting the cluster pull it (e.g. Argo CD).</dd>
+    <dt>Jailer</dt><dd>Firecracker&rsquo;s wrapper that adds cgroups, namespaces and dropped privileges.</dd>
+    <dt>Lease</dt><dd>A time-limited claim on a job by a runner.</dd>
+    <dt>Little&rsquo;s law</dt><dd>Items in a system = arrival rate &times; time each stays.</dd>
+    <dt>Matrix</dt><dd>Expanding one job into all combinations of listed values.</dd>
+    <dt>Merge queue</dt><dd>Testing PRs in merge order so main never breaks.</dd>
+    <dt>OIDC / JWT</dt><dd>Workload identity via signed tokens exchanged for short-lived cloud credentials.</dd>
+    <dt>Outbox</dt><dd>Events written in the same database transaction, published afterwards.</dd>
+    <dt>remote_apply</dt><dd>PostgreSQL commit mode that waits until the synchronous standby has applied the change.</dd>
+    <dt>SKIP LOCKED</dt><dd>PostgreSQL option that skips rows other transactions have locked: ideal for work queues.</dd>
+    <dt>SLSA</dt><dd>Supply-chain security levels; Build L3 needs isolated builds and protected signing keys.</dd>
+    <dt>Spot instance</dt><dd>Cheap spare cloud capacity that can be reclaimed.</dd>
+    <dt>Token bucket</dt><dd>A rate limiter that refills steadily and spends one token per action.</dd>
+    <dt>Warm pool</dt><dd>Pre-booted VMs waiting for jobs.</dd>
+    <dt>Write coalescing</dt><dd>Grouping several requests into one database transaction to save commits.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="cicd-platform--quiz" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">C</div><div class="ch-label">Appendix</div><h2>Check yourself</h2></div>
+  <details class="q"><summary>1. Why are containers insufficient for multi-tenant CI runner isolation?</summary><div><p>They share the host kernel. A kernel or runtime exploit such as CVE-2019-5736 lets one container escape and compromise every co-tenant. Firecracker microVMs give each job its own kernel with sub-125 ms boot.</p></div></details>
+  <details class="q"><summary>2. What are Firecracker&rsquo;s boot time and memory overhead?</summary><div><p>Under 125 ms to init, under 5 MB overhead per microVM, and up to 150 microVMs created per host per second.</p></div></details>
+  <details class="q"><summary>3. How does content-addressed storage achieve 5&ndash;10&times; deduplication?</summary><div><p>Blobs are keyed by the SHA-256 of their content; the client HEADs the hash before uploading. Identical binaries, layers and dependency tarballs are stored once and referenced by many run manifests.</p></div></details>
+  <details class="q"><summary>4. How does OIDC workload identity remove long-lived CI secrets?</summary><div><p>The platform mints a short-lived JWT per job; the cloud validates it against a trust policy (audience, subject such as repo + environment) and issues credentials valid only for about the job&rsquo;s duration. Nothing static is stored.</p></div></details>
+  <details class="q"><summary>5. What stops one org from consuming the entire fleet?</summary><div><p>Tier weights (free 1, paid 10, enterprise 100) layered over per-org token buckets. Big orgs exhaust their bucket and wait; paid tiers are never starved by free-tier floods; deep queues return 429 with Retry-After.</p></div></details>
+  <details class="q"><summary>6. Why must approval gates release the runner?</summary><div><p>Approvals can take hours. Park the DAG state in PostgreSQL, release the VM, re-queue the downstream job on approval, and expire approvals after 24 hours.</p></div></details>
+  <details class="q"><summary>7. What does SLSA Build L3 require that shared-kernel containers cannot provide?</summary><div><p>That runs cannot influence one another, and that provenance signing keys are inaccessible to user build steps. Containers fail the first; microVMs plus isolated reusable workflows satisfy both.</p></div></details>
+  <details class="q"><summary>8. How did GitHub.com cut a workflow from 50 to 12 minutes?</summary><div><p>Custom VM images with dependencies pre-baked into the root filesystem: the image is the cache.</p></div></details>
+  <details class="q"><summary>9. What is cache poisoning from fork PRs and how do you prevent it?</summary><div><p>A fork PR writes malicious content to a shared cache that later main-branch builds trust. Use per-branch cache scopes, with fork PRs read-only.</p></div></details>
+  <details class="q"><summary>10. How does CircleCI use Nomad?</summary><div><p>A Nomad server cluster is the scheduler control plane; one Nomad client per VM runs outside it; CI jobs are Nomad jobs bin-packed onto clients: 7,500 concurrent jobs across 750 clients.</p></div></details>
+  <details class="q"><summary>11. What is the Monday-morning thundering herd and how do you handle it?</summary><div><p>Sprint cycles concentrate 8&ndash;10&times; load at Monday 9 AM UTC. Pre-warm on historical curves, keep 10&ndash;20% idle headroom, burst on spot, and back-pressure the free tier with 429 + Retry-After.</p></div></details>
+  <details class="q"><summary>12. Runs arrive at 116/s and each takes 6 minutes. How many runners are busy on average?</summary><div><p>Little&rsquo;s law: 116 &times; 360 s = 41,760, about 40,000.</p></div></details>
+  <details class="q"><summary>13. In HLD-218, why can a cancelled run never be dispatched, even during a primary crash?</summary><div><p>Cancel and dispatch are both transactions on the same shard, and dispatch only selects QUEUED rows with SKIP LOCKED. Commits use remote_apply, so the standby has every acknowledged cancel. During failover new writes go to an ordered intake stream and the shard&rsquo;s dispatch stays paused until the intake is fully replayed.</p></div></details>
+  <details class="q"><summary>14. Why shard on hash(repo_id : ref) instead of a random salt?</summary><div><p>Superseding happens within a concurrency group (one ref&rsquo;s runs). Keeping the group on one shard keeps the cancel a single local transaction, while different PRs of a hot monorepo still spread across all shards.</p></div></details>
+</section>
+
+
+<section class="chapter" id="cicd-platform--refs" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">D</div><div class="ch-label">Appendix</div><h2>References</h2></div>
+  <ol class="refs">
+    <li><a href="https://hld.handbook.academy/curriculum/case-studies/cicd-platform/">8.51 Design a CI/CD Platform (GitHub Actions / GitLab CI / CircleCI)</a><small>HLD Handbook · case study (CC BY-SA 4.0) · source of chapters 1&ndash;17 and 19</small></li>
+    <li><a href="https://www.hldarena.com/problems/ci-build-runner-queue">HLD-218 CI/CD Pipeline Queue &amp; Ephemeral Runner Dispatcher</a><small>HLD Arena · practice problem · chapter 18</small></li>
+    <li><a href="https://www.hldarena.com/rules">HLD Arena evaluation rules, marks distribution and costing price schedule</a><small>HLD Arena · rules page · cost formula and rubric used in chapter 18</small></li>
+    <li><a href="https://www.postgresql.org/docs/current/runtime-config-wal.html">PostgreSQL: Write Ahead Log settings (synchronous_commit)</a><small>PostgreSQL docs · remote_apply semantics used in chapter 18</small></li>
+    <li><a href="https://www.postgresql.org/docs/current/sql-select.html">PostgreSQL: SELECT (FOR UPDATE SKIP LOCKED)</a><small>PostgreSQL docs · dispatch query in chapter 18</small></li>
+    <li><a href="https://bazel.build/remote/caching">Remote Caching</a><small>Bazel docs · cited by the handbook</small></li>
+    <li><a href="https://docs.github.com/en/actions/concepts/security/openid-connect">OpenID Connect</a><small>GitHub Docs · cited by the handbook</small></li>
+    <li><a href="https://nextkicklabs.substack.com/p/firecracker-vs-docker-security-tradeoffs">Security trade-offs for agentic workloads: Firecracker vs Docker</a><small>Lucktemberg, 2026 · cited by the handbook</small></li>
+    <li><a href="https://docs.dagger.io/features/caching">Built-in caching</a><small>Dagger docs · cited by the handbook</small></li>
+    <li><a href="https://www.shopify.engineering/faster-shopify-ci">Keeping developers happy with a fast CI</a><small>Shopify Engineering, 2021 · cited by the handbook</small></li>
+    <li><a href="https://www.usenix.org/conference/nsdi20/presentation/agache">Firecracker: Lightweight Virtualization for Serverless Applications</a><small>Agache, Brooker et al., USENIX NSDI 2020 · cited by the handbook</small></li>
+    <li><a href="https://github.com/firecracker-microvm/firecracker">firecracker-microvm/firecracker</a><small>GitHub README · cited by the handbook</small></li>
+    <li><a href="https://github.blog/engineering/infrastructure/how-github-uses-github-actions-and-actions-larger-runners-to-build-and-test-github-com/">How GitHub uses GitHub Actions and larger runners to build and test GitHub.com</a><small>GitHub blog, 2023 (updated 2024) · cited by the handbook</small></li>
+    <li><a href="https://github.com/actions/actions-runner-controller">actions/actions-runner-controller</a><small>GitHub · cited by the handbook</small></li>
+    <li><a href="https://docs.github.com/en/billing/reference/actions-runner-pricing">Actions runner pricing</a><small>GitHub Docs · cited by the handbook</small></li>
+    <li><a href="https://slsa.dev/spec/v1.0/levels">SLSA v1.0: Security levels</a><small>SLSA specification · cited by the handbook</small></li>
+    <li><a href="https://docs.sigstore.dev/cosign/signing/overview/">Cosign signing overview</a><small>Sigstore docs · cited by the handbook</small></li>
+    <li><a href="https://docs.github.com/en/actions/concepts/security/artifact-attestations">Artifact attestations</a><small>GitHub Docs · cited by the handbook</small></li>
+    <li><a href="https://argo-cd.readthedocs.io/en/stable/operator-manual/architecture/">Argo CD architectural overview</a><small>Argo CD docs · cited by the handbook</small></li>
+    <li><a href="https://docs.gitlab.com/runner/executors/">GitLab Runner executors</a><small>GitLab Docs · cited by the handbook</small></li>
+    <li><a href="https://mergify.com/blog/the-origin-story-of-merge-queues">The origin story of merge queues</a><small>Mergify, 2025 · cited by the handbook</small></li>
+    <li><a href="https://buildkite.com/docs/pipelines/architecture">Pipelines architecture</a><small>Buildkite docs · cited by the handbook</small></li>
+    <li><a href="https://circleci.com/blog/jan-4-2023-incident-report/">January 4, 2023 security incident report</a><small>CircleCI · cited by the handbook</small></li>
+    <li><a href="https://www.hashicorp.com/resources/keynote-circleci-nomad">CircleCI and Nomad keynote</a><small>HashiCorp · cited by the handbook</small></li>
+  </ol>
+</section>
+<p class="origin">Notes made from the HLD Handbook case study 8.51 (CC BY-SA 4.0) and the HLD Arena problem HLD-218, written for complete beginners. The HLD Arena solution is our own, not the official editorial. All credit for the original material goes to its authors.</p>
+</main>
+</html>

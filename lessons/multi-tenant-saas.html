@@ -1,0 +1,1294 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Design a multi-tenant SaaS platform</title>
+<!-- Loaded into ../index.html. Adapted from https://coderraj07.github.io/system-design-notes/platform/multi-tenant-saas.html by coderraj07, CC BY-SA 4.0 -->
+<main>
+
+
+<section class="chapter" id="multi-tenant-saas--ch1" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">01</div><div class="ch-label">The problem</div><h2>What a multi-tenant SaaS platform is, and why it is hard</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What &ldquo;tenant&rdquo; and &ldquo;multi-tenant&rdquo; mean</li><li>Three ways the simple <code>tenant_id</code>-column design collapses: isolation, economics, billing</li><li>The key insight: tenancy is a spectrum, not a switch</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/multi-tenant-saas/#intuition">Read · HLD 8.42 Intuition</a></div>
+  <p><b>SaaS</b> (software as a service) means customers use your software over the internet instead of installing it: Slack, Jira, Shopify, Salesforce, Notion. Each paying customer organisation is a <b>tenant</b>. A <b>multi-tenant</b> platform serves many tenants from shared machines and shared databases, instead of running a separate copy for each one.</p>
+  <p>It looks like an ordinary web app with one extra column, <code>tenant_id</code>, on every table. With 10 tenants that works. The handbook&rsquo;s platform has <b>50,000 tenants</b> whose data sizes differ by <b>200,000&times;</b> (a 5 MB free trial next to a 1 TB enterprise). At that size the simple design breaks three ways:</p>
+  <ol class="steps">
+    <li><b>Isolation.</b> One query, cache key or background job that forgets the <code>tenant_id</code> filter shows one customer another customer&rsquo;s data. A normal bug shows you too much of your <i>own</i> data; this bug shows someone else&rsquo;s. It means an immediate SOC 2 audit finding, contract termination and possibly regulators.</li>
+    <li><b>Economics.</b> The top 10% of tenants drive 80% of the load. Give every tenant its own database and you pay for 50,000 mostly idle clusters. Put everyone in one database and one enterprise&rsquo;s batch import fills the shared connection pool, slowing the other 49,999. That slowed-down crowd are victims of a <b>noisy neighbour</b>.</li>
+    <li><b>Billing.</b> Every API call, stored byte and compute second becomes a line on an invoice. A 0.1% counting drift on $100 M of annual revenue is $100,000 a year of revenue leak or overcharge.</li>
+  </ol>
+  <div class="story"><p>Think of housing. A <b>hostel</b> dorm is cheap because everyone shares one room, but one loud guest keeps everybody awake and you must lock your own locker. An <b>apartment building</b> gives each family its own flat behind its own door, sharing the walls, lift and plumbing. A <b>detached house</b> shares nothing: quiet and private, but expensive, and someone has to maintain every roof. A sensible city has all three, priced differently, and families move up as they grow. SaaS tenancy works the same way.</p></div>
+  <p>That is the handbook&rsquo;s key insight: <b>tenancy is a spectrum, not a switch</b>. Run all three models at once. Free tenants live in the <b>pool</b> (shared tables, protected by the database itself). Pro tenants get <b>bridge</b> isolation (their own schema in a shared database). Enterprise &ldquo;whales&rdquo; get a <b>silo</b> (their own database cluster). Price each level, and let tenants move up by paying more, or move them automatically when they start threatening the pool.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 300" role="img" aria-label="The tenancy spectrum: pool with shared tables and row-level security for free and standard tiers, bridge with a schema per tenant for pro and team, silo with a dedicated cluster for enterprise; cost per tenant and isolation both rise from left to right, and tenants are promoted rightwards">
+      <defs><marker id="mt-a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="30" width="200" height="140" rx="12" class="d-soft"/><text x="120" y="56" text-anchor="middle" class="d-tb">Pool</text><text x="120" y="76" text-anchor="middle" class="d-ts">one set of shared tables</text><text x="120" y="94" text-anchor="middle" class="d-ts">tenant_id + row-level security</text>
+      <rect x="40" y="108" width="40" height="22" rx="4" class="d-box"/><rect x="88" y="108" width="40" height="22" rx="4" class="d-box"/><rect x="136" y="108" width="40" height="22" rx="4" class="d-box"/><rect x="40" y="136" width="40" height="22" rx="4" class="d-box"/><rect x="88" y="136" width="40" height="22" rx="4" class="d-box"/><rect x="136" y="136" width="40" height="22" rx="4" class="d-box"/>
+      <text x="196" y="138" class="d-ts">...</text>
+      <rect x="250" y="30" width="200" height="140" rx="12" class="d-box"/><text x="350" y="56" text-anchor="middle" class="d-tb">Bridge</text><text x="350" y="76" text-anchor="middle" class="d-ts">shared database cluster,</text><text x="350" y="94" text-anchor="middle" class="d-ts">one schema per tenant</text>
+      <rect x="268" y="108" width="74" height="50" rx="6" class="d-soft"/><text x="305" y="138" text-anchor="middle" class="d-ts">schema A</text><rect x="358" y="108" width="74" height="50" rx="6" class="d-soft"/><text x="395" y="138" text-anchor="middle" class="d-ts">schema B</text>
+      <rect x="480" y="30" width="200" height="140" rx="12" class="d-box"/><text x="580" y="56" text-anchor="middle" class="d-tb">Silo</text><text x="580" y="76" text-anchor="middle" class="d-ts">dedicated database, cache,</text><text x="580" y="94" text-anchor="middle" class="d-ts">maybe its own namespace</text>
+      <rect x="530" y="108" width="100" height="50" rx="8" class="d-soft"/><text x="580" y="138" text-anchor="middle" class="d-ts">Acme only</text>
+      <text x="120" y="194" text-anchor="middle" class="d-th">FREE, STANDARD</text><text x="350" y="194" text-anchor="middle" class="d-th">PRO, TEAM</text><text x="580" y="194" text-anchor="middle" class="d-th">ENTERPRISE, DEDICATED</text>
+      <line x1="220" y1="120" x2="246" y2="120" class="d-hue" marker-end="url(#mt-a1)"/><line x1="450" y1="120" x2="476" y2="120" class="d-hue" marker-end="url(#mt-a1)"/>
+      <text x="20" y="228" class="d-tb">Cost per tenant</text><line x1="160" y1="224" x2="676" y2="224" class="d-line" marker-end="url(#mt-a1)"/><text x="170" y="246" class="d-ts">~$0.50 / month</text><text x="676" y="246" text-anchor="end" class="d-ts">~$200 / month</text>
+      <text x="20" y="276" class="d-tb">Isolation</text><line x1="160" y1="272" x2="676" y2="272" class="d-line" marker-end="url(#mt-a1)"/><text x="170" y="292" class="d-ts">enforced by the database</text><text x="676" y="292" text-anchor="end" class="d-ts">physical, compliance-grade</text>
+    </svg>
+    <figcaption>The spectrum. One platform runs all three at once; arrows show promotion as tenants grow or sign enterprise contracts. Cost figures are the handbook&rsquo;s unit-cost estimates (<a href="#multi-tenant-saas--ch13">chapter 13</a>).</figcaption>
+  </figure>
+  <p>Related lessons: <a href="#rate-limiter">Design a distributed rate limiter</a> (the token buckets that tame noisy neighbours), <a href="#api-gateway">Design an API gateway</a> (where tenant context is extracted), <a href="#payment-system">Design a payment system</a> (idempotency keys), <a href="#ad-click-aggregation">ad-click aggregation</a> (exactly-once counting, the same problem as metering) and <a href="#email-service">Design an email service</a> (per-user shards, the same isolation idea at consumer scale).</p>
+</section>
+
+
+<section class="chapter" id="multi-tenant-saas--ch2" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">02</div><div class="ch-label">Vocabulary</div><h2>Words you need first</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Tenancy words: tenant, pool, bridge, silo, whale, cell</li><li>Isolation words: row-level security, tenant context, JWT</li><li>Billing and compliance words: metering, idempotency, crypto-shredding, SOC 2, GDPR</li></ul></div>
+  <h3>Tenancy</h3>
+  <dl class="glossary">
+    <dt>Tenant</dt><dd>One customer organisation (a company, a team), with its own users and data.</dd>
+    <dt>Multi-tenancy</dt><dd>Serving many tenants from shared infrastructure.</dd>
+    <dt>Pool / bridge / silo</dt><dd>AWS&rsquo;s three isolation models: shared tables / schema per tenant / dedicated infrastructure per tenant.</dd>
+    <dt>Schema</dt><dd>In PostgreSQL, a named group of tables inside a database. Two schemas can each have an <code>orders</code> table.</dd>
+    <dt>Whale</dt><dd>A very large tenant, big enough to threaten shared resources.</dd>
+    <dt>Noisy neighbour</dt><dd>A tenant whose heavy use slows other tenants on the same shared resources.</dd>
+    <dt>Cell / pod</dt><dd>A complete, independent copy of the stack serving a subset of tenants. A failure in one cell cannot spread to another.</dd>
+    <dt>Control plane / data plane</dt><dd>The part that manages tenants (signup, config, billing) / the part that serves their everyday requests.</dd>
+    <dt>Promotion</dt><dd>Moving a tenant to a more isolated model (pool &rarr; bridge &rarr; silo).</dd>
+  </dl>
+  <h3>Isolation and routing</h3>
+  <dl class="glossary">
+    <dt>Row-level security (RLS)</dt><dd>A PostgreSQL feature: a policy attached to a table filters which rows each query may see or change, enforced inside the database.</dd>
+    <dt>Tenant context</dt><dd>The &ldquo;which tenant is this request for?&rdquo; value that must travel with every request, job and message.</dd>
+    <dt>JWT and claims</dt><dd>A signed token the client sends with each request; its <b>claims</b> are fields inside it, such as <code>tenant_id</code> and role. The signature means the client cannot change them.</dd>
+    <dt>Shard map</dt><dd>A table saying which database (shard) each tenant lives on.</dd>
+    <dt>Connection pool, pgbouncer</dt><dd>A small set of reusable database connections shared by many app threads; <b>pgbouncer</b> is a popular pooler for PostgreSQL.</dd>
+    <dt>Token bucket</dt><dd>A rate limiter: a bucket refills at a steady rate and each request takes a token. See <a href="#blocks-async">rate limiting</a>.</dd>
+    <dt>Statement timeout</dt><dd>A limit on how long one SQL query may run before the database cancels it.</dd>
+    <dt>Governor limits</dt><dd>Salesforce&rsquo;s hard per-transaction caps (queries, rows, CPU) checked before work runs.</dd>
+    <dt>Sharding, replication, cache, load balancer</dt><dd>See <a href="#blocks-data">Building blocks 2</a> and <a href="#blocks-traffic">Building blocks 1</a>.</dd>
+  </dl>
+  <h3>Billing and compliance</h3>
+  <dl class="glossary">
+    <dt>Metering</dt><dd>Counting billable usage (API calls, tokens, storage, compute seconds) per tenant.</dd>
+    <dt>Usage event</dt><dd>One record of usage: tenant, what, how much, when, plus a unique ID.</dd>
+    <dt>Idempotency key</dt><dd>A unique ID sent with an operation so that a retry is recognised and not applied twice. See <a href="#blocks-async">idempotency</a>.</dd>
+    <dt>Exactly-once</dt><dd>Each event affects the total exactly one time, even with retries and crashes. Built from at-least-once delivery plus deduplication.</dd>
+    <dt>Reconciliation</dt><dd>Comparing two independent totals (ours and the billing provider&rsquo;s) and alerting on differences.</dd>
+    <dt>Message queue / stream</dt><dd>A durable log such as Kafka. See <a href="#blocks-async">queues and streams</a>.</dd>
+    <dt>SOC 2, HIPAA</dt><dd>A security audit standard that business customers demand / US health-data rules.</dd>
+    <dt>GDPR, data residency</dt><dd>EU privacy law (including the right to erasure) / keeping a tenant&rsquo;s data in a chosen region.</dd>
+    <dt>KMS, CMK, data key</dt><dd>A key management service; a customer master key held inside it; a key derived from it that actually encrypts data.</dd>
+    <dt>Crypto-shredding</dt><dd>Deleting data by destroying the only key that can decrypt it.</dd>
+    <dt>BYOK</dt><dd>Bring your own key: the customer&rsquo;s own KMS holds the master key.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="multi-tenant-saas--ch3" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">03</div><div class="ch-label">Requirements</div><h2>Requirements: what we build and what we skip</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Six clarifying questions and the answers we assume</li><li>Functional requirements from the handbook and from HLD Arena</li><li>Tiered availability, latency, billing accuracy and isolation targets</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/multi-tenant-saas/#requirements">Read · HLD 8.42 Requirements</a></div>
+  <h3>Ask first</h3>
+  <div class="tbl"><table>
+    <tr><th>Question</th><th>Assumed answer</th><th>Why it matters</th></tr>
+    <tr><td>New system or adding tenancy to an existing one?</td><td>Greenfield. Retrofitting is harder but uses the same tools</td><td>Lets us put <code>tenant_id</code> everywhere from day one</td></tr>
+    <tr><td>Pricing model?</td><td>Hybrid: a per-seat base fee plus usage-based overage (API calls, storage), billed through Stripe Billing</td><td>Makes metering a first-class system (<a href="#multi-tenant-saas--ch10">chapter 10</a>)</td></tr>
+    <tr><td>Compliance?</td><td>SOC 2 for all tiers; HIPAA and data residency on enterprise only</td><td>Compliance pushes enterprise tenants into silos</td></tr>
+    <tr><td>Data residency?</td><td>EU tenants pinned to the EU region, US by default; enterprise picks a region at signup</td><td>Region is a tenant attribute the router must respect</td></tr>
+    <tr><td>Noisy-neighbour guarantee?</td><td>Enterprise gets guaranteed isolation (silo); pool tiers get best effort with hard rate limits</td><td><a href="#multi-tenant-saas--ch9">Chapter 9</a></td></tr>
+    <tr><td>Customisation?</td><td>Custom fields via metadata, no per-tenant schema changes at runtime; white-label branding on enterprise</td><td>Keeps one schema for everyone in the pool</td></tr>
+  </table></div>
+  <h3>Functional requirements</h3>
+  <ul>
+    <li>Tenant signup: self-service for free and pro, sales-assisted onboarding for enterprise.</li>
+    <li>Tenant-scoped resource management: users, data, API keys, audit logs.</li>
+    <li>Per-tenant usage metering feeding automated invoices.</li>
+    <li>Tenant admin controls: invite users, assign roles, view a usage dashboard.</li>
+    <li>Tenant deletion with cascading cleanup and GDPR-grade erasure within 30 days.</li>
+  </ul>
+  <p>The HLD Arena problem (<a href="#multi-tenant-saas--ch16">chapter 16</a>) zooms into the metering part: ingest idempotent usage events keyed by <code>tenant_id</code> and <code>request_id</code>, return current-period consumption and spend alerts, update or revoke entries, and buffer enterprise batch-inference bursts while staying healthy through a storage-compaction brownout.</p>
+  <h3>Non-functional requirements</h3>
+  <div class="tbl"><table>
+    <tr><th>Property</th><th>Target</th><th>Plain meaning</th></tr>
+    <tr><td>Tenants</td><td>50,000 active, from 1-user trials to 100,000-user enterprises</td><td>Very uneven sizes</td></tr>
+    <tr><td>Load</td><td>50,000 req/s peak (business hours); 14,000 sustained</td><td>Worked in <a href="#multi-tenant-saas--ch4">chapter 4</a></td></tr>
+    <tr><td>Latency</td><td>p50 &lt; 50 ms, p99 &lt; 200 ms for tenant-scoped reads</td><td>Half of reads under 50 ms, 99% under 200 ms</td></tr>
+    <tr><td>Availability</td><td>99.5% free, 99.9% pro, 99.99% enterprise</td><td>About 3.6 h, 43 min and 4.3 min of downtime a month</td></tr>
+    <tr><td>Billing accuracy</td><td>&gt; 99.99% (drift &lt; 0.01% per billing period)</td><td>At most 1 unit wrong in 10,000</td></tr>
+    <tr><td>Isolation</td><td>Zero cross-tenant leakage, enforced at the database layer, not by trusting application code</td><td>Even buggy code cannot read another tenant&rsquo;s rows</td></tr>
+  </table></div>
+  <div class="note key"><span class="k">Availability per tier is a design input</span><p>Different SLAs per tier only make sense if tiers run on different infrastructure. 99.99% for enterprise is far easier to promise on a silo that no free tenant can disturb. Tiered SLAs and tiered isolation are the same decision.</p></div>
+  <h3>Out of scope</h3>
+  <p>The product&rsquo;s own features (whatever the SaaS actually does), payment collection (Stripe does it; see <a href="#payment-system">Design a payment system</a>), and the marketing site. We design the platform underneath any SaaS product.</p>
+</section>
+
+
+<section class="chapter" id="multi-tenant-saas--ch4" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">04</div><div class="ch-label">Estimates</div><h2>Back-of-the-envelope numbers, worked</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Users, data and peak QPS</li><li>Metering events per second and per year</li><li>Why the router cache must hit 99.5%, and what billing drift costs</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/multi-tenant-saas/#capacity-estimation">Read · HLD 8.42 Capacity Estimation</a></div>
+  <p>The handbook&rsquo;s table, then each line worked. Method: <a href="#numbers-and-estimation">Numbers, latency and estimation</a>.</p>
+  <div class="tbl"><table>
+    <tr><th>Metric</th><th>Value</th><th>Derivation</th></tr>
+    <tr><td>Total users</td><td>5 M</td><td>50 K tenants &times; 100 average users</td></tr>
+    <tr><td>Base data</td><td>10 TB</td><td>5 M users &times; 10 K rows &times; 200 B</td></tr>
+    <tr><td>Enterprise data (top 10%)</td><td>50 B rows</td><td>5 K tenants &times; 10 M rows each</td></tr>
+    <tr><td>Peak read QPS</td><td>50 K</td><td>5 M users &times; 10 req/hr &divide; 3,600 &times; 3.6 peak factor</td></tr>
+    <tr><td>Metering events/s</td><td>7 K</td><td>500 events/tenant/hr &times; 50 K &divide; 3,600</td></tr>
+    <tr><td>Per-tenant storage range</td><td>5 MB to 1 TB</td><td>200,000&times; spread</td></tr>
+    <tr><td>Metering store (1 year)</td><td>220 B events</td><td>7 K/s &times; 86,400 &times; 365</td></tr>
+  </table></div>
+  <h3>Users, data and traffic</h3>
+  <ol class="steps">
+    <li><b>Users.</b> 50,000 &times; 100 = 5,000,000.</li>
+    <li><b>Base data.</b> 5,000,000 &times; 10,000 rows = 5 &times; 10<sup>10</sup> rows; &times; 200 B = 10<sup>13</sup> B = <b>10 TB</b>.</li>
+    <li><b>Enterprise rows.</b> 5,000 &times; 10,000,000 = 5 &times; 10<sup>10</sup> = <b>50 B rows</b>, also ~10 TB at 200 B. So the top 10% of tenants hold about as much data as the whole base estimate: data is as skewed as load.</li>
+    <li><b>Sustained traffic.</b> 5,000,000 &times; 10 = 50 M requests an hour &divide; 3,600 &asymp; <b>13,900/s</b>, the handbook&rsquo;s &ldquo;14 K sustained&rdquo;.</li>
+    <li><b>Peak.</b> 13,900 &times; 3.6 &asymp; <b>50,000/s</b> during business hours.</li>
+    <li><b>Spread.</b> 1 TB &divide; 5 MB = 1,000,000 MB &divide; 5 MB = <b>200,000&times;</b>.</li>
+  </ol>
+  <h3>Metering</h3>
+  <ol class="steps">
+    <li><b>Rate.</b> 500 &times; 50,000 = 25 M events an hour &divide; 3,600 &asymp; <b>6,900/s</b>, rounded to 7 K.</li>
+    <li><b>Per year.</b> 7,000 &times; 86,400 &times; 365 &asymp; <b>220 B events</b>.</li>
+    <li><b>Bytes (assumed).</b> At ~100 B per raw event, 220 B &times; 100 B = 22 TB a year raw; a columnar store such as ClickHouse typically compresses this kind of data around 10&times; (assumed), so ~2 TB on disk.</li>
+  </ol>
+  <h3>The router cache and billing drift</h3>
+  <ol class="steps">
+    <li><b>Router cache.</b> Every request needs &ldquo;which tier and shard is this tenant on?&rdquo;. At 50,000 req/s, a 99.5% hit rate sends 0.5% &times; 50,000 = 250 lookups/s to the tenant database. At 90% it sends 5,000/s: <b>20&times; more</b>. That is why the handbook insists on a hit rate above 99.5%.</li>
+    <li><b>Billing drift.</b> 0.1% of $100 M annual revenue is <b>$100,000 a year</b>. The 0.01% target is $10,000 a year, about $833 a month. (The handbook phrases its 0.01% threshold as &ldquo;$10K/month&rdquo; at $100 M ARR; the arithmetic gives $10K per <i>year</i>. The point stands: it is the scale where customers notice and dispute.)</li>
+  </ol>
+  <div class="note key"><span class="k">Ratios to say out loud</span><ul><li><b>Pareto:</b> 10% of tenants make 80% of load. Size quotas around the 90th percentile tenant, not the average.</li><li><b>Reads to writes ~10 : 1</b> for typical SaaS; metering is append-only at ~7 K events/s.</li><li><b>Router cache hit rate &gt; 99.5%</b> or the tenant database melts.</li></ul></div>
+</section>
+
+
+<section class="chapter" id="multi-tenant-saas--ch5" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">05</div><div class="ch-label">API</div><h2>API design: tenants, users, usage, deletion</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The handbook&rsquo;s five control-plane endpoints</li><li>How <code>tenant_id</code> travels: JWT claim &rarr; gateway &rarr; header &rarr; database session</li><li>Why deletion returns 202, not 200</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/multi-tenant-saas/#api-design">Read · HLD 8.42 API Design</a></div>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Creates a tenant and reads it back. Credit: HLD Handbook, CC BY-SA 4.0.</p>
+    <div class="code"><pre><code>POST /v1/tenants
+{ "name": "Acme Corp", "tier": "pro", "region": "eu-west-1" }
+201 { "tenant_id": "t_abc123", "status": "provisioning" }
+
+GET /v1/tenants/{tenant_id}
+200 { "tenant_id": "t_abc123", "tier": "pro", "usage": {...}, "quota": {...} }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>tier</dt><dd>decides the isolation model (pool, bridge or silo) and the quotas</dd>
+      <dt>region</dt><dd>data residency: an EU tenant&rsquo;s data never leaves the EU region</dd>
+      <dt>status: provisioning</dt><dd>creation is a multi-step state machine (<a href="#multi-tenant-saas--ch11">chapter 11</a>); the client polls until <code>active</code></dd>
+    </dl>
+    <p class="result"><b>So:</b> a pool tenant becomes active in seconds; a silo tenant can take minutes to hours.</p>
+  </div>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Invites a user, reads monthly usage, deletes a tenant.</p>
+    <div class="code"><pre><code>POST /v1/tenants/{tenant_id}/users
+{ "email": "alice@acme.com", "role": "admin" }
+201 { "user_id": "u_xyz", "invite_sent": true }
+
+GET /v1/tenants/{tenant_id}/usage?month=2026-05
+200 { "api_calls": 1420000, "storage_gb": 42.3, "billable_total": "$847.20" }
+
+DELETE /v1/tenants/{tenant_id}
+202 { "deletion_job_id": "del_789", "estimated_completion": "2026-06-03" }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>role</dt><dd>permissions inside the tenant (admin, member, billing)</dd>
+      <dt>billable_total</dt><dd>comes from the metering pipeline, never computed ad hoc from raw tables</dd>
+      <dt>202 Accepted</dt><dd>&ldquo;request accepted, work continues in the background&rdquo;: erasure runs across every store for up to 30 days</dd>
+    </dl>
+    <p class="result"><b>So:</b> deletion is a job with an ID you can track, not a single call that either finishes or fails.</p>
+  </div>
+  <h3>Tenant context propagation</h3>
+  <p>The single most important rule of the API: every authenticated request carries <code>tenant_id</code> inside the signed JWT. The API gateway extracts it, checks it matches the route (a token for tenant A calling <code>/v1/tenants/B/...</code> is rejected), and sets an <code>X-Tenant-Id</code> header for internal services. Middleware rejects any request that reaches the data layer without a tenant context.</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>The claims inside a JWT, and how the context reaches the database. Illustrative.</p>
+    <div class="code"><pre><code>JWT payload: { "sub": "u_xyz", "tenant_id": "t_abc123", "role": "admin",
+               "tier": "pro", "exp": 1767225600 }
+
+gateway:     verify signature -&gt; route tenant == claim tenant? -&gt; X-Tenant-Id: t_abc123
+service:     ctx = TenantContext(request.headers["X-Tenant-Id"])     # missing -&gt; 500, fail closed
+db session:  BEGIN; SET LOCAL app.tenant_id = 't_abc123'; ...queries...; COMMIT;
+cache key:   "t_abc123:invoice:2026-05"                             # tenant prefix, always
+job payload: { "tenant_id": "t_abc123", "task": "export", ... }     # context survives async hops</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>signed claim</dt><dd>the client cannot edit <code>tenant_id</code> without breaking the signature</dd>
+      <dt>route check</dt><dd>stops &ldquo;confused deputy&rdquo; calls using one tenant&rsquo;s token on another&rsquo;s URL</dd>
+      <dt>SET LOCAL</dt><dd>sets the value for this transaction only, so a pooled connection cannot leak it to the next request</dd>
+      <dt>cache key prefix</dt><dd>without it, two tenants&rsquo; &ldquo;invoice:2026-05&rdquo; would collide</dd>
+      <dt>job payload</dt><dd>background jobs and queue messages carry the tenant too; a job without one must refuse to run</dd>
+    </dl>
+    <p class="result"><b>So:</b> tenant context is a safety property that must survive every hop: HTTP, cache, queue, job, database.</p>
+  </div>
+</section>
+
+
+<section class="chapter" id="multi-tenant-saas--ch6" style="--hue:var(--c6)">
+  <div class="ch-head"><div class="ch-num">06</div><div class="ch-label">Data</div><h2>Data model and row-level security</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The control-plane <code>tenants</code> table</li><li>Row-level security, line by line: USING, WITH CHECK, FORCE</li><li>The entities: tenant, user, API key, usage event</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/multi-tenant-saas/#data-model">Read · HLD 8.42 Data Model</a></div>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Tenant metadata in the control plane, and the pool model&rsquo;s RLS policy. Credit: HLD Handbook, CC BY-SA 4.0.</p>
+    <div class="code"><pre><code>-- Tenant metadata (PostgreSQL, control plane)
+CREATE TABLE tenants (
+  tenant_id   UUID PRIMARY KEY,
+  name        TEXT NOT NULL,
+  tier        TEXT NOT NULL CHECK (tier IN ('free','pro','enterprise')),
+  region      TEXT NOT NULL,
+  status      TEXT NOT NULL DEFAULT 'provisioning',
+  shard_id    INT,
+  created_at  TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Pool model: shared tables with RLS
+ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+ALTER TABLE orders FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON orders
+  USING (tenant_id = current_setting('app.tenant_id')::uuid)
+  WITH CHECK (tenant_id = current_setting('app.tenant_id')::uuid);</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>tier, region, shard_id</dt><dd>everything the router needs to send a request to the right place</dd>
+      <dt>ENABLE ROW LEVEL SECURITY</dt><dd>turns policies on for this table</dd>
+      <dt>FORCE ROW LEVEL SECURITY</dt><dd>applies them even to the table&rsquo;s owner, closing the owner-bypass loophole</dd>
+      <dt>USING (...)</dt><dd>which existing rows a query may see, update or delete: only those of the current tenant</dd>
+      <dt>WITH CHECK (...)</dt><dd>which rows may be written: you cannot insert or move a row into another tenant</dd>
+      <dt>current_setting('app.tenant_id')</dt><dd>reads the value set with <code>SET LOCAL</code>; if it was never set, the call raises an error, so a query with no tenant context fails instead of returning everything</dd>
+    </dl>
+    <p class="result"><b>So:</b> admin scripts, bulk jobs and reporting queries all inherit the filter automatically; a forgotten <code>WHERE tenant_id = ?</code> returns your own rows, not someone else&rsquo;s.</p>
+  </div>
+  <figure class="figure">
+    <svg viewBox="0 0 700 300" role="img" aria-label="Row-level security: the application runs SELECT star FROM orders without a tenant filter; the database adds the policy predicate using the session's app.tenant_id, so only tenant A's rows come back while tenant B's rows are filtered out">
+      <defs><marker id="mt-a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="30" width="200" height="80" rx="10" class="d-box"/><text x="120" y="54" text-anchor="middle" class="d-tb">App (tenant A)</text><text x="120" y="74" text-anchor="middle" class="d-tm">SET LOCAL app.tenant_id=A</text><text x="120" y="94" text-anchor="middle" class="d-tm">SELECT * FROM orders</text>
+      <rect x="260" y="30" width="200" height="80" rx="10" class="d-soft"/><text x="360" y="54" text-anchor="middle" class="d-tb">PostgreSQL planner</text><text x="360" y="74" text-anchor="middle" class="d-ts">adds the policy:</text><text x="360" y="94" text-anchor="middle" class="d-tm">WHERE tenant_id = A</text>
+      <line x1="220" y1="70" x2="256" y2="70" class="d-line" marker-end="url(#mt-a2)"/>
+      <text x="500" y="24" class="d-th">ORDERS TABLE (SHARED)</text>
+      <rect x="500" y="34" width="180" height="28" rx="5" class="d-soft"/><text x="512" y="53" class="d-tm">A | order 1 | $40</text>
+      <rect x="500" y="66" width="180" height="28" rx="5" class="d-box"/><text x="512" y="85" class="d-tm">B | order 7 | $90</text>
+      <rect x="500" y="98" width="180" height="28" rx="5" class="d-soft"/><text x="512" y="117" class="d-tm">A | order 2 | $15</text>
+      <rect x="500" y="130" width="180" height="28" rx="5" class="d-box"/><text x="512" y="149" class="d-tm">C | order 3 | $60</text>
+      <line x1="460" y1="70" x2="496" y2="70" class="d-line" marker-end="url(#mt-a2)"/>
+      <rect x="260" y="190" width="200" height="70" rx="10" class="d-box"/><text x="360" y="214" text-anchor="middle" class="d-tb">Result</text><text x="360" y="234" text-anchor="middle" class="d-tm">order 1, order 2</text><text x="360" y="252" text-anchor="middle" class="d-ts">B and C silently filtered</text>
+      <path d="M590,158 C590,220 520,226 464,226" class="d-good" marker-end="url(#mt-a2)"/>
+      <rect x="20" y="190" width="200" height="70" rx="10" class="d-box"/><text x="120" y="214" text-anchor="middle" class="d-tb">No context set?</text><text x="120" y="234" text-anchor="middle" class="d-ts">current_setting() errors:</text><text x="120" y="252" text-anchor="middle" class="d-ts">the query fails closed</text>
+    </svg>
+    <figcaption>RLS evaluates the policy for every row before any condition the application wrote. The application cannot forget the filter, because it never wrote it.</figcaption>
+  </figure>
+  <h3>The entities</h3>
+  <p>The handbook&rsquo;s entity diagram in words: a <b>tenant</b> (<code>tenant_id</code>, name, tier, region, shard) has many <b>users</b> (<code>user_id</code>, <code>tenant_id</code>, email, role), owns many <b>API keys</b>, and generates many <b>usage events</b> (<code>event_id</code>, <code>tenant_id</code>, event type, quantity, timestamp) that feed billing. Every table except <code>tenants</code> itself carries <code>tenant_id</code>, and in the pool every one of them has an RLS policy.</p>
+  <div class="note careful"><span class="k">RLS has edges</span><p>Superusers and roles with <code>BYPASSRLS</code> ignore policies, so the application must connect as an ordinary role. Policies cost a little planning time and need an index starting with <code>tenant_id</code> to stay fast. And RLS protects only the database: caches, search indexes, files and queues need their own tenant prefix or partition.</p></div>
+</section>
+
+
+<section class="chapter" id="multi-tenant-saas--ch7" style="--hue:var(--c7)">
+  <div class="ch-head"><div class="ch-num">07</div><div class="ch-label">Architecture</div><h2>High-level architecture and the life of a request</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The full picture: edge, tenant router, three data planes, quota service, metering pipeline, control plane</li><li>The write, read and async paths, step by step</li><li>A sequence diagram of one request</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/multi-tenant-saas/#high-level-architecture">Read · HLD 8.42 High-Level Architecture</a></div>
+  <figure class="figure">
+    <svg viewBox="0 0 700 430" role="img" aria-label="Architecture: client to edge load balancer with TLS, to the tenant router with JWT and shard-map cache; the router calls the quota service and routes to the pool database with RLS, a bridge database with schema per tenant, or a silo database; the router emits usage events to Kafka, then ClickHouse, a reconciler and Stripe; a control plane with onboarding, admin API and audit log feeds the router">
+      <defs><marker id="mt-a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="14" y="120" width="90" height="46" rx="10" class="d-box"/><text x="59" y="148" text-anchor="middle" class="d-tb">Client</text>
+      <rect x="124" y="120" width="110" height="46" rx="10" class="d-box"/><text x="179" y="140" text-anchor="middle" class="d-tb">Edge LB</text><text x="179" y="156" text-anchor="middle" class="d-ts">+ TLS</text>
+      <rect x="254" y="110" width="140" height="66" rx="12" class="d-soft"/><text x="324" y="134" text-anchor="middle" class="d-tb">Tenant router</text><text x="324" y="152" text-anchor="middle" class="d-ts">JWT + shard-map</text><text x="324" y="167" text-anchor="middle" class="d-ts">cache (&gt;99.5% hit)</text>
+      <line x1="104" y1="143" x2="120" y2="143" class="d-line" marker-end="url(#mt-a3)"/><line x1="234" y1="143" x2="250" y2="143" class="d-line" marker-end="url(#mt-a3)"/>
+      <rect x="254" y="20" width="140" height="56" rx="10" class="d-box"/><text x="324" y="42" text-anchor="middle" class="d-tb">Quota service</text><text x="324" y="60" text-anchor="middle" class="d-ts">Redis token buckets</text>
+      <line x1="324" y1="110" x2="324" y2="80" class="d-line" marker-end="url(#mt-a3)"/>
+      <rect x="450" y="20" width="230" height="52" rx="10" class="d-soft"/><text x="565" y="42" text-anchor="middle" class="d-tb">Pool DB</text><text x="565" y="60" text-anchor="middle" class="d-ts">Postgres + RLS (free/std)</text>
+      <rect x="450" y="88" width="230" height="52" rx="10" class="d-box"/><text x="565" y="110" text-anchor="middle" class="d-tb">Bridge DB</text><text x="565" y="128" text-anchor="middle" class="d-ts">schema per tenant (pro)</text>
+      <rect x="450" y="156" width="230" height="52" rx="10" class="d-box"/><text x="565" y="178" text-anchor="middle" class="d-tb">Silo DB</text><text x="565" y="196" text-anchor="middle" class="d-ts">dedicated cluster (enterprise)</text>
+      <line x1="394" y1="126" x2="446" y2="50" class="d-line" marker-end="url(#mt-a3)"/><line x1="394" y1="140" x2="446" y2="114" class="d-line" marker-end="url(#mt-a3)"/><line x1="394" y1="156" x2="446" y2="180" class="d-line" marker-end="url(#mt-a3)"/>
+      <rect x="254" y="250" width="110" height="46" rx="10" class="d-soft"/><text x="309" y="270" text-anchor="middle" class="d-tb">Kafka</text><text x="309" y="286" text-anchor="middle" class="d-ts">by tenant_id</text>
+      <line x1="324" y1="176" x2="312" y2="246" class="d-line d-dash" marker-end="url(#mt-a3)"/><text x="330" y="222" class="d-th">usage events</text>
+      <rect x="384" y="250" width="100" height="46" rx="10" class="d-box"/><text x="434" y="278" text-anchor="middle" class="d-tb">ClickHouse</text>
+      <rect x="500" y="250" width="90" height="46" rx="10" class="d-box"/><text x="545" y="278" text-anchor="middle" class="d-tb">Reconciler</text>
+      <rect x="606" y="250" width="80" height="46" rx="10" class="d-box"/><text x="646" y="270" text-anchor="middle" class="d-tb">Stripe</text><text x="646" y="286" text-anchor="middle" class="d-ts">Billing</text>
+      <line x1="364" y1="273" x2="380" y2="273" class="d-line" marker-end="url(#mt-a3)"/><line x1="484" y1="273" x2="496" y2="273" class="d-line" marker-end="url(#mt-a3)"/><line x1="590" y1="273" x2="602" y2="273" class="d-line" marker-end="url(#mt-a3)"/>
+      <rect x="14" y="330" width="440" height="88" rx="12" class="d-box"/><text x="30" y="352" class="d-th">CONTROL PLANE</text>
+      <rect x="30" y="362" width="130" height="44" rx="8" class="d-soft"/><text x="95" y="380" text-anchor="middle" class="d-tb">Onboarding</text><text x="95" y="396" text-anchor="middle" class="d-ts">state machine</text>
+      <rect x="170" y="362" width="120" height="44" rx="8" class="d-soft"/><text x="230" y="389" text-anchor="middle" class="d-tb">Admin API</text>
+      <rect x="300" y="362" width="140" height="44" rx="8" class="d-box"/><text x="370" y="380" text-anchor="middle" class="d-tb">Audit log</text><text x="370" y="396" text-anchor="middle" class="d-ts">S3, immutable</text>
+      <path d="M200,330 C210,250 250,200 270,180" class="d-line d-dash" marker-end="url(#mt-a3)"/><text x="150" y="250" class="d-ts">config, shard map</text>
+    </svg>
+    <figcaption>The handbook&rsquo;s architecture, redrawn. Every request passes the tenant router, which resolves tier and shard, enforces quotas and emits usage events.</figcaption>
+  </figure>
+  <h3>Write path</h3>
+  <ol class="steps">
+    <li>The request hits the edge <a href="#blocks-traffic">load balancer</a>, which terminates TLS.</li>
+    <li>The <b>tenant router</b> verifies the JWT and extracts <code>tenant_id</code>.</li>
+    <li>It looks up tier and shard in a hot cache (Redis, &gt; 99.5% hit rate).</li>
+    <li>It asks the quota service whether this tenant has tokens left; if not, 429 with <code>Retry-After</code>.</li>
+    <li>It routes to the right data plane: pool, bridge or silo.</li>
+    <li>The data plane runs <code>SET LOCAL app.tenant_id = ?</code> before any query, activating RLS, then writes.</li>
+    <li>A usage event is emitted to Kafka (asynchronously, never blocking the reply).</li>
+  </ol>
+  <h3>Read path</h3>
+  <p>Identical routing. For pool tenants, RLS silently filters rows. For silo tenants the connection simply goes to their dedicated cluster. Cache keys always start with <code>tenant_id</code> so two tenants can never collide in a cache.</p>
+  <h3>Async path: metering</h3>
+  <p>Usage events go to Kafka, partitioned by <code>tenant_id</code>. ClickHouse consumers deduplicate by <code>event_id</code> and append to tenant-partitioned tables. A nightly reconciler aggregates usage and pushes meter events to Stripe with idempotency identifiers (<a href="#multi-tenant-saas--ch10">chapter 10</a>).</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 360" role="img" aria-label="Sequence: client sends request with JWT to router; router checks shard-map cache and quota service; router forwards to the pool database which sets the tenant context and runs the query under RLS; reply returns; router emits a usage event to Kafka asynchronously">
+      <defs><marker id="mt-a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="60" y="24" text-anchor="middle" class="d-tb">Client</text><text x="190" y="24" text-anchor="middle" class="d-tb">Router</text><text x="320" y="24" text-anchor="middle" class="d-tb">Shard cache</text><text x="440" y="24" text-anchor="middle" class="d-tb">Quota</text><text x="550" y="24" text-anchor="middle" class="d-tb">Pool DB</text><text x="650" y="24" text-anchor="middle" class="d-tb">Kafka</text>
+      <line x1="60" y1="34" x2="60" y2="350" class="d-line d-dash"/><line x1="190" y1="34" x2="190" y2="350" class="d-line d-dash"/><line x1="320" y1="34" x2="320" y2="350" class="d-line d-dash"/><line x1="440" y1="34" x2="440" y2="350" class="d-line d-dash"/><line x1="550" y1="34" x2="550" y2="350" class="d-line d-dash"/><line x1="650" y1="34" x2="650" y2="350" class="d-line d-dash"/>
+      <line x1="60" y1="60" x2="186" y2="60" class="d-line" marker-end="url(#mt-a4)"/><text x="124" y="54" text-anchor="middle" class="d-ts">GET + JWT</text>
+      <line x1="190" y1="94" x2="316" y2="94" class="d-line" marker-end="url(#mt-a4)"/><text x="255" y="88" text-anchor="middle" class="d-ts">tier, shard?</text>
+      <line x1="320" y1="118" x2="194" y2="118" class="d-line" marker-end="url(#mt-a4)"/><text x="255" y="112" text-anchor="middle" class="d-ts">pro, shard 7</text>
+      <line x1="190" y1="152" x2="436" y2="152" class="d-line" marker-end="url(#mt-a4)"/><text x="315" y="146" text-anchor="middle" class="d-ts">take 1 token</text>
+      <line x1="440" y1="176" x2="194" y2="176" class="d-line" marker-end="url(#mt-a4)"/><text x="315" y="170" text-anchor="middle" class="d-ts">ok (else 429)</text>
+      <line x1="190" y1="212" x2="546" y2="212" class="d-hue" marker-end="url(#mt-a4)"/><text x="370" y="206" text-anchor="middle" class="d-ts">SET LOCAL app.tenant_id; query</text>
+      <line x1="550" y1="246" x2="194" y2="246" class="d-line" marker-end="url(#mt-a4)"/><text x="370" y="240" text-anchor="middle" class="d-ts">rows (RLS-filtered)</text>
+      <line x1="190" y1="278" x2="64" y2="278" class="d-good" marker-end="url(#mt-a4)"/><text x="124" y="272" text-anchor="middle" class="d-th">200</text>
+      <line x1="190" y1="316" x2="646" y2="316" class="d-line d-dash" marker-end="url(#mt-a4)"/><text x="420" y="310" text-anchor="middle" class="d-ts">usage event {tenant, qty, event_id} (async)</text>
+    </svg>
+    <figcaption>One request. The tenant is resolved once, at the router, and carried into the database session; the usage event leaves after the reply.</figcaption>
+  </figure>
+</section>
+
+
+<section class="chapter" id="multi-tenant-saas--ch8" style="--hue:var(--c8)">
+  <div class="ch-head"><div class="ch-num">08</div><div class="ch-label">Deep dive</div><h2>Pool, bridge and silo in one platform, and moving between them</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Each isolation model in detail, with code</li><li>Which tier gets which model, and when to promote</li><li>Zero-downtime promotion: dual-write, backfill, verify, cut over, clean up</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/multi-tenant-saas/#tenant-isolation-pool-bridge-and-silo-in-one-platform">Read · HLD 8.42 Tenant isolation</a></div>
+  <p>The isolation model is the one decision that sets cost structure, blast radius (how many tenants one failure hurts), compliance posture and operational effort. AWS&rsquo;s SaaS guidance formalises three models.</p>
+  <div class="compare">
+    <div><h4>Pool</h4><p>All tenants share tables. <code>tenant_id</code> on every row plus RLS. Connection checkout runs <code>SET LOCAL app.tenant_id</code>.</p><p><b>Best for:</b> free/standard, 10,000+ tenants.</p></div>
+    <div><h4>Bridge</h4><p>Each tenant gets its own PostgreSQL schema in a shared cluster. No accidental cross-schema queries; easier per-tenant migrations; more objects to manage.</p><p><b>Best for:</b> pro/team, 100 to 10,000 tenants.</p></div>
+    <div><h4>Silo</h4><p>Dedicated database instance, Redis, maybe its own Kubernetes namespace. Hardest isolation, clean cost attribution, needed for HIPAA or data residency.</p><p><b>Best for:</b> enterprise, regulated industries.</p></div>
+  </div>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Bridge model: route a session to the tenant&rsquo;s own schema. Illustrative SQL.</p>
+    <div class="code"><pre><code>CREATE SCHEMA tenant_t_abc123;
+CREATE TABLE tenant_t_abc123.orders (LIKE template.orders INCLUDING ALL);
+
+-- per transaction, after checkout from the pool:
+BEGIN;
+SET LOCAL search_path = tenant_t_abc123;
+SELECT * FROM orders WHERE created_at &gt; now() - interval '7 days';   -- this tenant's table only
+COMMIT;</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>LIKE template.orders</dt><dd>every tenant schema is stamped from one template, so they stay identical</dd>
+      <dt>search_path</dt><dd>tells PostgreSQL which schema an unqualified table name means</dd>
+      <dt>SET LOCAL</dt><dd>scoped to the transaction, so a reused connection starts clean</dd>
+    </dl>
+    <p class="result"><b>So:</b> a missing filter is impossible here (the other tenants&rsquo; tables are not in the path), but 5,000 tenants means 5,000 copies of every table to migrate.</p>
+  </div>
+  <h3>Who gets what, and when to promote</h3>
+  <div class="tbl"><table>
+    <tr><th>Tiers</th><th>Model</th><th>Promotion trigger</th></tr>
+    <tr><td>Free trial, Standard</td><td>Pool</td><td>Tenant uses more than <b>30% of the shared cluster&rsquo;s CPU</b>, or data exceeds <b>1 TB</b> &rarr; bridge</td></tr>
+    <tr><td>Pro, Team</td><td>Bridge</td><td>Enterprise contract or a compliance need (HIPAA, residency) &rarr; silo</td></tr>
+    <tr><td>Enterprise, Dedicated</td><td>Silo</td><td>(top of the spectrum)</td></tr>
+  </table></div>
+  <h3>Zero-downtime promotion</h3>
+  <ol class="steps">
+    <li><b>Dual-write.</b> The application writes every change for this tenant to both the old location and the new one.</li>
+    <li><b>Backfill.</b> Copy the tenant&rsquo;s historical rows from old to new in the background.</li>
+    <li><b>Verify.</b> Compare row counts and checksums per table. Optionally shadow-read: serve from the old location but also read the new one and compare.</li>
+    <li><b>Cut over reads.</b> Flip the tenant&rsquo;s entry in the shard map; the router now sends reads to the new location.</li>
+    <li><b>Stop old writes and clean up.</b> Stop dual-writing, then delete the tenant&rsquo;s rows from the pool.</li>
+  </ol>
+  <figure class="figure">
+    <svg viewBox="0 0 700 250" role="img" aria-label="Promotion timeline in five phases: dual-write begins, backfill copies history, verify compares checksums, reads cut over via the shard map, then old writes stop and pool rows are deleted; reads come from the pool until cutover and from the silo after">
+      <defs><marker id="mt-a5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <line x1="20" y1="200" x2="680" y2="200" class="d-line" marker-end="url(#mt-a5)"/><text x="676" y="222" text-anchor="end" class="d-ts">time</text>
+      <rect x="20" y="30" width="124" height="60" rx="8" class="d-soft"/><text x="82" y="54" text-anchor="middle" class="d-tb">1 Dual-write</text><text x="82" y="74" text-anchor="middle" class="d-ts">old + new</text>
+      <rect x="152" y="30" width="124" height="60" rx="8" class="d-box"/><text x="214" y="54" text-anchor="middle" class="d-tb">2 Backfill</text><text x="214" y="74" text-anchor="middle" class="d-ts">copy history</text>
+      <rect x="284" y="30" width="124" height="60" rx="8" class="d-box"/><text x="346" y="54" text-anchor="middle" class="d-tb">3 Verify</text><text x="346" y="74" text-anchor="middle" class="d-ts">counts, checksums</text>
+      <rect x="416" y="30" width="124" height="60" rx="8" class="d-soft"/><text x="478" y="54" text-anchor="middle" class="d-tb">4 Cut over</text><text x="478" y="74" text-anchor="middle" class="d-ts">flip shard map</text>
+      <rect x="548" y="30" width="132" height="60" rx="8" class="d-box"/><text x="614" y="54" text-anchor="middle" class="d-tb">5 Clean up</text><text x="614" y="74" text-anchor="middle" class="d-ts">stop old writes</text>
+      <rect x="20" y="120" width="460" height="26" rx="6" class="d-box"/><text x="250" y="138" text-anchor="middle" class="d-ts">reads served from the POOL</text>
+      <rect x="480" y="120" width="200" height="26" rx="6" class="d-soft"/><text x="580" y="138" text-anchor="middle" class="d-ts">reads from the SILO</text>
+      <rect x="20" y="154" width="590" height="26" rx="6" class="d-soft"/><text x="315" y="172" text-anchor="middle" class="d-ts">writes go to both (dual-write) until clean-up</text>
+      <line x1="480" y1="100" x2="480" y2="196" class="d-hue d-dash"/>
+    </svg>
+    <figcaption>The migration path. The only instant switch is step 4, a single shard-map change; every other step can be paused, checked or repeated.</figcaption>
+  </figure>
+  <p>Shopify&rsquo;s Pod Mover moves a whole pod between data centres in <b>under a minute</b> without dropping requests or jobs (<a href="#multi-tenant-saas--ch12">chapter 12</a>). The handbook&rsquo;s warning: design this path before the first whale forces it at 2 a.m.</p>
+</section>
+
+
+<section class="chapter" id="multi-tenant-saas--ch9" style="--hue:var(--c9)">
+  <div class="ch-head"><div class="ch-num">09</div><div class="ch-label">Deep dive</div><h2>Noisy neighbours: layered defences</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Five defences, from the edge to the database</li><li>Code: a per-tenant token bucket, per-tier connection pools, statement timeouts</li><li>The handbook&rsquo;s exercise: a 50 M-row dashboard query, solved</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/multi-tenant-saas/#noisy-neighbor-containment">Read · HLD 8.42 Noisy-neighbor containment</a></div>
+  <p>In the pool, any tenant could in theory use 100% of the shared resources. No single defence is enough, so they are layered: each catches what the one before misses.</p>
+  <div class="story"><p>A shared office kitchen. A sign limits each team to a few coffees per hour (rate limit). There are only so many mugs, and each team has its own shelf of them (connection quotas). Nobody may hog the microwave for more than three minutes (statement timeout). The office manager refuses a request to cook a whole turkey before it starts (governor limits). And the biggest team eventually gets its own kitchen on another floor (cells and silos).</p></div>
+  <figure class="figure">
+    <svg viewBox="0 0 700 330" role="img" aria-label="Layered noisy-neighbour defences from outside in: per-tenant API rate limits, connection pool quotas per tier, statement timeouts, governor limits refusing expensive work before it runs, and cellular isolation; a heavy tenant's traffic is trimmed at each layer">
+      <defs><marker id="mt-a6" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="20" width="660" height="290" rx="16" class="d-box"/><text x="36" y="44" class="d-th">1 API RATE LIMITS: TOKEN BUCKET PER TENANT (free 100/s, pro 1,000/s)</text>
+      <rect x="50" y="56" width="600" height="240" rx="14" class="d-box"/><text x="66" y="80" class="d-th">2 CONNECTION POOL QUOTAS (free shared 50, pro 200, enterprise 500 dedicated)</text>
+      <rect x="80" y="92" width="540" height="190" rx="12" class="d-box"/><text x="96" y="116" class="d-th">3 STATEMENT TIMEOUT: 10 s PER QUERY</text>
+      <rect x="110" y="128" width="480" height="140" rx="10" class="d-box"/><text x="126" y="152" class="d-th">4 GOVERNOR LIMITS: REFUSE BEFORE RUNNING</text>
+      <rect x="140" y="164" width="420" height="90" rx="10" class="d-soft"/><text x="350" y="194" text-anchor="middle" class="d-tb">5 Cells / silos</text><text x="350" y="214" text-anchor="middle" class="d-ts">a heavy tenant&#8217;s load physically cannot</text><text x="350" y="232" text-anchor="middle" class="d-ts">reach another cell</text>
+    </svg>
+    <figcaption>Defence in depth. Outer layers are cheap and coarse (count requests); inner layers are precise (cap one query); the innermost removes sharing altogether.</figcaption>
+  </figure>
+  <h3>1. API rate limits</h3>
+  <p>Per-tenant token buckets in Redis: free 100 req/s, pro 1,000 req/s, enterprise unlimited (their silo absorbs it). Over the limit, reply <b>429</b> with a <code>Retry-After</code> header and a structured body so SDKs back off correctly. Full design: <a href="#rate-limiter">Design a distributed rate limiter</a>.</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>A per-tenant token bucket as one atomic Redis Lua script. Written for these notes.</p>
+    <div class="code"><pre><code>-- KEYS[1] = "rl:{t_abc123}"   ARGV = rate_per_s, burst, now_ms
+local rate, burst, now = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3])
+local b = redis.call('HMGET', KEYS[1], 'tokens', 'ts')
+local tokens = tonumber(b[1]) or burst
+local ts = tonumber(b[2]) or now
+tokens = math.min(burst, tokens + (now - ts) * rate / 1000)   -- refill for elapsed time
+local allowed = 0
+if tokens &gt;= 1 then tokens = tokens - 1; allowed = 1 end
+redis.call('HSET', KEYS[1], 'tokens', tokens, 'ts', now)
+redis.call('PEXPIRE', KEYS[1], 60000)
+return allowed                                               -- 0 means reply 429</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>rate, burst</dt><dd>from the tenant&rsquo;s tier: free might be 100/s with a burst of 200</dd>
+      <dt>refill on read</dt><dd>no background timer: tokens are topped up from the time elapsed since the last call</dd>
+      <dt>one script</dt><dd>read-modify-write is atomic in Redis, so two servers cannot both take the last token</dd>
+    </dl>
+    <p class="result"><b>So:</b> a free tenant firing 5,000 req/s gets 100 through and 4,900 polite 429s; nobody else notices.</p>
+  </div>
+  <h3>2. Connection pool quotas</h3>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Per-tier pools in pgbouncer (illustrative <code>pgbouncer.ini</code>).</p>
+    <div class="code"><pre><code>[databases]
+pool_free  = host=pool-db.internal   dbname=app pool_size=50
+pool_pro   = host=bridge-db.internal dbname=app pool_size=200
+acme_silo  = host=acme-db.internal   dbname=app pool_size=500
+
+[pgbouncer]
+pool_mode = transaction        ; a connection is held only for one transaction</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>pool_size</dt><dd>the most server connections this pool may open: all free tenants share 50</dd>
+      <dt>pool_mode = transaction</dt><dd>connections return to the pool after each transaction, which is why tenant settings must use <code>SET LOCAL</code></dd>
+    </dl>
+    <p class="result"><b>So:</b> free tenants can exhaust only their own 50 connections, never the pro or enterprise pools.</p>
+  </div>
+  <h3>3. Statement timeouts</h3>
+  <p><code>SET LOCAL statement_timeout = '10s'</code> in each tenant&rsquo;s transaction. A runaway query is cancelled after 10 seconds instead of holding a connection forever.</p>
+  <h3>4. Governor limits (the Salesforce model)</h3>
+  <p>Hard caps checked at the runtime layer <i>before</i> execution. Salesforce limits each transaction to <b>100 SOQL queries</b>, <b>50,000 total rows</b> across those queries, and <b>10,000 ms of CPU</b>. Work estimated to exceed a limit is refused up front rather than killed halfway.</p>
+  <h3>5. Cellular architecture (the Shopify model)</h3>
+  <p>Shopify&rsquo;s pods are fully isolated sets of datastores (a MySQL shard, Redis, Memcached) serving a subset of shops, with no runtime communication between pods. A noisy merchant cannot reach across pods (<a href="#multi-tenant-saas--ch12">chapter 12</a>).</p>
+  <h3>Exercise: detect and respond to a noisy neighbour</h3>
+  <p>5,000 tenants share a Postgres pool. One tenant&rsquo;s analytics dashboard scans 50 M rows and holds connections for 30+ seconds; p99 latency for everyone jumps from 200 ms to 8 seconds. Design detection, immediate response and long-term prevention.</p>
+  <details class="q"><summary>Hint</summary><div><p>What can you observe per tenant (query duration, connection hold time, p99 vs p50)? Which immediate actions are safe (kill the query, throttle the tenant)? Which structural defences stop it recurring (timeouts, connection quotas, query cost estimates)?</p></div></details>
+  <details class="q"><summary>Solution</summary><div>
+    <ol class="steps">
+      <li><b>Detect.</b> Per-tenant metrics on query duration and connection hold time. Alert when one tenant&rsquo;s p99 exceeds 10&times; the cluster median, or one tenant holds more than 30% of connections for more than 10 seconds.</li>
+      <li><b>Respond now.</b> <code>pg_terminate_backend()</code> on the offending queries. Hot-reload pgbouncer to cut the tenant&rsquo;s pool from 20 to 5 connections. Return 429 with <code>Retry-After: 60</code> on new requests from that tenant.</li>
+      <li><b>Prevent.</b> (1) <code>SET LOCAL statement_timeout = '10s'</code> per tenant context. (2) Per-tenant connection quotas (free 10, pro 50). (3) Query cost estimation in the application: if <code>EXPLAIN</code> estimates more than 1 M rows, reply 422 and suggest pagination or a date filter. (4) If the tenant keeps exceeding thresholds, auto-promote to bridge and tell them about the pricing change.</li>
+    </ol>
+    <p><b>Trade-off accepted:</b> aggressive timeouts can break legitimate long queries for paying customers, so offer an async job queue for heavy analytics (run overnight, results delivered to object storage) as the product escape valve.</p>
+  </div></details>
+</section>
+
+
+<section class="chapter" id="multi-tenant-saas--ch10" style="--hue:var(--c10)">
+  <div class="ch-head"><div class="ch-num">10</div><div class="ch-label">Deep dive</div><h2>Metering and exactly-once billing</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why metering is billing, and why it must be exactly-once</li><li>The pipeline: app &rarr; Kafka &rarr; ClickHouse &rarr; reconciler &rarr; Stripe</li><li>Stripe&rsquo;s identifier, rate limits and timestamp window; nightly reconciliation</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/multi-tenant-saas/#metering-pipeline-and-exactly-once-billing">Read · HLD 8.42 Metering pipeline</a></div>
+  <p>Every usage event becomes money on an invoice. Count it twice and you overcharge a customer; miss it and you leak revenue. So the pipeline must be <b>exactly-once</b>: built from <b>at-least-once</b> delivery (retry until acknowledged, accepting duplicates) plus <b>deduplication</b> by a unique event ID at every hop.</p>
+  <div class="story"><p>A taxi meter that might tick twice when the car hits a pothole. You fix it by giving every tick a serial number: the receipt printer ignores any serial it has already printed. Then once a night the accountant compares the printer&rsquo;s total with the bank&rsquo;s total and raises a flag if they differ.</p></div>
+  <figure class="figure">
+    <svg viewBox="0 0 700 340" role="img" aria-label="Metering sequence: the app sends an event with tenant, quantity, timestamp and event id to Kafka; ClickHouse consumes and deduplicates by event id into append-only tenant-partitioned tables; the reconciler sums per tenant and period, pushes meter events to Stripe with an identifier, receives recorded usage, and alerts if the difference exceeds 0.01 percent">
+      <defs><marker id="mt-a7" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="70" y="24" text-anchor="middle" class="d-tb">App</text><text x="220" y="24" text-anchor="middle" class="d-tb">Kafka</text><text x="370" y="24" text-anchor="middle" class="d-tb">ClickHouse</text><text x="510" y="24" text-anchor="middle" class="d-tb">Reconciler</text><text x="640" y="24" text-anchor="middle" class="d-tb">Stripe</text>
+      <line x1="70" y1="34" x2="70" y2="330" class="d-line d-dash"/><line x1="220" y1="34" x2="220" y2="330" class="d-line d-dash"/><line x1="370" y1="34" x2="370" y2="330" class="d-line d-dash"/><line x1="510" y1="34" x2="510" y2="330" class="d-line d-dash"/><line x1="640" y1="34" x2="640" y2="330" class="d-line d-dash"/>
+      <line x1="70" y1="62" x2="216" y2="62" class="d-line" marker-end="url(#mt-a7)"/><text x="145" y="56" text-anchor="middle" class="d-ts">event{tenant, qty, ts, id}</text>
+      <line x1="220" y1="100" x2="366" y2="100" class="d-line" marker-end="url(#mt-a7)"/><text x="295" y="94" text-anchor="middle" class="d-ts">consume, dedupe by id</text>
+      <rect x="300" y="116" width="140" height="34" rx="6" class="d-soft"/><text x="370" y="137" text-anchor="middle" class="d-ts">append-only, by tenant</text>
+      <line x1="510" y1="178" x2="374" y2="178" class="d-line" marker-end="url(#mt-a7)"/><text x="440" y="172" text-anchor="middle" class="d-ts">SUM qty per tenant</text>
+      <line x1="510" y1="216" x2="636" y2="216" class="d-hue" marker-end="url(#mt-a7)"/><text x="575" y="210" text-anchor="middle" class="d-ts">meter events + identifier</text>
+      <line x1="640" y1="250" x2="514" y2="250" class="d-line" marker-end="url(#mt-a7)"/><text x="575" y="244" text-anchor="middle" class="d-ts">recorded usage</text>
+      <rect x="415" y="270" width="190" height="50" rx="8" class="d-box"/><text x="510" y="290" text-anchor="middle" class="d-tb">diff internal vs Stripe</text><text x="510" y="308" text-anchor="middle" class="d-ts">alert if &gt; 0.01%</text>
+    </svg>
+    <figcaption>The handbook&rsquo;s metering sequence, redrawn. Duplicates are removed by event ID inside our system and by the identifier at Stripe; reconciliation catches whatever slips through.</figcaption>
+  </figure>
+  <h3>Deduplicating in the store</h3>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>A ClickHouse table that keeps one row per event ID, and the query that sums it. Illustrative.</p>
+    <div class="code"><pre><code>CREATE TABLE usage_events (
+  tenant_id  UUID,
+  event_id   UUID,
+  event_type LowCardinality(String),
+  quantity   Int64,
+  ts         DateTime64(3)
+) ENGINE = ReplacingMergeTree
+PARTITION BY toYYYYMM(ts)
+ORDER BY (tenant_id, event_id);           -- duplicates share this key and collapse on merge
+
+SELECT tenant_id, event_type, sum(quantity)
+FROM usage_events FINAL                   -- FINAL applies the dedup at query time too
+WHERE ts &gt;= '2026-05-01' AND ts &lt; '2026-06-01'
+GROUP BY tenant_id, event_type;</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>ReplacingMergeTree</dt><dd>rows with the same sorting key are merged into one in the background</dd>
+      <dt>ORDER BY (tenant_id, event_id)</dt><dd>the dedup key, and also keeps each tenant&rsquo;s rows together for fast per-tenant sums</dd>
+      <dt>FINAL</dt><dd>background merges happen &ldquo;eventually&rdquo;; FINAL makes the query see the deduplicated result now</dd>
+    </dl>
+    <p class="result"><b>So:</b> a producer retry that wrote the same event twice is counted once in the bill.</p>
+  </div>
+  <h3>Pushing to Stripe</h3>
+  <ul>
+    <li><b>Idempotency.</b> Stripe&rsquo;s meter event API takes an <code>identifier</code> per event. A retry with the same identifier is silently dropped. Without it Stripe generates one itself, and the caller cannot dedupe across retries.</li>
+    <li><b>Rate limits.</b> The v1 meter endpoint takes 1,000 events/s; the v2 stream path takes 10,000 events/s. For our 7 K events/s, batch and fan out across meter streams (or pre-aggregate per tenant per hour, which turns 7,000/s into a few hundred calls a minute).</li>
+    <li><b>Timestamps.</b> Stripe accepts events up to 35 days in the past and no more than 5 minutes in the future, which absorbs clock drift and late mobile clients.</li>
+  </ul>
+  <h3>Reconciliation</h3>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>The nightly reconciler. Pseudocode written for these notes.</p>
+    <div class="code"><pre><code>for tenant in active_tenants(period):
+    ours   = clickhouse.sum_final(tenant, period)          # deduplicated internal total
+    theirs = stripe.recorded_usage(tenant, period)
+    drift  = abs(ours - theirs) / max(ours, 1)
+    if drift &gt; 0.0001:                                     # 0.01%
+        alert(tenant, ours, theirs)
+        hold_invoice(tenant)                               # fix before the customer sees it
+    for missing in ours.hours_not_in(theirs):
+        stripe.meter_event(tenant, missing.qty,
+                           identifier=f"{tenant}:{missing.hour}")   # deterministic: safe to resend</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>sum_final</dt><dd>the deduplicated total from the store</dd>
+      <dt>hold_invoice</dt><dd>the handbook&rsquo;s response to drift: halt invoicing, reconcile, issue credits</dd>
+      <dt>deterministic identifier</dt><dd>derived from tenant and hour, so re-sending a missing batch can never double-bill</dd>
+    </dl>
+    <p class="result"><b>So:</b> drift above 0.01% is caught the same night, before an invoice goes out.</p>
+  </div>
+</section>
+
+
+<section class="chapter" id="multi-tenant-saas--ch11" style="--hue:var(--c11)">
+  <div class="ch-head"><div class="ch-num">11</div><div class="ch-label">Deep dive</div><h2>Tenant onboarding as a state machine</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The eight-step provisioning flow</li><li>Idempotent, checkpointed steps that retry safely</li><li>Why pool tenants self-serve and silo tenants sign first</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/multi-tenant-saas/#tenant-onboarding-as-a-state-machine">Read · HLD 8.42 Tenant onboarding</a></div>
+  <p>Creating a tenant touches many systems: email, payments, databases, seed data, the welcome email, the trial clock. Any of them can fail halfway. Modelling provisioning as an explicit <b>state machine</b> (a fixed set of states and allowed moves between them), where every step has an idempotency key and records a checkpoint, means a failure simply retries from the last good step.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 300" role="img" aria-label="Onboarding state machine: Signup to EmailVerify to PaymentMethod to ProvisionCompute to SeedData to Welcome to TrialStart, then Converted if paid or Suspended if the trial expires; ProvisionCompute and SeedData retry on failure">
+      <defs><marker id="mt-a8" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="14" y="40" width="100" height="40" rx="18" class="d-box"/><text x="64" y="65" text-anchor="middle" class="d-tb">Signup</text>
+      <rect x="140" y="40" width="120" height="40" rx="18" class="d-box"/><text x="200" y="65" text-anchor="middle" class="d-tb">EmailVerify</text>
+      <rect x="286" y="40" width="140" height="40" rx="18" class="d-box"/><text x="356" y="65" text-anchor="middle" class="d-tb">PaymentMethod</text>
+      <rect x="452" y="40" width="160" height="40" rx="18" class="d-soft"/><text x="532" y="65" text-anchor="middle" class="d-tb">ProvisionCompute</text>
+      <line x1="114" y1="60" x2="136" y2="60" class="d-line" marker-end="url(#mt-a8)"/><line x1="260" y1="60" x2="282" y2="60" class="d-line" marker-end="url(#mt-a8)"/><line x1="426" y1="60" x2="448" y2="60" class="d-line" marker-end="url(#mt-a8)"/>
+      <text x="125" y="34" text-anchor="middle" class="d-ts">submit</text><text x="271" y="34" text-anchor="middle" class="d-ts">verified</text><text x="437" y="34" text-anchor="middle" class="d-ts">card</text>
+      <path d="M612,52 C660,30 660,90 612,70" class="d-hue" marker-end="url(#mt-a8)"/><text x="652" y="104" text-anchor="middle" class="d-ts">retry</text>
+      <rect x="452" y="150" width="160" height="40" rx="18" class="d-soft"/><text x="532" y="175" text-anchor="middle" class="d-tb">SeedData</text>
+      <line x1="532" y1="80" x2="532" y2="146" class="d-line" marker-end="url(#mt-a8)"/><text x="540" y="120" class="d-ts">ready</text>
+      <path d="M612,162 C660,140 660,200 612,180" class="d-hue" marker-end="url(#mt-a8)"/><text x="652" y="214" text-anchor="middle" class="d-ts">retry</text>
+      <rect x="286" y="150" width="140" height="40" rx="18" class="d-box"/><text x="356" y="175" text-anchor="middle" class="d-tb">Welcome</text>
+      <line x1="452" y1="170" x2="430" y2="170" class="d-line" marker-end="url(#mt-a8)"/><text x="440" y="200" text-anchor="middle" class="d-ts">seeded</text>
+      <rect x="120" y="150" width="140" height="40" rx="18" class="d-box"/><text x="190" y="175" text-anchor="middle" class="d-tb">TrialStart</text>
+      <line x1="286" y1="170" x2="264" y2="170" class="d-line" marker-end="url(#mt-a8)"/><text x="275" y="200" text-anchor="middle" class="d-ts">sent</text>
+      <rect x="40" y="244" width="140" height="40" rx="18" class="d-soft"/><text x="110" y="269" text-anchor="middle" class="d-tb">Converted</text>
+      <rect x="220" y="244" width="140" height="40" rx="18" class="d-box"/><text x="290" y="269" text-anchor="middle" class="d-tb">Suspended</text>
+      <line x1="170" y1="190" x2="120" y2="240" class="d-good" marker-end="url(#mt-a8)"/><text x="122" y="220" class="d-ts">paid</text>
+      <line x1="210" y1="190" x2="270" y2="240" class="d-bad" marker-end="url(#mt-a8)"/><text x="250" y="220" class="d-ts">expired</text>
+    </svg>
+    <figcaption>The handbook&rsquo;s provisioning state machine. Every transition is idempotent and retryable from the last checkpoint.</figcaption>
+  </figure>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>A checkpointed step runner. Pseudocode written for these notes.</p>
+    <div class="code"><pre><code>STEPS = ["email_verify", "payment_method", "provision_compute",
+         "seed_data", "welcome", "trial_start"]
+
+def advance(tenant_id):
+    state = db.get_state(tenant_id)                          # last completed step
+    for step in STEPS[STEPS.index(state.next):]:
+        key = f"{tenant_id}:{step}"                         # idempotency key per step
+        retry_with_backoff(lambda: run(step, tenant_id, idempotency_key=key))
+        db.set_state(tenant_id, completed=step)              # checkpoint after success</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>state.next</dt><dd>resume where it stopped, not from the beginning</dd>
+      <dt>idempotency_key</dt><dd>if <code>provision_compute</code> created the database but crashed before the checkpoint, re-running it finds the existing database instead of creating a second</dd>
+      <dt>retry_with_backoff</dt><dd>transient failures (cloud API throttling) retry with growing delays</dd>
+    </dl>
+    <p class="result"><b>So:</b> a half-created tenant always finishes or stays clearly parked in a known state; it never ends up with two databases or no welcome email. Workflow engines such as Temporal or AWS Step Functions provide exactly this pattern.</p>
+  </div>
+  <p><b>The asymmetry.</b> Pool tenants provision in seconds: a metadata insert and some config rows. Silo tenants take minutes to hours: start a database, configure backups, set up DNS. That is why enterprise tenants sign a contract before provisioning, while free tenants self-serve into the pool.</p>
+</section>
+
+
+<section class="chapter" id="multi-tenant-saas--ch12" style="--hue:var(--c12)">
+  <div class="ch-head"><div class="ch-num">12</div><div class="ch-label">Real world</div><h2>Real world: Shopify pods, Salesforce, Atlassian and Slack</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Shopify: from one MySQL database to isolated pods</li><li>Salesforce: radical pooling with governor limits</li><li>Atlassian&rsquo;s tenant context service and Slack&rsquo;s cells</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/multi-tenant-saas/#real-world-example">Read · HLD 8.42 Real-World Example</a></div>
+  <h3>Shopify pods</h3>
+  <ol class="steps">
+    <li><b>Until 2015</b> Shopify ran on a single MySQL database.</li>
+    <li><b>2015:</b> sharded by shop ID. But code that looped over every shard failed if any one shard was down, so the app stayed brittle.</li>
+    <li><b>2016:</b> reorganised into <b>pods</b>. A pod is a fully isolated set of datastores (MySQL shard, Redis, Memcached) for a subset of shops. Stateless workers can serve any pod, but each request or job is pinned to exactly one pod by the <b>Sorting Hat</b>, a routing layer that matches the request to a pod by rules and injects a header.</li>
+    <li><b>No cross-pod runtime communication.</b> A failure in pod 7 cannot cascade to pod 12. Each pod has a paired data centre for disaster recovery, and <b>Pod Mover</b> migrates a pod between data centres in under a minute without dropping requests or jobs.</li>
+    <li>The biggest merchants (Shopify Plus &ldquo;whales&rdquo;) get premium isolation: effectively their own pod or a lightly populated one, the silo model in cellular clothing.</li>
+  </ol>
+  <figure class="figure">
+    <svg viewBox="0 0 700 280" role="img" aria-label="Two approaches: Shopify routes each request through the Sorting Hat to one of several isolated pods, each with its own MySQL, Redis and Memcached; Salesforce runs many orgs on one shared multitenant database with metadata-driven virtual schemas and governor limits">
+      <defs><marker id="mt-a9" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="170" y="22" text-anchor="middle" class="d-th">SHOPIFY: RADICAL ISOLATION</text><text x="530" y="22" text-anchor="middle" class="d-th">SALESFORCE: RADICAL POOLING</text>
+      <line x1="350" y1="10" x2="350" y2="270" class="d-line d-dash"/>
+      <rect x="110" y="36" width="120" height="40" rx="10" class="d-soft"/><text x="170" y="61" text-anchor="middle" class="d-tb">Sorting Hat</text>
+      <rect x="20" y="120" width="96" height="120" rx="10" class="d-box"/><text x="68" y="142" text-anchor="middle" class="d-tb">Pod 1</text><text x="68" y="168" text-anchor="middle" class="d-ts">MySQL</text><text x="68" y="188" text-anchor="middle" class="d-ts">Redis</text><text x="68" y="208" text-anchor="middle" class="d-ts">Memcached</text>
+      <rect x="122" y="120" width="96" height="120" rx="10" class="d-box"/><text x="170" y="142" text-anchor="middle" class="d-tb">Pod 2</text><text x="170" y="168" text-anchor="middle" class="d-ts">MySQL</text><text x="170" y="188" text-anchor="middle" class="d-ts">Redis</text><text x="170" y="208" text-anchor="middle" class="d-ts">Memcached</text>
+      <rect x="224" y="120" width="96" height="120" rx="10" class="d-soft"/><text x="272" y="142" text-anchor="middle" class="d-tb">Whale pod</text><text x="272" y="168" text-anchor="middle" class="d-ts">one Plus</text><text x="272" y="188" text-anchor="middle" class="d-ts">merchant</text>
+      <line x1="140" y1="76" x2="80" y2="116" class="d-line" marker-end="url(#mt-a9)"/><line x1="170" y1="76" x2="170" y2="116" class="d-line" marker-end="url(#mt-a9)"/><line x1="200" y1="76" x2="260" y2="116" class="d-line" marker-end="url(#mt-a9)"/>
+      <text x="170" y="262" text-anchor="middle" class="d-ts">no traffic between pods</text>
+      <rect x="400" y="36" width="260" height="40" rx="10" class="d-box"/><text x="530" y="61" text-anchor="middle" class="d-tb">hundreds of thousands of orgs</text>
+      <rect x="400" y="110" width="260" height="70" rx="12" class="d-soft"/><text x="530" y="136" text-anchor="middle" class="d-tb">one shared multitenant DB</text><text x="530" y="156" text-anchor="middle" class="d-ts">single schema, metadata-driven</text><text x="530" y="172" text-anchor="middle" class="d-ts">virtual tables per org</text>
+      <line x1="530" y1="76" x2="530" y2="106" class="d-line" marker-end="url(#mt-a9)"/>
+      <rect x="400" y="196" width="260" height="44" rx="10" class="d-box"/><text x="530" y="216" text-anchor="middle" class="d-tb">governor limits</text><text x="530" y="232" text-anchor="middle" class="d-ts">100 queries, 50,000 rows, 10 s CPU</text>
+    </svg>
+    <figcaption>Two opposite answers that both work at massive scale. Shopify prevents interference structurally; Salesforce prevents it at runtime.</figcaption>
+  </figure>
+  <h3>Salesforce: one shared database</h3>
+  <p>Salesforce runs hundreds of thousands of customer organisations on a single shared multitenant database with a single schema. Each org&rsquo;s custom objects and fields are described as metadata, and generic &ldquo;flex&rdquo; columns store their values, so no org ever needs its own tables. Governor limits keep any one org from degrading the platform. The trade: Salesforce&rsquo;s runtime is complex; Shopify&rsquo;s tooling must be pod-aware for every operation.</p>
+  <h3>Atlassian&rsquo;s Tenant Context Service</h3>
+  <p>Every Atlassian request needs tenant metadata, so the service that holds it (TCS) must be more available than anything that depends on it. Atlassian reports above <b>99.9999%</b> availability. How: in-process <b>sidecar caches</b> next to each consumer with a hit ratio above <b>99.5%</b> and about <b>11 microseconds</b> p50 latency; background refresh so entries never expire under load; cross-region &ldquo;dual-send&rdquo; on a cache miss; and gossip of cache keys between sidecars to pre-warm new ones. Its 2019 incident shows the risk: a data migration brought the service up with empty tables, sidecars cached the empty state, and products went offline across regions. The fix was poisoned-cache detection: watch the ratio of 200 to 404 responses and periodically fetch dummy &ldquo;content-check&rdquo; keys that must always exist (<a href="#multi-tenant-saas--ch14">chapter 14</a>).</p>
+  <h3>Slack&rsquo;s cells</h3>
+  <p>Slack made the <b>availability zone</b> its cell boundary: each AZ runs a full stack, and edge Envoy proxies (configured through xDS) can drain traffic away from a failing AZ by re-weighting in seconds. This is the handbook&rsquo;s plan for 100&times; scale.</p>
+</section>
+
+
+<section class="chapter" id="multi-tenant-saas--ch13" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">13</div><div class="ch-label">Security</div><h2>Security, compliance and deleting a tenant for real</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The incident response for a cross-tenant leak, with the GDPR clocks</li><li>Crypto-shredding: deleting data you cannot physically delete</li><li>SSO per tenant, nested tenancy, unit costs and safe schema migrations</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/multi-tenant-saas/#follow-up-questions">Read · HLD 8.42 Follow-up Questions</a></div>
+  <h3>&ldquo;My users can see another tenant&rsquo;s data&rdquo;</h3>
+  <ol class="steps">
+    <li><b>Contain.</b> Revoke all sessions for both affected tenants immediately.</li>
+    <li><b>Find the leak.</b> Use audit logs to identify the leaking query, cache key or job.</li>
+    <li><b>Measure the blast radius.</b> How many tenants, how many rows, what time window.</li>
+    <li><b>Notify.</b> GDPR Article 33: tell the supervisory authority within <b>72 hours</b>. Article 34: tell affected people without undue delay.</li>
+    <li><b>Root-cause.</b> Was RLS disabled on a table? Did a cache key miss its <code>tenant_id</code> prefix? Did a background job run without tenant context? Fix the class of bug, not just the instance.</li>
+  </ol>
+  <h3>Crypto-shredding</h3>
+  <p>GDPR Article 17 requires erasure &ldquo;without undue delay&rdquo;, commonly read as within 30 days. But a tenant&rsquo;s data also sits in Kafka topics, immutable S3 audit logs, backups, analytics warehouses and ML features, where deleting individual records is impractical. The answer: encrypt each tenant&rsquo;s data with a tenant-scoped data key (derived from a per-service master key in AWS KMS). To erase the tenant, <b>destroy their data key</b>. The ciphertext remains everywhere but can never be decrypted again.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 300" role="img" aria-label="Key hierarchy: a KMS master key protects per-tenant data keys; each tenant's data key encrypts its rows, Kafka messages, S3 logs and backups; destroying tenant B's data key leaves its ciphertext unreadable everywhere while tenant A is unaffected">
+      <defs><marker id="mt-a10" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="235" y="16" width="230" height="50" rx="10" class="d-soft"/><text x="350" y="38" text-anchor="middle" class="d-tb">KMS master key (CMK)</text><text x="350" y="56" text-anchor="middle" class="d-ts">per service, or customer&#8217;s (BYOK)</text>
+      <rect x="90" y="100" width="180" height="46" rx="10" class="d-box"/><text x="180" y="128" text-anchor="middle" class="d-tb">Tenant A data key</text>
+      <rect x="430" y="100" width="180" height="46" rx="10" class="d-box"/><text x="520" y="122" text-anchor="middle" class="d-tb">Tenant B data key</text><text x="520" y="138" text-anchor="middle" class="d-ts">DESTROYED on erasure</text>
+      <line x1="320" y1="66" x2="210" y2="96" class="d-line" marker-end="url(#mt-a10)"/><line x1="380" y1="66" x2="490" y2="96" class="d-line" marker-end="url(#mt-a10)"/>
+      <line x1="440" y1="104" x2="600" y2="142" class="d-bad"/><line x1="600" y1="104" x2="440" y2="142" class="d-bad"/>
+      <rect x="20" y="190" width="150" height="40" rx="8" class="d-soft"/><text x="95" y="215" text-anchor="middle" class="d-ts">A: rows, Kafka</text>
+      <rect x="190" y="190" width="150" height="40" rx="8" class="d-soft"/><text x="265" y="215" text-anchor="middle" class="d-ts">A: S3 logs, backups</text>
+      <rect x="360" y="190" width="150" height="40" rx="8" class="d-box"/><text x="435" y="215" text-anchor="middle" class="d-ts">B: rows, Kafka</text>
+      <rect x="530" y="190" width="150" height="40" rx="8" class="d-box"/><text x="605" y="215" text-anchor="middle" class="d-ts">B: S3 logs, backups</text>
+      <line x1="150" y1="146" x2="100" y2="186" class="d-good" marker-end="url(#mt-a10)"/><line x1="210" y1="146" x2="260" y2="186" class="d-good" marker-end="url(#mt-a10)"/>
+      <line x1="490" y1="146" x2="440" y2="186" class="d-bad d-dash" marker-end="url(#mt-a10)"/><line x1="550" y1="146" x2="600" y2="186" class="d-bad d-dash" marker-end="url(#mt-a10)"/>
+      <text x="180" y="262" text-anchor="middle" class="d-ts">A still readable</text><text x="520" y="262" text-anchor="middle" class="d-ts">B&#8217;s bytes remain, but are unreadable forever</text>
+    </svg>
+    <figcaption>Crypto-shredding. Deleting one small key erases a tenant from every append-only copy at once.</figcaption>
+  </figure>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Envelope encryption per tenant. Pseudocode written for these notes.</p>
+    <div class="code"><pre><code>def tenant_key(tenant_id):
+    wrapped = keystore.get(tenant_id)                 # data key, encrypted by the CMK
+    return kms.decrypt(wrapped)                       # cached briefly in memory
+
+def write_event(tenant_id, payload):
+    return aes_gcm_encrypt(tenant_key(tenant_id), payload)   # ciphertext goes to Kafka / S3
+
+def erase_tenant(tenant_id):
+    keystore.delete(tenant_id)                        # crypto-shred: no key, no plaintext
+    schedule_physical_cleanup(tenant_id)              # live tables still deleted normally</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>wrapped data key</dt><dd>the tenant&rsquo;s key is itself stored encrypted under the master key, so stealing the keystore alone is useless</dd>
+      <dt>keystore.delete</dt><dd>the erasure step; backups of the keystore must also expire within the erasure window</dd>
+    </dl>
+    <p class="result"><b>So:</b> append-only stores stay append-only, and erasure is still provable.</p>
+  </div>
+  <p>For enterprise tenants, offer <b>BYOK</b>: the master key lives in the customer&rsquo;s own KMS account, so they can revoke our access at any time. Salesforce offers per-org encryption keys for Platform Encryption; Atlassian offers BYOK.</p>
+  <h3>Per-tenant SSO</h3>
+  <p>Enterprise tenants configure their identity provider (Okta, Azure AD) in the admin console. At login, the system finds the tenant from the email domain or subdomain, redirects to that tenant&rsquo;s IdP, and receives a SAML assertion (or OIDC token). Pool tenants use the platform&rsquo;s built-in login. The tenant router handles both paths.</p>
+  <h3>Nested tenancy</h3>
+  <p>A holding company with subsidiaries: model a tree in which a parent org owns child orgs. Billing rolls up to the parent; data isolation stays per child (each child is its own <code>tenant_id</code>); seeing across children needs explicit grants. Salesforce&rsquo;s org model supports this through managed packages and connected apps.</p>
+  <h3>Unit cost per tenant</h3>
+  <p>The handbook&rsquo;s estimate: a pool tenant costs about <b>$0.50 a month</b> in shared infrastructure; a silo tenant about <b>$200 a month</b> (a dedicated database instance, Redis, monitoring). That 400&times; gap is the pricing page: an enterprise tier at $5,000 a month absorbs a silo easily; a $0 free tier cannot.</p>
+  <h3>Schema migrations across many shards</h3>
+  <p>A schema change lands on 500 shards at different times, so for a while some shards have the new column and some do not. Use <b>expand-contract</b> (the approach Notion describes): add the column; deploy code that writes both old and new; backfill; deploy code that reads the new; finally drop the old. Every intermediate state works with every shard.</p>
+</section>
+
+
+<section class="chapter" id="multi-tenant-saas--ch14" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">14</div><div class="ch-label">Operations</div><h2>Scaling and failure modes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What breaks at 10&times;, 100&times; and 1000&times;</li><li>Three failure modes: leak, poisoned router cache, billing drift</li><li>A router cache that cannot be poisoned silently</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/multi-tenant-saas/#scaling-and-failure-modes">Read · HLD 8.42 Scaling and Failure Modes</a></div>
+  <div class="tbl"><table>
+    <tr><th>Scale</th><th>What breaks</th><th>Mitigation</th></tr>
+    <tr><td>10&times; (500 K tenants, 500 K req/s)</td><td>The tenant router cache; pool database connection limits</td><td>Atlassian-style in-process sidecar caches (&gt;99.5% hits, ~11 &micro;s p50) with background refresh; promote heavy tenants to bridge; read replicas for the pool</td></tr>
+    <tr><td>100&times; (5 M tenants, 5 M req/s)</td><td>Single-region availability; hot Kafka metering partitions</td><td>Cell per AZ (Slack model) with Envoy draining a failing AZ in seconds; re-partition metering by <code>(tenant_id, event_type)</code> and add partitions</td></tr>
+    <tr><td>1000&times;</td><td>The architecture itself</td><td>Shopify-style pods: a global control plane for tenant CRUD, fully isolated data-plane pods</td></tr>
+  </table></div>
+  <h3>Failure modes</h3>
+  <ul>
+    <li><b>Cross-tenant data leak:</b> a P0 incident (<a href="#multi-tenant-saas--ch13">chapter 13</a>). Prevention: RLS at the database, not application trust.</li>
+    <li><b>Tenant router cache poisoned:</b> the Atlassian 2019 case. Mitigation: anomaly detection on 200/404 ratios, and dummy content-check keys fetched periodically.</li>
+    <li><b>Billing drift:</b> Stripe&rsquo;s totals diverge from ours. Response: halt invoicing, reconcile, issue credits. Prevention: idempotency identifiers on every meter event.</li>
+  </ul>
+  <figure class="figure">
+    <svg viewBox="0 0 700 280" role="img" aria-label="Router sidecar cache with background refresh: refreshes from the tenant context service are validated by content-check keys and the 404 ratio; a suspicious refresh is rejected and the last known good entries are kept, raising an alert">
+      <defs><marker id="mt-a11" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="110" width="120" height="56" rx="10" class="d-box"/><text x="80" y="134" text-anchor="middle" class="d-tb">Request</text><text x="80" y="152" text-anchor="middle" class="d-ts">needs tenant info</text>
+      <rect x="180" y="100" width="170" height="76" rx="12" class="d-soft"/><text x="265" y="124" text-anchor="middle" class="d-tb">Sidecar cache</text><text x="265" y="144" text-anchor="middle" class="d-ts">in process, &gt;99.5% hits</text><text x="265" y="162" text-anchor="middle" class="d-ts">last known good</text>
+      <line x1="140" y1="138" x2="176" y2="138" class="d-line" marker-end="url(#mt-a11)"/>
+      <rect x="500" y="100" width="180" height="76" rx="12" class="d-box"/><text x="590" y="124" text-anchor="middle" class="d-tb">Tenant context</text><text x="590" y="144" text-anchor="middle" class="d-tb">service</text><text x="590" y="164" text-anchor="middle" class="d-ts">source of truth</text>
+      <rect x="380" y="20" width="160" height="60" rx="10" class="d-box"/><text x="460" y="44" text-anchor="middle" class="d-tb">Validate refresh</text><text x="460" y="64" text-anchor="middle" class="d-ts">check keys, 404 ratio</text>
+      <path d="M590,100 C590,60 560,50 544,50" class="d-line" marker-end="url(#mt-a11)"/><text x="600" y="70" class="d-ts">refresh</text>
+      <path d="M380,50 C320,50 280,70 270,96" class="d-good" marker-end="url(#mt-a11)"/><text x="280" y="62" class="d-th">ok: swap in</text>
+      <rect x="380" y="200" width="160" height="56" rx="10" class="d-box"/><text x="460" y="224" text-anchor="middle" class="d-tb">Reject + alert</text><text x="460" y="242" text-anchor="middle" class="d-ts">keep old entries</text>
+      <path d="M470,80 C500,130 500,170 470,196" class="d-bad d-dash" marker-end="url(#mt-a11)"/><text x="508" y="190" class="d-th">empty / suspicious</text>
+    </svg>
+    <figcaption>Guarding the hottest dependency. A refresh that would wipe out tenants (empty tables after a migration) is rejected, and the cache keeps serving the last good copy.</figcaption>
+  </figure>
+  <div class="note careful"><span class="k">A cold router cache is an outage</span><p>A deploy or DNS flip that drops the hit ratio from 99.5% to 90% multiplies upstream load 20&times; (<a href="#multi-tenant-saas--ch4">chapter 4</a>). Use long-lived in-process caches, background refresh, pre-warming, and cross-region dual-send on a miss.</p></div>
+</section>
+
+
+<section class="chapter" id="multi-tenant-saas--ch15" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">15</div><div class="ch-label">Trade-offs</div><h2>Trade-offs and common mistakes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The handbook&rsquo;s seven trade-off rows: isolation, routing, runtime limits</li><li>Six classic mistakes</li><li>Six takeaways</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/multi-tenant-saas/#trade-offs">Read · HLD 8.42 Trade-offs</a></div>
+  <div class="tbl"><table>
+    <tr><th>Axis</th><th>Choice</th><th>Why</th><th>What we give up</th><th>When to use</th></tr>
+    <tr><td>Isolation</td><td>Pool (shared DB + RLS)</td><td>Maximum cost efficiency; one DB to run and tune</td><td>Noisy-neighbour risk; wider blast radius; harder cost attribution</td><td>Free/standard; 10 K+ tenants</td></tr>
+    <tr><td>Isolation</td><td>Bridge (schema per tenant)</td><td>Stronger isolation; easier per-tenant migrations</td><td>Many schema objects; still one DB to fail</td><td>Pro/team; 100&ndash;10 K tenants</td></tr>
+    <tr><td>Isolation</td><td>Silo (dedicated DB)</td><td>Hardest isolation; clear attribution; per-tenant compliance</td><td>Operational explosion; poor idle economics</td><td>Enterprise; regulated industries</td></tr>
+    <tr><td>Routing</td><td>Subdomain (<code>acme.saas.com</code>)</td><td>Clean URLs; isolated cookies; clean CORS</td><td>DNS + certificate per subdomain</td><td>B2B SaaS (Slack, Atlassian)</td></tr>
+    <tr><td>Routing</td><td>Header (<code>X-Tenant-Id</code>)</td><td>Flexible; no DNS work</td><td>API-only; awkward for browsers</td><td>API-first services</td></tr>
+    <tr><td>Routing</td><td>Custom domain (<code>acme.com</code>)</td><td>Full white-label branding</td><td>Certificate + DNS work per customer</td><td>Enterprise upsell</td></tr>
+    <tr><td>Runtime</td><td>Governor limits</td><td>Stops noisy neighbours before damage</td><td>Legitimate bursty work hits limits</td><td>High-density pooled platforms</td></tr>
+  </table></div>
+  <p>The meta-decision: <b>pool vs silo is not a one-time choice.</b> Real SaaS runs all three at once, assigns tenants by tier, and must support promotion without downtime.</p>
+  <h3>Common mistakes</h3>
+  <div class="note careful"><span class="k">1. A missing tenant_id filter</span><p>The cardinal sin: a query, cache key or job without a tenant filter returns another customer&rsquo;s data. Enforce at the database with RLS, and put <code>tenant_id</code> in every cache key.</p></div>
+  <div class="note careful"><span class="k">2. A noisy neighbour saturating shared resources</span><p>One batch import exhausts the connection pool. Layer rate limits, connection quotas, statement timeouts and governor limits.</p></div>
+  <div class="note careful"><span class="k">3. Billing drift from missing idempotency keys</span><p>Meter events without deterministic identifiers are double-counted on retry. Always send one.</p></div>
+  <div class="note careful"><span class="k">4. Incomplete GDPR erasure</span><p>Data lingers in backups, warehouses, Kafka and ML features. Encrypt per tenant and crypto-shred.</p></div>
+  <div class="note careful"><span class="k">5. A cold tenant router cache</span><p>Hit ratio 99.5% &rarr; 90% is 20&times; upstream load. Long-lived in-process caches, background refresh, dual-send on miss.</p></div>
+  <div class="note careful"><span class="k">6. Schema migrations across sharded tenants</span><p>DDL lands on shards at different times. Expand-contract: add, dual-write, backfill, read new, drop old.</p></div>
+  <div class="note key"><span class="k">Key takeaways</span><ul><li><b>Tenancy is a spectrum.</b> Pool is cheap and risky; silo is safe and expensive. Run all three and price the isolation.</li><li><b><code>tenant_id</code> propagation is a safety property.</b> Enforce it in the database; test that cross-tenant reads fail closed.</li><li><b>Metering is billing.</b> Idempotency keys plus reconciliation, always.</li><li><b>Noisy-neighbour containment is layered.</b> No single defence is enough.</li><li><b>Design promotion paths before the first whale.</b></li><li><b>Crypto-shredding solves erasure for append-only stores.</b></li></ul></div>
+</section>
+
+
+<section class="chapter" id="multi-tenant-saas--ch16" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">16</div><div class="ch-label">HLD Arena</div><h2>Solve it on HLD Arena: HLD-211, usage-based API metering and spend aggregation</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The HLD-211 spec in plain words: four FRs, scale, SLO, budget, three load waves, and how it is graded</li><li>Our design with the Arena whiteboard pieces: a log-first ingest path, an offset-checked Redis aggregator, and a store that is allowed to be slow</li><li>Sizing for every sample case and the batch-inference surge, a p99 budget under 60 ms, availability maths, and a cost table using HLD Arena&rsquo;s own price formula, under $8,200</li><li>Brownout survival, FR mapping and a write-up you can paste</li></ul></div>
+  <div class="arena">
+    <span class="k">HLD Arena · HLD-211 · Medium · 1,000 points</span>
+    <p><b>SaaS Usage-Based API Metering &amp; Spend Aggregator</b> (category: Messaging &amp; Queues). <a href="https://www.hldarena.com/problems/api-usage-metering">Open the problem</a>.</p>
+    <p><b>Our solution &mdash; written for these notes, not HLD Arena&rsquo;s official editorial.</b> The editorial is paid and we have not read it. Every number that is not from the public spec or the public rules page is marked as an assumption.</p>
+  </div>
+
+  <h3>a) The spec, restated plainly</h3>
+  <p><b>Summary.</b> Build the metering pipeline of <a href="#multi-tenant-saas--ch10">chapter 10</a> for an AI-API company: count billable tokens and compute units per tenant at high throughput, and serve a real-time billing dashboard. Think of OpenAI- or Stripe-style usage billing.</p>
+  <div class="tbl"><table>
+    <tr><th>Item</th><th>Spec</th><th>Plain meaning</th></tr>
+    <tr><td>FR-1</td><td><code>POST /usage/events</code> ingests idempotent usage records keyed by <code>tenant_id</code> and <code>request_id</code></td><td>Record &ldquo;tenant T used N tokens in request R&rdquo;; sending it twice must count once</td></tr>
+    <tr><td>FR-2</td><td><code>GET /usage/{tenant_id}</code> returns current billing-period consumption and spend alerts</td><td>The dashboard: usage so far this month, money spent, and &ldquo;you passed 80% of budget&rdquo; warnings</td></tr>
+    <tr><td>FR-3</td><td><code>PATCH</code> &amp; <code>DELETE /usage/events/{tenant_id}</code> update, revoke or delete entries with bounded TTL or explicit cache/index invalidation</td><td>Correct a quantity, refund a failed request, or erase a tenant&rsquo;s entries; the dashboard must reflect it soon</td></tr>
+    <tr><td>FR-4</td><td>Buffer heavy batch-inference bursts and isolate 6&times; storage compaction brownouts</td><td>Survive a flood of events, and keep working while the database is six times slower than normal</td></tr>
+    <tr><td>Consistency</td><td>Bounded eventual dashboard rollup (&lt; 5 s) acceptable; billable usage events must never be dropped</td><td>The dashboard may lag up to 5 seconds; a lost event is lost money</td></tr>
+    <tr><td>Scale: baseline</td><td>22,000 read RPS / 14,000 event write RPS</td><td>Continuous API metering</td></tr>
+    <tr><td>Scale: surge</td><td>70,000 read RPS / 38,000 write RPS (108,000 total, ~3&times;)</td><td>An enterprise batch-inference job, plus everyone watching their dashboards</td></tr>
+    <tr><td>Active working set</td><td>24 GB of rolling billing-period counters and dedup keys</td><td>Fits in memory</td></tr>
+    <tr><td>Traffic distribution</td><td>Skewed consumption on large enterprise <code>tenant_id</code> accounts</td><td>A few whales send most events</td></tr>
+    <tr><td>SLO</td><td>p99 &le; 60 ms, availability &ge; 99.5%</td><td>Case 1 allows p99 120 ms</td></tr>
+    <tr><td>Budget</td><td>&le; $8,200 per month</td><td>Audited by sample case 3</td></tr>
+    <tr><td>Waves (60 s run)</td><td>W1 0&ndash;20 s continuous token metering; W2 20&ndash;40 s enterprise batch-inference surge (108k RPS, burst skew); W3 40&ndash;60 s metering store 6&times; compaction brownout</td><td>The three phases</td></tr>
+    <tr><td>Hints (public)</td><td>Absorb read skew with caching or autoscaling, not static peak compute; use request coalescing (singleflight) and jittered TTLs so viral tenant spikes never stampede storage; hash-partition on salted <code>tenant_id</code> with Multi-AZ failover replicas</td><td>We use all three</td></tr>
+    <tr><td>Companies / related (as listed)</td><td>Amazon, Stripe, OpenAI; HLD-221, HLD-216, HLD-236</td><td></td></tr>
+  </table></div>
+
+  <h3>b) The test cases, and how they are graded</h3>
+  <p>7 test cases: 3 public samples and 4 hidden ones that run on Submit.</p>
+  <div class="tbl"><table>
+    <tr><th>Case</th><th>Read RPS</th><th>Write RPS</th><th>Key skew</th><th>Chaos fault</th><th>Pass criteria</th></tr>
+    <tr><td>1 &middot; Smoke &amp; API contract (20 s)</td><td>2,000</td><td>400</td><td>Uniform (low)</td><td>None</td><td>p99 &le; 120 ms; &ge; 99.5%; valid Client &rarr; Compute &rarr; Storage topology</td></tr>
+    <tr><td>2 &middot; Baseline steady state (20 s)</td><td>22,000</td><td>14,000</td><td>Normal production skew</td><td>None</td><td>p99 &le; 60 ms; &ge; 99.5%</td></tr>
+    <tr><td>3 &middot; Monthly budget gate (20 s)</td><td>22,000</td><td>14,000</td><td>Baseline provisioned cost</td><td>None (cost audit)</td><td>p99 &le; 60 ms; &ge; 99.5%; cluster + egress &le; $8,200/month</td></tr>
+    <tr><td>4&ndash;7 &middot; hidden (<i>inferred</i> from the waves)</td><td>22,000 &rarr; 70,000</td><td>14,000 &rarr; 38,000</td><td>Burst skew on a few enterprise tenants</td><td>Metering store 6&times; compaction brownout (wave 3); likely a full 3-wave run; possibly the budget at peak</td><td>p99 &le; 60 ms; &ge; 99.5% throughout</td></tr>
+  </table></div>
+  <p>What makes it interesting: the writes are heavier than in most problems (14,000/s baseline), one tenant can dominate them, and the chaos wave attacks the <i>storage</i>, not a server. The answer is to keep the store off every request path.</p>
+  <p><b>Grading</b> (from HLD Arena&rsquo;s <a href="https://www.hldarena.com/rules">rules page</a>; the full table is explained in the <a href="#email-service--ch16">email lesson&rsquo;s Arena chapter</a>): 60% for the write-up (A1 FR coverage 22.5%, A2 plain-English explanation 10.5%, A3 data model, keys and partitioning 10.5%, A4 consistency and failure handling 9%, A5 diagram&ndash;write-up alignment and sizing 7.5%) and 40% for the simulation (B1 latency 11%, B2 throughput and burst 11%, B3 resilience 9%, B4 cost efficiency 6%, B5 topology clarity 3%). The traps to avoid here: <code>WA_CONSISTENCY</code> if a correction (FR-3) leaves the dashboard stale, <code>AVAILABILITY_BREACH</code> if the brownout backs up into the ingest path, <code>MLE_OVER_BUDGET</code> if the queue is over-partitioned. Revealing the opt-in Hint 2 costs 5% (50 points).</p>
+
+  <h3>c) Our solution: components and how they connect</h3>
+  <p><b>The core idea:</b> the durable log (Kafka) is the system of record for &ldquo;an event happened&rdquo;. Ingest only appends to it. Two independent consumer groups read it: an <b>aggregator</b> that keeps real-time counters in Redis for the dashboard, and a <b>store writer</b> that writes the full history to a columnar store for invoices. The store can be slow, even six times slower, and neither ingest nor the dashboard notices. (Assumed: PATCH and DELETE are ~1% of writes.)</p>
+  <div class="tbl"><table>
+    <tr><th>Arena piece</th><th>Our use</th></tr>
+    <tr><td><b>Client</b> &times; 2</td><td>Tenant API servers posting usage events (FR-1, FR-3), and dashboards reading spend (FR-2)</td></tr>
+    <tr><td><b>DNS</b></td><td>Small, 1 anycast node</td></tr>
+    <tr><td><b>Load Balancer</b></td><td>Medium &times; 2, L7 across 3 AZs</td></tr>
+    <tr><td><b>API Gateway</b></td><td>Medium &times; 6. Resolves the API key to <code>tenant_id</code> (cached), checks the route&rsquo;s tenant matches, rate-limits <i>dashboard reads</i> per tenant. Usage events are never rate-limited: rejecting them would drop billable usage</td></tr>
+    <tr><td><b>Service</b> &middot; Ingest API</td><td>Medium &times; 6. Validates, does a best-effort duplicate check in Redis (5 ms timeout, skipped on timeout), produces to Kafka with <code>acks=all</code>, replies 202. PATCH/DELETE are produced as commands on the same key</td></tr>
+    <tr><td><b>Queue / Stream</b></td><td>Kafka, Medium, 3 brokers (one per AZ), RF 3 (2 replicas), <code>min.insync.replicas=2</code>, 7-day retention. Topic <code>usage</code>, 24 partitions, key = <code>tenant_id</code>, or <code>tenant_id#salt</code> for whales (salt = hash(<code>request_id</code>) mod 8)</td></tr>
+    <tr><td><b>Service</b> &middot; Aggregator</td><td>Medium &times; 3. Consumer group A. Applies each partition batch to Redis in one Lua script guarded by the batch&rsquo;s Kafka offset: exactly-once counters. Evaluates spend alerts every second</td></tr>
+    <tr><td><b>Cache</b></td><td>Redis, Medium, 3 nodes of 13 GB (39 GB for the 24 GB working set) + 1 replica each. Keys hash-tagged by partition, <code>{p17}</code>: counters, per-hour event hashes for dedup and corrections, applied offset</td></tr>
+    <tr><td><b>Service</b> &middot; Usage API</td><td>Medium &times; 6. FR-2 from an in-process cache (TTL 1 s &plusmn; 20% jitter, singleflight) backed by Redis</td></tr>
+    <tr><td><b>Service</b> &middot; Store writer</td><td>Small &times; 2. Consumer group B. Batches rows into the store (~2 inserts/s); applies PATCH/DELETE as new row versions; runs the nightly reconciliation and the monthly archive</td></tr>
+    <tr><td><b>SQL DB</b></td><td>ClickHouse (columnar, speaks SQL), Medium, 1 shard + 1 replica: every event, deduplicated by <code>(tenant_id, period, request_id)</code>; the invoice source of truth</td></tr>
+    <tr><td><b>Lock / Consensus</b></td><td>ClickHouse Keeper, Small &times; 3: coordinates replication between the two store replicas</td></tr>
+    <tr><td><b>Object Store</b></td><td>Small &times; 1: monthly Parquet archive of raw events older than 35 days</td></tr>
+    <tr><td><b>Not used</b></td><td>Edge CDN (private, per-tenant answers), NoSQL / KV, Search Index</td></tr>
+  </table></div>
+  <figure class="figure">
+    <svg viewBox="0 0 700 470" role="img" aria-label="HLD-211 topology: usage producers and dashboards as clients, DNS, load balancer, API gateway, ingest API producing to Kafka, aggregator consuming Kafka into Redis, usage API reading Redis, store writer consuming Kafka into ClickHouse with Keeper and archiving to the object store">
+      <defs><marker id="mt-a12" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="14" y="36" width="110" height="46" rx="10" class="d-box"/><text x="69" y="56" text-anchor="middle" class="d-tb">Client</text><text x="69" y="73" text-anchor="middle" class="d-ts">usage producers</text>
+      <rect x="14" y="320" width="110" height="46" rx="10" class="d-box"/><text x="69" y="340" text-anchor="middle" class="d-tb">Client</text><text x="69" y="357" text-anchor="middle" class="d-ts">dashboards</text>
+      <rect x="14" y="180" width="110" height="40" rx="10" class="d-box"/><text x="69" y="205" text-anchor="middle" class="d-tb">DNS</text>
+      <rect x="146" y="170" width="100" height="60" rx="10" class="d-box"/><text x="196" y="196" text-anchor="middle" class="d-tb">Load</text><text x="196" y="214" text-anchor="middle" class="d-tb">Balancer</text>
+      <line x1="124" y1="66" x2="166" y2="166" class="d-line" marker-end="url(#mt-a12)"/><line x1="124" y1="336" x2="166" y2="234" class="d-line" marker-end="url(#mt-a12)"/>
+      <rect x="266" y="160" width="110" height="80" rx="10" class="d-soft"/><text x="321" y="186" text-anchor="middle" class="d-tb">API</text><text x="321" y="204" text-anchor="middle" class="d-tb">Gateway</text><text x="321" y="224" text-anchor="middle" class="d-ts">key &#8594; tenant</text>
+      <line x1="246" y1="200" x2="262" y2="200" class="d-line" marker-end="url(#mt-a12)"/>
+      <rect x="400" y="36" width="130" height="56" rx="10" class="d-soft"/><text x="465" y="58" text-anchor="middle" class="d-tb">Ingest API</text><text x="465" y="76" text-anchor="middle" class="d-ts">202 after acks=all</text>
+      <rect x="400" y="320" width="130" height="56" rx="10" class="d-soft"/><text x="465" y="342" text-anchor="middle" class="d-tb">Usage API</text><text x="465" y="360" text-anchor="middle" class="d-ts">1 s local cache</text>
+      <line x1="376" y1="180" x2="420" y2="96" class="d-line" marker-end="url(#mt-a12)"/><line x1="376" y1="220" x2="420" y2="316" class="d-line" marker-end="url(#mt-a12)"/>
+      <rect x="560" y="36" width="130" height="56" rx="10" class="d-soft"/><text x="625" y="58" text-anchor="middle" class="d-tb">Queue / Stream</text><text x="625" y="76" text-anchor="middle" class="d-ts">Kafka, 24 partitions</text>
+      <line x1="530" y1="64" x2="556" y2="64" class="d-hue" marker-end="url(#mt-a12)"/>
+      <rect x="560" y="150" width="130" height="56" rx="10" class="d-box"/><text x="625" y="172" text-anchor="middle" class="d-tb">Aggregator</text><text x="625" y="190" text-anchor="middle" class="d-ts">group A</text>
+      <line x1="625" y1="92" x2="625" y2="146" class="d-line" marker-end="url(#mt-a12)"/>
+      <rect x="400" y="180" width="130" height="66" rx="10" class="d-box"/><text x="465" y="204" text-anchor="middle" class="d-tb">Cache</text><text x="465" y="222" text-anchor="middle" class="d-ts">Redis 3 + replicas</text><text x="465" y="238" text-anchor="middle" class="d-ts">counters, dedup</text>
+      <line x1="560" y1="184" x2="534" y2="200" class="d-line" marker-end="url(#mt-a12)"/><text x="540" y="226" class="d-th">Lua</text>
+      <line x1="465" y1="320" x2="465" y2="250" class="d-line" marker-end="url(#mt-a12)"/>
+      <line x1="450" y1="92" x2="450" y2="176" class="d-line d-dash" marker-end="url(#mt-a12)"/><text x="384" y="140" class="d-ts">dup check</text>
+      <rect x="560" y="270" width="130" height="56" rx="10" class="d-box"/><text x="625" y="292" text-anchor="middle" class="d-tb">Store writer</text><text x="625" y="310" text-anchor="middle" class="d-ts">group B</text>
+      <path d="M690,64 C700,140 700,230 680,266" class="d-line" marker-end="url(#mt-a12)"/>
+      <rect x="540" y="396" width="150" height="56" rx="10" class="d-soft"/><text x="615" y="418" text-anchor="middle" class="d-tb">SQL DB</text><text x="615" y="436" text-anchor="middle" class="d-ts">ClickHouse 1 + 1</text>
+      <line x1="625" y1="326" x2="618" y2="392" class="d-line" marker-end="url(#mt-a12)"/><text x="630" y="366" class="d-th">batches</text>
+      <rect x="370" y="400" width="140" height="48" rx="10" class="d-box"/><text x="440" y="420" text-anchor="middle" class="d-tb">Lock / Consensus</text><text x="440" y="437" text-anchor="middle" class="d-ts">Keeper</text>
+      <line x1="510" y1="424" x2="536" y2="424" class="d-line d-dash" marker-end="url(#mt-a12)"/>
+      <rect x="200" y="400" width="140" height="48" rx="10" class="d-box"/><text x="270" y="420" text-anchor="middle" class="d-tb">Object Store</text><text x="270" y="437" text-anchor="middle" class="d-ts">monthly archive</text>
+      <path d="M560,310 C430,300 300,330 276,396" class="d-line d-dash" marker-end="url(#mt-a12)"/>
+    </svg>
+    <figcaption>Our HLD-211 topology. Ingest only appends to the log; the dashboard only reads Redis; the slow, compacting store is reached only by the store writer.</figcaption>
+  </figure>
+  <h4>Keys and the store schema (our design)</h4>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Kafka key, Redis key layout and the ClickHouse table.</p>
+    <div class="code"><pre><code>Kafka key      : tenant_id                       (normal tenants)
+                 tenant_id + "#" + (crc32(request_id) % 8)   (whales, from config)
+Redis (hash tag {pN} = the Kafka partition, so one script can touch them all):
+  {p17}:off                        last applied Kafka offset of partition 17
+  {p17}:ev:{tenant}:{hour}         hash request_id -&gt; quantity  (TTL 2 h: dedup + corrections)
+  {p17}:u:{tenant}:{period}        hash meter -&gt; total, plus spend_micros
+  alerts:{tenant}:{period}         list of fired thresholds (50 / 80 / 100%)
+
+CREATE TABLE usage_events (
+  tenant_id   UUID,
+  period      Date,                          -- first day of the billing month
+  request_id  String,
+  meter       LowCardinality(String),        -- tokens_in, tokens_out, compute_units
+  quantity    Int64,
+  price_micros Int64,
+  event_ts    DateTime64(3),
+  version     UInt64,                        -- the Kafka offset: later commands win
+  is_deleted  UInt8
+) ENGINE = ReplicatedReplacingMergeTree(version, is_deleted)
+PARTITION BY period
+ORDER BY (tenant_id, period, request_id, meter);</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>salt from request_id</dt><dd>the hint&rsquo;s &ldquo;salted tenant_id&rdquo;: a whale spreads over 8 partitions, but a given request always lands on the same one, so its duplicate and its later correction meet the original in order</dd>
+      <dt>{p17} hash tag</dt><dd>all keys for one partition live on one Redis node, so applying a batch is one atomic script</dd>
+      <dt>version = offset</dt><dd>a PATCH or DELETE is a newer row for the same key; ReplacingMergeTree keeps the latest, and <code>is_deleted</code> hides revoked events</dd>
+      <dt>ORDER BY (tenant_id, period, ...)</dt><dd>dedup key and the layout that makes &ldquo;sum this tenant&rsquo;s month&rdquo; a contiguous scan</dd>
+    </dl>
+    <p class="result"><b>So:</b> every FR touches one tenant&rsquo;s (or one partition&rsquo;s) keys; nothing needs a distributed transaction.</p>
+  </div>
+  <h4>Ingest (FR-1) and corrections (FR-3)</h4>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>The ingest handler. Pseudocode written for these notes.</p>
+    <div class="code"><pre><code>def post_event(ctx, e):                               # ctx.tenant_id from the gateway
+    key = kafka_key(ctx.tenant_id, e.request_id)
+    if redis.get_fast(f"seen:{ctx.tenant_id}:{e.request_id}", timeout_ms=5):
+        return 200, {"status": "duplicate"}           # best effort only
+    kafka.produce("usage", key=key, value={"op": "add", **e}, acks="all").wait()
+    redis.set_fast(f"seen:{ctx.tenant_id}:{e.request_id}", 1, ex=7200)   # only AFTER the ack
+    return 202, {"status": "accepted"}
+
+def patch_event(ctx, request_id, new_qty):            # FR-3: same key =&gt; same partition, in order
+    kafka.produce("usage", key=kafka_key(ctx.tenant_id, request_id),
+                  value={"op": "set", "request_id": request_id, "quantity": new_qty},
+                  acks="all").wait()
+    return 202</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>seen-key set after the ack</dt><dd>if we set it first and the produce failed, the client&rsquo;s retry would be wrongly called a duplicate and the event lost. Two racing retries may both produce: the aggregator and the store dedupe them</dd>
+      <dt>5 ms timeout</dt><dd>a slow Redis never blocks or fails ingest; the check is an optimisation, not the guarantee</dd>
+      <dt>op: set</dt><dd>a correction travels the same path as the event, so it is ordered after it and applied exactly once</dd>
+    </dl>
+    <p class="result"><b>So:</b> the 202 means the event is on two brokers in two AZs; from there it cannot be dropped.</p>
+  </div>
+  <h4>The aggregator&rsquo;s exactly-once counters</h4>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Applies one batch of one partition atomically and idempotently (Redis Lua, our design).</p>
+    <div class="code"><pre><code>-- KEYS[1] = {p17}:off ; KEYS[2..] = ev / counter keys for the batch (all in {p17})
+-- ARGV[1] = last offset in this batch ; then per event: op, ev_key_idx, ctr_key_idx, request_id, meter, qty
+if tonumber(ARGV[1]) &lt;= tonumber(redis.call('GET', KEYS[1]) or '-1') then
+  return 0                                            -- replay after a crash: already applied
+end
+local i = 2
+while i &lt;= #ARGV do
+  local op, ev, ctr, rid, meter, qty = ARGV[i], KEYS[tonumber(ARGV[i+1])], KEYS[tonumber(ARGV[i+2])],
+                                       ARGV[i+3], ARGV[i+4], tonumber(ARGV[i+5])
+  local old = tonumber(redis.call('HGET', ev, rid) or '0')
+  local seen = redis.call('HEXISTS', ev, rid) == 1
+  if op == 'add' and not seen then                    -- client retry duplicates are skipped
+    redis.call('HSET', ev, rid, qty); redis.call('HINCRBY', ctr, meter, qty)
+  elseif op == 'set' and seen then                    -- correction: apply the difference
+    redis.call('HSET', ev, rid, qty); redis.call('HINCRBY', ctr, meter, qty - old)
+  elseif op == 'revoke' and seen then
+    redis.call('HSET', ev, rid, 0);   redis.call('HINCRBY', ctr, meter, -old)
+  end                                                 -- not seen (older than 2 h): store writer emits a delta
+  redis.call('EXPIRE', ev, 7200)
+  i = i + 6
+end
+redis.call('SET', KEYS[1], ARGV[1])
+return 1</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>offset check</dt><dd>an aggregator that crashes after the script but before committing its Kafka offset re-reads the batch; the script sees the offset and does nothing. That is exactly-once from at-least-once</dd>
+      <dt>ev hash</dt><dd>remembers each request&rsquo;s quantity for 2 hours: dedup for client retries, and the &ldquo;old value&rdquo; a correction needs</dd>
+      <dt>older corrections</dt><dd>the store writer looks up the old quantity in ClickHouse and produces a <code>delta</code> event the aggregator applies the same way</dd>
+    </dl>
+    <p class="result"><b>So:</b> counters move exactly once per real event, retries and crashes included; the 1 s alert evaluator compares spend with each tenant&rsquo;s budget and fires each threshold once (<code>SET NX</code>).</p>
+  </div>
+  <h4>Dashboard reads (FR-2)</h4>
+  <ol class="steps">
+    <li>The Usage API checks its in-process cache (TTL 1 s &plusmn; 20% jitter so entries do not all expire together).</li>
+    <li>On a miss, <b>singleflight</b>: concurrent requests for the same tenant share one Redis read. A whale watched by 5,000 browser tabs costs each API node one Redis read per second.</li>
+    <li>Redis: <code>HGETALL</code> of the tenant&rsquo;s counter key on its one partition (or the 8 salted partitions for a whale, pipelined) plus the alert list; sum, compute spend, reply with <code>as_of</code>.</li>
+    <li>Staleness: aggregator lag (~0.5 s) + local TTL (&le; 1.2 s) &asymp; under 2 s, inside the 5 s bound. If Redis is slow, serve the last value up to 5 s old (stale-while-revalidate) rather than fail.</li>
+  </ol>
+  <h4>Erasing a tenant&rsquo;s entries (FR-3, DELETE without a request_id)</h4>
+  <p>An admin-scoped <code>DELETE /usage/events/{tenant_id}?period=...</code> produces an <code>erase</code> command. The store writer deletes that tenant&rsquo;s rows for the period (a ClickHouse lightweight delete), the aggregator deletes the tenant&rsquo;s counter and event keys (explicit invalidation), and Usage API caches expire within 1.2 s (bounded TTL). Copies in Kafka and the archive are covered by per-tenant encryption and crypto-shredding (<a href="#multi-tenant-saas--ch13">chapter 13</a>).</p>
+
+  <h3>d) Sizing for every case and the surge</h3>
+  <div class="tbl"><table>
+    <tr><th>Assumption</th><th>Value</th></tr>
+    <tr><td>API Gateway node (Medium)</td><td>~25,000 req/s</td></tr>
+    <tr><td>Ingest API node (Medium)</td><td>~10,000 events/s (validate, one fast Redis read, batched Kafka produce)</td></tr>
+    <tr><td>Usage API node (Medium)</td><td>~20,000 req/s, with ~70% in-process cache hits</td></tr>
+    <tr><td>Aggregator node (Medium)</td><td>~25,000 events/s (batched scripts)</td></tr>
+    <tr><td>Redis node (Medium)</td><td>~100,000 commands/s; ~3 commands per event, 2 per dashboard miss</td></tr>
+    <tr><td>Store writer (Small) / ClickHouse</td><td>~30,000 rows/s per writer in large batches, 60,000/s for two; a 6&times; brownout drops that to ~10,000/s</td></tr>
+    <tr><td>Event size</td><td>~300 B</td></tr>
+  </table></div>
+  <div class="tbl"><table>
+    <tr><th>Quantity</th><th>Case 1 (2,000 R / 400 W)</th><th>Cases 2&ndash;3 (22,000 R / 14,000 W)</th><th>Wave 2 surge (70,000 R / 38,000 W)</th></tr>
+    <tr><td>API Gateway</td><td>2,400 &divide; 25,000 = 0.1 node-eq</td><td>36,000 &divide; 25,000 = 1.44 (24% of 6)</td><td>108,000 &divide; 25,000 = 4.3 (72% of 6)</td></tr>
+    <tr><td>Ingest API</td><td>0.04</td><td>14,000 &divide; 10,000 = 1.4 (23% of 6)</td><td>38,000 &divide; 10,000 = 3.8 (63% of 6)</td></tr>
+    <tr><td>Usage API</td><td>0.1</td><td>22,000 &divide; 20,000 = 1.1 (18% of 6)</td><td>70,000 &divide; 20,000 = 3.5 (58% of 6)</td></tr>
+    <tr><td>Aggregator</td><td>0.02</td><td>14,000 &divide; 25,000 = 0.56 (19% of 3)</td><td>38,000 &divide; 25,000 = 1.5 (51% of 3); still fits on 2 if one dies</td></tr>
+    <tr><td>Redis commands / node</td><td>~600</td><td>(14,000 &times; 3 + 22,000 &times; 30% &times; 2) &divide; 3 = 18,400 (18%)</td><td>(38,000 &times; 3 + 70,000 &times; 30% &times; 2) &divide; 3 = 52,000 (52%)</td></tr>
+    <tr><td>Redis memory</td><td colspan="3">ev hashes for 2 h at baseline: 14,000 &times; 7,200 = 100 M entries &times; ~70 B &asymp; 7 GB; counters and offsets are MBs; the spec&rsquo;s 24 GB working set fits in 39 GB, with room for an hour-long surge</td></tr>
+    <tr><td>Kafka</td><td>0.1 MB/s</td><td>14,000 &times; 300 B = 4.2 MB/s</td><td>11.4 MB/s; 24 partitions &asymp; 1,600 events/s each; a whale sending 15,000/s spreads over 8 salted partitions, ~1,900/s each</td></tr>
+    <tr><td>Store writer</td><td>trivial</td><td>14,000 rows/s of 60,000 (23%)</td><td>38,000 of 60,000 (63%)</td></tr>
+    <tr><td>ClickHouse disk</td><td colspan="3">14,000 &times; 86,400 = 1.2 B rows/day &times; ~30 B compressed &asymp; 36 GB/day; 35 days hot &asymp; 1.3 TB per replica; older months go to the object store</td></tr>
+  </table></div>
+  <p><b>Why the surge needs no autoscaling:</b> all stateless fleets stay under 75% at the surge, and the write side has a 7-day buffer behind it. A 20-second wave is too short for autoscaling to react anyway.</p>
+
+  <h3>e) p99 latency budget and availability</h3>
+  <p>Assumption: latency is measured inside the topology, excluding the public internet.</p>
+  <div class="tbl"><table>
+    <tr><th>Hop (p99)</th><th>POST event</th><th>GET (local hit)</th><th>GET (Redis)</th><th>PATCH / DELETE</th></tr>
+    <tr><td>Load balancer</td><td>2 ms</td><td>2 ms</td><td>2 ms</td><td>2 ms</td></tr>
+    <tr><td>API Gateway (key &rarr; tenant from cache)</td><td>3 ms</td><td>3 ms</td><td>3 ms</td><td>3 ms</td></tr>
+    <tr><td>Service compute</td><td>2 ms</td><td>1 ms</td><td>1 ms</td><td>2 ms</td></tr>
+    <tr><td>Redis (fast dup check / counter read, 8 keys pipelined for a whale)</td><td>2 ms</td><td>&ndash;</td><td>4 ms</td><td>&ndash;</td></tr>
+    <tr><td>Kafka produce, acks=all (cross-AZ)</td><td>12 ms</td><td>&ndash;</td><td>&ndash;</td><td>12 ms</td></tr>
+    <tr><td>Queueing / GC margin</td><td>10 ms</td><td>10 ms</td><td>10 ms</td><td>10 ms</td></tr>
+    <tr><td><b>Total p99</b></td><td><b>31 ms</b></td><td><b>16 ms</b></td><td><b>20 ms</b></td><td><b>29 ms</b></td></tr>
+    <tr><td>Target</td><td colspan="4">&le; 60 ms in cases 2&ndash;7 (120 ms in case 1): met on every path. None of them touches ClickHouse</td></tr>
+  </table></div>
+  <p><b>Availability.</b> Ingest in series (assumed component figures): load balancer 99.99% &times; gateway fleet 99.99% &times; Ingest fleet 99.99% &times; Kafka RF 3 99.99% &asymp; <b>99.96%</b>. Dashboard: load balancer &times; gateway &times; Usage fleet &times; Redis with replica and stale fallback 99.95% &asymp; <b>99.92%</b>. Both &ge; 99.5%.</p>
+
+  <h3>f) Surviving each fault, and covering each FR</h3>
+  <h4>Wave 3: metering store 6&times; compaction brownout</h4>
+  <ol class="steps">
+    <li><b>Nothing on a request path notices.</b> POST writes Kafka; GET reads Redis; PATCH/DELETE write Kafka. The store is reached only by the store writer, in its own consumer group, so its lag cannot slow the aggregator (that is FR-4&rsquo;s &ldquo;isolate&rdquo;).</li>
+    <li><b>The store writer slows down and Kafka buffers.</b> Capacity falls from 60,000 to ~10,000 rows/s. At baseline the backlog grows (14,000 &minus; 10,000) &times; 20 s = <b>80,000 rows</b>, and drains afterwards at 60,000 &minus; 14,000 = 46,000/s spare: under 2 s. Worst case, brownout during the surge: (38,000 &minus; 10,000) &times; 20 = <b>560,000 rows</b>, drained at 46,000/s in about 12 s. Seven days of retention is billions of events of buffer.</li>
+    <li><b>The writer does not make it worse.</b> It keeps inserting a couple of large batches per second (never many small inserts, which create more parts to merge) and backs off exponentially when insert latency rises; a circuit breaker pauses it if inserts start failing. The nightly reconciler skips a run if the store is degraded.</li>
+    <li><b>If the browned-out &ldquo;store&rdquo; were Redis instead.</b> Ingest skips the dup check after 5 ms; dashboards serve values up to 5 s old (allowed by the consistency model); the aggregator&rsquo;s batches simply take longer, with Kafka holding the rest.</li>
+    <li><b>Arithmetic of the wave.</b> (22,000 + 14,000) &times; 20 s = 720,000 requests; 0.5% = 3,600 allowed failures. Expected failures from the brownout: zero, because no request waits on the store.</li>
+  </ol>
+  <div class="tbl"><table>
+    <tr><th>Other fault</th><th>What happens</th></tr>
+    <tr><td>Wave 2 surge with whale skew</td><td>Whale salted over 8 partitions and 3 aggregators; dashboards absorbed by 1 s local caches + singleflight; ingest at 63%</td></tr>
+    <tr><td>Aggregator node dies</td><td>Its partitions rebalance to the other two (fit at 76% of peak); re-read batches are no-ops thanks to the offset check</td></tr>
+    <tr><td>Redis primary dies</td><td>Replica promoted in seconds; counters replicated asynchronously may miss the last batch, so the aggregator re-applies from its last committed Kafka offset, and the offset key makes that exact (if the offset key was lost too, it rebuilds that partition&rsquo;s counters from ClickHouse plus the Kafka tail)</td></tr>
+    <tr><td>Kafka broker dies</td><td>RF 3, <code>min.insync.replicas=2</code>: produce continues; a few seconds of slower requests during leader election</td></tr>
+    <tr><td>AZ lost</td><td>Kafka and ClickHouse keep a quorum / a replica; 4 of 6 nodes in each stateless fleet still cover baseline easily</td></tr>
+  </table></div>
+  <h4>FR mapping</h4>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>How it is satisfied</th></tr>
+    <tr><td>FR-1 <code>POST /usage/events</code></td><td>Gateway resolves tenant; Ingest produces to Kafka with <code>acks=all</code> (never dropped), key <code>tenant_id</code> (salted for whales); idempotent by <code>(tenant_id, request_id)</code> at three levels: best-effort seen key, aggregator ev hash + offset check, store dedup key</td></tr>
+    <tr><td>FR-2 <code>GET /usage/{tenant_id}</code></td><td>In-process cache (1 s jittered TTL, singleflight) over Redis counters; spend computed from counters &times; prices; alerts fired once per threshold by the 1 s evaluator; staleness under 2 s, at most 5 s</td></tr>
+    <tr><td>FR-3 <code>PATCH</code> &amp; <code>DELETE /usage/events/{tenant_id}</code></td><td>Commands on the same Kafka key, ordered after the original; aggregator applies the difference (explicit counter update); store keeps the newest version / tombstone; tenant erase deletes rows and keys; local caches expire within 1.2 s (bounded TTL)</td></tr>
+    <tr><td>FR-4 buffer bursts, isolate brownouts</td><td>Kafka with 7-day retention buffers any burst; store writer in its own consumer group with batching, backoff and a breaker; no request path touches the store</td></tr>
+  </table></div>
+
+  <h3>g) Cost: under $8,200 a month, with HLD Arena&rsquo;s own price list</h3>
+  <p>HLD Arena prices the drawing with its published formula (<a href="https://www.hldarena.com/rules">rules page</a>): <b>Total = &Sigma;(component cost) + network egress</b>. Only the tier per box and the average RPS are our assumptions.</p>
+  <div class="tbl"><table>
+    <tr><th>Box</th><th>Tier and count (tier = our assumption)</th><th>Arena formula</th><th>Monthly</th></tr>
+    <tr><td>Client &times; 2</td><td>external</td><td>free</td><td>$0</td></tr>
+    <tr><td>DNS</td><td>Small, 1 anycast node</td><td>$25 flat</td><td>$25</td></tr>
+    <tr><td>Load Balancer</td><td>Medium &times; 2</td><td>$80 &times; 2</td><td>$160</td></tr>
+    <tr><td>API Gateway</td><td>Medium &times; 6</td><td>$115 &times; 6</td><td>$690</td></tr>
+    <tr><td>Service: Ingest API</td><td>Medium &times; 6</td><td>$95 &times; 6</td><td>$570</td></tr>
+    <tr><td>Service: Usage API</td><td>Medium &times; 6</td><td>$95 &times; 6</td><td>$570</td></tr>
+    <tr><td>Service: Aggregator</td><td>Medium &times; 3</td><td>$95 &times; 3</td><td>$285</td></tr>
+    <tr><td>Service: Store writer</td><td>Small &times; 2</td><td>$45 &times; 2</td><td>$90</td></tr>
+    <tr><td>Queue / Stream</td><td>Medium, 3 brokers, 24 partitions, 2 replicas</td><td>$135 &times; max(3, &lceil;24/8&rceil; = 3) &times; (1 + min(2, 2))</td><td>$1,215</td></tr>
+    <tr><td>Cache</td><td>Medium &times; 3 nodes of 13 GB (39 GB), 1 replica each</td><td>($145 &times; 3 + (39 &minus; 24) GB &times; $3) &times; (1 + 1)</td><td>$960</td></tr>
+    <tr><td>SQL DB (ClickHouse)</td><td>Medium, 1 shard, 1 replica</td><td>$245 &times; 1 &times; (1 + 1) &times; 1</td><td>$490</td></tr>
+    <tr><td>Lock / Consensus</td><td>Small &times; 3</td><td>$55 &times; 3</td><td>$165</td></tr>
+    <tr><td>Object Store</td><td>Small &times; 1</td><td>$35</td><td>$35</td></tr>
+    <tr><td>Subtotal</td><td></td><td></td><td>$5,255</td></tr>
+    <tr><td>Multi-AZ</td><td>boxes with redundancy 1.05&times;; the single Object Store counts as standalone Multi-AZ 1.30&times;; DNS counted single-AZ (assumed)</td><td>($5,255 &minus; $25 &minus; $35) &times; 1.05 + $35 &times; 1.30 + $25</td><td>$5,525</td></tr>
+    <tr><td>Egress</td><td>average goodput 36,000 RPS (assumed = baseline), no CDN</td><td>3.6 &times; $55 per 10K RPS</td><td>$198</td></tr>
+    <tr><td><b>Total</b></td><td></td><td></td><td><b>$5,723</b> (headroom $2,477)</td></tr>
+  </table></div>
+  <ul>
+    <li><b>The partition trap.</b> With 96 partitions the queue would be billed $135 &times; &lceil;96/8&rceil; = 12 &times; 3 = $4,860 and the total would be ~$9,550, over the cap. 24 partitions give 8 per aggregator, plenty, and the salted whale still spreads over 8 of them.</li>
+    <li><b>B4 rewards efficiency, not just passing.</b> The headroom is not spent for its own sake. If we needed more safety, the best uses are a second store shard ($490 more) for faster brownout recovery, or Large Redis nodes for a longer surge.</li>
+    <li><b>Cheaper still, if we had to:</b> a Small queue tier ($540, if it carries 11 MB/s), fold the gateway&rsquo;s key lookup into the services (&minus;$690 &times; 1.05), or auto-scale the Usage API from 4 nodes (+25% burst pool: $95 &times; 4 &times; 1.25 = $475 instead of $570).</li>
+    <li><b>Do not cut</b> Kafka replicas (events could then be lost, failing &ldquo;never dropped&rdquo;) or the store replica (invoices depend on it).</li>
+  </ul>
+
+  <h3>h) Design write-up (ready to paste)</h3>
+  <pre><code>### Architecture
+Client (tenant API servers posting usage; dashboards reading spend) -&gt; DNS (small, 1 anycast
+node) -&gt; Load Balancer (medium x2, L7 across 3 AZs) -&gt; API Gateway (medium x6: API key to
+tenant_id from cache, route/tenant check, per-tenant rate limits on dashboard reads only,
+never on usage events). Service "Ingest API" (medium x6) produces every event to
+Queue / Stream (Kafka, medium, 3 brokers, RF 3 = 2 replicas, min.insync.replicas=2,
+acks=all, 7-day retention, topic usage with 24 partitions, key tenant_id, or tenant_id#salt
+with salt = crc32(request_id) mod 8 for whale tenants) and replies 202 after the ack.
+Service "Aggregator" (medium x3, consumer group A) applies each partition batch to the
+Cache (Redis, medium, 3 nodes x 13 GB + 1 replica each, keys hash-tagged by partition)
+in one Lua script guarded by the batch's Kafka offset, and fires spend alerts.
+Service "Usage API" (medium x6) serves dashboards from a 1 s jittered in-process cache
+with singleflight over Redis. Service "Store writer" (small x2, consumer group B) batches
+events into SQL DB (ClickHouse, medium, 1 shard + 1 replica, ReplacingMergeTree keyed
+(tenant_id, period, request_id, meter)), coordinated by Lock / Consensus (ClickHouse
+Keeper, small x3), runs nightly reconciliation, and archives months older than 35 days
+to the Object Store (small x1). No CDN, no NoSQL, no search index.
+
+### FR-1 POST /usage/events
+The gateway resolves the tenant; the Ingest API produces the event with acks=all so an
+accepted event is on two brokers in two AZs and is never dropped. Idempotency on
+(tenant_id, request_id): a best-effort Redis seen-key (set only after the ack), the
+aggregator's 2-hour event hash plus offset check, and the store's dedup key.
+
+### FR-2 GET /usage/{tenant_id}
+The Usage API reads its 1 s jittered local cache, then Redis counters for the tenant's
+partition (8 pipelined keys for a whale), computes spend from prices, and returns the
+alert list. Staleness is under 2 s (aggregator lag + TTL), within the 5 s bound; if Redis
+is slow it serves values up to 5 s old instead of failing.
+
+### FR-3 PATCH and DELETE /usage/events/{tenant_id}
+Corrections and revocations are produced on the same Kafka key, so they are ordered
+after the original event. The aggregator applies the difference to the counters
+(explicit invalidation); the store writer writes a newer row version or tombstone.
+A tenant erase deletes store rows and Redis keys; local caches expire within 1.2 s.
+
+### FR-4 Buffer bursts and isolate 6x compaction brownouts
+Kafka's 7-day log buffers any burst. Only the store writer, in its own consumer group,
+touches ClickHouse; it batches, backs off and has a circuit breaker. A 6x brownout at
+baseline backs up 80,000 rows that drain in under 2 s; during the surge 560,000 rows
+drain in about 12 s. No request path waits on the store.
+
+### Sizing
+Baseline 22k R / 14k W: gateway 24%, ingest 23%, usage 18%, aggregator 19%, Redis 18%.
+Surge 70k R / 38k W: gateway 72%, ingest 63%, usage 58%, aggregator 51%, Redis 52%.
+24 GB working set in 39 GB of Redis. ClickHouse ~36 GB/day compressed, 35 days hot.
+
+### Latency and availability
+p99: POST 31 ms, GET 16-20 ms, PATCH/DELETE 29 ms (SLO 60 ms). Availability ~99.96%
+ingest, ~99.92% dashboard (target 99.5%).
+
+### Cost (HLD Arena price list)
+DNS 25; LB medium x2 160; gateway medium x6 690; ingest medium x6 570; usage medium x6
+570; aggregator medium x3 285; store writer small x2 90; queue medium
+135 x max(3, ceil(24/8)) x 3 = 1,215; cache (145 x 3 + 15 GB x $3) x 2 = 960; ClickHouse
+245 x 1 x 2 = 490; Keeper small x3 165; object store small 35. Subtotal 5,255; Multi-AZ
+=&gt; 5,525; egress 3.6 x $55 = 198 (36k avg RPS). Total ~$5,723/month, under $8,200.</code></pre>
+</section>
+
+
+<section class="chapter" id="multi-tenant-saas--ch17" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">17</div><div class="ch-label">Interview</div><h2>Interview playbook</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>A 45-minute plan</li><li>What to draw first</li><li>Twelve follow-ups with model answers, including all six from the handbook</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/multi-tenant-saas/#follow-up-questions">Read · HLD 8.42 Follow-up Questions</a></div>
+  <div class="tbl"><table>
+    <tr><th>Minutes</th><th>What you do</th><th>What you say or draw</th></tr>
+    <tr><td>0&ndash;5</td><td>Clarify</td><td>Greenfield? Pricing model, compliance, residency, noisy-neighbour guarantee, customisation</td></tr>
+    <tr><td>5&ndash;10</td><td>Estimate</td><td>50 K tenants, 5 M users, 14 K sustained / 50 K peak req/s, 7 K metering events/s, 220 B/year, 200,000&times; size spread, 99.5% router cache</td></tr>
+    <tr><td>10&ndash;15</td><td>API + data</td><td>Tenant CRUD, usage, 202 deletion; JWT &rarr; X-Tenant-Id &rarr; SET LOCAL; RLS policy</td></tr>
+    <tr><td>15&ndash;25</td><td>Architecture</td><td>Edge &rarr; tenant router &rarr; quota &rarr; pool / bridge / silo; Kafka &rarr; ClickHouse &rarr; reconciler &rarr; Stripe; control plane</td></tr>
+    <tr><td>25&ndash;38</td><td>Deep dives (pick 2&ndash;3)</td><td>Isolation spectrum + promotion; layered noisy-neighbour defences; exactly-once metering; onboarding state machine</td></tr>
+    <tr><td>38&ndash;45</td><td>Security, failures, trade-offs</td><td>Leak response, crypto-shredding, poisoned router cache, 10&times;/100&times; cells</td></tr>
+  </table></div>
+  <div class="note interview"><span class="k">What to draw first</span><p>Draw the tenant router in the middle with three databases to its right labelled pool (RLS), bridge (schema) and silo (dedicated), and an arrow labelled &ldquo;promote&rdquo; running from pool to silo. Then write the safety rule under it: &ldquo;tenant_id from the signed JWT, enforced by the database&rdquo;. Add the Kafka metering line below. Everything else hangs off those two pictures.</p></div>
+  <h3>Follow-up questions</h3>
+  <details class="q"><summary>1. Migrate a tenant from pool to silo with zero downtime.</summary><div><p>Dual-write to both; backfill history; verify row counts and checksums; cut reads over by flipping the shard map (shadow-read the pool for validation); stop pool writes; clean up. Shopify&rsquo;s Pod Mover does a whole pod in under a minute.</p></div></details>
+  <details class="q"><summary>2. &ldquo;My users can see another tenant&rsquo;s data.&rdquo; Incident response?</summary><div><p>Revoke sessions for both tenants; find the leaking query, cache key or job in audit logs; measure tenants, rows and time window; notify the supervisory authority within 72 hours (GDPR Art. 33) and affected people without undue delay (Art. 34); root-cause the class of bug (RLS off, cache key without tenant, job without context).</p></div></details>
+  <details class="q"><summary>3. What does a pool tenant cost compared with a silo tenant?</summary><div><p>About $0.50 vs $200 a month: 400&times;. That gap is the pricing page: a $5,000/month enterprise tier pays for a silo; a free tier cannot.</p></div></details>
+  <details class="q"><summary>4. Add per-tenant SAML/OIDC SSO without complicating the pool.</summary><div><p>Enterprise admins configure their IdP; at login, resolve the tenant from email domain or subdomain and redirect to that IdP; pool tenants use built-in auth. The router handles both paths, and the resulting session carries the same tenant claim.</p></div></details>
+  <details class="q"><summary>5. A holding company with subsidiaries?</summary><div><p>A tree of orgs: billing rolls up to the parent, data stays isolated per child (each its own <code>tenant_id</code>), cross-child access needs explicit grants.</p></div></details>
+  <details class="q"><summary>6. How does crypto-shredding meet GDPR erasure?</summary><div><p>Encrypt each tenant&rsquo;s data with a tenant data key under a KMS master key; destroy the data key on erasure. Ciphertext in Kafka, S3 logs and backups becomes unrecoverable. Offer BYOK for enterprise. Erasure &ldquo;without undue delay&rdquo; is commonly read as 30 days.</p></div></details>
+  <details class="q"><summary>7. Subdomain, header or custom-domain routing?</summary><div><p>Subdomains (<code>acme.saas.com</code>) for browser-facing B2B apps: clean cookies and CORS, but DNS and certificates per subdomain. A header (<code>X-Tenant-Id</code>) for API-first products. Custom domains as an enterprise upsell. In every case the trusted source of the tenant is the signed token, checked against the route.</p></div></details>
+  <details class="q"><summary>8. How do you prove isolation works?</summary><div><p>Automated cross-tenant tests in CI: log in as tenant A and attempt every read and write against tenant B&rsquo;s IDs; all must return nothing or 403. A test that runs a query with no tenant context must error. Lint for tables without RLS policies and cache keys without a tenant prefix.</p></div></details>
+  <details class="q"><summary>9. An EU tenant must keep data in the EU. What changes?</summary><div><p>Region is a tenant attribute in the control plane; the router sends the tenant only to EU data planes; metering, backups, logs and support tooling for that tenant stay in the EU too (or are encrypted with an EU-held key). Cross-region replication is disabled for them.</p></div></details>
+  <details class="q"><summary>10. How do you attribute infrastructure cost per tenant in the pool?</summary><div><p>Meter resource use per tenant (request count, CPU time, rows scanned, bytes stored) through the same tenant-tagged pipeline, then allocate shared cluster cost proportionally. Silo tenants are attributed directly. This also feeds the promotion trigger (CPU &gt; 30% of the cluster).</p></div></details>
+  <details class="q"><summary>11. Metering must never drop events, but the metering database is slow. Design for it.</summary><div><p>Make the durable log the system of record: acknowledge after a replicated append, and let a separate consumer write the database at its own pace with batching and backoff. Serve dashboards from counters maintained by another consumer. That is the HLD-211 solution in <a href="#multi-tenant-saas--ch16">chapter 16</a>.</p></div></details>
+  <details class="q"><summary>12. A schema change must reach 500 tenant shards. How?</summary><div><p>Expand-contract: add the column (nullable), deploy code that writes both, backfill shard by shard, deploy code that reads the new column, then drop the old. Each shard can be at any step without breaking the app.</p></div></details>
+</section>
+
+
+<section class="chapter" id="multi-tenant-saas--timeline" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">A</div><div class="ch-label">Appendix</div><h2>Sources, part by part</h2></div>
+  <p>Every source used for this page, section by section, with where each part is covered. This lesson has no videos.</p>
+  <div class="vtools"><span>1 case study · 1 practice problem · 0 videos</span></div>
+  <div class="vids">
+  <details class="vdet" style="--hue:var(--c9)">
+    <summary><span class="vnum">1</span><span class="vtitle"><b>8.42 Design a Multi-Tenant SaaS Platform</b><small>HLD Handbook · case study · CC BY-SA 4.0 · reading</small></span></summary>
+    <div class="vbody">
+      <p>A platform for 50,000 tenants with tiered SLAs, metered billing, noisy-neighbour containment and zero cross-tenant leakage: pool/bridge/silo isolation with Postgres RLS, tenant routing, quotas and governor limits, exactly-once metering into Stripe, onboarding state machines, Shopify pods, Salesforce, Atlassian TCS, Slack cells and crypto-shredding.</p>
+      <p class="vk">Key takeaways</p>
+      <ul><li>Tenancy is a spectrum; run all three models and price them</li><li>Tenant context is a safety property, enforced in the database</li><li>Metering is billing: idempotency plus reconciliation</li><li>Layer noisy-neighbour defences; plan promotion early</li><li>Crypto-shred append-only stores</li></ul>
+      <div class="tbl"><table><tr><th>Section</th><th>What it covers</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/multi-tenant-saas/#learning-objectives">Learning Objectives</a></td><td>Isolation tiers, tenant_id propagation, metering, quotas, promotion, crypto-shredding</td><td><a href="#multi-tenant-saas--ch1">Ch 1</a>&ndash;<a href="#multi-tenant-saas--ch13">13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/multi-tenant-saas/#intuition">Intuition</a></td><td>Isolation, economics, billing; tenancy is a spectrum</td><td><a href="#multi-tenant-saas--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/multi-tenant-saas/#clarifying-questions">Clarifying Questions</a></td><td>Greenfield, pricing, compliance, residency, noisy-neighbour guarantee, customisation</td><td><a href="#multi-tenant-saas--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/multi-tenant-saas/#functional-requirements">Functional / Non-Functional Requirements</a></td><td>Five FRs; 50 K tenants, 50 K/14 K req/s, latency, tiered availability, billing accuracy, isolation</td><td><a href="#multi-tenant-saas--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/multi-tenant-saas/#capacity-estimation">Capacity Estimation</a></td><td>Seven-row table; Pareto, 10 : 1, 99.5% router cache</td><td><a href="#multi-tenant-saas--ch4">Ch 4</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/multi-tenant-saas/#api-design">API Design</a></td><td>Five endpoints; context propagation</td><td><a href="#multi-tenant-saas--ch5">Ch 5</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/multi-tenant-saas/#data-model">Data Model</a></td><td>tenants table, RLS policy, ER diagram</td><td><a href="#multi-tenant-saas--ch6">Ch 6</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/multi-tenant-saas/#high-level-architecture">High-Level Architecture</a></td><td>Diagram; write, read and async paths</td><td><a href="#multi-tenant-saas--ch7">Ch 7</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/multi-tenant-saas/#tenant-isolation-pool-bridge-and-silo-in-one-platform">Tenant isolation</a></td><td>Pool, bridge, silo; tier mapping; promotion</td><td><a href="#multi-tenant-saas--ch8">Ch 8</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/multi-tenant-saas/#noisy-neighbor-containment">Noisy-neighbor containment</a></td><td>Rate limits, pool quotas, timeouts, governor limits, cells</td><td><a href="#multi-tenant-saas--ch9">Ch 9</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/multi-tenant-saas/#metering-pipeline-and-exactly-once-billing">Metering pipeline</a></td><td>Sequence, Stripe identifier, rate limits, reconciliation, timestamp window</td><td><a href="#multi-tenant-saas--ch10">Ch 10</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/multi-tenant-saas/#tenant-onboarding-as-a-state-machine">Tenant onboarding</a></td><td>State machine; pool vs silo provisioning time</td><td><a href="#multi-tenant-saas--ch11">Ch 11</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/multi-tenant-saas/#real-world-example">Real-World Example</a></td><td>Shopify pods, Salesforce comparison</td><td><a href="#multi-tenant-saas--ch12">Ch 12</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/multi-tenant-saas/#trade-offs">Trade-offs</a></td><td>Seven-row table; pool vs silo is not a one-time choice</td><td><a href="#multi-tenant-saas--ch15">Ch 15</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/multi-tenant-saas/#scaling-and-failure-modes">Scaling and Failure Modes</a></td><td>10&times;/100&times;/1000&times;; leak, poisoned cache, billing drift</td><td><a href="#multi-tenant-saas--ch14">Ch 14</a>, <a href="#multi-tenant-saas--ch12">Ch 12</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/multi-tenant-saas/#common-pitfalls">Common Pitfalls</a></td><td>Six warnings</td><td><a href="#multi-tenant-saas--ch15">Ch 15</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/multi-tenant-saas/#follow-up-questions">Follow-up Questions</a></td><td>Migration, leak response, unit cost, SSO, nested tenancy, crypto-shredding</td><td><a href="#multi-tenant-saas--ch13">Ch 13</a>, <a href="#multi-tenant-saas--ch17">Ch 17</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/multi-tenant-saas/#exercise">Exercise</a></td><td>Noisy-neighbour detection and response</td><td><a href="#multi-tenant-saas--ch9">Ch 9</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/multi-tenant-saas/#key-takeaways">Key Takeaways</a></td><td>Six takeaways</td><td><a href="#multi-tenant-saas--ch15">Ch 15</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/multi-tenant-saas/#flashcards">Flashcards</a></td><td>Ten flashcards</td><td><a href="#multi-tenant-saas--quiz">Appendix C</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/multi-tenant-saas/#further-reading">Further Reading / References</a></td><td>Primary sources</td><td><a href="#multi-tenant-saas--refs">Appendix D</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+  <details class="vdet" style="--hue:var(--c4)">
+    <summary><span class="vnum">2</span><span class="vtitle"><b>HLD-211 SaaS Usage-Based API Metering &amp; Spend Aggregator</b><small>HLD Arena · Medium · Messaging &amp; Queues · 1,000 points · practice problem</small></span></summary>
+    <div class="vbody">
+      <p>A high-throughput metering pipeline counting billable tokens and compute units per tenant while serving real-time billing dashboards. Solved in <a href="#multi-tenant-saas--ch16">chapter 16</a> with our own design (not the paid editorial).</p>
+      <p class="vk">Spec items</p>
+      <div class="tbl"><table><tr><th>Item</th><th>Content</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/api-usage-metering">Summary</a></td><td>Usage metering pipeline + billing dashboard</td><td><a href="#multi-tenant-saas--ch16">Ch 16 a</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/api-usage-metering">Consistency</a></td><td>Dashboard rollup &lt; 5 s; events never dropped</td><td><a href="#multi-tenant-saas--ch16">Ch 16 c, f</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/api-usage-metering">Companies</a></td><td>Amazon, Stripe, OpenAI</td><td><a href="#multi-tenant-saas--ch16">Ch 16 a</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/api-usage-metering">FR-1 to FR-4</a></td><td>Idempotent ingest, consumption + alerts, PATCH/DELETE with invalidation, burst buffering + brownout isolation</td><td><a href="#multi-tenant-saas--ch16">Ch 16 c, f</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/api-usage-metering">Sample cases 1&ndash;3</a></td><td>Smoke 2,000 R / 400 W (p99 120 ms); baseline 22,000 R / 14,000 W (p99 60 ms); budget gate &le; $8,200/month; all &ge; 99.5%</td><td><a href="#multi-tenant-saas--ch16">Ch 16 b, d, e, g</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/api-usage-metering">Scale, SLO, budget</a></td><td>22k/14k baseline, 70k/38k surge, 24 GB working set, enterprise skew, p99 60 ms, $8,200</td><td><a href="#multi-tenant-saas--ch16">Ch 16 a, d, g</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/api-usage-metering">Waves and hidden cases 4&ndash;7</a></td><td>Continuous metering, 108k batch-inference surge, 6&times; compaction brownout</td><td><a href="#multi-tenant-saas--ch16">Ch 16 b, f</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/api-usage-metering">Hints</a></td><td>Cache/autoscale for read skew; singleflight + jittered TTLs; salted tenant_id with Multi-AZ replicas</td><td><a href="#multi-tenant-saas--ch16">Ch 16 c, d</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/api-usage-metering">Related</a></td><td>HLD-221, HLD-216, HLD-236</td><td><a href="#multi-tenant-saas--ch16">Ch 16 a</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/rules">Rules page</a></td><td>60/40 rubric (A1&ndash;A5, B1&ndash;B5), verdict codes, hint penalty, cost formula</td><td><a href="#multi-tenant-saas--ch16">Ch 16 b, g</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+  </div>
+</section>
+
+
+<section class="chapter" id="multi-tenant-saas--words" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">B</div><div class="ch-label">Appendix</div><h2>Word list</h2></div>
+  <dl class="glossary">
+    <dt>BYOK</dt><dd>Bring your own key: the customer&rsquo;s KMS holds the master key.</dd>
+    <dt>Bridge</dt><dd>Isolation model with one schema per tenant in a shared database.</dd>
+    <dt>Cell / pod</dt><dd>A complete, independent stack serving a subset of tenants.</dd>
+    <dt>Consumer group</dt><dd>A set of Kafka consumers sharing a topic&rsquo;s partitions; separate groups read independently.</dd>
+    <dt>Control plane</dt><dd>Systems that manage tenants: signup, config, billing, shard map.</dd>
+    <dt>Crypto-shredding</dt><dd>Erasing data by destroying its only decryption key.</dd>
+    <dt>Dual-write</dt><dd>Writing to old and new locations during a migration.</dd>
+    <dt>Exactly-once</dt><dd>At-least-once delivery plus deduplication: each event counts once.</dd>
+    <dt>Expand-contract</dt><dd>A migration in reversible steps: add, dual-write, backfill, switch, drop.</dd>
+    <dt>FORCE ROW LEVEL SECURITY</dt><dd>Makes RLS apply even to the table owner.</dd>
+    <dt>Governor limits</dt><dd>Salesforce&rsquo;s per-transaction caps checked before execution.</dd>
+    <dt>Idempotency key / identifier</dt><dd>A unique ID that makes a retried operation a no-op.</dd>
+    <dt>JWT claim</dt><dd>A field inside a signed token, such as <code>tenant_id</code>.</dd>
+    <dt>Metering</dt><dd>Counting billable usage per tenant.</dd>
+    <dt>Noisy neighbour</dt><dd>A tenant whose load degrades others on shared resources.</dd>
+    <dt>pgbouncer</dt><dd>A PostgreSQL connection pooler.</dd>
+    <dt>Pod Mover</dt><dd>Shopify&rsquo;s tool that moves a pod between data centres in under a minute.</dd>
+    <dt>Pool</dt><dd>Isolation model with shared tables protected by RLS.</dd>
+    <dt>Promotion</dt><dd>Moving a tenant towards silo isolation.</dd>
+    <dt>Reconciliation</dt><dd>Comparing independent totals and alerting on drift.</dd>
+    <dt>ReplacingMergeTree</dt><dd>ClickHouse engine that collapses rows with the same sorting key.</dd>
+    <dt>RLS</dt><dd>Row-level security: database-enforced row filters per session.</dd>
+    <dt>SET LOCAL</dt><dd>A PostgreSQL setting that lasts only for the current transaction.</dd>
+    <dt>Silo</dt><dd>Isolation model with dedicated infrastructure per tenant.</dd>
+    <dt>Singleflight</dt><dd>Merging concurrent identical requests into one backend call.</dd>
+    <dt>Sorting Hat</dt><dd>Shopify&rsquo;s router that pins each request to one pod.</dd>
+    <dt>Statement timeout</dt><dd>Maximum run time of one SQL statement.</dd>
+    <dt>Tenant</dt><dd>One customer organisation.</dd>
+    <dt>Tenant context</dt><dd>The tenant identity carried through every hop of a request or job.</dd>
+    <dt>Token bucket</dt><dd>Rate limiter refilled at a fixed rate, one token per request.</dd>
+    <dt>Whale</dt><dd>A very large tenant.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="multi-tenant-saas--quiz" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">C</div><div class="ch-label">Appendix</div><h2>Check yourself</h2></div>
+  <details class="q"><summary>Name the three isolation models and where each fits.</summary><div><p>Pool (shared DB, <code>tenant_id</code> + RLS) for free/standard; bridge (schema per tenant) for pro/team; silo (dedicated infrastructure) for enterprise. A mature SaaS runs all three at once.</p></div></details>
+  <details class="q"><summary>How does Postgres RLS enforce isolation in the pool?</summary><div><p>A policy <code>USING (tenant_id = current_setting('app.tenant_id')::uuid)</code> filters every query; the app runs <code>SET LOCAL app.tenant_id</code> per transaction; <code>FORCE ROW LEVEL SECURITY</code> stops the owner bypassing it; <code>WITH CHECK</code> blocks writing rows into another tenant.</p></div></details>
+  <details class="q"><summary>Why is cross-tenant leakage the cardinal sin?</summary><div><p>It exposes another customer&rsquo;s data: an immediate SOC 2 finding, contract termination and possible regulatory action. Defend in layers: RLS, middleware context, tenant-prefixed cache keys, cross-tenant tests.</p></div></details>
+  <details class="q"><summary>How does Stripe&rsquo;s meter event API support exactly-once billing?</summary><div><p>Each event carries an <code>identifier</code>; a retry with the same identifier is dropped. Without one, retries after timeouts double-count.</p></div></details>
+  <details class="q"><summary>What is crypto-shredding and when do you use it?</summary><div><p>Encrypt each tenant&rsquo;s data with its own key and destroy the key to erase. Use it where physical deletion is impractical: Kafka, S3 logs, backups.</p></div></details>
+  <details class="q"><summary>How do Shopify&rsquo;s pods stop noisy neighbours?</summary><div><p>Each pod is a fully isolated set of datastores for a subset of shops, with no cross-pod runtime calls; the Sorting Hat pins each request to one pod.</p></div></details>
+  <details class="q"><summary>What are Salesforce&rsquo;s governor limits?</summary><div><p>Per transaction: at most 100 SOQL queries, 50,000 rows in total, 10,000 ms CPU; work estimated to exceed them is refused before it runs.</p></div></details>
+  <details class="q"><summary>When should a tenant be promoted from pool towards silo?</summary><div><p>When it uses more than 30% of the shared cluster&rsquo;s CPU, exceeds 1 TB of data, or signs a contract needing compliance isolation. Promote with dual-write, backfill, verify, cut over, clean up.</p></div></details>
+  <details class="q"><summary>How did Atlassian&rsquo;s Tenant Context Service reach six nines?</summary><div><p>In-process sidecar caches (&gt;99.5% hits, ~11 &micro;s p50) with background refresh, cross-region dual-send on miss, poisoned-cache detection via 200/404 ratios and content-check keys, and key gossip for pre-warming.</p></div></details>
+  <details class="q"><summary>What billing drift is acceptable, and what does it cost at $100 M ARR?</summary><div><p>Under 0.01% per period. 0.01% of $100 M is $10,000 a year (the handbook writes $10K/month); 0.1% would be $100,000 a year. Nightly reconciliation alerts above the threshold.</p></div></details>
+  <details class="q"><summary>Work it: router cache hit rate 99.5% vs 90% at 50,000 req/s.</summary><div><p>Misses: 250/s vs 5,000/s. Twenty times more load on the tenant database, which is why a cold router cache can be an outage.</p></div></details>
+  <details class="q"><summary>In HLD-211, why does the 6&times; compaction brownout cause no failed requests?</summary><div><p>No request path touches the store. Ingest appends to Kafka, dashboards read Redis, corrections go through Kafka. Only the store writer slows; at baseline 80,000 rows back up and drain in under 2 s.</p></div></details>
+  <details class="q"><summary>In HLD-211, how are counters exactly-once when the aggregator can crash and re-read?</summary><div><p>Each batch is applied in one Lua script that first compares the batch&rsquo;s last Kafka offset with the stored applied offset; a replay is a no-op. Within a batch, a 2-hour per-request hash skips client retry duplicates and supplies old values for corrections.</p></div></details>
+  <details class="q"><summary>In HLD-211, why 24 Kafka partitions and not 96?</summary><div><p>HLD Arena bills a queue at unit &times; max(instances, &lceil;partitions/8&rceil;) &times; (1 + replicas). 96 partitions would cost $4,860 and break the $8,200 budget; 24 cost $1,215 and still give each of the 3 aggregators 8 partitions.</p></div></details>
+</section>
+
+
+<section class="chapter" id="multi-tenant-saas--refs" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">D</div><div class="ch-label">Appendix</div><h2>References</h2></div>
+  <ol class="refs">
+    <li><a href="https://hld.handbook.academy/curriculum/case-studies/multi-tenant-saas/">8.42 Design a Multi-Tenant SaaS Platform</a><small>HLD Handbook · case study (CC BY-SA 4.0) · source of chapters 1&ndash;15, 17</small></li>
+    <li><a href="https://www.hldarena.com/problems/api-usage-metering">HLD-211 SaaS Usage-Based API Metering &amp; Spend Aggregator</a><small>HLD Arena · practice problem · chapter 16</small></li>
+    <li><a href="https://www.hldarena.com/rules">Evaluation Rules, Marks Distribution &amp; Costing Price</a><small>HLD Arena rules page · rubric, verdicts and the cost formula used in chapter 16</small></li>
+    <li><a href="https://docs.aws.amazon.com/whitepapers/latest/saas-tenant-isolation-strategies/introduction.html">SaaS Tenant Isolation Strategies</a><small>AWS whitepaper · cited by the handbook</small></li>
+    <li><a href="https://docs.aws.amazon.com/whitepapers/latest/saas-tenant-isolation-strategies/pool-isolation.html">Pool isolation</a><small>AWS whitepaper · cited by the handbook</small></li>
+    <li><a href="https://aws.amazon.com/solutions/guidance/multi-tenant-architectures-on-aws/">Guidance for Multi-Tenant Architectures on AWS</a><small>AWS · cited by the handbook</small></li>
+    <li><a href="https://docs.aws.amazon.com/whitepapers/latest/multi-tenant-saas-storage-strategies/multitenancy-on-rds.html">Multitenancy on Amazon RDS</a><small>AWS whitepaper · cited by the handbook</small></li>
+    <li><a href="https://docs.aws.amazon.com/prescriptive-guidance/latest/saas-multitenant-managed-postgresql/rls.html">Row-level security recommendations</a><small>AWS Prescriptive Guidance · cited by the handbook</small></li>
+    <li><a href="https://www.postgresql.org/docs/current/ddl-rowsecurity.html">Row Security Policies</a><small>PostgreSQL documentation · cited by the handbook</small></li>
+    <li><a href="https://propelius.tech/blogs/multi-tenant-database-isolation-postgresql-rls-schema/">Row-Level Security vs Schema-per-Tenant in PostgreSQL</a><small>Propelius · cited by the handbook</small></li>
+    <li><a href="https://shopify.engineering/a-pods-architecture-to-allow-shopify-to-scale">A Pods Architecture to Allow Shopify to Scale</a><small>Shopify Engineering · cited by the handbook</small></li>
+    <li><a href="https://architect.salesforce.com/fundamentals/platform-multitenant-architecture">Platform Multitenant Architecture</a><small>Salesforce Architects · cited by the handbook</small></li>
+    <li><a href="https://developer.salesforce.com/wiki/multi_tenant_architecture">Multi-tenant architecture overview</a><small>Salesforce Developers · cited by the handbook</small></li>
+    <li><a href="https://www.atlassian.com/blog/atlassian-engineering/atlassian-critical-services-above-six-nines-of-availability">How one of Atlassian&rsquo;s critical services gets above 99.9999% availability</a><small>Atlassian Engineering · cited by the handbook</small></li>
+    <li><a href="https://slack.engineering/slacks-migration-to-a-cellular-architecture/">Slack&rsquo;s Migration to a Cellular Architecture</a><small>Slack Engineering · cited by the handbook</small></li>
+    <li><a href="https://docs.stripe.com/billing/subscriptions/usage-based/recording-usage-api">Record usage for billing with the API</a><small>Stripe Docs · cited by the handbook</small></li>
+    <li><a href="https://gdpr-info.eu/art-17-gdpr/">GDPR Article 17: Right to erasure</a><small>gdpr-info.eu · cited by the handbook</small></li>
+    <li><a href="https://gdpr-info.eu/art-33-gdpr/">GDPR Article 33: Breach notification to the authority</a><small>gdpr-info.eu · cited by the handbook</small></li>
+    <li><a href="https://gdpr-info.eu/art-34-gdpr/">GDPR Article 34: Communication to the data subject</a><small>gdpr-info.eu · cited by the handbook</small></li>
+    <li><a href="https://conduktor.io/glossary/crypto-shredding-for-kafka">Crypto Shredding for Kafka</a><small>Conduktor · cited by the handbook</small></li>
+    <li><a href="https://aws.amazon.com/blogs/architecture/simplify-multi-tenant-encryption-with-a-cost-conscious-aws-kms-key-strategy/">Simplify multi-tenant encryption with a cost-conscious AWS KMS key strategy</a><small>AWS Architecture Blog · cited by the handbook</small></li>
+    <li><a href="https://www.atlassian.com/trust/privacy/byok">Bring-your-own-key encryption</a><small>Atlassian Trust · cited by the handbook</small></li>
+    <li><a href="https://www.notion.com/blog/sharding-postgres-at-notion">Lessons learned from sharding Postgres at Notion</a><small>Notion Engineering · cited by the handbook</small></li>
+  </ol>
+</section>
+<p class="origin">Notes made from the HLD Handbook case study 8.42 (CC BY-SA 4.0) and the HLD Arena problem HLD-211, written for complete beginners. The HLD Arena solution is our own, not the official editorial. All credit for the original material goes to its authors.</p>
+</main>
+</html>

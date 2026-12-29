@@ -1,0 +1,1412 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Design Netflix</title>
+<!-- Loaded into ../index.html. Adapted from https://coderraj07.github.io/system-design-notes/media/netflix.html by coderraj07, CC BY-SA 4.0 -->
+<main>
+
+
+<section class="chapter" id="netflix--ch1" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">01</div><div class="ch-label">The problem</div><h2>What Netflix does, and why it is hard</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The product in one paragraph, and how it differs from YouTube</li><li>Why sending every video from the cloud cannot work at this size</li><li>The one idea that shapes the whole design: split the <b>control plane</b> from the <b>data plane</b></li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/netflix/#intuition">Read · HLD 8.11 Intuition</a></div>
+
+  <p>Netflix is a paid service. About <b>325 million</b> households pay a monthly fee to watch a fixed <b>catalogue</b> of roughly 20,000 films and series. Nobody uploads videos. Netflix buys or makes them, prepares them once, and then streams them to TVs, phones, laptops and game consoles in more than 190 countries.</p>
+  <p>The previous lesson, <a href="#video-streaming">Design a video platform (YouTube)</a>, solved the problem of millions of uploads. Netflix has the opposite shape: few titles, a huge audience per title, and viewers who expect cinema quality and zero buffering because they pay. The handbook treats Netflix as the most publicly documented example of a system at planet scale. Here is why it is hard.</p>
+  <ol class="steps">
+    <li><b>The bytes are enormous.</b> Netflix sends about <b>15% of all downstream internet traffic in the world</b>. If tens of millions of people watch at about 5 megabits per second (Mbps) each, that is hundreds of terabits per second leaving somewhere. No single data centre, and no cloud region, can send that.</li>
+    <li><b>Paying someone else to send it is ruinously expensive.</b> Commercial content delivery networks charge per byte. At Netflix volume the bill would be hundreds of millions of dollars a year (<a href="#netflix--ch8">chapter 8</a> works it out).</li>
+    <li><b>Many small decisions happen before the first frame.</b> Is this account paid up? Is this title licensed in this country? Which of 18,000 cache servers should this TV use? Which encryption key unlocks the video? All of that must finish in under 200 milliseconds (ms).</li>
+    <li><b>Everything fails sometimes.</b> Netflix runs on rented cloud servers that can disappear at any moment. The service must keep playing when a server, a data centre, or a whole cloud region goes away.</li>
+  </ol>
+  <div class="story"><p>Picture a lending library with a twist. The head office in the capital never lends a single book over the counter. Instead it runs thousands of small branch libraries, one inside every neighbourhood, each stocked with the books that neighbourhood reads most. At night, vans drive new books out to the branches so they are on the shelves before morning. When you want a book, you phone head office. They check your membership, tell you which branch has it, and give you a stamped card. You walk two minutes to the branch and take the book. If head office has a power cut for an hour, every branch still lends the books it already has.</p></div>
+  <p>That is Netflix. The <b>branch libraries</b> are <b>Open Connect Appliances (OCAs)</b>: Netflix-built cache servers placed inside internet providers&rsquo; buildings. The <b>head office</b> is the <b>control plane</b> running on Amazon Web Services (AWS): accounts, recommendations, licences (the &ldquo;stamped card&rdquo; is a <b>DRM licence</b>), and a <b>steering service</b> that tells your TV which OCA to use. The <b>night vans</b> are the off-peak <b>fill window</b> (roughly 02:00&ndash;06:00 local time) when OCAs download new titles.</p>
+  <div class="note key"><span class="k">Remember this</span><p>During playback, video bytes travel from a server inside <b>your own internet provider</b> to your device. They never cross the public internet and never come from AWS. The cloud handles the small, smart decisions (the <b>control plane</b>); the OCAs move the big, dumb bytes (the <b>data plane</b>). The handbook calls this split the single most important decision in the system. Internet providers host OCAs for free because it saves them long-distance traffic, and Netflix pays nothing to move those bytes.</p></div>
+  <p>The handbook frames Netflix around <b>three bets</b>: (1) build your own CDN once you carry more than about 10% of internet traffic; (2) encode every title with its own custom quality ladder to roughly halve bandwidth at the same picture quality; (3) prove resilience by breaking production on purpose, from killing one server (Chaos Monkey) to evacuating a whole region (Chaos Kong). Chapters <a href="#netflix--ch8">8</a>, <a href="#netflix--ch9">9</a> and <a href="#netflix--ch11">11</a> take them one by one.</p>
+  <p>Related lessons: <a href="#video-streaming">video platform</a> (upload and transcoding basics, ABR, HLS/DASH), <a href="#recommendation-system">recommendation system</a> (the ranking models in depth), <a href="#distributed-cache">distributed cache</a> (what EVCache is), <a href="#api-gateway">API gateway</a> (what Zuul is) and <a href="#key-value-store">key-value store</a> (how Cassandra-style stores replicate).</p>
+</section>
+
+
+<section class="chapter" id="netflix--ch2" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">02</div><div class="ch-label">Vocabulary</div><h2>Words you need first</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The delivery words: CDN, OCA, ISP, IXP, peering, transit, egress, fill</li><li>The video words: bitrate ladder, ABR, manifest, DRM licence, VMAF, codec</li><li>The platform words: microservice, gateway, Cassandra, EVCache, Kafka, region, AZ, active-active, circuit breaker, chaos engineering</li></ul></div>
+  <p>Skim this once. Every word returns later with numbers and pictures.</p>
+  <h3>Delivery words</h3>
+  <dl class="glossary">
+    <dt>Control plane</dt><dd>The part of a system that makes decisions: who you are, what you may watch, where to fetch it from. Small messages, lots of logic.</dd>
+    <dt>Data plane</dt><dd>The part that moves the actual bytes (video segments). Huge volume, very little logic.</dd>
+    <dt>CDN</dt><dd>Content delivery network: cache servers spread around the world that keep copies of files close to users. See <a href="#blocks-traffic">Building blocks 1: CDNs and caching</a>.</dd>
+    <dt>ISP</dt><dd>Internet service provider: the company that brings internet to your home or phone (for example a cable or mobile operator).</dd>
+    <dt>IXP</dt><dd>Internet exchange point: a building where many networks plug into each other to swap traffic directly.</dd>
+    <dt>Transit vs peering</dt><dd><b>Transit</b> is paying a bigger network to carry your traffic to the rest of the internet. <b>Peering</b> is two networks connecting directly and swapping traffic, usually for free.</dd>
+    <dt>Egress</dt><dd>Data leaving a network or cloud. Clouds and CDNs charge for it per gigabyte (GB).</dd>
+    <dt>OCA</dt><dd>Open Connect Appliance: Netflix&rsquo;s own cache server, placed inside ISPs and at IXPs. Up to 120 terabytes (TB) of flash storage and up to 200 gigabits per second (Gbps) of output.</dd>
+    <dt>Fill</dt><dd>Copying new titles onto OCAs, done in the quiet hours (the <b>fill window</b>).</dd>
+    <dt>Steering service</dt><dd>The control-plane service that picks which OCAs a device should stream from, using health, load and measured speed.</dd>
+  </dl>
+  <h3>Video words</h3>
+  <dl class="glossary">
+    <dt>Bitrate</dt><dd>Bits per second a video needs, for example 5,800 kilobits per second (kbps) = 5.8 Mbps. More bits, better picture, more bytes to send.</dd>
+    <dt>Bitrate ladder</dt><dd>The set of versions of one title from small to large (for example 235 kbps up to 5,800 kbps), each with a resolution. Each version is a <b>rendition</b>.</dd>
+    <dt>ABR</dt><dd>Adaptive bitrate: the player measures its download speed every few seconds and climbs up or down the ladder. Explained in depth in the <a href="#video-streaming">video platform lesson</a>.</dd>
+    <dt>Segment</dt><dd>A few seconds of one rendition stored as its own small file, fetched with plain HTTP.</dd>
+    <dt>Manifest</dt><dd>A small file listing the renditions and where their segments live (DASH uses an <code>.mpd</code> file).</dd>
+    <dt>DRM and licence</dt><dd>Digital rights management. Segments are encrypted; a <b>licence server</b> gives a paying device the key to decrypt them. Widevine (Android, Chrome), FairPlay (Apple) and PlayReady (Windows) are the common systems.</dd>
+    <dt>Codec</dt><dd>The method that compresses video. <b>AVC</b> (H.264) plays everywhere; <b>HEVC</b>, <b>VP9</b> and <b>AV1</b> need fewer bits for the same picture.</dd>
+    <dt>VMAF</dt><dd>Video Multi-method Assessment Fusion: Netflix&rsquo;s open-source score (0&ndash;100) that predicts how good a video looks to a human.</dd>
+  </dl>
+  <h3>Platform words</h3>
+  <dl class="glossary">
+    <dt>Microservice</dt><dd>A small service that does one job and talks to others over the network. Netflix runs more than 1,000 of them.</dd>
+    <dt>API gateway (Zuul)</dt><dd>The front door that every device request passes through: it checks tokens, routes to the right service and sheds load. Netflix&rsquo;s is called <b>Zuul</b>. See <a href="#blocks-traffic">reverse proxies and gateways</a> and <a href="#api-gateway">Design an API gateway</a>.</dd>
+    <dt>Load balancer</dt><dd>Spreads requests across many copies of a service. See <a href="#blocks-traffic">load balancers</a>.</dd>
+    <dt>Cassandra</dt><dd>A distributed NoSQL database that splits data across many machines by a <b>partition key</b> and copies it to several data centres. See <a href="#blocks-data">SQL vs NoSQL, sharding and replication</a>.</dd>
+    <dt>EVCache</dt><dd>Netflix&rsquo;s cache built on <b>Memcached</b>: keeps hot data in memory (and on fast flash disks) so reads take under a millisecond. See <a href="#blocks-traffic">caching</a> and <a href="#distributed-cache">Design a distributed cache</a>.</dd>
+    <dt>Kafka and Flink</dt><dd><b>Kafka</b> is a durable log of events that many consumers read (see <a href="#blocks-async">queues and streams</a>). <b>Flink</b> processes those events as they arrive. Netflix&rsquo;s pipeline built on them is called <b>Keystone</b>.</dd>
+    <dt>Region and AZ</dt><dd>A cloud <b>region</b> is a geographic area (for example us-east-1 in Virginia). Each region has several <b>availability zones (AZs)</b>: separate buildings with their own power.</dd>
+    <dt>Active-active</dt><dd>Several regions serve live traffic at the same time, so losing one only shifts load. <b>Active-passive</b> keeps a standby region that waits idle.</dd>
+    <dt>Circuit breaker</dt><dd>A switch in front of a call to another service. If that service keeps failing, the breaker &ldquo;opens&rdquo; and callers get a fast fallback instead of waiting.</dd>
+    <dt>Chaos engineering</dt><dd>Deliberately breaking parts of production (servers, zones, regions) to prove the system survives.</dd>
+    <dt>p99 latency</dt><dd>99 out of 100 requests finish faster than this. See <a href="#numbers-and-estimation">numbers and latency</a>.</dd>
+    <dt>Eventual vs strong consistency</dt><dd><b>Strong</b>: every read sees the latest write. <b>Eventual</b>: copies may lag for a short time but catch up. See <a href="#blocks-data">consistency models</a>.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="netflix--ch3" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">03</div><div class="ch-label">Scope</div><h2>Requirements: what we build and what we skip</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Six clarifying questions and the handbook&rsquo;s assumed answers</li><li>Functional requirements from the handbook and from HLD Arena</li><li>Non-functional targets with real numbers, and what is out of scope</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/netflix/#requirements">Read · HLD 8.11 Requirements</a></div>
+  <p>Before drawing anything, ask the questions whose answers change the design (the method is in <a href="#how-to-approach">How to approach a design question</a>).</p>
+  <div class="tbl"><table>
+    <tr><th>Question</th><th>Assumed answer</th><th>Why it matters</th></tr>
+    <tr><td>Video on demand (VOD) only, or live too?</td><td>VOD is the main design; live events (boxing, wrestling) are a follow-up</td><td>VOD lets us copy titles to caches in advance; live cannot (<a href="#netflix--ch12">chapter 12</a>)</td></tr>
+    <tr><td>How big is the catalogue and audience?</td><td>~20,000 titles, 325 M paid subscribers, 190+ countries</td><td>Small catalogue + huge audience = cache everything near viewers</td></tr>
+    <tr><td>Availability target?</td><td>99.99% for starting playback; a sick control plane must not stop video</td><td>Forces the control/data plane split</td></tr>
+    <tr><td>Multi-region?</td><td>Yes: 3 AWS regions, active-active, for the control plane</td><td>Needs a database that replicates across regions</td></tr>
+    <tr><td>Latency to start?</td><td>p99 &lt; 200 ms from tap to first byte for the manifest + licence path; segments from the local OCA add ~10&ndash;50 ms</td><td>Every hop gets a budget (<a href="#netflix--ch15">chapter 15</a>)</td></tr>
+    <tr><td>Consistency for user data?</td><td>Eventual for viewing history and recommendations; strong for billing and entitlements</td><td>Different stores for different data</td></tr>
+  </table></div>
+  <h3>Functional requirements</h3>
+  <ul>
+    <li><b>Stream</b> any of ~20,000 titles on demand on every device type (TV, mobile, web, console).</li>
+    <li><b>Personalise</b> the home page: which rows, the order of rows, the order of titles in each row, and even the artwork shown for each title.</li>
+    <li><b>Issue DRM licences</b> and enforce how many screens one account may stream on at once.</li>
+    <li><b>Adapt bitrate</b> in real time to the measured network speed (ABR).</li>
+    <li><b>Offline downloads</b> with time-limited DRM licences.</li>
+  </ul>
+  <p>The HLD Arena problem <a href="#netflix--ch16">HLD-223</a> zooms into the playback control plane and states four requirements: <code>GET /playback/{title_id}/manifest</code> authorises the viewer&rsquo;s session and returns regional CDN chunk URLs (FR-1); <code>POST /playback/{title_id}/qos</code> records startup latency, rebuffer telemetry and the watch bookmark (FR-2); <code>DELETE /playback/{title_id}/manifest</code> handles retention expiry, rule updates or stream cleanup while keeping recent rollup caches fresh (FR-3); and the system must absorb prime-time season-finale spikes and survive origin storage brownouts (FR-4).</p>
+  <h3>Non-functional requirements</h3>
+  <div class="tbl"><table>
+    <tr><th>Quality</th><th>Target</th><th>Plain meaning</th></tr>
+    <tr><td>Load</td><td>325 M subscribers; tens of millions of concurrent streams; Zuul edge &gt; 1 M requests/s</td><td>The size we design for</td></tr>
+    <tr><td>Latency</td><td>p99 &lt; 200 ms for manifest + DRM licence; video starts in under a second</td><td>Press play, picture appears</td></tr>
+    <tr><td>Availability</td><td>99.99% playback; personalisation may degrade gracefully</td><td>About 4.3 minutes of failed playback starts a month (30 days &times; 1,440 min = 43,200 min; 0.01% = 4.3 min)</td></tr>
+    <tr><td>Bandwidth</td><td>~15% of global downstream internet traffic</td><td>Why Netflix built its own CDN</td></tr>
+    <tr><td>Durability</td><td>Content on Amazon S3 at &ldquo;11 nines&rdquo; (99.999999999%); user state copied to 3 regions</td><td>Nothing is ever lost</td></tr>
+  </table></div>
+  <h3>Out of scope</h3>
+  <p>Uploads and the transcoding fleet in general (see <a href="#video-streaming">the video platform lesson</a>), billing internals (see <a href="#payment-system">Design a payment system</a>), search, and the ranking models themselves (see <a href="#recommendation-system">Design a recommendation system</a>). We touch ads, live events, password sharing, games and offline downloads as follow-ups in <a href="#netflix--ch13">chapter 13</a> and <a href="#netflix--ch17">chapter 17</a>.</p>
+</section>
+
+
+<section class="chapter" id="netflix--ch4" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">04</div><div class="ch-label">Estimates</div><h2>Back-of-the-envelope numbers, worked</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The handbook&rsquo;s capacity table, line by line</li><li>Peak bandwidth, how many OCAs it takes, and storage for the catalogue</li><li>Control-plane request rates, telemetry, fill traffic and the cost of a retry storm</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/netflix/#capacity-estimation">Read · HLD 8.11 Capacity Estimation</a></div>
+  <p>Estimates show which part of the system is big. Round hard and say each assumption out loud (rules in <a href="#numbers-and-estimation">Numbers, latency and estimation</a>). First the handbook&rsquo;s published figures:</p>
+  <div class="tbl"><table>
+    <tr><th>Metric</th><th>Value</th><th>Where it comes from</th></tr>
+    <tr><td>Paid subscribers</td><td>325 M</td><td>Q4 2025 earnings</td></tr>
+    <tr><td>Peak concurrent streams</td><td>~65 M</td><td>The Tyson vs Paul live event ceiling</td></tr>
+    <tr><td>Zuul edge requests/s</td><td>&gt; 1 M</td><td>80+ gateway clusters (2018 figure)</td></tr>
+    <tr><td>Cassandra requests/day</td><td>~1 trillion</td><td>10,000+ instances, 6 PB, 100+ clusters</td></tr>
+    <tr><td>EVCache fleet (2021)</td><td>~18,000 servers</td><td>~14 PB of cached data</td></tr>
+    <tr><td>OCA fleet</td><td>~18,000 appliances</td><td>6,000+ locations</td></tr>
+    <tr><td>Per-OCA throughput</td><td>up to 200 Gbps</td><td>Storage Appliance spec</td></tr>
+    <tr><td>Per-OCA storage</td><td>up to 120 TB</td><td>Raw flash capacity</td></tr>
+    <tr><td>Share of world downstream traffic</td><td>~15%</td><td>Sandvine reports, 2018 and 2023</td></tr>
+    <tr><td>Deployments per day (2021)</td><td>&gt; 20,000</td><td>Spinnaker multi-region pipelines</td></tr>
+    <tr><td>Flink (Keystone) jobs</td><td>15,000+</td><td>Processing 60+ PB/day</td></tr>
+  </table></div>
+  <p>Now let us turn these into the numbers you would derive on a whiteboard.</p>
+  <h3>Bandwidth at peak</h3>
+  <ol class="steps">
+    <li><b>Concurrent streams.</b> Use the handbook&rsquo;s ceiling of 65 million. (For a normal evening of VOD, 15% of 325 M subscribers streaming at once would be about 49 M; an <i>assumption</i>, not a published figure.)</li>
+    <li><b>Average bitrate.</b> Assume 5 Mbps per stream (a blend of phones at 1&ndash;2 Mbps and 4K TVs at 15+ Mbps; the handbook&rsquo;s exercise uses the same figure).</li>
+    <li><b>Peak egress.</b> 65,000,000 &times; 5 Mbps = 325,000,000 Mbps = <b>325 terabits per second (Tbps)</b>. One large cloud region can send perhaps a few Tbps to the internet; this is about a hundred times more.</li>
+  </ol>
+  <h3>How many cache servers that takes</h3>
+  <ol class="steps">
+    <li><b>Streams per box.</b> One Storage Appliance at 200 Gbps &divide; 5 Mbps = 200,000 &divide; 5 = <b>40,000 concurrent streams</b>. A smaller Global Appliance at 80 Gbps serves 80,000 &divide; 5 = 16,000.</li>
+    <li><b>Boxes if perfectly packed.</b> 325 Tbps &divide; 200 Gbps = 325,000 &divide; 200 = <b>1,625 Storage Appliances</b> running flat out.</li>
+    <li><b>Why the real fleet is ~18,000.</b> Boxes must sit inside each ISP near its viewers, every site needs spare boxes, smaller ISPs get the smaller 80 Gbps model, and peaks happen at different hours in different time zones. So the fleet is sized by <i>geography and redundancy</i>, not by the global total.</li>
+  </ol>
+  <h3>Storage for the catalogue</h3>
+  <ol class="steps">
+    <li><b>Per title.</b> The handbook&rsquo;s exercise assumes 4 GB per title across all renditions (a simplification; a real 4K series episode with many codecs is larger).</li>
+    <li><b>Whole catalogue.</b> 20,000 titles &times; 4 GB = <b>80 TB</b>.</li>
+    <li><b>So what?</b> 80 TB fits on a single 120 TB Storage Appliance. That is why OCAs at internet exchanges can hold the <i>full</i> catalogue, while smaller ISP boxes hold only the popular part.</li>
+  </ol>
+  <h3>Control-plane traffic</h3>
+  <ol class="steps">
+    <li><b>Play starts.</b> If 65 M people each watch for about an hour, new plays begin at 65,000,000 &divide; 3,600 s &asymp; <b>18,000 per second</b>. Each start needs auth, entitlement, manifest, licence and steering calls; home-page loads and browsing add many more. Together that is how Zuul reaches &gt; 1 M requests/s.</li>
+    <li><b>Database load.</b> 1 trillion Cassandra requests a day &divide; 86,400 s &asymp; <b>11.6 M requests per second</b> on average. Spread over 10,000 instances: about 1,160 per second each, and 6 PB &divide; 10,000 = 600 GB of data each. Big in total, ordinary per machine.</li>
+    <li><b>Cache.</b> 14 PB &divide; 18,000 EVCache servers &asymp; <b>0.78 TB per server</b>, which is why EVCache moved from RAM-only to RAM plus flash (SSD).</li>
+    <li><b>Telemetry.</b> If every stream reports a heartbeat every 10 s (assumed), 65 M &divide; 10 = <b>6.5 M events per second</b>. Netflix&rsquo;s live platform reported peaks of 38 M events per second once player and quality events are added.</li>
+  </ol>
+  <h3>Fill traffic and a retry storm</h3>
+  <ol class="steps">
+    <li><b>New content per night.</b> Assume 20 new titles a day &times; 4 GB = 80 GB. Over a 4-hour fill window (14,400 s): 80 &times; 8 = 640 gigabits &divide; 14,400 s &asymp; <b>44 Mbps per OCA</b>. Tiny.</li>
+    <li><b>Why fill is still tiered.</b> If all 18,000 OCAs pulled from AWS directly: 18,000 &times; 80 GB = 1.44 PB of cloud egress every day. If AWS fills only the exchange-point boxes (say 1,000 of them, assumed) and they fill the ISP boxes nearby, AWS sends 1,000 &times; 80 GB = 80 TB: <b>18&times; less</b>.</li>
+    <li><b>Retry storm.</b> At 65 M viewers, if just 1% retry at the same moment, that is 650,000 extra requests per second (the handbook&rsquo;s warning). Retries must be spread out with jitter and guided by the server (<a href="#netflix--ch13">chapter 13</a>).</li>
+  </ol>
+  <div class="note key"><span class="k">Ratios to say out loud</span><ul><li><b>Read:write</b> on the control plane is extreme: billions of manifest and recommendation reads a day versus millions of writes (new viewing-history rows, profile edits).</li><li><b>Cache hit rate</b> on EVCache is critical: sub-millisecond hits soak up load that would crush Cassandra.</li><li><b>Fill</b> must reach 18,000 OCAs before the next evening; the hierarchy (AWS &rarr; exchange &rarr; ISP) makes it parallel and cheap.</li></ul></div>
+</section>
+
+
+<section class="chapter" id="netflix--ch5" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">05</div><div class="ch-label">API</div><h2>API design: play, home page, segments, telemetry</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The &ldquo;press play&rdquo; call that returns everything a player needs</li><li>The personalised home page</li><li>Segment fetches that go to an OCA, not to AWS, and the telemetry firehose</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/netflix/#api-design">Read · HLD 8.11 API Design</a></div>
+  <p>Four calls cover the main flows. Three go to the AWS control plane through Zuul. One goes straight to a cache server inside your ISP. The shapes below follow the handbook (HLD Handbook, CC BY-SA 4.0), with explanations added.</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>&ldquo;Press play&rdquo;: checks the account, picks OCAs, and returns the manifest location, the DRM licence and the quality ladder in one round trip.</p>
+    <div class="code"><pre><code>POST /v1/play
+Authorization: Bearer &lt;token&gt;
+{ "title_id": "80100172", "device_id": "tv-5521", "profile_id": "p-2" }
+
+200 OK
+{
+  "manifest_url": "https://oca-123.nflxvideo.net/manifest.mpd",
+  "license": "&lt;base64 DRM license&gt;",
+  "oca_urls": ["https://oca-123...", "https://oca-456..."],
+  "bitrate_ladder": [{"width": 1920, "bitrate_kbps": 5800}, ...]
+}</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>Authorization: Bearer</dt><dd>a login token; Zuul and the auth service check it</dd>
+      <dt>profile_id</dt><dd>which person in the household is watching (history and recommendations are per profile)</dd>
+      <dt>manifest_url</dt><dd>where the player downloads the list of renditions and segments; it already points at an OCA</dd>
+      <dt>license</dt><dd>the decryption key, wrapped so only this device can use it</dd>
+      <dt>oca_urls</dt><dd>a ranked list of cache servers: if the first is slow, the player tries the next without asking AWS again</dd>
+      <dt>bitrate_ladder</dt><dd>this title&rsquo;s own ladder (per-title encoding, <a href="#netflix--ch9">chapter 9</a>)</dd>
+    </dl>
+    <p class="result"><b>So:</b> after one control-plane call, everything else in the session is plain HTTP to an OCA. Bundling the licence into the same response saves a whole round trip at start.</p>
+  </div>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Builds the personalised home page: rows and titles chosen for this profile on this device.</p>
+    <div class="code"><pre><code>GET /v1/profiles/p-2/homepage?device=tv&amp;page=1
+
+200 OK
+{
+  "rows": [
+    {"title": "Continue Watching", "items": [...]},
+    {"title": "Because You Watched X", "items": [...]}
+  ]
+}</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>device=tv</dt><dd>a TV shows different rows and artwork sizes from a phone</dd>
+      <dt>page=1</dt><dd>rows load in pages as you scroll down, so the first screen is fast</dd>
+      <dt>Continue Watching</dt><dd>comes from viewing history; it is also the fallback row if the recommender is slow (<a href="#netflix--ch13">chapter 13</a>)</dd>
+    </dl>
+    <p class="result"><b>So:</b> the whole page must be built in about 200 ms; the two-stage funnel in <a href="#netflix--ch10">chapter 10</a> is how.</p>
+  </div>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Fetches a range of encrypted video bytes. Served directly by an OCA inside the viewer&rsquo;s ISP, never by AWS.</p>
+    <div class="code"><pre><code>GET /v1/titles/80100172/segments?range=0-299
+Host: oca-123.nflxvideo.net
+
+206 Partial Content
+(encrypted video bytes)</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>range=0-299</dt><dd>which piece of the file to send; the player asks for the next piece every few seconds</dd>
+      <dt>206 Partial Content</dt><dd>the standard HTTP answer for &ldquo;here is the part you asked for&rdquo;</dd>
+      <dt>encrypted</dt><dd>useless without the licence key, so the cache server never needs to know who you are beyond a signed URL check</dd>
+    </dl>
+    <p class="result"><b>So:</b> this is the data plane. It is 99%+ of the bytes and almost none of the logic.</p>
+  </div>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Sends batches of player events (rebuffers, bitrate switches, errors) for monitoring, A/B tests and model training.</p>
+    <div class="code"><pre><code>POST /v1/telemetry
+{ "events": [ {"type": "rebuffer", "ts": "2026-12-05T20:01:07Z", "bitrate": 3000} ] }
+
+202 Accepted</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>events: [...]</dt><dd>the player batches many events into one request to save round trips</dd>
+      <dt>202 Accepted</dt><dd>&ldquo;received, will process later&rdquo;: the server only appends the batch to Kafka and replies</dd>
+    </dl>
+    <p class="result"><b>So:</b> telemetry never slows playback; it flows into the Keystone pipeline asynchronously.</p>
+  </div>
+  <p>Two more endpoints complete the picture (our additions, in the same style): <code>POST /v1/licenses/offline</code> issues a time-limited offline licence for downloads (<a href="#netflix--ch17">chapter 17</a>), and <code>PUT /v1/profiles/{id}/bookmarks/{title_id}</code> saves the resume position. The Arena problem in <a href="#netflix--ch16">chapter 16</a> designs a manifest and QoS API much like these in full detail.</p>
+</section>
+
+
+<section class="chapter" id="netflix--ch6" style="--hue:var(--c6)">
+  <div class="ch-head"><div class="ch-num">06</div><div class="ch-label">Data</div><h2>Data model: Cassandra for history, EVCache in front</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The viewing-history and title tables, and the cache keys</li><li>Why Cassandra, why <code>user_id</code> is the partition key, and how data reaches 3 regions</li><li>Where strong consistency is still needed (billing, entitlements)</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/netflix/#data-model">Read · HLD 8.11 Data Model</a></div>
+  <p>Netflix has two very different kinds of data. <b>Per-user data</b> (what you watched, where you stopped) is written all day by hundreds of millions of people, and a few seconds of lag is fine. <b>Per-title data</b> (name, genres, ladder, which countries may watch) is small and read constantly. Both live in Cassandra, with EVCache in front for speed.</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>The handbook&rsquo;s Cassandra tables plus the EVCache key layout. Credit: HLD Handbook, CC BY-SA 4.0.</p>
+    <div class="code"><pre><code>-- Viewing history (copied asynchronously to every region)
+CREATE TABLE viewing_history (
+  user_id       uuid,
+  title_id      uuid,
+  watched_at    timestamp,
+  progress_pct  float,
+  PRIMARY KEY ((user_id), watched_at)
+) WITH CLUSTERING ORDER BY (watched_at DESC);
+
+-- Title metadata
+CREATE TABLE titles (
+  title_id          uuid PRIMARY KEY,
+  name              text,
+  genres            set&lt;text&gt;,
+  bitrate_ladder    frozen&lt;list&lt;frozen&lt;map&lt;text, int&gt;&gt;&gt;&gt;,
+  available_regions set&lt;text&gt;
+);
+
+-- EVCache (sub-millisecond reads)
+-- "session:{user_id}"                 -&gt; {device_ids, concurrent_count, region}
+-- "entitlement:{user_id}:{title_id}"  -&gt; {allowed, expiry}</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>PRIMARY KEY ((user_id), watched_at)</dt><dd><code>user_id</code> is the <b>partition key</b>: all of one user&rsquo;s rows live together on the same few machines. <code>watched_at</code> sorts rows inside that partition</dd>
+      <dt>CLUSTERING ORDER BY ... DESC</dt><dd>newest first, so &ldquo;Continue Watching&rdquo; is a read of the first few rows</dd>
+      <dt>progress_pct</dt><dd>how far into the title you got; drives the resume point and the progress bar</dd>
+      <dt>available_regions</dt><dd>licensing: a title may be watchable in Brazil but not in Japan</dd>
+      <dt>bitrate_ladder</dt><dd>this title&rsquo;s own rungs from per-title encoding</dd>
+      <dt>session: / entitlement:</dt><dd>hot, small facts checked on every play, kept in EVCache so the check costs well under a millisecond</dd>
+    </dl>
+    <p class="result"><b>So:</b> the hot path (press play) touches only EVCache in the common case; Cassandra is the durable truth behind it.</p>
+  </div>
+  <h3>Why Cassandra, and how it is split</h3>
+  <p>Viewing history is <b>write-heavy</b> (every pause and stop adds a row), must be readable in every region, and tolerates a few seconds of lag. Cassandra fits: any replica accepts writes, data is spread by partition key with <a href="#blocks-data">consistent hashing</a>, and it copies data to other data centres asynchronously, which matches the active-active, 3-region geography. One user&rsquo;s rows stay together (one partition), so &ldquo;show my history&rdquo; never scatters across the cluster.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 320" role="img" aria-label="Cassandra token ring in each of three regions; a user_id hashes to a position and is stored on three nodes per region; writes replicate asynchronously between regions">
+      <defs><marker id="nf-a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="20" y="22" class="d-th">ONE PARTITION: user_id = u42</text>
+      <rect x="20" y="34" width="400" height="40" rx="10" class="d-soft"/>
+      <text x="36" y="59" class="d-tm">hash(u42) = token 0x7f3a...  -&gt; nodes B, C, D</text>
+      <circle cx="120" cy="190" r="70" class="d-box"/>
+      <text x="120" y="186" text-anchor="middle" class="d-tb">us-east-1</text><text x="120" y="204" text-anchor="middle" class="d-ts">ring of nodes</text>
+      <circle cx="120" cy="120" r="9" class="d-fill"/><circle cx="185" cy="165" r="9" class="d-fill"/><circle cx="175" cy="235" r="9" class="d-fill"/>
+      <circle cx="60" cy="235" r="9" class="d-box"/><circle cx="52" cy="165" r="9" class="d-box"/>
+      <circle cx="350" cy="190" r="70" class="d-box"/>
+      <text x="350" y="186" text-anchor="middle" class="d-tb">us-west-2</text><text x="350" y="204" text-anchor="middle" class="d-ts">ring of nodes</text>
+      <circle cx="350" cy="120" r="9" class="d-fill"/><circle cx="415" cy="165" r="9" class="d-fill"/><circle cx="405" cy="235" r="9" class="d-fill"/>
+      <circle cx="290" cy="235" r="9" class="d-box"/><circle cx="282" cy="165" r="9" class="d-box"/>
+      <circle cx="580" cy="190" r="70" class="d-box"/>
+      <text x="580" y="186" text-anchor="middle" class="d-tb">eu-west-1</text><text x="580" y="204" text-anchor="middle" class="d-ts">ring of nodes</text>
+      <circle cx="580" cy="120" r="9" class="d-fill"/><circle cx="645" cy="165" r="9" class="d-fill"/><circle cx="635" cy="235" r="9" class="d-fill"/>
+      <circle cx="520" cy="235" r="9" class="d-box"/><circle cx="512" cy="165" r="9" class="d-box"/>
+      <path d="M192,150 C230,110 250,110 272,150" class="d-hue d-dash" marker-end="url(#nf-a1)"/>
+      <path d="M422,150 C460,110 480,110 502,150" class="d-hue d-dash" marker-end="url(#nf-a1)"/>
+      <text x="232" y="104" text-anchor="middle" class="d-th">async copy</text><text x="462" y="104" text-anchor="middle" class="d-th">async copy</text>
+      <text x="20" y="292" class="d-ts">filled dots = the 3 replicas that hold u42 in each region (replication factor 3 per region)</text>
+      <text x="20" y="310" class="d-ts">a write is acknowledged in the local region; other regions receive it a moment later</text>
+    </svg>
+    <figcaption>Each region keeps a full Cassandra ring. A <code>user_id</code> hashes to a token and lands on three nodes per region. Writes are confirmed locally and copied to the other regions asynchronously: fast writes, a short window of lag, and any region can serve the user if another fails.</figcaption>
+  </figure>
+  <p><b>Worked sizing.</b> Suppose each viewing-history row is ~100 bytes (assumed) and Netflix adds one row per play start: 18,000 plays/s (<a href="#netflix--ch4">chapter 4</a>) &times; 86,400 = 1.56 billion rows a day = ~156 GB/day, &times; 3 replicas &times; 3 regions &asymp; 1.4 TB/day of raw writes across the fleet. Large, but tiny next to the 6 PB the clusters already hold.</p>
+  <h3>Where strong consistency is still required</h3>
+  <p>The handbook draws a line: <b>eventual consistency</b> for viewing history and recommendations, but <b>strong consistency</b> for billing and entitlements. Showing you a slightly stale &ldquo;Continue Watching&rdquo; row is harmless; letting a cancelled account keep streaming, or charging twice, is not. In practice the entitlement truth lives in a strongly consistent store owned by the account and billing services, and EVCache only holds short-lived copies (<code>entitlement:{user}:{title}</code> with an expiry). When billing changes, the account service deletes the cache entry. Across regions, EVCache invalidations are sent through a message queue (Amazon SQS), accepting a few hundred milliseconds of lag (<a href="#netflix--ch13">chapter 13</a>).</p>
+</section>
+
+
+<section class="chapter" id="netflix--ch7" style="--hue:var(--c7)">
+  <div class="ch-head"><div class="ch-num">07</div><div class="ch-label">Architecture</div><h2>High-level architecture and the life of a request</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The whole system on one picture: AWS control plane, Open Connect data plane</li><li>The press-play sequence, hop by hop</li><li>The write path, the read path and the asynchronous path</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/netflix/#high-level-architecture">Read · HLD 8.11 High-Level Architecture</a></div>
+  <figure class="figure">
+    <svg viewBox="0 0 700 480" role="img" aria-label="Netflix architecture: devices call Zuul in AWS for auth, playback, recommendations, DRM and steering; EVCache in front of Cassandra; Kafka to Flink; video bytes flow from OCAs inside the ISP">
+      <defs><marker id="nf-a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="20" y="22" class="d-th">DEVICES</text>
+      <rect x="20" y="36" width="110" height="36" rx="8" class="d-box"/><text x="75" y="59" text-anchor="middle" class="d-tb">Smart TV</text>
+      <rect x="20" y="80" width="110" height="36" rx="8" class="d-box"/><text x="75" y="103" text-anchor="middle" class="d-tb">Mobile</text>
+      <rect x="20" y="124" width="110" height="36" rx="8" class="d-box"/><text x="75" y="147" text-anchor="middle" class="d-tb">Browser</text>
+      <rect x="170" y="10" width="510" height="270" rx="14" class="d-box"/>
+      <text x="186" y="32" class="d-th">AWS CONTROL PLANE · 3 REGIONS ACTIVE-ACTIVE</text>
+      <rect x="186" y="60" width="110" height="60" rx="10" class="d-soft"/><text x="241" y="84" text-anchor="middle" class="d-tb">Zuul 2</text><text x="241" y="104" text-anchor="middle" class="d-ts">&gt; 1 M req/s</text>
+      <line x1="130" y1="54" x2="182" y2="80" class="d-line" marker-end="url(#nf-a2)"/>
+      <line x1="130" y1="98" x2="182" y2="92" class="d-line" marker-end="url(#nf-a2)"/>
+      <line x1="130" y1="142" x2="182" y2="106" class="d-line" marker-end="url(#nf-a2)"/>
+      <rect x="316" y="44" width="130" height="34" rx="8" class="d-box"/><text x="381" y="66" text-anchor="middle" class="d-ts">Auth + entitlement</text>
+      <rect x="316" y="86" width="130" height="34" rx="8" class="d-box"/><text x="381" y="108" text-anchor="middle" class="d-t">Playback API</text>
+      <rect x="316" y="128" width="130" height="34" rx="8" class="d-box"/><text x="381" y="150" text-anchor="middle" class="d-t">Recommender</text>
+      <line x1="296" y1="80" x2="312" y2="62" class="d-line" marker-end="url(#nf-a2)"/>
+      <line x1="296" y1="90" x2="312" y2="102" class="d-line" marker-end="url(#nf-a2)"/>
+      <line x1="296" y1="102" x2="312" y2="142" class="d-line" marker-end="url(#nf-a2)"/>
+      <rect x="466" y="44" width="92" height="34" rx="8" class="d-box"/><text x="512" y="66" text-anchor="middle" class="d-ts">DRM licence</text>
+      <rect x="566" y="44" width="92" height="34" rx="8" class="d-box"/><text x="612" y="66" text-anchor="middle" class="d-ts">OC steering</text>
+      <path d="M446,98 C460,92 468,86 480,78" class="d-line" marker-end="url(#nf-a2)"/>
+      <path d="M446,104 C530,104 590,96 606,78" class="d-line" marker-end="url(#nf-a2)"/>
+      <rect x="466" y="128" width="180" height="44" rx="10" class="d-soft"/><text x="556" y="148" text-anchor="middle" class="d-tb">EVCache</text><text x="556" y="164" text-anchor="middle" class="d-ts">~14 PB, 18,000 servers</text>
+      <line x1="446" y1="145" x2="462" y2="148" class="d-line" marker-end="url(#nf-a2)"/>
+      <rect x="466" y="192" width="180" height="44" rx="10" class="d-box"/><text x="556" y="212" text-anchor="middle" class="d-tb">Cassandra</text><text x="556" y="228" text-anchor="middle" class="d-ts">6 PB, ~1 T req/day</text>
+      <line x1="556" y1="172" x2="556" y2="188" class="d-line" marker-end="url(#nf-a2)"/>
+      <rect x="186" y="192" width="120" height="44" rx="10" class="d-box"/><text x="246" y="212" text-anchor="middle" class="d-tb">Kafka</text><text x="246" y="228" text-anchor="middle" class="d-ts">telemetry bus</text>
+      <rect x="330" y="192" width="120" height="44" rx="10" class="d-box"/><text x="390" y="212" text-anchor="middle" class="d-tb">Flink (Keystone)</text><text x="390" y="228" text-anchor="middle" class="d-ts">15,000+ jobs</text>
+      <line x1="306" y1="214" x2="326" y2="214" class="d-line" marker-end="url(#nf-a2)"/>
+      <line x1="241" y1="120" x2="241" y2="188" class="d-line d-dash" marker-end="url(#nf-a2)"/>
+      <rect x="186" y="246" width="200" height="26" rx="6" class="d-box"/><text x="286" y="264" text-anchor="middle" class="d-ts">S3: every encode (fill source)</text>
+      <rect x="170" y="310" width="510" height="140" rx="14" class="d-box"/>
+      <text x="186" y="440" class="d-th">OPEN CONNECT DATA PLANE</text>
+      <rect x="200" y="346" width="200" height="50" rx="10" class="d-soft"/><text x="300" y="368" text-anchor="middle" class="d-tb">IXP Storage OCAs</text><text x="300" y="386" text-anchor="middle" class="d-ts">up to 120 TB, full catalogue</text>
+      <rect x="450" y="346" width="210" height="50" rx="10" class="d-soft"/><text x="555" y="368" text-anchor="middle" class="d-tb">ISP-embedded OCAs</text><text x="555" y="386" text-anchor="middle" class="d-ts">60&ndash;120 TB, popular subset</text>
+      <line x1="400" y1="371" x2="446" y2="371" class="d-line" marker-end="url(#nf-a2)"/><text x="423" y="362" text-anchor="middle" class="d-ts">fill</text>
+      <path d="M286,272 C286,300 300,320 300,342" class="d-line d-dash" marker-end="url(#nf-a2)"/><text x="306" y="300" class="d-ts">off-peak fill</text>
+      <path d="M612,78 C700,120 700,300 600,342" class="d-line d-dash" marker-end="url(#nf-a2)"/><text x="664" y="262" text-anchor="end" class="d-ts">health + routing</text>
+      <path d="M460,396 C300,440 100,420 75,164" class="d-hue" marker-end="url(#nf-a2)"/>
+      <text x="40" y="472" class="d-th">video bytes: ISP OCA &rarr; device</text>
+    </svg>
+    <figcaption>Redrawn from the handbook. Top: the AWS control plane handles auth, personalisation, DRM and steering. Bottom: Open Connect holds the bytes. The orange path is playback traffic, and it never touches AWS.</figcaption>
+  </figure>
+  <h3>Press play, step by step</h3>
+  <ol class="steps">
+    <li>The TV sends <code>POST /v1/play</code>. DNS sends it to the nearest healthy AWS region; Zuul terminates TLS (the encrypted connection), checks the token and routes to the Playback API.</li>
+    <li><b>Auth and entitlement.</b> The Playback API reads <code>session:{user}</code> and <code>entitlement:{user}:{title}</code> from EVCache. Is the account paid? Is the title licensed in this country? How many screens are already streaming?</li>
+    <li><b>Manifest.</b> It reads the title&rsquo;s ladder (EVCache, backed by Cassandra) and picks the renditions this device can decode (for example AV1 on a new TV, AVC on an old phone).</li>
+    <li><b>Steering.</b> The OC steering service ranks OCAs that hold this title for this client&rsquo;s network, by health, load and measured throughput, and returns a short ranked list.</li>
+    <li><b>Licence.</b> The DRM licence server checks the device&rsquo;s identity and wraps the content key for that device.</li>
+    <li>One response returns the manifest URL, the licence, the OCA list and the ladder. Budget so far: under 200 ms at p99.</li>
+    <li>The player fetches the manifest and the first segments from the top OCA inside its ISP (10&ndash;50 ms away), decrypts and starts playing. From now on it only talks to OCAs, plus a telemetry batch every few seconds.</li>
+  </ol>
+  <figure class="figure">
+    <svg viewBox="0 0 700 420" role="img" aria-label="Sequence diagram of press play: TV to Zuul, playback API, EVCache, steering, DRM, then segments from the OCA">
+      <defs><marker id="nf-a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="10" width="86" height="34" rx="8" class="d-box"/><text x="53" y="32" text-anchor="middle" class="d-tb">TV</text>
+      <rect x="110" y="10" width="86" height="34" rx="8" class="d-box"/><text x="153" y="32" text-anchor="middle" class="d-tb">Zuul</text>
+      <rect x="210" y="10" width="96" height="34" rx="8" class="d-box"/><text x="258" y="32" text-anchor="middle" class="d-tb">Playback</text>
+      <rect x="320" y="10" width="86" height="34" rx="8" class="d-box"/><text x="363" y="32" text-anchor="middle" class="d-tb">EVCache</text>
+      <rect x="420" y="10" width="86" height="34" rx="8" class="d-box"/><text x="463" y="32" text-anchor="middle" class="d-tb">Steering</text>
+      <rect x="520" y="10" width="76" height="34" rx="8" class="d-box"/><text x="558" y="32" text-anchor="middle" class="d-tb">DRM</text>
+      <rect x="610" y="10" width="80" height="34" rx="8" class="d-soft"/><text x="650" y="32" text-anchor="middle" class="d-tb">OCA</text>
+      <line x1="53" y1="44" x2="53" y2="410" class="d-line d-dash"/><line x1="153" y1="44" x2="153" y2="410" class="d-line d-dash"/><line x1="258" y1="44" x2="258" y2="410" class="d-line d-dash"/><line x1="363" y1="44" x2="363" y2="410" class="d-line d-dash"/><line x1="463" y1="44" x2="463" y2="410" class="d-line d-dash"/><line x1="558" y1="44" x2="558" y2="410" class="d-line d-dash"/><line x1="650" y1="44" x2="650" y2="410" class="d-line d-dash"/>
+      <line x1="53" y1="70" x2="149" y2="70" class="d-hue" marker-end="url(#nf-a3)"/><text x="60" y="64" class="d-ts">1 POST /play</text>
+      <line x1="153" y1="92" x2="254" y2="92" class="d-line" marker-end="url(#nf-a3)"/><text x="160" y="86" class="d-ts">route + token</text>
+      <line x1="258" y1="116" x2="359" y2="116" class="d-line" marker-end="url(#nf-a3)"/><text x="264" y="110" class="d-ts">2 entitlement</text>
+      <line x1="359" y1="134" x2="262" y2="134" class="d-line d-dash" marker-end="url(#nf-a3)"/>
+      <line x1="258" y1="158" x2="359" y2="158" class="d-line" marker-end="url(#nf-a3)"/><text x="264" y="152" class="d-ts">3 title ladder</text>
+      <line x1="359" y1="176" x2="262" y2="176" class="d-line d-dash" marker-end="url(#nf-a3)"/>
+      <line x1="258" y1="200" x2="459" y2="200" class="d-line" marker-end="url(#nf-a3)"/><rect x="296" y="182" width="172" height="16" rx="4" class="d-box"/><text x="300" y="194" class="d-ts">4 rank OCAs for this client</text>
+      <line x1="459" y1="218" x2="262" y2="218" class="d-line d-dash" marker-end="url(#nf-a3)"/>
+      <line x1="258" y1="242" x2="554" y2="242" class="d-line" marker-end="url(#nf-a3)"/><rect x="346" y="224" width="138" height="16" rx="4" class="d-box"/><text x="350" y="236" class="d-ts">5 wrap key for device</text>
+      <line x1="554" y1="260" x2="262" y2="260" class="d-line d-dash" marker-end="url(#nf-a3)"/>
+      <line x1="258" y1="286" x2="57" y2="286" class="d-hue" marker-end="url(#nf-a3)"/><rect x="66" y="292" width="198" height="16" rx="4" class="d-box"/><text x="70" y="304" class="d-ts">6 manifest URL + licence + OCAs</text>
+      <rect x="66" y="312" width="190" height="22" rx="6" class="d-soft"/><text x="161" y="327" text-anchor="middle" class="d-th">p99 &lt; 200 ms so far</text>
+      <line x1="53" y1="356" x2="646" y2="356" class="d-hue" marker-end="url(#nf-a3)"/><rect x="296" y="338" width="262" height="16" rx="4" class="d-box"/><text x="300" y="350" class="d-ts">7 GET manifest + segments (inside the ISP)</text>
+      <line x1="646" y1="380" x2="57" y2="380" class="d-good" marker-end="url(#nf-a3)"/><rect x="296" y="388" width="218" height="16" rx="4" class="d-box"/><text x="300" y="400" class="d-ts">206 encrypted bytes, 10&ndash;50 ms away</text>
+    </svg>
+    <figcaption>Steps 1&ndash;6 are the control plane (small messages, many services, one budget). Step 7 is the data plane: from here on the TV talks only to an OCA inside its ISP.</figcaption>
+  </figure>
+  <h3>Write path</h3>
+  <p>User actions (play, pause, rate, edit profile) go through Zuul to the owning service. The service writes to Cassandra (durable, replicated to other regions) and invalidates the matching EVCache keys so the next read is fresh. Telemetry events go to Kafka and are processed by the <b>Keystone</b> pipeline on Flink: 15,000+ jobs handling 60+ PB a day for data movement, personalisation, messaging and finance.</p>
+  <h3>Read path</h3>
+  <p>Home-page requests reach the recommendation service through Zuul. It reads user features from EVCache in under a millisecond, scores candidates and returns personalised rows. Playback requests follow the press-play sequence above: auth, entitlement, manifest, DRM licence, OCA selection.</p>
+  <h3>Asynchronous path</h3>
+  <p>Two things happen in the background. <b>Off-peak fill</b> pushes new encodes from S3 to exchange-point OCAs and from there to ISP-embedded OCAs. <b>Kafka telemetry</b> feeds model retraining, A/B-test analysis and real-time alerts (a sudden spike in rebuffers in one ISP pages an engineer within seconds).</p>
+</section>
+
+
+<section class="chapter" id="netflix--ch8" style="--hue:var(--c8)">
+  <div class="ch-head"><div class="ch-num">08</div><div class="ch-label">Deep dive 1</div><h2>Open Connect: Netflix&rsquo;s own CDN inside your ISP</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The hardware and software inside an OCA</li><li>The two-tier topology: ISP boxes for popular titles, exchange boxes for everything</li><li>How steering picks a box, how fill works, and the money maths behind building your own CDN</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/netflix/#deep-dive-1-open-connect-cdn-and-peering-economics">Read · HLD 8.11 Deep dive 1</a><a class="watch" href="https://openconnect.netflix.com/en/appliances/">Read · Open Connect Appliances</a></div>
+  <p>At about 15% of the world&rsquo;s downstream traffic, renting a commercial CDN would cost Netflix hundreds of millions of dollars a year. So Netflix designs its own cache servers and ships them, for free, to internet providers and internet exchanges.</p>
+  <div class="story"><p>A bottled-water company could pay a courier for every bottle it delivers to every house. Or it could put a free vending machine in every apartment block, refill the machines at night with a truck, and let residents take bottles themselves. The building owner is happy (fewer couriers clogging the lobby), the company stops paying per bottle, and residents get water in seconds. OCAs are those vending machines; the ISP is the building owner.</p></div>
+  <h3>Inside an appliance</h3>
+  <div class="compare">
+    <div><h4>Storage Appliance</h4><ul><li>Up to <b>120 TB</b> of ordinary flash (NAND SSD)</li><li>About <b>200 Gbps</b> of output from a single AMD processor</li><li>Used at internet exchanges and inside large ISPs</li></ul></div>
+    <div><h4>Global Appliance</h4><ul><li>About <b>60 TB</b> and <b>80 Gbps</b></li><li>About 250 W at peak power</li><li>Used at smaller ISPs and in emerging markets</li></ul></div>
+    <div><h4>Software</h4><ul><li><b>FreeBSD</b> (Netflix engineers commit to its kernel)</li><li><b>Nginx</b> serving HTTP, with <b>kTLS</b> (encryption in the kernel) and <code>sendfile(2)</code> (copy straight from disk to network)</li><li><b>BIRD</b> for BGP peering with the ISP&rsquo;s routers</li></ul></div>
+  </div>
+  <p>Why such tuning? Serving video is mostly &ldquo;read a file, encrypt it, push it to a network card&rdquo;. Doing the encryption inside the kernel and avoiding copies between kernel and program memory is what lets one box push 200 Gbps.</p>
+  <h3>The two-tier topology</h3>
+  <figure class="figure">
+    <svg viewBox="0 0 700 410" role="img" aria-label="Open Connect two tiers: AWS fill sources feed IXP storage OCAs holding the full catalogue, which fill ISP-embedded OCAs holding the popular subset; steering tells subscribers where to stream; IXP OCAs are the fallback">
+      <defs><marker id="nf-a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="20" width="170" height="150" rx="14" class="d-box"/>
+      <text x="36" y="42" class="d-th">AWS (ORIGIN)</text>
+      <rect x="36" y="56" width="138" height="48" rx="10" class="d-soft"/><text x="105" y="77" text-anchor="middle" class="d-tb">Fill sources</text><text x="105" y="95" text-anchor="middle" class="d-ts">full catalogue on S3</text>
+      <rect x="36" y="114" width="138" height="40" rx="10" class="d-box"/><text x="105" y="139" text-anchor="middle" class="d-tb">Steering service</text>
+      <rect x="250" y="20" width="170" height="150" rx="14" class="d-box"/>
+      <text x="266" y="42" class="d-th">INTERNET EXCHANGES</text>
+      <rect x="266" y="56" width="138" height="44" rx="10" class="d-soft"/><text x="335" y="75" text-anchor="middle" class="d-tb">Storage OCA</text><text x="335" y="92" text-anchor="middle" class="d-ts">120 TB, full catalogue</text>
+      <rect x="266" y="110" width="138" height="44" rx="10" class="d-soft"/><text x="335" y="129" text-anchor="middle" class="d-tb">Storage OCA</text><text x="335" y="146" text-anchor="middle" class="d-ts">120 TB, full catalogue</text>
+      <rect x="480" y="20" width="200" height="150" rx="14" class="d-box"/>
+      <text x="496" y="42" class="d-th">LARGE ISP</text>
+      <rect x="496" y="56" width="168" height="44" rx="10" class="d-soft"/><text x="580" y="75" text-anchor="middle" class="d-tb">Embedded Storage OCA</text><text x="580" y="92" text-anchor="middle" class="d-ts">120 TB, popular subset</text>
+      <rect x="496" y="114" width="168" height="40" rx="10" class="d-box"/><text x="580" y="139" text-anchor="middle" class="d-tb">Subscribers</text>
+      <rect x="480" y="200" width="200" height="150" rx="14" class="d-box"/>
+      <text x="496" y="222" class="d-th">SMALLER ISP</text>
+      <rect x="496" y="236" width="168" height="44" rx="10" class="d-soft"/><text x="580" y="255" text-anchor="middle" class="d-tb">Embedded Global OCA</text><text x="580" y="272" text-anchor="middle" class="d-ts">60 TB, popular subset</text>
+      <rect x="496" y="294" width="168" height="40" rx="10" class="d-box"/><text x="580" y="319" text-anchor="middle" class="d-tb">Subscribers</text>
+      <line x1="174" y1="78" x2="262" y2="78" class="d-line" marker-end="url(#nf-a4)"/><text x="218" y="70" text-anchor="middle" class="d-ts">fill</text>
+      <path d="M174,90 C220,110 230,125 262,130" class="d-line" marker-end="url(#nf-a4)"/>
+      <line x1="404" y1="78" x2="492" y2="78" class="d-line" marker-end="url(#nf-a4)"/><text x="448" y="70" text-anchor="middle" class="d-ts">fill</text>
+      <path d="M404,140 C450,180 460,240 492,256" class="d-line" marker-end="url(#nf-a4)"/><text x="452" y="214" text-anchor="end" class="d-ts">fill</text>
+      <line x1="580" y1="100" x2="580" y2="110" class="d-hue" marker-end="url(#nf-a4)"/>
+      <line x1="580" y1="280" x2="580" y2="290" class="d-hue" marker-end="url(#nf-a4)"/>
+      <path d="M404,124 C440,124 460,134 492,134" class="d-line d-dash" marker-end="url(#nf-a4)"/><text x="448" y="160" text-anchor="middle" class="d-ts">fallback</text>
+      <path d="M105,154 C105,300 300,320 492,318" class="d-line d-dash" marker-end="url(#nf-a4)"/>
+      <text x="200" y="350" class="d-ts">steering: health + routing hints to every client</text>
+      <text x="20" y="384" class="d-th">ORANGE = VIDEO BYTES INSIDE THE ISP</text>
+      <text x="20" y="402" class="d-ts">grey solid = fill at night; grey dashed = fallback on a miss, steering hints</text>
+    </svg>
+    <figcaption>Redrawn from the handbook. ISP-embedded OCAs serve the popular subset locally; exchange-point OCAs hold the whole catalogue and catch misses; AWS is only the fill source and the control plane.</figcaption>
+  </figure>
+  <ul>
+    <li><b>Embedded OCAs</b> (inside an ISP) hold only what that region watches most. Most plays are served here, with bytes never leaving the ISP.</li>
+    <li><b>Exchange OCAs</b> (at IXPs, and in larger ISPs) hold the full catalogue (80 TB fits on one 120 TB box, <a href="#netflix--ch4">chapter 4</a>). A title missing from the embedded box is streamed from here, one hop further away.</li>
+    <li><b>AWS fill sources</b> are the ultimate origin. They feed the exchange boxes, which feed the embedded boxes.</li>
+    <li>A central <b>steering service</b> in AWS tells each client which OCA to use, based on box health, load and the throughput that client has measured.</li>
+  </ul>
+  <h3>How steering chooses a box</h3>
+  <p>Steering is a control-plane decision made once per play (and refreshed if the player reports trouble). Here is a simplified version of the logic in our own words; real systems tune the weights from data.</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Ranks the OCAs a client could use for a title and returns the best few plus a fallback. Our sketch, not Netflix code.</p>
+    <div class="code"><pre><code>def rank_ocas(client, title_id):
+    # 1. only boxes reachable from the client's network that hold the file
+    cands = [o for o in ocas_for_network(client.asn, client.ip_prefix)
+             if o.healthy and o.has(title_id)]
+    # 2. score: fast for this client, not too busy, close
+    for o in cands:
+        o.score = (1.0 * o.throughput_mbps(client.ip_prefix)   # measured by past sessions
+                   - 50.0 * o.utilisation                       # 0.0 .. 1.0
+                   - 5.0 * o.network_hops(client))
+    ranked = sorted(cands, key=lambda o: o.score, reverse=True)
+    # 3. overflow: if even the best box is above 80% busy, add wider options
+    if not ranked or ranked[0].utilisation &gt; 0.80:
+        ranked += exchange_ocas_near(client) + commercial_cdn_overflow(client)
+    return ranked[:3]</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>ocas_for_network</dt><dd>boxes that announce routes for the client&rsquo;s network over BGP, so traffic stays local</dd>
+      <dt>o.has(title_id)</dt><dd>steering knows each box&rsquo;s file list, so it never sends a client to a box that would miss</dd>
+      <dt>throughput_mbps</dt><dd>learned from previous sessions on the same network prefix</dd>
+      <dt>utilisation &gt; 0.80</dt><dd>the handbook&rsquo;s 80%-of-200-Gbps threshold for spilling to other boxes or a commercial CDN</dd>
+      <dt>ranked[:3]</dt><dd>the player gets several URLs and can switch on its own if one stalls</dd>
+    </dl>
+    <p class="result"><b>So:</b> the smart choice happens once in AWS; after that the player needs no help from the control plane, even if AWS has a bad minute.</p>
+  </div>
+  <h3>Filling the boxes</h3>
+  <p>Fill runs in the off-peak window, typically 02:00&ndash;06:00 local time, when home links are idle. Popularity predictions decide which titles each embedded box should hold for tomorrow (a new season premiering Friday is pushed Thursday night). Exchange boxes simply hold everything. Because fill is tiered, AWS sends each new file to a modest number of exchange boxes, and they fill the ISP boxes nearby (the 18&times; saving in <a href="#netflix--ch4">chapter 4</a>).</p>
+  <h3>The money: when building your own CDN pays</h3>
+  <p>The handbook gives the crossover: below about <b>5%</b> of peak internet traffic a commercial CDN is cheaper; above about <b>10%</b>, custom hardware wins decisively. Let us see why with rough numbers. Every price here is an <i>assumption</i> for illustration.</p>
+  <ol class="steps">
+    <li><b>Monthly bytes.</b> If the daily average is 40% of the 325 Tbps peak (assumed): 130 Tbps &divide; 8 = 16.25 TB per second, &times; 2,592,000 seconds in 30 days &asymp; <b>42 exabytes (EB) a month</b> (42 billion GB).</li>
+    <li><b>Commercial CDN bill.</b> Even at a deep-discount $0.001 per GB (assumed): 42,000,000,000 &times; $0.001 = <b>$42 M a month, about $500 M a year</b>.</li>
+    <li><b>Own CDN.</b> 18,000 boxes at $20,000 each (assumed) = $360 M, spread over 4 years = $90 M a year, plus logistics and a team. ISPs give rack space and power for free; Netflix pays no transit for locally served bytes.</li>
+    <li><b>For a startup.</b> 100 TB a month at $0.02/GB (assumed) is 100,000 &times; $0.02 = $2,000 a month. Building anything is absurd at that size. That is the handbook&rsquo;s warning: do not copy Open Connect at 1% of Netflix&rsquo;s scale.</li>
+  </ol>
+  <div class="note key"><span class="k">Why ISPs say yes</span><p>Without an OCA, every Netflix byte enters the ISP over paid transit or busy peering links. With an embedded OCA, the bytes start inside the ISP&rsquo;s own network. The ISP saves backbone capacity, its customers get faster video, and Netflix pays zero egress. Both sides win, so ISPs host OCAs rent-free.</p></div>
+</section>
+
+
+<section class="chapter" id="netflix--ch9" style="--hue:var(--c9)">
+  <div class="ch-head"><div class="ch-num">09</div><div class="ch-label">Deep dive 2</div><h2>Per-title and per-shot encoding: half the bits, same picture</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why one fixed ladder for every title wastes bits</li><li>The convex hull: picking the best (resolution, bitrate) pairs with VMAF</li><li>Per-shot encoding, the 100&times; pipeline problem, and the codec mix</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/netflix/#deep-dive-2-per-title-and-per-shot-encoding">Read · HLD 8.11 Deep dive 2</a><a class="watch" href="https://netflixtechblog.com/per-title-encode-optimization-7e99442b62a2">Read · Per-Title Encode Optimization</a></div>
+  <p>A cartoon with flat colours compresses beautifully. A rainy night battle scene with confetti does not. Yet a <b>fixed bitrate ladder</b> gives both the same rungs: 235 / 560 / 1,050 / 1,750 / 2,350 / 3,000 / 4,300 / 5,800 kbps, each tied to a preset resolution. The cartoon gets more bits than it needs; the battle scene gets too few.</p>
+  <div class="story"><p>A tailor who sells only S, M and L shirts wastes fabric on thin customers and squeezes broad ones. A tailor who measures each customer cuts exactly the cloth needed. Per-title encoding is measuring each film before cutting its ladder.</p></div>
+  <h3>How per-title encoding works</h3>
+  <ol class="steps">
+    <li><b>Analyse</b> the title&rsquo;s complexity (motion, texture, grain).</li>
+    <li><b>Trial encodes</b>: encode short samples at six candidate resolutions, each across a range of quality settings (quantisation parameters, QPs).</li>
+    <li><b>Score</b> every trial with <b>VMAF</b>, which predicts how good it looks to a person.</li>
+    <li><b>Plot</b> bitrate against VMAF for each resolution: one rate-quality curve per resolution.</li>
+    <li><b>Take the convex hull</b>: the upper envelope across all curves, the best quality reachable at each bitrate.</li>
+    <li><b>Pick rungs</b> on the hull about one <b>JND</b> (just-noticeable difference) apart, then run the production encodes in every codec and ship them to OCAs.</li>
+  </ol>
+  <figure class="figure">
+    <svg viewBox="0 0 680 340" role="img" aria-label="Rate-quality curves for 480p, 720p and 1080p; the convex hull is the upper envelope and ladder rungs are picked on it">
+      <line x1="70" y1="290" x2="650" y2="290" class="d-line"/><line x1="70" y1="290" x2="70" y2="30" class="d-line"/>
+      <text x="360" y="326" text-anchor="middle" class="d-ts">bitrate (kbps) &rarr;</text>
+      <text x="20" y="160" text-anchor="middle" class="d-ts" transform="rotate(-90 20 160)">quality (VMAF) &rarr;</text>
+      <text x="76" y="286" class="d-tm">0</text><text x="200" y="306" class="d-tm">1,000</text><text x="340" y="306" class="d-tm">2,500</text><text x="480" y="306" class="d-tm">4,000</text><text x="610" y="306" class="d-tm">6,000</text>
+      <text x="48" y="94" class="d-tm">90</text><text x="48" y="174" class="d-tm">70</text><text x="48" y="254" class="d-tm">50</text>
+      <path d="M80,250 C130,160 170,130 260,118 C360,108 480,106 640,104" class="d-line"/>
+      <text x="520" y="122" class="d-ts">480p saturates early</text>
+      <path d="M110,282 C160,200 220,120 320,92 C420,74 520,70 640,68" class="d-line d-dash"/>
+      <text x="560" y="84" class="d-ts">720p</text>
+      <path d="M170,288 C230,230 300,120 400,74 C490,50 570,44 640,42" class="d-line"/>
+      <text x="560" y="38" class="d-ts">1080p</text>
+      <path d="M80,250 C120,180 150,148 200,132 C250,116 290,100 330,90 C370,80 400,74 440,64 C500,52 570,45 640,42" class="d-hue"/>
+      <circle cx="120" cy="190" r="6" class="d-fill"/><circle cx="200" cy="132" r="6" class="d-fill"/><circle cx="330" cy="90" r="6" class="d-fill"/><circle cx="440" cy="64" r="6" class="d-fill"/><circle cx="600" cy="44" r="6" class="d-fill"/>
+      <rect x="380" y="180" width="270" height="78" rx="10" class="d-soft"/>
+      <text x="394" y="202" class="d-tb">Convex hull (orange)</text>
+      <text x="394" y="222" class="d-ts">best quality at each bitrate, across</text>
+      <text x="394" y="240" class="d-ts">all resolutions; dots = chosen rungs</text>
+    </svg>
+    <figcaption>Each resolution&rsquo;s curve rises and then flattens. At low bitrates a small resolution looks better; at high bitrates a big one does. The hull switches resolution exactly where the curves cross, so every rung is the best possible use of its bits. (Illustrative shapes, not real data.)</figcaption>
+  </figure>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Builds a ladder from trial encodes: keep only points on the upper envelope, then choose rungs spaced by quality. Our simplified sketch.</p>
+    <div class="code"><pre><code>def build_ladder(trials, jnd=6.0):
+    # trials: list of (resolution, bitrate_kbps, vmaf) from test encodes
+    pts = sorted(trials, key=lambda t: t.bitrate_kbps)
+    hull, best_q = [], -1.0
+    for t in pts:                 # walk upward in bitrate
+        if t.vmaf &gt; best_q:       # strictly better quality than anything cheaper
+            hull.append(t)
+            best_q = t.vmaf
+    ladder = [hull[0]]
+    for t in hull[1:]:            # space rungs about one JND apart
+        if t.vmaf - ladder[-1].vmaf &gt;= jnd:
+            ladder.append(t)
+    return ladder</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>sorted by bitrate</dt><dd>we scan from cheapest to most expensive</dd>
+      <dt>t.vmaf &gt; best_q</dt><dd>a point is useful only if it beats every cheaper point; this keeps the upper envelope (a simple stand-in for a true convex hull)</dd>
+      <dt>jnd=6.0</dt><dd>roughly how many VMAF points a viewer can just notice; an assumption for the sketch</dd>
+    </dl>
+    <p class="result"><b>So:</b> each title gets its own rungs. A flat cartoon may reach 1080p at a bitrate the fixed ladder would have spent on 480p.</p>
+  </div>
+  <h3>The results</h3>
+  <ul>
+    <li>For a 1080p animated title, the fixed ladder used <b>1,750 kbps at 480p</b>; the per-title ladder gives <b>1,540 kbps at 1080p</b>. Fewer bits and a sharper picture.</li>
+    <li>At matched quality (VMAF = 80), the optimised ladder uses <b>less than half the bits</b>.</li>
+    <li>Scale check (our arithmetic): a 20% average saving on a 325 Tbps peak is 65 Tbps, the output of 325 Storage Appliances running flat out.</li>
+  </ul>
+  <h3>Per-shot encoding (the Dynamic Optimizer, 2018)</h3>
+  <p>Per-shot encoding goes further: optimise each <b>shot</b> (the stretch between two camera cuts) separately. A one-hour episode at an average shot length of about 4 seconds is 3,600 &divide; 4 = <b>~900 shots</b>, each encoded on its own and placed on shot boundaries. Bits flow to the hard shots and away from the easy ones.</p>
+  <p><b>The pipeline pain.</b> Going from ~20 chunks per episode to ~900 shots multiplied the messages between pipeline components by about <b>100&times;</b>. Two fixes from the handbook:</p>
+  <ul>
+    <li><b>Collation</b>: pack several shots into one chunk-sized work unit, so the scheduler handles fewer, larger jobs.</li>
+    <li><b>Checkpointing</b>: save each finished shot&rsquo;s encode to S3 immediately, so when a cheap spot instance is taken away mid-job, the replacement continues from the last saved shot instead of starting over.</li>
+  </ul>
+  <h3>Codec coverage</h3>
+  <div class="tbl"><table>
+    <tr><th>Codec</th><th>Role</th></tr>
+    <tr><td>AVC (H.264)</td><td>Universal fallback; every device decodes it</td></tr>
+    <tr><td>HEVC</td><td>Premium devices (4K, HDR)</td></tr>
+    <tr><td>VP9</td><td>Android</td></tr>
+    <tr><td>AV1</td><td>Modern TVs with hardware decoders. Late 2025: about <b>30% of all Netflix viewing</b>, VMAF about <b>4.3 points higher</b> than AVC and <b>45% fewer</b> buffering interruptions, using roughly a third less bandwidth</td></tr>
+  </table></div>
+  <div class="note careful"><span class="k">Only at scale</span><p>Per-title and per-shot encoding multiply encoding compute by 10&ndash;100&times;. They pay back only when bandwidth is a top-three cost and each title is watched millions of times. For a small catalogue, a fixed ladder is fine (<a href="#netflix--ch14">chapter 14</a>).</p></div>
+</section>
+
+
+<section class="chapter" id="netflix--ch10" style="--hue:var(--c10)">
+  <div class="ch-head"><div class="ch-num">10</div><div class="ch-label">Deep dive 3</div><h2>The recommendation funnel in 200 ms</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What Netflix personalises (it is more than the rows)</li><li>The two-stage funnel: cheap retrieval, expensive ranking, business-rule re-ranking</li><li>Artwork chosen by a contextual bandit, and a latency budget for the page</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/netflix/#deep-dive-3-recommendation-architecture">Read · HLD 8.11 Deep dive 3</a></div>
+  <p>Netflix personalises the rows on your home page, the order of those rows, the order of titles in each row, the <b>artwork</b> shown for each title, and the trailer that plays when you hover. The handbook cites an internal valuation of over <b>$1 billion a year</b> in subscribers kept because of it.</p>
+  <div class="story"><p>A good bookshop assistant does not read all 20,000 books&rsquo; blurbs to you. First they walk to the three shelves that fit your taste (fast, rough). Then they pick the ten best books on those shelves for you specifically (slow, careful). Finally they make sure the pile is not ten crime novels in a row and that nothing is about to be removed from sale. That is the funnel.</p></div>
+  <figure class="figure">
+    <svg viewBox="0 0 680 300" role="img" aria-label="Recommendation funnel: 20,000 titles to about 1,000 candidates, about 100 ranked, re-ranked into homepage rows, with user context and an artwork bandit">
+      <defs><marker id="nf-a5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <path d="M40,60 L190,60 L190,240 L40,240 Z" class="d-box"/>
+      <text x="115" y="140" text-anchor="middle" class="d-tb">Catalogue</text><text x="115" y="160" text-anchor="middle" class="d-ts">~20,000 titles</text>
+      <path d="M220,80 L330,95 L330,205 L220,220 Z" class="d-soft"/>
+      <text x="275" y="140" text-anchor="middle" class="d-tb">Candidates</text><text x="275" y="160" text-anchor="middle" class="d-ts">~1,000</text>
+      <path d="M360,105 L450,115 L450,185 L360,195 Z" class="d-soft"/>
+      <text x="405" y="145" text-anchor="middle" class="d-tb">Ranked</text><text x="405" y="165" text-anchor="middle" class="d-ts">~100</text>
+      <rect x="480" y="118" width="80" height="64" rx="10" class="d-soft"/><text x="520" y="146" text-anchor="middle" class="d-tb">Re-rank</text><text x="520" y="164" text-anchor="middle" class="d-ts">rules</text>
+      <rect x="590" y="118" width="70" height="64" rx="10" class="d-box"/><text x="625" y="146" text-anchor="middle" class="d-tb">Rows</text><text x="625" y="164" text-anchor="middle" class="d-ts">to UI</text>
+      <line x1="190" y1="150" x2="216" y2="150" class="d-line" marker-end="url(#nf-a5)"/>
+      <line x1="330" y1="150" x2="356" y2="150" class="d-line" marker-end="url(#nf-a5)"/>
+      <line x1="450" y1="150" x2="476" y2="150" class="d-line" marker-end="url(#nf-a5)"/>
+      <line x1="560" y1="150" x2="586" y2="150" class="d-line" marker-end="url(#nf-a5)"/>
+      <text x="275" y="250" text-anchor="middle" class="d-ts">embeddings (two-tower)</text><text x="275" y="268" text-anchor="middle" class="d-ts">+ collaborative filtering</text>
+      <text x="405" y="250" text-anchor="middle" class="d-ts">deep model</text><text x="405" y="268" text-anchor="middle" class="d-ts">heavy, per candidate</text>
+      <text x="520" y="250" text-anchor="middle" class="d-ts">diversity, freshness,</text><text x="520" y="268" text-anchor="middle" class="d-ts">licence expiry</text>
+      <rect x="212" y="14" width="246" height="34" rx="8" class="d-box"/><text x="335" y="36" text-anchor="middle" class="d-ts">User context: session, device, time</text>
+      <line x1="275" y1="48" x2="275" y2="84" class="d-line" marker-end="url(#nf-a5)"/><line x1="405" y1="48" x2="405" y2="104" class="d-line" marker-end="url(#nf-a5)"/>
+      <rect x="480" y="14" width="180" height="34" rx="8" class="d-box"/><text x="570" y="36" text-anchor="middle" class="d-t">Artwork bandit</text>
+      <line x1="520" y1="48" x2="520" y2="114" class="d-line" marker-end="url(#nf-a5)"/>
+    </svg>
+    <figcaption>Redrawn from the handbook. Cheap retrieval over the whole catalogue produces about 1,000 candidates; only those reach the expensive ranker; a re-ranker applies business rules and picks artwork.</figcaption>
+  </figure>
+  <ol class="steps">
+    <li><b>Candidate generation</b> retrieves ~1,000 titles from ~20,000 using embedding similarity (a <b>two-tower</b> neural network turns users and titles into vectors; close vectors mean likely interest) and collaborative-filtering lookups (&ldquo;people like you watched&hellip;&rdquo;). It must be cheap per title because it touches the whole catalogue.</li>
+    <li><b>Ranking</b> scores those ~1,000 with a heavier deep model that uses user context, session context, time of day and device. It is expensive per title, which is fine because it sees only 5% of the catalogue.</li>
+    <li><b>Re-ranking</b> enforces business rules: diversity (not ten thrillers in a row), freshness (new releases get a chance), and licence windows (do not promote a title leaving next week).</li>
+  </ol>
+  <h3>Why two stages: the arithmetic</h3>
+  <p>Suppose the deep ranker costs 0.1 ms per title (assumed). Running it on all 20,000 titles: 20,000 &times; 0.1 ms = 2,000 ms, ten times the whole page budget. Running it on 1,000 candidates: 1,000 &times; 0.1 = 100 ms, and with 4-way parallelism 25 ms. Retrieval over 20,000 titles at 1 microsecond each (an approximate nearest-neighbour index) is 20 ms. The asymmetry is the design.</p>
+  <div class="tbl"><table>
+    <tr><th>Stage (our split of the ~200 ms page budget)</th><th>Budget</th></tr>
+    <tr><td>Device &harr; nearest AWS region</td><td>50 ms</td></tr>
+    <tr><td>Zuul + auth</td><td>15 ms</td></tr>
+    <tr><td>Feature fetch from EVCache</td><td>10 ms</td></tr>
+    <tr><td>Candidate generation</td><td>30 ms</td></tr>
+    <tr><td>Ranking (parallel)</td><td>60 ms</td></tr>
+    <tr><td>Re-ranking + artwork</td><td>20 ms</td></tr>
+    <tr><td>Assemble rows, serialise</td><td>15 ms</td></tr>
+    <tr><td><b>Total</b></td><td><b>200 ms</b></td></tr>
+  </table></div>
+  <h3>Artwork personalisation with a contextual bandit</h3>
+  <p>The handbook notes that about <b>82%</b> of a browsing member&rsquo;s focus is on artwork. So for each (user, title) pair, Netflix picks which image to show using a <b>contextual multi-armed bandit</b>: an algorithm that mostly shows the image most likely to earn a play for someone like you (<b>exploit</b>), but sometimes tries another image to keep learning (<b>explore</b>). A romance fan might see the couple; an action fan the explosion, for the same film.</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>An epsilon-greedy contextual bandit for artwork: the simplest version of explore/exploit. Our sketch.</p>
+    <div class="code"><pre><code>import random
+
+def pick_artwork(user_ctx, title, model, epsilon=0.05):
+    images = title.artwork_variants              # e.g. 6 candidate images
+    if random.random() &lt; epsilon:                # explore 5% of the time
+        return random.choice(images)
+    # exploit: highest predicted play probability for this context
+    return max(images, key=lambda img: model.p_play(user_ctx, title, img))
+
+def on_feedback(user_ctx, title, img, played, model):
+    model.update(user_ctx, title, img, reward=1.0 if played else 0.0)</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>epsilon=0.05</dt><dd>5% of impressions try a random image, so the system keeps learning about new artwork</dd>
+      <dt>model.p_play</dt><dd>predicts the chance this user plays the title when shown this image, given context (genre taste, device, time)</dd>
+      <dt>on_feedback</dt><dd>every impression becomes a training example: reward 1 if played, 0 if not</dd>
+    </dl>
+    <p class="result"><b>So:</b> artwork improves continuously without a manual A/B test for every image.</p>
+  </div>
+  <div class="note tip"><span class="k">Graceful degradation</span><p>If the recommender is slow, playback must never wait for it. A circuit breaker opens and the page falls back to rows that are always ready in EVCache: &ldquo;Continue Watching&rdquo;, &ldquo;Popular in [Country]&rdquo;, and an editorial Top 10 refreshed hourly (<a href="#netflix--ch13">chapter 13</a>, <a href="#netflix--ch15">chapter 15</a>). The full ranking stack is taught in <a href="#recommendation-system">Design a recommendation system</a>.</p></div>
+</section>
+
+
+<section class="chapter" id="netflix--ch11" style="--hue:var(--c11)">
+  <div class="ch-head"><div class="ch-num">11</div><div class="ch-label">Deep dive 4</div><h2>Chaos engineering and multi-region resilience</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Active-active across 3 regions: what it buys and what it costs</li><li>The Simian Army, from killing one server to evacuating a region</li><li>Circuit breakers (Hystrix) and their successor, adaptive concurrency limits</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/netflix/#deep-dive-4-chaos-engineering-and-multi-region-resilience">Read · HLD 8.11 Deep dive 4</a><a class="watch" href="https://principlesofchaos.org/">Read · Principles of Chaos</a></div>
+  <p>Netflix runs its US/EU control plane in <b>three AWS regions at once</b> (active-active). This roughly <b>doubles compute cost</b> compared with one active region plus a cold standby, but recovery from losing a region is nearly instant (a near-zero <b>RTO</b>, recovery time objective). The question is how you <i>know</i> it works. Netflix&rsquo;s answer: break it on purpose, in production, regularly.</p>
+  <div class="story"><p>A fire drill is useless if the only building you ever practise in is a cardboard model. You learn the real exits are locked only by evacuating the real building. Netflix runs its drills in production for the same reason: staging is never production.</p></div>
+  <h3>The Simian Army</h3>
+  <figure class="figure">
+    <svg viewBox="0 0 680 320" role="img" aria-label="Chaos tiers: Chaos Monkey kills an instance, Chaos Gorilla an AZ, Chaos Kong a region, Latency Monkey injects delay; each tier requires the prerequisites below it">
+      <defs><marker id="nf-a6" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="20" y="22" class="d-th">BLAST RADIUS GROWS &rarr;</text>
+      <rect x="20" y="40" width="190" height="60" rx="10" class="d-soft"/><text x="115" y="64" text-anchor="middle" class="d-tb">Chaos Monkey</text><text x="115" y="84" text-anchor="middle" class="d-ts">kill 1 instance</text>
+      <rect x="245" y="40" width="190" height="60" rx="10" class="d-soft"/><text x="340" y="64" text-anchor="middle" class="d-tb">Chaos Gorilla</text><text x="340" y="84" text-anchor="middle" class="d-ts">kill 1 availability zone</text>
+      <rect x="470" y="40" width="190" height="60" rx="10" class="d-soft"/><text x="565" y="64" text-anchor="middle" class="d-tb">Chaos Kong</text><text x="565" y="84" text-anchor="middle" class="d-ts">evacuate 1 region</text>
+      <line x1="210" y1="70" x2="241" y2="70" class="d-hue" marker-end="url(#nf-a6)"/>
+      <line x1="435" y1="70" x2="466" y2="70" class="d-hue" marker-end="url(#nf-a6)"/>
+      <rect x="20" y="130" width="190" height="50" rx="10" class="d-box"/><text x="115" y="152" text-anchor="middle" class="d-tb">Latency Monkey</text><text x="115" y="170" text-anchor="middle" class="d-ts">inject delay + errors</text>
+      <line x1="115" y1="100" x2="115" y2="126" class="d-line" marker-end="url(#nf-a6)"/>
+      <text x="20" y="214" class="d-th">PREREQUISITES</text>
+      <rect x="20" y="226" width="190" height="70" rx="10" class="d-box"/><text x="115" y="250" text-anchor="middle" class="d-ts">health checks +</text><text x="115" y="268" text-anchor="middle" class="d-ts">automatic replacement</text>
+      <rect x="245" y="226" width="190" height="70" rx="10" class="d-box"/><text x="340" y="250" text-anchor="middle" class="d-ts">multi-AZ deploy +</text><text x="340" y="268" text-anchor="middle" class="d-ts">AZ-aware load balancing</text>
+      <rect x="470" y="226" width="190" height="70" rx="10" class="d-box"/><text x="565" y="250" text-anchor="middle" class="d-ts">active-active regions +</text><text x="565" y="268" text-anchor="middle" class="d-ts">multi-region data tier</text>
+      <line x1="340" y1="226" x2="340" y2="104" class="d-line d-dash" marker-end="url(#nf-a6)"/>
+      <line x1="565" y1="226" x2="565" y2="104" class="d-line d-dash" marker-end="url(#nf-a6)"/>
+      <path d="M210,250 C230,230 230,120 210,90" class="d-line d-dash" marker-end="url(#nf-a6)"/>
+    </svg>
+    <figcaption>Redrawn from the handbook. The blast radius grows only after the previous tier is routinely green; Chaos Kong runs only once Chaos Gorilla passes as a matter of habit.</figcaption>
+  </figure>
+  <ul>
+    <li><b>Chaos Monkey</b> terminates random instances during business hours. It is wired into the Spinnaker deployment tool: every deployed service is eligible unless it explicitly opts out.</li>
+    <li><b>Chaos Gorilla</b> takes out a whole availability zone.</li>
+    <li><b>Chaos Kong</b> evacuates an entire region. Netflix has moved live US traffic from us-east-1 entirely to us-west-2 for over 24 hours with no visible outage.</li>
+    <li><b>Latency Monkey</b> injects delays and error responses between services, to test timeouts and fallbacks.</li>
+  </ul>
+  <p><b>The proof that it paid off:</b> in 2014 AWS rebooted many us-east-1 servers. Netflix members barely noticed, because recent Chaos Kong exercises had already proven traffic could shift west.</p>
+  <p>The discipline is written down in the <b>Principles of Chaos Engineering</b>: (1) define a hypothesis about steady-state behaviour (for example &ldquo;stream starts per second stay within 2% of normal&rdquo;); (2) vary real-world events (instance death, latency, region loss); (3) run in production; (4) minimise the blast radius; (5) automate it to run continuously.</p>
+  <h3>What active-active needs underneath</h3>
+  <p>Three regions serving at once only helps if each region has the data. That is why Netflix uses Cassandra with multi-region replication and EVCache with cross-region invalidation (<a href="#netflix--ch6">chapter 6</a>). Worked capacity check: with 3 regions each running at 50% (assumed), losing one region puts its traffic on the other two: each goes to 50% + 50% &divide; 2 = 75%. Still safe. At 70% each, the survivors would need 70% + 35% = 105%: an outage. So active-active regions must run with spare room, which is where the ~2&times; cost comes from.</p>
+  <h3>Circuit breakers: Hystrix</h3>
+  <p>When service A calls service B and B gets slow, A&rsquo;s threads pile up waiting, A gets slow, and A&rsquo;s callers pile up too: a <b>cascading failure</b>. <b>Hystrix</b> (Netflix, open source) popularised the three-state circuit breaker with thread-pool isolation (each dependency gets its own small pool of threads, so one slow dependency cannot use them all).</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 250" role="img" aria-label="Circuit breaker state machine: CLOSED to OPEN when errors exceed threshold, OPEN to HALF_OPEN after sleep window, HALF_OPEN to CLOSED on success or back to OPEN on failure">
+      <defs><marker id="nf-a7" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="30" y="90" width="150" height="70" rx="35" class="d-soft"/><text x="105" y="120" text-anchor="middle" class="d-tb">CLOSED</text><text x="105" y="140" text-anchor="middle" class="d-ts">calls flow normally</text>
+      <rect x="500" y="90" width="150" height="70" rx="35" class="d-soft"/><text x="575" y="120" text-anchor="middle" class="d-tb">OPEN</text><text x="575" y="140" text-anchor="middle" class="d-ts">fail fast + fallback</text>
+      <rect x="265" y="170" width="150" height="70" rx="35" class="d-box"/><text x="340" y="200" text-anchor="middle" class="d-tb">HALF_OPEN</text><text x="340" y="220" text-anchor="middle" class="d-ts">one probe allowed</text>
+      <path d="M180,110 C280,60 400,60 500,110" class="d-bad" marker-end="url(#nf-a7)"/>
+      <text x="340" y="54" text-anchor="middle" class="d-ts">error rate &gt; threshold (e.g. 50% of 20+ calls in 10 s)</text>
+      <path d="M560,160 C540,200 470,210 419,205" class="d-line" marker-end="url(#nf-a7)"/>
+      <text x="590" y="196" class="d-ts">sleep 5 s</text>
+      <path d="M265,205 C200,210 130,195 110,164" class="d-good" marker-end="url(#nf-a7)"/>
+      <text x="40" y="224" class="d-ts">probe ok</text>
+      <path d="M380,170 C430,140 470,135 500,135" class="d-bad d-dash" marker-end="url(#nf-a7)"/>
+      <text x="420" y="128" class="d-ts">probe fails</text>
+    </svg>
+    <figcaption>The three states (handbook flashcard): CLOSED lets calls through; OPEN fails fast after too many errors; after a sleep window HALF_OPEN lets one probe through, and its result decides whether to close or reopen.</figcaption>
+  </figure>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>A minimal circuit breaker around a call, with a fallback. Our sketch of the Hystrix idea.</p>
+    <div class="code"><pre><code>class Breaker:
+    def __init__(self, threshold=0.5, min_calls=20, sleep_s=5.0):
+        self.state, self.calls, self.errors, self.opened_at = "CLOSED", 0, 0, 0.0
+        self.threshold, self.min_calls, self.sleep_s = threshold, min_calls, sleep_s
+
+    def call(self, fn, fallback, now):
+        if self.state == "OPEN":
+            if now - self.opened_at &lt; self.sleep_s:
+                return fallback()                  # fail fast
+            self.state = "HALF_OPEN"               # let one probe through
+        try:
+            result = fn()
+            if self.state == "HALF_OPEN":
+                self.state, self.calls, self.errors = "CLOSED", 0, 0
+            self.calls += 1
+            return result
+        except Exception:
+            self.calls += 1; self.errors += 1
+            if self.state == "HALF_OPEN" or (self.calls &gt;= self.min_calls
+                    and self.errors / self.calls &gt; self.threshold):
+                self.state, self.opened_at = "OPEN", now
+            return fallback()</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>threshold / min_calls</dt><dd>open only when at least 20 calls have been seen and more than half failed, so two unlucky calls do not trip it</dd>
+      <dt>sleep_s=5.0</dt><dd>the handbook&rsquo;s example: wait 5 s before probing</dd>
+      <dt>fallback()</dt><dd>for the home page: cached &ldquo;Continue Watching&rdquo; and &ldquo;Popular in [Country]&rdquo; rows</dd>
+    </dl>
+    <p class="result"><b>So:</b> a slow recommender costs callers microseconds (fail fast) instead of seconds (wait for a timeout), and recovery is detected automatically.</p>
+  </div>
+  <h3>From fixed thresholds to adaptive limits</h3>
+  <p>Hystrix went into maintenance mode in 2018. Hand-set thresholds (pool sizes, timeouts, error percentages) for thousands of services became a liability: they were always out of date. Netflix moved to <b>adaptive concurrency limits</b>, which compute the allowed number of in-flight requests from measured latency, plus service-mesh resilience in <b>Envoy</b> sidecars.</p>
+  <p>The idea comes from <b>Little&rsquo;s Law</b>: requests in flight = arrival rate &times; time each takes. Worked example: a service handles 2,000 requests/s at 25 ms each when healthy, so about 2,000 &times; 0.025 = <b>50 in flight</b>. If latency climbs to 100 ms while throughput stays at 2,000/s, in-flight grows to 200: the extra 150 are just queueing. An adaptive limiter notices the rise and shrinks the limit, roughly <code>new_limit = limit &times; (healthy_latency &divide; current_latency) + small_headroom</code> = 50 &times; 25/100 + headroom &asymp; 12 + headroom. Excess requests are rejected quickly (and retried elsewhere) instead of waiting in a queue that only makes latency worse. The limit grows back as latency recovers.</p>
+  <div class="note key"><span class="k">The lesson</span><p>Pre-configured thresholds became a liability at scale. Limits that respond to measured latency are the successor pattern, and moving resilience into a mesh (Envoy) makes it language-independent.</p></div>
+</section>
+
+
+<section class="chapter" id="netflix--ch12" style="--hue:var(--c12)">
+  <div class="ch-head"><div class="ch-num">12</div><div class="ch-label">Real world</div><h2>How Netflix got here: outages, migrations and a boxing match</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The 2008 outage that pushed Netflix to the cloud</li><li>Why Open Connect and chaos engineering were born</li><li>The 2024 live boxing event and what live streaming does to a VOD design</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/netflix/#real-world-example">Read · HLD 8.11 Real-World Example</a><a class="watch" href="https://about.netflix.com/en/news/completing-the-netflix-cloud-migration">Read · Completing the cloud migration</a></div>
+  <div class="tbl"><table>
+    <tr><th>When</th><th>What happened</th><th>What it taught</th></tr>
+    <tr><td>2008</td><td>A major database corruption took the service down for <b>three days</b>. Netflix then ran one data centre on Oracle</td><td>A single database in a single building is a single point of failure</td></tr>
+    <tr><td>2008&ndash;Jan 2016</td><td>A <b>seven-year migration</b> to AWS, completed in January 2016</td><td>Every team had to design for failure, because cloud servers can vanish</td></tr>
+    <tr><td>2011&ndash;2012</td><td><b>Open Connect</b> begins; Netflix had been paying Akamai and Limelight tens of millions a year</td><td>Above ~10% of peak internet traffic, custom boxes in ISPs beat any CDN contract</td></tr>
+    <tr><td>2011 / 2012</td><td><b>Chaos Monkey</b> introduced, then open-sourced (Apache 2.0)</td><td>On commodity infrastructure, kill things deliberately to know you survive</td></tr>
+    <tr><td>2014</td><td>Netflix can evacuate a whole AWS region with no member impact</td><td>Chaos Kong works; the 2014 us-east-1 reboot proved it</td></tr>
+    <tr><td>2020</td><td>Casey Rosenthal and Nora Jones publish the O&rsquo;Reilly book <i>Chaos Engineering</i></td><td>The practice becomes an industry discipline</td></tr>
+    <tr><td>Nov 2024</td><td>Jake Paul vs Mike Tyson: <b>65 million</b> concurrent viewers, live</td><td>Live breaks the pre-positioning assumption (below)</td></tr>
+  </table></div>
+  <h3>The boxing match: when VOD tricks stop working</h3>
+  <p>Everything in chapters 7&ndash;9 leans on one VOD advantage: titles are copied to OCAs <i>the night before</i>. A live fight is created second by second, so there is nothing to pre-position. Every segment must travel from the venue&rsquo;s encoders, through the pipeline, out to the OCAs, while 65 million people ask for it within the same few seconds.</p>
+  <p>During the event, a transient glitch turned into widespread buffering because of a <b>retry storm</b>: players that failed retried immediately and in sync, adding load exactly when the system was weakest (at 65 M viewers, 1% retrying is 650,000 extra requests per second). Netflix&rsquo;s CTO later said part of the fix was a more flexible way of choosing which appliance each viewer streams from, in other words smarter steering. The live platform now processes up to <b>38 million telemetry events per second</b> to spot such storms within seconds.</p>
+  <div class="compare">
+    <div><h4>VOD</h4><ul><li>Content pre-positioned on OCAs overnight</li><li>Encoding takes hours, fully optimised per shot</li><li>Load spread across thousands of titles</li></ul></div>
+    <div><h4>Live</h4><ul><li>No pre-positioning; segments created in real time</li><li>Encoding budget is seconds; less per-shot optimisation</li><li>Everyone wants the same segment at the same moment</li><li>Needs redundant ingest, multi-CDN overflow, server-guided backoff</li></ul></div>
+  </div>
+</section>
+
+
+<section class="chapter" id="netflix--ch13" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">13</div><div class="ch-label">Operations</div><h2>Scaling, failure modes and security</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What breaks first at 10&times;, 100&times; and 1000&times; load</li><li>Three failure modes and how the system rides through them</li><li>Retry storms and jittered backoff; security, DRM and password sharing</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/netflix/#scaling-and-failure-modes">Read · HLD 8.11 Scaling and Failure Modes</a></div>
+  <h3>Scaling: what breaks first</h3>
+  <div class="tbl"><table>
+    <tr><th>Load</th><th>Bottleneck</th><th>Mitigation</th></tr>
+    <tr><td>10&times; (a popular title launches)</td><td>The control plane (manifest, DRM, steering) gets a <b>thundering herd</b>: everyone presses play at once</td><td>Predictive autoscaling with <b>Scryer</b> (adds servers before the predicted surge); EVCache warming pipelines that move petabytes at deploy time using EBS snapshots; Zuul admission control that sheds the excess</td></tr>
+    <tr><td>100&times; (a live event, 65 M concurrent)</td><td>No pre-positioning; ingest latency matters; retry storms cascade</td><td>Server-guided backoff (<code>Retry-After</code> header), regional traffic rebalancing, the 38 M events/s telemetry pipeline for real-time detection</td></tr>
+    <tr><td>1000&times; (hypothetical global live event)</td><td>The steering service itself; OCAs saturate their 200 Gbps links</td><td>Multi-CDN failover (commercial CDNs as overflow), edge-side manifest caching, client-side OCA selection with local health probes</td></tr>
+  </table></div>
+  <p>Worked 10&times; check: normal play starts are ~18,000/s (<a href="#netflix--ch4">chapter 4</a>). A launch that makes 10&times; as many people press play in the same 10 minutes means 180,000 starts/s, each touching auth, entitlement, manifest, licence and steering. If the fleet autoscales <i>after</i> load arrives, new servers take minutes to boot while users time out and retry. Scryer looks at last week&rsquo;s curve and adds capacity 15&ndash;30 minutes early, and warmed EVCache means those new servers do not stampede Cassandra with misses.</p>
+
+  <h3>Failure mode 1: an AWS region goes down</h3>
+  <ol class="steps">
+    <li>Health checks fail in, say, us-east-1. DNS and client-side failover send devices to us-west-2 and the third region (Chaos Kong has proven this path).</li>
+    <li>The surviving regions already have the users&rsquo; data: Cassandra replicates across regions, and EVCache cross-region invalidations travel through SQS, so caches are consistent within a few hundred milliseconds.</li>
+    <li>Viewers already playing do not notice at all: their bytes come from OCAs, not AWS. Only new play starts and home-page loads move region.</li>
+  </ol>
+  <h3>Failure mode 2: OCAs degrade inside a big ISP</h3>
+  <figure class="figure">
+    <svg viewBox="0 0 680 280" role="img" aria-label="An embedded OCA degrades; steering detects it and re-routes clients to a neighbouring OCA or an IXP OCA within seconds; clients see a brief bitrate dip">
+      <defs><marker id="nf-a8" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="110" width="120" height="50" rx="10" class="d-box"/><text x="80" y="132" text-anchor="middle" class="d-tb">Players</text><text x="80" y="150" text-anchor="middle" class="d-ts">in the ISP</text>
+      <rect x="250" y="30" width="160" height="50" rx="10" class="d-box"/><text x="330" y="52" text-anchor="middle" class="d-tb">Embedded OCA A</text><text x="330" y="70" text-anchor="middle" class="d-ts">disk errors, slow</text>
+      <rect x="246" y="26" width="168" height="58" rx="12" class="d-bad"/>
+      <rect x="250" y="110" width="160" height="50" rx="10" class="d-soft"/><text x="330" y="132" text-anchor="middle" class="d-tb">Embedded OCA B</text><text x="330" y="150" text-anchor="middle" class="d-ts">same ISP, healthy</text>
+      <rect x="250" y="190" width="160" height="50" rx="10" class="d-soft"/><text x="330" y="212" text-anchor="middle" class="d-tb">IXP OCA</text><text x="330" y="230" text-anchor="middle" class="d-ts">full catalogue, 1 hop out</text>
+      <rect x="500" y="110" width="160" height="50" rx="10" class="d-box"/><text x="580" y="132" text-anchor="middle" class="d-tb">Steering (AWS)</text><text x="580" y="150" text-anchor="middle" class="d-ts">health + utilisation</text>
+      <path d="M140,125 C190,90 210,70 246,58" class="d-bad d-dash" marker-end="url(#nf-a8)"/><text x="186" y="124" class="d-ts">before</text>
+      <line x1="140" y1="135" x2="246" y2="135" class="d-good" marker-end="url(#nf-a8)"/>
+      <path d="M140,148 C190,180 210,200 246,212" class="d-good" marker-end="url(#nf-a8)"/>
+      <path d="M410,55 C460,70 480,90 520,108" class="d-line d-dash" marker-end="url(#nf-a8)"/><text x="470" y="62" class="d-ts">health drop</text>
+      <path d="M580,160 C560,280 200,290 80,164" class="d-line d-dash" marker-end="url(#nf-a8)"/><text x="300" y="274" class="d-ts">new ranked OCA list</text>
+    </svg>
+    <figcaption>Steering sees OCA A&rsquo;s health and throughput drop and re-ranks within seconds. Players move to another box in the same ISP or to an exchange box. They may see a short dip to a lower bitrate from a more distant box, but no interruption.</figcaption>
+  </figure>
+  <h3>Failure mode 3: personalisation times out</h3>
+  <p>The recommender exceeds its p99 budget. The circuit breaker opens (<a href="#netflix--ch11">chapter 11</a>). The home page is served from rows that are always in EVCache: &ldquo;Continue Watching&rdquo;, &ldquo;Popular in [Country]&rdquo;, and an hourly editorial Top 10. Playback is never blocked by a slow recommender, because the play path does not call it at all.</p>
+
+  <h3>Retry storms, and how to stop them</h3>
+  <p>At 65 million viewers, a 1% retry fraction is 650,000 extra requests per second, all arriving at the moment the system is weakest. Two habits stop this: the server says <i>when</i> to come back (<code>Retry-After</code>), and clients add random <b>jitter</b> so they do not come back together.</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Client retry delay: exponential backoff with full jitter, and obey the server&rsquo;s hint when given. Our sketch.</p>
+    <div class="code"><pre><code>import random
+
+def retry_delay(attempt, base_s=0.5, cap_s=30.0, retry_after_s=None):
+    if retry_after_s is not None:                    # server-guided backoff
+        return retry_after_s + random.uniform(0, retry_after_s / 2)
+    ceiling = min(cap_s, base_s * (2 ** attempt))    # 0.5, 1, 2, 4, 8 ... 30 s
+    return random.uniform(0, ceiling)                # "full jitter"</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>2 ** attempt</dt><dd>each failure doubles the waiting window</dd>
+      <dt>random.uniform(0, ceiling)</dt><dd>spreads clients evenly over the whole window instead of all retrying at the same instant</dd>
+      <dt>retry_after_s</dt><dd>the edge (Zuul) tells clients how long it needs; shedding plus a hint turns a stampede into an orderly queue</dd>
+    </dl>
+    <p class="result"><b>So:</b> 650,000 retries spread uniformly over an 8-second window arrive at 650,000 &divide; 8 &asymp; 81,000 per second instead of 650,000 in one second: an 8&times; smaller spike.</p>
+  </div>
+
+  <h3>Security and abuse</h3>
+  <ul>
+    <li><b>DRM.</b> Segments are encrypted with Common Encryption (CENC) keys. Licences come from the licence server only after device attestation (proof the device is genuine) and are wrapped for that one device. Widevine, FairPlay and PlayReady each handle the details differently.</li>
+    <li><b>Signed segment URLs.</b> OCA URLs carry a short-lived signature, so a copied URL stops working after minutes, and OCAs do not need to look up accounts.</li>
+    <li><b>Concurrent-stream limits.</b> The <code>session:{user}</code> entry counts active streams; the play call refuses a stream beyond the plan&rsquo;s limit.</li>
+    <li><b>Password sharing (May 2023).</b> Device-location signals (IP geolocation plus a device graph) detect use outside the household. Enforcement sits in the entitlement layer: prompt to add a paid extra member, or block. The handbook reports about 30 million subscribers gained in 2023 from this.</li>
+    <li><b>Edge protection.</b> Zuul authenticates every request, rate-limits per device and account (see <a href="#rate-limiter">Design a rate limiter</a>), and sheds load during surges.</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="netflix--ch14" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">14</div><div class="ch-label">Judgement</div><h2>Trade-offs and common mistakes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Every big choice: what it buys, what it costs, the alternative</li><li>The meta-decision: Netflix&rsquo;s architecture is expensive, and when that is worth it</li><li>Five pitfalls from the handbook, and the key takeaways</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/netflix/#trade-offs">Read · HLD 8.11 Trade-offs</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/netflix/#common-pitfalls">Read · HLD 8.11 Common Pitfalls</a></div>
+  <div class="tbl"><table>
+    <tr><th>Choice</th><th>Why (pros)</th><th>What we give up</th><th>Alternative / when</th></tr>
+    <tr><td><b>Own CDN (Open Connect)</b> &middot; Netflix&rsquo;s pick</td><td>Zero transit cost, video-tuned kernel, leverage with ISPs</td><td>Hardware logistics, a multi-year build-out; capital cost only pays back at hyperscale</td><td>Moving double-digit % of internet traffic</td></tr>
+    <tr><td><b>Commercial CDN</b> (Akamai, Cloudflare)</td><td>No capital cost, fast to launch</td><td>Egress bills grow linearly; shared with other tenants</td><td>Below ~5% of internet traffic: startups and mid-scale</td></tr>
+    <tr><td><b>Multi-region active-active</b> &middot; Netflix&rsquo;s pick</td><td>~Zero RTO on region loss; spreads normal load</td><td>~2&times; cost; conflict resolution; needs a multi-region data tier</td><td>Mission-critical consumer services above ~$1 B revenue</td></tr>
+    <tr><td><b>Multi-region active-passive</b></td><td>Simpler data path, cheaper</td><td>Minutes of RTO; a cold standby may not actually work</td><td>Most companies, which can tolerate some downtime</td></tr>
+    <tr><td><b>Per-title / per-shot encoding</b> &middot; Netflix&rsquo;s pick</td><td>20&ndash;50% bandwidth saving at the same VMAF</td><td>Much more encoding compute; pipeline complexity</td><td>Billions of viewing hours; CDN egress a top-3 cost</td></tr>
+    <tr><td><b>Fixed bitrate ladder</b></td><td>Simple, predictable, cheap</td><td>Wastes bits on easy content; starves hard content</td><td>Small catalogue, small audience, early stage</td></tr>
+    <tr><td><b>Service mesh (Envoy)</b> &middot; Netflix&rsquo;s direction</td><td>Language-independent resilience; one policy everywhere</td><td>A mesh operations team; sidecar latency</td><td>Polyglot microservices with a platform organisation</td></tr>
+  </table></div>
+  <h3>The meta-decision</h3>
+  <p>Netflix&rsquo;s architecture is expensive on purpose. Active-active doubles compute. Open Connect means running hardware logistics for 18,000 boxes. Per-title encoding multiplies encoding compute by 10&ndash;100&times;. These bets pay off only at hyperscale streaming revenue (about $45 B in 2025). For most companies the handbook&rsquo;s advice is the opposite on every axis: <b>commercial CDN, active-passive, fixed bitrate ladder, and a modular monolith</b>. In an interview, saying this out loud shows judgement.</p>
+  <h3>Common mistakes</h3>
+  <div class="note careful"><span class="k">Copying the microservices without the platform</span><p>A 50-engineer company splits its monolith into 80 microservices with no service mesh and no mature continuous delivery. Result: cascading failures every week. Netflix&rsquo;s architecture works because roughly 2,000 platform engineers build the tooling. Start with a modular monolith; split out services only where a scaling need demands it.</p></div>
+  <div class="note careful"><span class="k">Active-active without a data tier to match</span><p>The services run in two regions but the database is a single-region RDS instance. A region failure takes everything down anyway. Hot-path data needs a multi-region-native store (Cassandra, DynamoDB Global Tables, Spanner).</p></div>
+  <div class="note careful"><span class="k">Retry storms during live events</span><p>Uncoordinated retries without jitter turn a blip into an outage. At 65 M viewers, 1% retrying is 650,000 extra requests per second. Use server-guided backoff, regional rebalancing and edge admission control (<a href="#netflix--ch13">chapter 13</a>).</p></div>
+  <div class="note careful"><span class="k">Over-engineering encoding at small scale</span><p>Per-title encoding pays off only at billions of viewing hours. If CDN spend is not a top-3 line item, a fixed ladder is fine. Compare CDN cost with encoding-infrastructure cost before investing.</p></div>
+  <div class="note careful"><span class="k">Thundering herd on a popular launch</span><p>Every client hits the playback API at the release minute. Use predictive autoscaling (Scryer), cache warming, admission control, and a generic home page when personalisation is slow.</p></div>
+  <div class="note key"><span class="k">Key takeaways (from the handbook)</span><ul><li><b>Control plane / data plane separation is the architecture.</b> AWS handles auth, personalisation and DRM; Open Connect handles bytes. A region failure does not stop playback of cached content.</li><li><b>Build your own CDN only above ~10% of peak internet traffic.</b> Below that, pay a CDN.</li><li><b>Per-title encoding halves bandwidth at matched quality</b>, but only pays off at billions of viewing hours. Start with a fixed ladder.</li><li><b>Active-active is ~2&times; the cost</b> and needs a multi-region data tier. Active-passive is fine for 99% of products.</li><li><b>Chaos engineering is not a flex.</b> At Netflix&rsquo;s scale and deploy speed it is the only way to verify resilience. Staging is never production.</li><li><b>The service mesh replaced the in-process library.</b> Hystrix has been in maintenance since 2018; adaptive concurrency limits are the successor.</li></ul></div>
+</section>
+
+
+<section class="chapter" id="netflix--ch15" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">15</div><div class="ch-label">Practice</div><h2>Exercises: the press-play budget and OCA planning</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Exercise 1: a hop-by-hop latency budget for pressing play, plus degraded mode</li><li>Exercise 2: how many OCAs a new ISP with 2 million subscribers needs</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/netflix/#exercise">Read · HLD 8.11 Exercise</a></div>
+  <h3>Exercise 1: press-play latency budget</h3>
+  <p>Design the press-play path in detail: the TV app sends a POST, it passes Zuul, the account service, the entitlement check, the manifest service, DRM licence issuance and the first segment. Give each hop a budget so the manifest round trip stays under 200 ms. Then design the fallback when personalisation is slow.</p>
+  <details class="q"><summary>Hint</summary><div><p>Separate hops on the critical path (they block playback) from things that can come from cache or be skipped. The circuit breaker&rsquo;s HALF_OPEN state is how you detect recovery.</p></div></details>
+  <details class="q"><summary>Solution</summary><div>
+    <div class="tbl"><table>
+      <tr><th>Hop</th><th>Budget</th><th>Notes</th></tr>
+      <tr><td>Zuul edge processing</td><td>20 ms</td><td>TLS termination, filter chain</td></tr>
+      <tr><td>Auth validation</td><td>10 ms</td><td>Token check against EVCache</td></tr>
+      <tr><td>Entitlement check</td><td>30 ms</td><td>Account status, geo-licensing</td></tr>
+      <tr><td>Manifest assembly</td><td>50 ms</td><td>Ladder selection, OCA ranking</td></tr>
+      <tr><td>DRM licence</td><td>40 ms</td><td>Device attestation, key wrapping</td></tr>
+      <tr><td>Network overhead</td><td>50 ms</td><td>Client to nearest AWS region</td></tr>
+      <tr><td><b>Total</b></td><td><b>200 ms</b></td><td>20 + 10 + 30 + 50 + 40 + 50</td></tr>
+    </table></div>
+    <p><b>Degraded mode.</b> When personalisation goes over its p99 budget, its circuit breaker opens. The home page falls back to (1) &ldquo;Continue Watching&rdquo; from EVCache, (2) &ldquo;Popular in [Country]&rdquo; from a precomputed cache, (3) an editorial Top 10 refreshed hourly. None of these call the recommender. Recovery: after a 5-second sleep window the breaker goes HALF_OPEN and lets one probe through; success closes it.</p>
+    <p><b>Our extra.</b> Run independent hops in parallel: steering and DRM licence do not depend on each other, so doing them at the same time saves 40 ms (the shorter of the two runs under the longer). That buys headroom for the p99 tail.</p>
+  </div></details>
+  <h3>Exercise 2: OCA capacity planning</h3>
+  <p>A new ISP in Brazil with 2 million Netflix subscribers wants OCAs. Assume 60% of viewing comes from the top 500 titles and each title averages 4 GB across all renditions. How many appliances, and how much storage?</p>
+  <details class="q"><summary>Hint</summary><div><p>Peak concurrent streams at 10% of subscribers; ~5 Mbps per stream; divide by per-OCA throughput. For storage, see how many titles fit on one 60 TB appliance.</p></div></details>
+  <details class="q"><summary>Solution</summary><div>
+    <ol class="steps">
+      <li><b>Peak streams:</b> 2,000,000 &times; 10% = 200,000.</li>
+      <li><b>Bandwidth:</b> 200,000 &times; 5 Mbps = 1,000,000 Mbps = 1 Tbps.</li>
+      <li><b>Boxes for bandwidth:</b> Global Appliance ~80 Gbps; 1,000 &divide; 80 = 12.5 &rarr; <b>13</b>.</li>
+      <li><b>Storage:</b> top 500 titles &times; 4 GB = 2 TB, which fits easily on one 60 TB box.</li>
+      <li><b>Answer:</b> bandwidth, not storage, is the constraint. Deploy <b>15</b> OCAs (headroom for failures) across 3&ndash;4 sites in the ISP. The spare ~58 TB on each box caches the long tail too, cutting fallback traffic to the exchange.</li>
+    </ol>
+    <p><b>Check with failure:</b> if one site of four (say 4 boxes) is lost, 11 boxes &times; 80 Gbps = 880 Gbps &lt; 1 Tbps. So the remaining ~12% of peak traffic would spill to exchange OCAs during that failure; acceptable, or add a 16th box.</p>
+  </div></details>
+</section>
+
+
+<section class="chapter" id="netflix--ch16" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">16</div><div class="ch-label">HLD Arena</div><h2>Solve it on HLD Arena: HLD-223, the edge manifest CDN</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The HLD-223 spec in plain words, every sample test case, the load waves and the budget</li><li>Our component design using the Arena whiteboard pieces, with a topology diagram</li><li>Sizing per test case, a p99 budget per hop, availability maths, chaos survival, FR mapping</li><li>A cost table computed with HLD Arena&rsquo;s published formula under the $5,700/month cap, the grading rubric, and a write-up you can paste</li></ul></div>
+  <div class="arena">
+    <span class="k">HLD Arena · HLD-223 · Medium · 1,000 points</span>
+    <p><b>Adaptive Bitrate Video Streaming &amp; Edge Manifest CDN</b> (category: Storage &amp; Media). <a href="https://www.hldarena.com/problems/netflix-video-streaming-cdn">Open the problem</a>.</p>
+    <p><b>Our solution, written for these notes, not HLD Arena&rsquo;s official editorial.</b> The editorial is paid and we have not read it. Everything below is our own design. Per-node capacities are assumptions, labelled as such; costs use HLD Arena&rsquo;s published formula.</p>
+  </div>
+
+  <h3>a) The spec, restated plainly</h3>
+  <p><b>Summary.</b> Design the playback session layer of a Netflix-style service: the call that authorises a viewer and returns a manifest pointing at regional CDN chunk URLs, the telemetry call that records start-up time, rebuffers and the resume bookmark, and a cleanup call, all surviving a season-finale premiere and a slow origin store.</p>
+  <div class="tbl"><table>
+    <tr><th>Item</th><th>Spec</th><th>Plain meaning</th></tr>
+    <tr><td>FR-1</td><td><code>GET /playback/{title_id}/manifest</code> authorises the viewer session and returns regional CDN chunk URLs</td><td>&ldquo;May I watch this? If so, where are the pieces?&rdquo; This is the hot read</td></tr>
+    <tr><td>FR-2</td><td><code>POST /playback/{title_id}/qos</code> records startup latency, rebuffer telemetry and watch bookmark</td><td>The player&rsquo;s heartbeat: how did playback go, and where am I?</td></tr>
+    <tr><td>FR-3</td><td><code>DELETE /playback/{title_id}/manifest</code> supports tenant retention TTL expiry, rule updates or stream cleanup while keeping recent rollup caches fresh</td><td>Retire a manifest (licence expired, rules changed) everywhere it is cached, without leaving the QoS summaries stale</td></tr>
+    <tr><td>FR-4</td><td>Must absorb prime-time season-finale spikes and survive origin storage brownouts</td><td>Burst of 131k RPS skewed to a few titles; then the origin store gets 6&times; slower</td></tr>
+    <tr><td>Consistency</td><td>Immutable encoded segments cached at edge POPs; QoS and watch progress eventually consistent (&lt; 5 s)</td><td>Segments never change, so cache them forever; a bookmark may lag up to 5 s</td></tr>
+    <tr><td>Scale</td><td>Daytime 42,000 read / 4,000 QoS write RPS; finale 120,000 read / 11,000 write RPS</td><td>Peak is ~2.8&times; baseline (131k &divide; 46k)</td></tr>
+    <tr><td>Working set</td><td>30 GB of hot HLS/DASH manifests and DRM licence metadata</td><td>Small enough to keep entirely in a cache cluster</td></tr>
+    <tr><td>Skew</td><td>Massive Zipfian concentration on the top-10 premiered <code>title_id</code>s</td><td>A handful of keys get most traffic: hot keys</td></tr>
+    <tr><td>SLO</td><td>p99 &le; 45 ms, availability &ge; 99.5%; budget &le; $5,700/month</td><td>Tight latency and a tight wallet</td></tr>
+    <tr><td>Companies</td><td>Netflix</td><td>It is literally their play API</td></tr>
+    <tr><td>Related problems</td><td>HLD-249 (visual pin-board feed), HLD-235 (photo backup and dedup), HLD-118 (chat link-preview cache)</td><td>HLD-118 practises the same edge-cache ideas</td></tr>
+  </table></div>
+
+  <h3>b) The test cases</h3>
+  <p>There are 3 sample cases and 4 hidden ones (#4&ndash;#7) that run on Submit. The three load <b>waves</b> each last 20 s: Wave 1 steady catalogue playback (0&ndash;20 s), Wave 2 global show premiere at 131k RPS with burst skew (20&ndash;40 s), Wave 3 origin catalogue store at 6&times; latency (40&ndash;60 s).</p>
+  <div class="tbl"><table>
+    <tr><th>Case</th><th>Read RPS</th><th>Write RPS</th><th>Key skew</th><th>Chaos fault</th><th>Pass criteria</th></tr>
+    <tr><td>1 &middot; Smoke &amp; API contract</td><td>2,000</td><td>400</td><td>Uniform (low skew)</td><td>None (healthy)</td><td>p99 &le; 90 ms; availability &ge; 99.5%; valid Client &rarr; Compute &rarr; Storage topology</td></tr>
+    <tr><td>2 &middot; Baseline steady state</td><td>42,000</td><td>4,000</td><td>Normal production skew</td><td>None (healthy)</td><td>p99 &le; 45 ms; availability &ge; 99.5%</td></tr>
+    <tr><td>3 &middot; Monthly budget gate</td><td>42,000</td><td>4,000</td><td>Baseline provisioned cost</td><td>None (cost audit)</td><td>p99 &le; 45 ms; &ge; 99.5%; estimated cluster + egress cost &le; $5,700/month</td></tr>
+    <tr><td>4&ndash;7 &middot; hidden, <i>inferred</i></td><td>up to 120,000</td><td>up to 11,000</td><td>Zipfian on top-10 titles (Wave 2)</td><td>Origin store 6&times; latency (Wave 3); possibly cache-node, AZ or PoP loss</td><td>Same SLO: p99 &le; 45 ms, &ge; 99.5%, budget</td></tr>
+  </table></div>
+  <p>The hidden rows are our inference from the waves and the spec&rsquo;s scale table, not published details. Design rule we take from this: <b>serve almost every read from a cache that never needs the origin on the request path</b>, buffer writes, and keep the bill under the cap while doing it.</p>
+
+  <h3>c) Our solution: components and how they connect</h3>
+  <p>Names are HLD Arena&rsquo;s whiteboard pieces.</p>
+  <div class="tbl"><table>
+    <tr><th>Arena piece</th><th>Our use</th></tr>
+    <tr><td><b>Client</b></td><td>Players. They hold a signed viewer token (issued at login by the account service, 15-minute life) and send it with every call</td></tr>
+    <tr><td><b>DNS</b></td><td>Latency-based routing to the nearest CDN PoP; the origin name resolves to the regional load balancer</td></tr>
+    <tr><td><b>Edge CDN</b></td><td>(1) Checks the viewer token with the CDN&rsquo;s built-in signed-token feature (signature, expiry, region claim) = the FR-1 authorisation. (2) Caches the manifest body per <code>(title_id, region, device_class)</code>, never per user. (3) Origin shield + request collapsing. (4) Serves immutable segments. (5) Passes QoS POSTs straight through</td></tr>
+    <tr><td><b>Load Balancer</b></td><td>Regional L7, 3 AZs, health checks</td></tr>
+    <tr><td><b>Service</b> &middot; Playback API</td><td>Stateless, 6 nodes. Manifest misses: L1 in-process cache (2 s) &rarr; Redis &rarr; SQL, with <b>singleflight</b> (one fetch per key per node). QoS: validate, append to the stream, reply 202. DELETE: version bump + purge</td></tr>
+    <tr><td><b>Cache</b></td><td>Redis cluster, 4 shards &times; (primary + replica): manifest templates and DRM licence metadata (the 30 GB working set, all of it), active-stream sets, QoS rollups. Soft TTL: stale entries are served while one background refresh runs</td></tr>
+    <tr><td><b>SQL DB</b></td><td>PostgreSQL = the <b>origin catalogue store</b>: titles, manifest versions, regional rules, retention windows. Primary + standby (Multi-AZ) + 1 read replica</td></tr>
+    <tr><td><b>Queue / Stream</b></td><td>Kafka-style log, 3 brokers, replication factor 3, 24 partitions keyed by <code>user_id</code>: every QoS event lands here first</td></tr>
+    <tr><td><b>Service</b> &middot; QoS consumers</td><td>3 small nodes: coalesce bookmarks per (user, title) per 1 s, update rollups in Redis, batch-write to the KV store, archive raw events</td></tr>
+    <tr><td><b>NoSQL / KV</b></td><td>Cassandra-style, 3 nodes (one per AZ), RF 3: <code>bookmarks</code> by <code>user_id</code>; per-minute QoS rollups by <b>salted</b> <code>(title_id, salt)</code> so a premiere title does not hot-spot one node</td></tr>
+    <tr><td><b>Object Store</b></td><td>Compressed raw QoS archives; manifest snapshots for rebuilds. (Encoded segments also live here, but their storage and delivery are the data plane, outside this problem&rsquo;s RPS and budget; assumption)</td></tr>
+    <tr><td><i>Not used</i></td><td><b>API Gateway</b> (the edge token check already authenticates; it would add cost and a hop, see g), <b>Search Index</b>, <b>Lock / Consensus</b> (nothing here needs a single global order)</td></tr>
+  </table></div>
+  <figure class="figure">
+    <svg viewBox="0 0 700 470" role="img" aria-label="HLD-223 topology: clients, DNS, Edge CDN with token check and shield, load balancer, playback API, Redis, PostgreSQL catalogue, Kafka, QoS consumers, Cassandra and object store">
+      <defs><marker id="nf-a9" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="30" width="110" height="50" rx="10" class="d-box"/><text x="75" y="52" text-anchor="middle" class="d-tb">Client</text><text x="75" y="70" text-anchor="middle" class="d-ts">player + token</text>
+      <rect x="20" y="104" width="110" height="34" rx="8" class="d-box"/><text x="75" y="126" text-anchor="middle" class="d-tb">DNS</text>
+      <line x1="75" y1="80" x2="75" y2="100" class="d-line" marker-end="url(#nf-a9)"/>
+      <rect x="170" y="20" width="200" height="120" rx="12" class="d-soft"/>
+      <text x="270" y="42" text-anchor="middle" class="d-tb">Edge CDN</text>
+      <text x="184" y="64" class="d-ts">1 token check (FR-1 auth)</text>
+      <text x="184" y="84" class="d-ts">2 manifest cache, 60 s &plusmn;10%</text>
+      <text x="184" y="104" class="d-ts">3 shield + collapse misses</text>
+      <text x="184" y="124" class="d-ts">4 immutable segments</text>
+      <line x1="130" y1="55" x2="166" y2="55" class="d-hue" marker-end="url(#nf-a9)"/>
+      <rect x="410" y="45" width="120" height="44" rx="10" class="d-box"/><text x="470" y="72" text-anchor="middle" class="d-tb">Load Balancer</text>
+      <line x1="370" y1="67" x2="406" y2="67" class="d-line" marker-end="url(#nf-a9)"/><text x="388" y="58" text-anchor="middle" class="d-ts">miss</text>
+      <rect x="560" y="30" width="120" height="74" rx="12" class="d-soft"/><text x="620" y="54" text-anchor="middle" class="d-tb">Service:</text><text x="620" y="72" text-anchor="middle" class="d-tb">Playback API</text><text x="620" y="92" text-anchor="middle" class="d-ts">6 nodes, 3 AZs</text>
+      <line x1="530" y1="67" x2="556" y2="67" class="d-line" marker-end="url(#nf-a9)"/>
+      <rect x="540" y="150" width="140" height="64" rx="10" class="d-box"/><text x="610" y="172" text-anchor="middle" class="d-tb">Cache (Redis)</text><text x="610" y="190" text-anchor="middle" class="d-ts">4 shards + replicas</text><text x="610" y="206" text-anchor="middle" class="d-ts">30 GB working set</text>
+      <line x1="620" y1="104" x2="620" y2="146" class="d-line" marker-end="url(#nf-a9)"/>
+      <rect x="350" y="160" width="160" height="64" rx="10" class="d-box"/><text x="430" y="182" text-anchor="middle" class="d-tb">SQL DB</text><text x="430" y="200" text-anchor="middle" class="d-ts">catalogue = origin store</text><text x="430" y="216" text-anchor="middle" class="d-ts">Multi-AZ + replica</text>
+      <path d="M560,100 C520,120 500,140 490,156" class="d-line d-dash" marker-end="url(#nf-a9)"/><text x="470" y="142" text-anchor="end" class="d-ts">refresh only</text>
+      <rect x="350" y="270" width="160" height="56" rx="10" class="d-soft"/><text x="430" y="292" text-anchor="middle" class="d-tb">Queue / Stream</text><text x="430" y="312" text-anchor="middle" class="d-ts">3 brokers, RF 3</text>
+      <path d="M566,104 C520,170 520,260 514,290" class="d-hue" marker-end="url(#nf-a9)"/><text x="530" y="246" class="d-th">QoS 202</text>
+      <rect x="350" y="360" width="160" height="50" rx="10" class="d-box"/><text x="430" y="382" text-anchor="middle" class="d-tb">Service:</text><text x="430" y="400" text-anchor="middle" class="d-ts">QoS consumers &times; 3</text>
+      <line x1="430" y1="326" x2="430" y2="356" class="d-line" marker-end="url(#nf-a9)"/>
+      <rect x="560" y="360" width="120" height="50" rx="10" class="d-box"/><text x="620" y="382" text-anchor="middle" class="d-tb">NoSQL / KV</text><text x="620" y="400" text-anchor="middle" class="d-ts">bookmarks, rollups</text>
+      <line x1="510" y1="385" x2="556" y2="385" class="d-line" marker-end="url(#nf-a9)"/>
+      <rect x="170" y="360" width="140" height="50" rx="10" class="d-box"/><text x="240" y="382" text-anchor="middle" class="d-tb">Object Store</text><text x="240" y="400" text-anchor="middle" class="d-ts">QoS archive</text>
+      <line x1="350" y1="385" x2="314" y2="385" class="d-line" marker-end="url(#nf-a9)"/>
+      <path d="M470,360 C520,300 560,250 590,218" class="d-line d-dash" marker-end="url(#nf-a9)"/><text x="512" y="350" class="d-ts">rollups</text>
+      <text x="20" y="450" class="d-ts">orange = request path for a QoS write; dashed = background work, never on the read path</text>
+    </svg>
+    <figcaption>Our HLD-223 topology. Reads end at the edge for &ge; 90% of requests; misses end in the Playback API&rsquo;s L1 or Redis. The SQL catalogue is touched only by background refreshes and by DELETE, so a slow origin cannot slow a viewer.</figcaption>
+  </figure>
+  <h4>The edge cache rules</h4>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Response headers the Playback API sets on a manifest, telling the CDN how to cache it. Our design.</p>
+    <div class="code"><pre><code>HTTP/1.1 200 OK
+Content-Type: application/json
+Content-Encoding: gzip
+Cache-Control: public, max-age=57, stale-while-revalidate=30, stale-if-error=3600
+Surrogate-Key: title:80100172 region:eu device:tv
+Vary: Accept-Encoding
+ETag: "m-80100172-v14"
+
+{"title_id":"80100172","version":14,"region":"eu",
+ "chunk_url_template":"https://eu.cdn.example.net/v/80100172/{rendition}/{n}.m4s",
+ "renditions":[{"id":"av1-1080","kbps":3000},{"id":"avc-720","kbps":1800}, ...]}</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>max-age=57</dt><dd>a <b>jittered</b> TTL: the service picks 54&ndash;66 s at random per response, so the top-10 keys do not all expire in the same second</dd>
+      <dt>stale-while-revalidate=30</dt><dd>after expiry the edge keeps serving the old copy while one request refreshes it in the background: expiry never makes a viewer wait</dd>
+      <dt>stale-if-error=3600</dt><dd>if the origin errors or times out, serve the last good copy for up to an hour (FR-4 brownout survival)</dd>
+      <dt>Surrogate-Key</dt><dd>tags for targeted purge: FR-3 purges <code>title:80100172</code> in one call</dd>
+      <dt>chunk_url_template</dt><dd>regional chunk URLs as a template, not thousands of URLs: keeps the body under ~1 KB gzipped (assumed); segments are checked against the same viewer token at the edge</dd>
+      <dt>ETag ... v14</dt><dd>the manifest version; DELETE bumps it</dd>
+    </dl>
+    <p class="result"><b>So:</b> the manifest is the same bytes for every viewer of a title in a region and device class, which is what makes it cacheable; the per-viewer part (authorisation) is done by the edge token check.</p>
+  </div>
+  <h4>The miss path in the service: L1, Redis, singleflight</h4>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Serves a manifest on a CDN miss without ever making a viewer wait for the origin store, and with at most one background fetch per key. Our sketch.</p>
+    <div class="code"><pre><code>def get_manifest(title_id, region, device):
+    key = f"manifest:{title_id}:{region}:{device}"
+    hit = l1.get(key)                          # in-process, 2 s TTL, ~0.05 ms
+    if hit: return hit
+    entry = redis.get(key)                     # ~1 ms; holds the whole 30 GB working set
+    if entry:
+        if entry.soft_expired() and breaker.allows():
+            singleflight.run_async(key, refresh_from_sql, key)  # one refresh per key
+        l1.put(key, entry.body, ttl=2)
+        return entry.body                      # serve now, stale or not
+    # true cold miss (rare): must read the origin, with a short timeout
+    return singleflight.run(key, refresh_from_sql, key, timeout_ms=25)
+
+def refresh_from_sql(key):
+    body = sql_replica.fetch_manifest(key)      # the origin catalogue store
+    redis.set(key, Entry(body, soft_ttl=300))   # no hard expiry: never evicted by time
+    return body</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>l1 (2 s)</dt><dd>absorbs the hottest keys on each node; 2 s is the most staleness a purge can leave behind in L1</dd>
+      <dt>soft_expired()</dt><dd>the entry is old (5 minutes) but still served; freshness is restored in the background</dd>
+      <dt>breaker.allows()</dt><dd>a circuit breaker on the origin client: when origin p99 climbs past a threshold, refreshes pause instead of piling up</dd>
+      <dt>singleflight</dt><dd>if 500 requests miss the same key at once, one fetch runs and the other 499 wait for its result</dd>
+      <dt>timeout_ms=25</dt><dd>a cold miss cannot hang; after 25 ms it fails over to the primary or returns a retryable error</dd>
+    </dl>
+    <p class="result"><b>So:</b> the origin store is on the request path only for true cold misses, which are far below 1% of requests, so they cannot move the p99.</p>
+  </div>
+
+  <h3>d) Sizing, per test case</h3>
+  <p>Per-node capacities are <b>assumptions</b> for typical cloud instances (we treat them as Medium tier unless noted). Measure before trusting them.</p>
+  <div class="tbl"><table>
+    <tr><th>Assumption</th><th>Value</th></tr>
+    <tr><td>Distinct manifest cache keys <i>K</i></td><td>20,000 titles &times; 3 regions &times; 4 device classes = 240,000</td></tr>
+    <tr><td>Playback API node (4 vCPU)</td><td>4,000 manifest misses/s <i>or</i> 6,000 QoS POSTs/s at ~70% CPU</td></tr>
+    <tr><td>Redis node (13 GB)</td><td>~100,000 simple ops/s</td></tr>
+    <tr><td>KV node (4 vCPU, NVMe)</td><td>~15,000 replica writes/s</td></tr>
+    <tr><td>QoS consumer (2 vCPU)</td><td>~10,000 events/s</td></tr>
+  </table></div>
+  <p><b>The key bound.</b> With an origin shield and request collapsing, each cache key causes at most one origin request per TTL. So origin reads &le; <i>K</i> &divide; TTL = 240,000 &divide; 60 s = <b>4,000 per second</b>, no matter how high viewer RPS goes. More viewers only raise the hit rate.</p>
+  <div class="tbl"><table>
+    <tr><th>Quantity</th><th>Case 1 (2,000 R / 400 W, uniform)</th><th>Cases 2&ndash;3 (42,000 R / 4,000 W)</th><th>Wave 2 (120,000 R / 11,000 W, top-10)</th></tr>
+    <tr><td>CDN hit rate</td><td>~21%: each key gets 2,000 &times; 60 &divide; 240,000 = 0.5 requests per TTL, so most are first requests</td><td>&ge; 90.5%: misses &le; 4,000 of 42,000</td><td>&ge; 96.7%: misses &le; 4,000 of 120,000 (really far fewer: the top 10 titles are only 120 keys)</td></tr>
+    <tr><td>Reads reaching the service</td><td>~1,580/s</td><td>&le; 4,000/s</td><td>&le; 4,000/s</td></tr>
+    <tr><td>Service load (node-equivalents)</td><td>1,580 &divide; 4,000 + 400 &divide; 6,000 = 0.46</td><td>4,000 &divide; 4,000 + 4,000 &divide; 6,000 = 1.67</td><td>1 + 11,000 &divide; 6,000 = 2.83</td></tr>
+    <tr><td>Playback API nodes</td><td>6 (2 per AZ): 8% busy</td><td>6: 28% busy; 4 left after an AZ loss: 42%</td><td>6: 47%; after an AZ loss: 71%. No autoscaling needed for the burst</td></tr>
+    <tr><td>Redis</td><td colspan="3">4 shards: 30 GB &divide; 4 = 7.5 GB per 12 GB node (63% full, room for fragmentation). Peak ops: 4,000 reads + 11,000 rollup updates + 11,000 active-stream updates = 26,000/s, about 7% of 4 &times; 100,000</td></tr>
+    <tr><td>Queue / Stream</td><td>400 msgs/s</td><td>4,000 &times; ~300 B = 1.2 MB/s</td><td>11,000 &times; 300 B = 3.3 MB/s; &times; RF 3 = 9.9 MB/s across 3 brokers</td></tr>
+    <tr><td>QoS consumers</td><td colspan="3">3 &times; 10,000 = 30,000 events/s capacity vs 11,000 peak</td></tr>
+    <tr><td>KV writes (RF 3)</td><td>1,200 replica writes/s</td><td>12,000/s (27% of 45,000)</td><td>33,000/s (73%). After an AZ loss, 2 nodes = 30,000/s: the stream buffers the gap</td></tr>
+    <tr><td>SQL catalogue</td><td colspan="3">Background refresh only: 240,000 keys &divide; 300 s soft TTL = 800 reads/s on the read replica; writes are rare (DELETE, rule updates)</td></tr>
+  </table></div>
+  <p><b>Bookmark lag check (the &lt; 5 s promise).</b> Worst case: Wave 2 with an AZ down. Writes arrive at 11,000/s, the KV drains about 10,000/s (30,000 replica writes &divide; 3). Backlog grows 1,000/s &times; 20 s = 20,000 events. Lag = backlog &divide; drain rate = 20,000 &divide; 10,000 = <b>2 s</b>, under 5 s. After the wave (4,000/s in), the backlog clears in 20,000 &divide; (10,000 &minus; 4,000) &asymp; 3.3 s. Coalescing bookmarks per (user, title) per second only makes this better.</p>
+  <p><b>Hot key.</b> The top title&rsquo;s manifest is one key per region and device class. At the edge it is served from memory at every PoP. Behind the shield it costs at most one request per TTL per key. In Redis it is one key on one shard, but the service&rsquo;s 2-second L1 means each of the 6 nodes asks for it at most every 2 s. No salting is needed for reads; salting is used for the per-title QoS <i>rollup writes</i>, where 11,000 writes/s concentrate on 10 titles.</p>
+
+  <h3>e) p99 latency budget and availability</h3>
+  <div class="tbl"><table>
+    <tr><th>Hop</th><th>Manifest, CDN hit</th><th>Manifest, CDN miss</th><th>QoS POST</th><th>Miss during Wave 3</th></tr>
+    <tr><td>DNS (cached by client)</td><td>0</td><td>0</td><td>0</td><td>0</td></tr>
+    <tr><td>Client &harr; edge PoP (assumed)</td><td>15 ms</td><td>15 ms</td><td>15 ms</td><td>15 ms</td></tr>
+    <tr><td>Edge token check + cache lookup</td><td>2 ms</td><td>2 ms</td><td>1 ms</td><td>2 ms</td></tr>
+    <tr><td>Edge &rarr; shield &rarr; regional LB</td><td>&ndash;</td><td>5 ms</td><td>5 ms</td><td>5 ms</td></tr>
+    <tr><td>Load balancer</td><td>&ndash;</td><td>1 ms</td><td>1 ms</td><td>1 ms</td></tr>
+    <tr><td>Service compute</td><td>&ndash;</td><td>1 ms</td><td>1 ms</td><td>1 ms</td></tr>
+    <tr><td>L1 / Redis GET</td><td>&ndash;</td><td>2 ms</td><td>&ndash;</td><td>2 ms (stale served)</td></tr>
+    <tr><td>Stream append, acks from 2 of 3 brokers</td><td>&ndash;</td><td>&ndash;</td><td>8 ms</td><td>&ndash;</td></tr>
+    <tr><td>Origin catalogue read</td><td>&ndash;</td><td>&ndash;</td><td>&ndash;</td><td>0 (background only)</td></tr>
+    <tr><td>Queueing / GC margin</td><td>10 ms</td><td>13 ms</td><td>9 ms</td><td>13 ms</td></tr>
+    <tr><td><b>Total p99</b></td><td><b>27 ms</b></td><td><b>39 ms</b></td><td><b>40 ms</b></td><td><b>39 ms</b></td></tr>
+  </table></div>
+  <p><b>Why the miss path decides p99.</b> p99 is the latency that only 1% of requests exceed. In Case 2 up to 9.5% of reads are misses and 8.7% of all requests are writes, both more than 1%, so the p99 equals the slower of those paths: 40 ms &le; 45 ms. In Case 1 most reads miss: p99 = 39 ms &le; 90 ms. A true cold miss to the 6&times;-slow origin would take 39 &minus; 2 + 25 (timeout cap) &asymp; 62 ms, but it happens only when a key is missing from Redis, which holds 100% of the working set: well below 0.1% of requests.</p>
+  <p><b>Availability.</b> Read path in series (assumed figures): DNS 99.99% &times; CDN 99.99% &times; LB 99.99% &times; service fleet 99.99%. Redis is not in series (a shard failure falls back to the SQL replica, slower but working); the CDN serves stale on origin errors. Product &asymp; 0.9999<sup>4</sup> &asymp; <b>99.96%</b>. The write path adds the stream (99.95%): &asymp; 99.91%. Both clear 99.5%. In a 60-second test at 131,000 RPS (7.86 M requests), 99.5% allows 39,300 failures; our plan expects about 3,000.</p>
+
+  <h3>f) Surviving each chaos fault, and covering each FR</h3>
+  <h4>Wave 3: origin catalogue store at 6&times; latency</h4>
+  <figure class="figure">
+    <svg viewBox="0 0 680 250" role="img" aria-label="During an origin brownout, the edge serves stale-while-revalidate, the service serves stale Redis entries, and a circuit breaker stops refreshes to the slow origin">
+      <defs><marker id="nf-a10" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="40" width="110" height="50" rx="10" class="d-box"/><text x="75" y="70" text-anchor="middle" class="d-tb">Viewer</text>
+      <rect x="160" y="40" width="130" height="50" rx="10" class="d-soft"/><text x="225" y="62" text-anchor="middle" class="d-tb">Edge CDN</text><text x="225" y="80" text-anchor="middle" class="d-ts">serve-stale on</text>
+      <rect x="320" y="40" width="130" height="50" rx="10" class="d-soft"/><text x="385" y="62" text-anchor="middle" class="d-tb">Playback API</text><text x="385" y="80" text-anchor="middle" class="d-ts">Redis, stale ok</text>
+      <rect x="520" y="40" width="140" height="50" rx="10" class="d-box"/><text x="590" y="62" text-anchor="middle" class="d-tb">SQL catalogue</text><text x="590" y="80" text-anchor="middle" class="d-ts">5 ms &rarr; 30 ms</text>
+      <line x1="130" y1="65" x2="156" y2="65" class="d-good" marker-end="url(#nf-a10)"/>
+      <line x1="290" y1="65" x2="316" y2="65" class="d-good" marker-end="url(#nf-a10)"/>
+      <line x1="450" y1="65" x2="516" y2="65" class="d-bad d-dash" marker-end="url(#nf-a10)"/>
+      <rect x="462" y="100" width="110" height="26" rx="6" class="d-box"/><text x="517" y="118" text-anchor="middle" class="d-ts">breaker OPEN</text>
+      <text x="20" y="160" class="d-th">WHAT EACH LAYER DOES</text>
+      <text x="20" y="182" class="d-ts">edge: serves cached manifests; expired ones are served stale while one refresh runs</text>
+      <text x="20" y="202" class="d-ts">service: serves Redis entries even past their 5-minute soft TTL; refreshes pause</text>
+      <text x="20" y="222" class="d-ts">origin: sees only a trickle of refreshes, so its slowness never reaches a viewer</text>
+      <text x="20" y="242" class="d-ts">QoS writes: unaffected (they never touch the catalogue store)</text>
+    </svg>
+    <figcaption>Green arrows are the request path, which ends before the origin. The red dashed call is background refresh traffic, cut by the breaker while the origin is slow.</figcaption>
+  </figure>
+  <ol class="steps">
+    <li>At t = 40 s the catalogue store&rsquo;s latency jumps from ~5 ms to ~30 ms.</li>
+    <li>Viewer requests are unaffected: the edge serves cached manifests, and on a miss the service answers from L1/Redis without waiting for the origin.</li>
+    <li>Background refreshes slow down. At 800 refreshes/s and 30 ms each, 800 &times; 0.03 = 24 are in flight at once, well inside a 64-connection pool. If origin p99 crosses 50 ms, the breaker opens and refreshes pause; entries are served stale (manifests barely change, and segments are immutable).</li>
+    <li>If the origin fails outright, <code>stale-if-error=3600</code> at the edge and the no-hard-expiry Redis entries keep serving for up to an hour.</li>
+    <li>When latency recovers, the breaker goes half-open, one probe succeeds, and refreshes resume, spread out by jitter.</li>
+  </ol>
+  <h4>Other faults (some likely in hidden cases)</h4>
+  <div class="tbl"><table>
+    <tr><th>Fault</th><th>What happens</th></tr>
+    <tr><td>Wave 2 burst on top-10 titles</td><td>Hit rate rises (fewer distinct keys); origin reads stay &le; 4,000/s; jittered TTLs prevent synchronised expiry; QoS writes go to the stream and the service runs at 47%</td></tr>
+    <tr><td>Redis primary lost</td><td>Replica promoted in seconds; meanwhile that shard&rsquo;s keys come from L1 (2 s) and the SQL replica via singleflight: at most one fetch per key per node</td></tr>
+    <tr><td>AZ lost</td><td>LB drops its 2 nodes; 4 remain at &le; 71%; one KV replica and one broker are gone but quorum (2 of 3) holds for both</td></tr>
+    <tr><td>Stream broker lost</td><td>Partitions elect new leaders from in-sync replicas; producers retry (idempotent producer, so no duplicates)</td></tr>
+    <tr><td>CDN PoP lost</td><td>DNS steers viewers to the next PoP; the shield still collapses its misses</td></tr>
+    <tr><td>Playback API node crash</td><td>Health check removes it; it holds no state; L1 rebuilds on the others in 2 s</td></tr>
+  </table></div>
+  <h4>FR mapping</h4>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>How it is satisfied</th></tr>
+    <tr><td>FR-1 <code>GET .../manifest</code></td><td>Edge checks the signed viewer token (signature, expiry, region claim, plan); returns the cached per-(title, region, device) manifest with a regional chunk URL template. Misses: L1 &rarr; Redis &rarr; singleflight SQL. Concurrent-stream limits come from the active-stream set in Redis, enforced when the token is refreshed (eventual, within seconds)</td></tr>
+    <tr><td>FR-2 <code>POST .../qos</code></td><td>Service validates and appends to the stream (2-of-3 acks), replies 202 in ~40 ms. Consumers coalesce bookmarks, update rollups in Redis (salted per title), batch-write the KV store; visible within 5 s (2 s worst case computed above)</td></tr>
+    <tr><td>FR-3 <code>DELETE .../manifest</code></td><td>One SQL transaction marks the version retired and bumps <code>version</code>; then the service deletes the Redis keys (writing a tombstone with the new version so an in-flight refresh cannot resurrect the old body), purges the CDN by <code>Surrogate-Key: title:{id}</code>, and L1 ages out within 2 s. The title&rsquo;s QoS rollup is <i>finalised and rewritten</i> (not dropped), so dashboards stay fresh. Retention TTL: a scheduled sweeper finds expired licence windows and issues the same DELETE. Idempotent: a second DELETE sees the version already retired</td></tr>
+    <tr><td>FR-4 spikes + brownouts</td><td>Edge hit rate &ge; 96.7% at peak; origin bounded at <i>K</i>/TTL; jitter + stale-while-revalidate + singleflight; breaker + soft TTL + stale-if-error for the 6&times; origin; stream buffers QoS writes</td></tr>
+  </table></div>
+
+  <h3>g) Cost awareness: fitting under $5,700/month</h3>
+  <p>HLD Arena prices every design with one published formula (<a href="https://www.hldarena.com/rules">HLD Arena rules, section 2</a>): <b>Total = &Sigma;(component cost) + network egress</b>, and going over the cap gives the verdict <code>MLE_OVER_BUDGET</code>. Each box has a Small / Medium / Large unit price and a scaling rule. The only assumptions below are the <b>tier we pick for each box</b> and the <b>average RPS</b> used for egress (we use the full daytime baseline, 42,000 + 4,000 = 46,000 RPS, which over-states a real monthly average and so errs on the safe side).</p>
+  <div class="tbl"><table>
+    <tr><th>Box</th><th>Tier (our choice) and formula</th><th>$/month</th></tr>
+    <tr><td>Anycast DNS</td><td>Small $25, flat per DNS node</td><td>25</td></tr>
+    <tr><td>Edge CDN</td><td>Medium $160 &times; 1 instance (global edge)</td><td>160</td></tr>
+    <tr><td>Load Balancer</td><td>Medium $80 &times; 2 instances</td><td>160</td></tr>
+    <tr><td>Service: Playback API</td><td>Medium $95 &times; 6 instances</td><td>570</td></tr>
+    <tr><td>Service: QoS consumers</td><td>Small $45 &times; 3 instances</td><td>135</td></tr>
+    <tr><td>Cache (Redis)</td><td>(Small $65 &times; 4 nodes + extra RAM) &times; (1 + 1 replica). 4 nodes &times; 12 GB = 48 GB; the first 8 GB per node is included, so extra = 4 &times; 4 GB = 16 GB &times; $3 = $48. (260 + 48) &times; 2</td><td>616</td></tr>
+    <tr><td>Queue / Stream</td><td>Small $60 &times; max(3 instances, ceil(24 partitions &divide; 8) = 3) &times; (1 + min(2, 2 replicas)) = 60 &times; 3 &times; 3</td><td>540</td></tr>
+    <tr><td>NoSQL / KV</td><td>Medium $210 &times; 1 shard &times; (1 + 2 replicas) &times; 1</td><td>630</td></tr>
+    <tr><td>SQL DB (catalogue)</td><td>Small $115 &times; 1 shard &times; (1 + 2 replicas: sync standby + read replica)</td><td>345</td></tr>
+    <tr><td>Object Store</td><td>Small $35 &times; 1</td><td>35</td></tr>
+    <tr><td><b>Components</b></td><td>sum</td><td><b>3,216</b></td></tr>
+    <tr><td>Multi-AZ multiplier</td><td>&times; 1.05 (Multi-AZ with redundancy: every tier has &gt; 1 instance or &ge; 1 replica)</td><td>3,377</td></tr>
+    <tr><td>Network egress</td><td>$32 per 10K average RPS behind an Edge CDN: 4.6 &times; $32</td><td>147</td></tr>
+    <tr><td><b>Total</b></td><td>&nbsp;</td><td><b>3,524</b> (38% under the cap)</td></tr>
+  </table></div>
+  <ul>
+    <li><b>The Edge CDN pays for itself on egress alone.</b> Without it, egress would be 4.6 &times; $55 = $253 instead of $147; the CDN costs $160 but also removes &ge; 90% of reads from everything behind it.</li>
+    <li><b>Partitions are a cost lever.</b> The queue formula charges for <code>ceil(partitions &divide; 8)</code> units: 24 partitions cost 3 units, 48 would cost 6 and double the queue line to $1,080. 24 partitions are plenty for 11,000 events/s.</li>
+    <li><b>Cache RAM is cheap; cache nodes are not.</b> Extra RAM is $3/GB, so 4 Small nodes with 12 GB each beat 6 nodes with the default 8 GB (6 &times; 65 &times; 2 = $780).</li>
+    <li><b>No API Gateway box.</b> It would add Medium $115 &times; 2 = $230 and one more hop on a 45 ms budget, while the edge token check plus the LB already authenticate. Fewer boxes also scores on B5 (topology clarity).</li>
+    <li><b>No Lock / Consensus box</b> ($55&ndash;$220 each): nothing here needs one global order.</li>
+    <li><b>Do not provision for the peak.</b> The CDN absorbs the 2.8&times; read burst; the service runs at 47% in Wave 2 with no extra nodes, and we skip the +25% auto-scaling burst pool.</li>
+    <li><b>Where the headroom could go:</b> with $2,176 to spare, upgrading the Playback API to Large ($195 &times; 6 = $1,170) or the cache to Medium would still fit; we keep the cheaper design because B4 rewards cost efficiency.</li>
+  </ul>
+  <div class="note interview"><span class="k">How HLD Arena scores this problem (1,000 points)</span><p>60% is the write-up (A1 FR coverage 22.5%, A2 plain-English quality 10.5%, A3 data model and partitioning 10.5%, A4 consistency and failure handling 9%, A5 diagram&ndash;write-up alignment and sizing 7.5%) and 40% is the simulation (B1 latency 11%, B2 throughput and burst 11%, B3 resilience 9%, B4 cost 6%, B5 topology clarity 3%). Every drawn box must be explained and sized in the text, and every component in the text must be drawn, or it is ignored or given single-node defaults. Revealing an opt-in hint costs 5% (50 points here). Verdicts, in order: <code>INVALID_TOPOLOGY</code>, <code>WA_FUNCTIONAL</code>, <code>WA_CONSISTENCY</code>, <code>TLE_LATENCY_SLO</code>, <code>AVAILABILITY_BREACH</code>, <code>MLE_OVER_BUDGET</code>, or <code>AC</code>. Source: <a href="https://www.hldarena.com/rules">HLD Arena rules</a>.</p></div>
+
+  <h3>h) Design write-up (ready to paste)</h3>
+  <pre><code>### Architecture
+Client (player with a signed viewer token) -&gt; DNS (latency routing) -&gt; Edge CDN
+(built-in signed-token check = session authorisation; caches the manifest per
+(title_id, region, device_class) with jittered TTL 54-66 s, stale-while-revalidate=30,
+stale-if-error=3600, Surrogate-Key tags; origin shield + request collapsing; serves
+immutable segments) -&gt; Load Balancer (L7, 3 AZs) -&gt; Service "Playback API" (6 stateless
+nodes; L1 2 s -&gt; Cache -&gt; SQL with singleflight and a circuit breaker) -&gt; Cache (Redis,
+4 Small shards x 12 GB + replicas, holds the full 30 GB working set with soft TTL, no hard expiry)
+-&gt; SQL DB (PostgreSQL catalogue = origin store, Multi-AZ + read replica).
+QoS: Service -&gt; Queue / Stream (3 brokers, RF 3, 24 partitions by user_id, acks from
+2 of 3) -&gt; Service "QoS consumers" -&gt; NoSQL / KV (3 nodes, RF 3: bookmarks by user_id,
+rollups by salted (title_id, salt)) and Object Store (raw archives).
+No API Gateway (edge token check + LB suffice), no Lock / Consensus (no global ordering).
+
+### FR-1 GET /playback/{title_id}/manifest
+Edge verifies token signature/expiry/region/plan, returns cached manifest with a
+regional chunk URL template. Origin reads are bounded by K/TTL = 240,000/60 = 4,000/s.
+Miss path p99 ~39 ms; hit path ~27 ms.
+
+### FR-2 POST /playback/{title_id}/qos
+Validate, append to the stream (2-of-3 acks), reply 202 (~40 ms p99). Consumers coalesce
+bookmarks per (user, title) per second, update Redis rollups, batch-write the KV store.
+Bookmark lag &lt;= 2 s worst case (Wave 2 + AZ loss), target &lt; 5 s.
+
+### FR-3 DELETE /playback/{title_id}/manifest
+SQL txn retires the version and bumps it; Redis keys replaced by a versioned tombstone;
+CDN purge by Surrogate-Key title:{id}; L1 expires in 2 s. QoS rollup for the title is
+finalised and rewritten (kept fresh, not dropped). Scheduled sweeper applies retention
+TTLs with the same idempotent call.
+
+### FR-4 Premiere spikes and origin brownouts
+Wave 2 (120k R / 11k W, top-10 skew): edge hit &gt;= 96.7%, service 47% busy, no autoscale
+needed. Wave 3 (origin 6x latency): the request path never waits for the origin
+(edge stale-while-revalidate, Redis soft TTL); background refresh behind a breaker;
+stale-if-error for full outages.
+
+### Sizing and SLO
+Case 1: 2k R / 400 W -&gt; ~1.6k reads reach the service, p99 ~39 ms (target 90).
+Case 2/3: 42k R / 4k W -&gt; &lt;= 4k misses + 4k writes = 1.67 node-loads on 6 nodes,
+p99 ~40 ms (target 45). Availability ~99.96% read, ~99.91% write (target 99.5%).
+
+### Sizing per box (tier, count) and cost (HLD Arena formula)
+DNS Small x1 $25; Edge CDN Medium x1 $160; Load Balancer Medium x2 $160; Playback API
+Medium x6 $570; QoS consumers Small x3 $135; Cache Small 4 nodes x 12 GB + 1 replica
+each $616; Queue Small, 3 brokers, 24 partitions, 2 replicas $540; NoSQL/KV Medium
+1 shard + 2 replicas $630; SQL Small 1 shard + 2 replicas $345; Object Store Small $35.
+Components $3,216 x 1.05 Multi-AZ = $3,377; egress 4.6 x $32 (behind CDN) = $147.
+Total ~$3,524/month, under the $5,700 cap.</code></pre>
+</section>
+
+
+<section class="chapter" id="netflix--ch17" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">17</div><div class="ch-label">Interview</div><h2>Interview playbook</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>A 45-minute plan, minute by minute</li><li>What to draw first</li><li>Twelve follow-up questions with model answers, including all seven from the handbook</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/netflix/#follow-up-questions">Read · HLD 8.11 Follow-up Questions</a></div>
+  <div class="tbl"><table>
+    <tr><th>Minutes</th><th>What you do</th><th>What you say or draw</th></tr>
+    <tr><td>0&ndash;5</td><td>Clarify</td><td>VOD or live? Catalogue and audience size? Availability target? Multi-region? Start-latency target? Which data needs strong consistency?</td></tr>
+    <tr><td>5&ndash;10</td><td>Estimate</td><td>65 M streams &times; 5 Mbps = 325 Tbps; 40,000 streams per 200 Gbps box; 80 TB catalogue fits one box; ~18,000 play starts/s; 11.6 M Cassandra req/s</td></tr>
+    <tr><td>10&ndash;15</td><td>API and data</td><td><code>POST /play</code> returning manifest + licence + OCAs; home page; segments from the OCA; telemetry 202. <code>viewing_history</code> partitioned by <code>user_id</code></td></tr>
+    <tr><td>15&ndash;25</td><td>Architecture</td><td>Control plane box (AWS, 3 regions) above, data plane box (OCAs) below; press-play sequence</td></tr>
+    <tr><td>25&ndash;38</td><td>Deep dives (pick 2&ndash;3)</td><td>Open Connect and steering; per-title encoding; the recommendation funnel; active-active + chaos + circuit breakers</td></tr>
+    <tr><td>38&ndash;45</td><td>Trade-offs and failures</td><td>Region loss, OCA degradation, recommender timeout, retry storms; &ldquo;for most companies: commercial CDN, active-passive, fixed ladder&rdquo;</td></tr>
+  </table></div>
+  <div class="note interview"><span class="k">What to draw first</span><p>Two big boxes, one above the other. Top: <b>Control plane (AWS)</b> with Zuul, Playback, Auth, Recommender, DRM, Steering, EVCache, Cassandra. Bottom: <b>Data plane (Open Connect)</b> with exchange OCAs and ISP OCAs. Draw the device on the left with a thin arrow to the top box (&ldquo;small, smart&rdquo;) and a thick arrow from the bottom box (&ldquo;big, dumb, inside the ISP&rdquo;). That one picture carries the whole interview.</p></div>
+  <h3>Follow-up questions</h3>
+  <details class="q"><summary>1. How would you architect the ads-supported tier (launched Nov 2022)?</summary><div><p>Ad targeting and auctions came from Microsoft&rsquo;s ad-tech stack. The manifest carries ad-break markers; the client fetches ad creatives from a separate CDN; the playback API inserts ad pods at server-stitched or client-stitched break points. The key constraint: ad decisioning must fit in ~200 ms or users feel a stall, so ad decisions are prefetched before the break.</p></div></details>
+  <details class="q"><summary>2. How does live sports differ from VOD (WWE in 2025, boxing)?</summary><div><p>No pre-positioning on OCAs. Ingest from venue encoders over redundant paths. Real-time encoding with less per-shot optimisation (the budget is seconds, not hours). Multi-CDN failover for overflow. A 38 M events/s telemetry pipeline spots retry storms within seconds, and server-guided backoff calms them.</p></div></details>
+  <details class="q"><summary>3. How did the password-sharing crackdown (May 2023) change the architecture?</summary><div><p>Device-location fingerprinting (IP geolocation plus a device graph) detects out-of-household use. Enforcement sits in the entitlement layer: if a device is outside the household, prompt to add a paid member or block. About 30 million subscribers were added in 2023.</p></div></details>
+  <details class="q"><summary>4. How do offline downloads work with DRM?</summary><div><p>The licence server issues a time-limited offline licence (typically 48 hours after first play, 30 days after download). Content uses the same CENC keys; the device stores encrypted segments and needs a valid cached licence to play. Widevine (Android), FairPlay (iOS) and PlayReady (Windows) each handle offline slightly differently.</p></div></details>
+  <details class="q"><summary>5. How would you handle multi-CDN failover for a global live event?</summary><div><p>Steering keeps health scores for OCAs and for commercial CDN endpoints (Akamai, Cloudflare). When OCA utilisation passes a threshold (for example 80% of 200 Gbps), steering shifts overflow to a commercial CDN. Clients also probe alternate URLs on timeout, so one bad endpoint does not stall a stream.</p></div></details>
+  <details class="q"><summary>6. What changes for podcasts or audio-only streams?</summary><div><p>Same manifest, DRM and OCA architecture with much smaller bitrates (~128 kbps vs 5,800 kbps), so one OCA serves about 100&times; more concurrent audio streams. Encoding simplifies to a fixed ladder (AAC-LC at 64/128/256 kbps). Personalisation stays the same.</p></div></details>
+  <details class="q"><summary>7. How do Netflix Games (2024, 100+ titles) fit in?</summary><div><p>Games ship through the mobile app stores, not OCAs; the Netflix app acts as a launcher; accounts, profiles and entitlements are reused; there are no ads or in-app purchases. Cloud gaming (beta in 2024) streams interactive frames from server GPUs and reuses steering logic, but needs a sub-50 ms round trip instead of buffered segments.</p></div></details>
+  <details class="q"><summary>8. Why not just use a commercial CDN like everyone else?</summary><div><p>At ~15% of world traffic, per-byte CDN fees would be hundreds of millions a year (about $500 M a year at an assumed $0.001/GB for ~42 EB/month). OCAs inside ISPs cost far less because ISPs give space and power free and Netflix pays no transit. Below ~5% of internet traffic, a commercial CDN is the right answer.</p></div></details>
+  <details class="q"><summary>9. A region fails mid-evening. What do viewers notice?</summary><div><p>People already watching notice nothing: their bytes come from OCAs. New play starts and home-page loads move to the other two regions via DNS and client failover. Data is already there (Cassandra multi-region, EVCache invalidations over SQS within a few hundred ms). The other regions must have been running with spare capacity (each at ~50%, rising to ~75%).</p></div></details>
+  <details class="q"><summary>10. Where do you need strong consistency in this design, and how do you get it?</summary><div><p>Billing and entitlements. Their truth lives in a strongly consistent store owned by the account/billing services; EVCache holds only short-lived copies that are deleted on every change. Viewing history and recommendations stay eventually consistent in Cassandra, because a slightly stale row is harmless.</p></div></details>
+  <details class="q"><summary>11. Why did Netflix move away from Hystrix?</summary><div><p>Hand-tuned thresholds for thousands of services went stale and caused both false trips and missed failures. Adaptive concurrency limits compute the allowed in-flight requests from measured latency (Little&rsquo;s Law), and a service mesh (Envoy) applies resilience uniformly in every language. Hystrix has been in maintenance mode since 2018.</p></div></details>
+  <details class="q"><summary>12. You are a 30-person startup building &ldquo;Netflix for documentaries&rdquo;. What do you build?</summary><div><p>A modular monolith, a managed database with a standby, a commercial CDN, a fixed 5&ndash;6 rung ladder encoded by a cloud service, and active-passive across two regions at most. Spend effort on the catalogue and recommendations, not on infrastructure that only pays at hyperscale. Revisit each choice when CDN egress becomes a top-3 cost.</p></div></details>
+</section>
+
+
+<section class="chapter" id="netflix--timeline" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">A</div><div class="ch-label">Appendix</div><h2>Sources, part by part</h2></div>
+  <p>Every source used for this page, section by section, with where each part is covered. This lesson has no videos.</p>
+  <div class="vtools"><span>1 case study · 1 practice problem · 0 videos</span></div>
+  <div class="vids">
+  <details class="vdet" style="--hue:var(--c8)">
+    <summary><span class="vnum">1</span><span class="vtitle"><b>8.11 Design Netflix (End-to-End)</b><small>HLD Handbook · case study · advanced · CC BY-SA 4.0 · reading</small></span></summary>
+    <div class="vbody">
+      <p>A whole-system walkthrough of Netflix: a control plane of 1,000+ microservices on AWS (3 regions, active-active) separated from a data plane of ~18,000 Open Connect appliances in 6,000+ ISP and exchange locations serving ~15% of world downstream traffic. Three bets define it: build your own CDN past ~10% of internet traffic, per-title encoding to halve bandwidth, and chaos engineering from Chaos Monkey to Chaos Kong.</p>
+      <p class="vk">Key takeaways</p>
+      <ul><li>Control plane / data plane separation is the architecture</li><li>Own CDN only above ~10% of peak internet traffic</li><li>Per-title encoding halves bandwidth but pays only at huge scale</li><li>Active-active is ~2&times; cost and needs a multi-region data tier</li><li>Chaos engineering in production is how resilience is verified</li><li>Adaptive concurrency limits and Envoy replaced Hystrix</li></ul>
+      <div class="tbl"><table><tr><th>Section</th><th>What it covers</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/netflix/#learning-objectives">Learning Objectives</a></td><td>Control/data plane, CDN crossover, per-title encoding, two-stage recommendations, chaos tiers, capacity</td><td><a href="#netflix--ch1">Ch 1</a>&ndash;<a href="#netflix--ch11">11</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/netflix/#intuition">Intuition</a></td><td>Neighbourhood stores and overnight trucks; bytes never cross the public internet</td><td><a href="#netflix--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/netflix/#clarifying-questions">Clarifying Questions</a></td><td>VOD vs live, scale, 99.99%, multi-region, p99 &lt; 200 ms, consistency split</td><td><a href="#netflix--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/netflix/#functional-requirements">Functional / Non-Functional Requirements</a></td><td>Stream, personalise, DRM + stream limits, ABR, offline; load, latency, availability, bandwidth, durability</td><td><a href="#netflix--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/netflix/#capacity-estimation">Capacity Estimation</a></td><td>11-row table and three key ratios</td><td><a href="#netflix--ch4">Ch 4</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/netflix/#api-design">API Design</a></td><td>POST /play, homepage, segments from OCA, telemetry</td><td><a href="#netflix--ch5">Ch 5</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/netflix/#data-model">Data Model</a></td><td>Cassandra viewing_history and titles; EVCache session and entitlement keys</td><td><a href="#netflix--ch6">Ch 6</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/netflix/#high-level-architecture">High-Level Architecture</a></td><td>Diagram; write, read and async paths; Keystone</td><td><a href="#netflix--ch7">Ch 7</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/netflix/#deep-dive-1-open-connect-cdn-and-peering-economics">Deep dive 1</a></td><td>OCA hardware/software, two-tier topology, steering, economics</td><td><a href="#netflix--ch8">Ch 8</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/netflix/#deep-dive-2-per-title-and-per-shot-encoding">Deep dive 2</a></td><td>Fixed ladder, convex hull, VMAF, per-shot, collation and checkpointing, codecs</td><td><a href="#netflix--ch9">Ch 9</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/netflix/#deep-dive-3-recommendation-architecture">Deep dive 3</a></td><td>Two-stage funnel, re-ranking, artwork bandits, 200 ms budget</td><td><a href="#netflix--ch10">Ch 10</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/netflix/#deep-dive-4-chaos-engineering-and-multi-region-resilience">Deep dive 4</a></td><td>Active-active, Simian Army, 2014 validation, Hystrix to Envoy, principles of chaos</td><td><a href="#netflix--ch11">Ch 11</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/netflix/#real-world-example">Real-World Example</a></td><td>2008 outage, 7-year migration, Open Connect, Chaos Monkey, Tyson vs Paul</td><td><a href="#netflix--ch12">Ch 12</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/netflix/#trade-offs">Trade-offs</a></td><td>Seven-row table and the meta-decision</td><td><a href="#netflix--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/netflix/#scaling-and-failure-modes">Scaling and Failure Modes</a></td><td>10&times;/100&times;/1000&times;; region outage, OCA degradation, personalisation timeout</td><td><a href="#netflix--ch13">Ch 13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/netflix/#common-pitfalls">Common Pitfalls</a></td><td>Five warnings</td><td><a href="#netflix--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/netflix/#follow-up-questions">Follow-up Questions</a></td><td>Ads tier, live sports, password sharing, offline DRM, multi-CDN, audio, games</td><td><a href="#netflix--ch17">Ch 17</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/netflix/#exercise">Exercise</a></td><td>Press-play latency budget; OCA capacity planning</td><td><a href="#netflix--ch15">Ch 15</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/netflix/#key-takeaways">Key Takeaways</a></td><td>Six takeaways</td><td><a href="#netflix--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/netflix/#flashcards">Flashcards</a></td><td>Ten flashcards</td><td><a href="#netflix--quiz">Appendix C</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/netflix/#further-reading">Further Reading / References</a></td><td>Primary sources</td><td><a href="#netflix--refs">Appendix D</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+  <details class="vdet" style="--hue:var(--c4)">
+    <summary><span class="vnum">2</span><span class="vtitle"><b>HLD-223 Adaptive Bitrate Video Streaming &amp; Edge Manifest CDN</b><small>HLD Arena · Medium · Storage &amp; Media · 1,000 points · practice problem</small></span></summary>
+    <div class="vbody">
+      <p>Design a Netflix/YouTube playback session, HLS/DASH manifest and OpenConnect-style edge chunk delivery that survives prime-time premieres and an origin brownout, within $5,700 a month. Solved in <a href="#netflix--ch16">chapter 16</a> with our own design (not the paid editorial).</p>
+      <p class="vk">Spec items</p>
+      <div class="tbl"><table><tr><th>Item</th><th>Content</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/netflix-video-streaming-cdn">Summary</a></td><td>Playback session, manifest, edge chunk delivery for premieres</td><td><a href="#netflix--ch16">Ch 16 a</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/netflix-video-streaming-cdn">Consistency</a></td><td>Immutable segments at edge; QoS and progress eventual (&lt; 5 s)</td><td><a href="#netflix--ch16">Ch 16 a, d</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/netflix-video-streaming-cdn">Companies</a></td><td>Netflix</td><td><a href="#netflix--ch16">Ch 16 a</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/netflix-video-streaming-cdn">FR-1 to FR-4</a></td><td>GET manifest, POST qos, DELETE manifest, spikes + brownouts</td><td><a href="#netflix--ch16">Ch 16 f</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/netflix-video-streaming-cdn">Scale specs</a></td><td>42k/4k daytime; 120k/11k finale; 30 GB working set; Zipfian top-10</td><td><a href="#netflix--ch16">Ch 16 a, d</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/netflix-video-streaming-cdn">SLO and budget</a></td><td>p99 &le; 45 ms, &ge; 99.5%, &le; $5,700/month</td><td><a href="#netflix--ch16">Ch 16 e, g</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/netflix-video-streaming-cdn">Waves</a></td><td>Steady playback; 131k premiere burst; origin store 6&times; latency</td><td><a href="#netflix--ch16">Ch 16 b, f</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/netflix-video-streaming-cdn">Sample cases 1&ndash;3</a></td><td>Smoke 2k/400 (p99 &le; 90); baseline 42k/4k (p99 &le; 45); budget gate</td><td><a href="#netflix--ch16">Ch 16 b, d, e</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/netflix-video-streaming-cdn">Hidden cases 4&ndash;7</a></td><td>Inferred from the waves</td><td><a href="#netflix--ch16">Ch 16 b</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/netflix-video-streaming-cdn">Hints</a></td><td>Offload skew with CDN/caching; singleflight + jittered TTLs; salted <code>title_id</code> sharding, Multi-AZ replicas</td><td><a href="#netflix--ch16">Ch 16 c, d</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/netflix-video-streaming-cdn">Related</a></td><td>HLD-249, HLD-235, HLD-118</td><td><a href="#netflix--ch16">Ch 16 a</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/rules">Rules: rubric and cost formula</a></td><td>60% write-up (A1&ndash;A5) / 40% simulation (B1&ndash;B5); per-box tier prices, scaling rules, Multi-AZ 1.05&times;, egress per 10K RPS</td><td><a href="#netflix--ch16">Ch 16 g</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+  </div>
+</section>
+
+
+<section class="chapter" id="netflix--words" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">B</div><div class="ch-label">Appendix</div><h2>Word list</h2></div>
+  <dl class="glossary">
+    <dt>ABR</dt><dd>Adaptive bitrate: the player switches renditions as its measured speed changes.</dd>
+    <dt>Active-active / active-passive</dt><dd>All regions serve traffic at once / one region serves and another waits as a standby.</dd>
+    <dt>Adaptive concurrency limit</dt><dd>A cap on in-flight requests computed from measured latency (Little&rsquo;s Law), replacing fixed thresholds.</dd>
+    <dt>AV1 / HEVC / VP9 / AVC</dt><dd>Video codecs; AV1 needs the fewest bits, AVC plays everywhere.</dd>
+    <dt>Bitrate ladder</dt><dd>The set of renditions for one title, small to large.</dd>
+    <dt>Cassandra</dt><dd>Distributed NoSQL database partitioned by key and replicated across data centres.</dd>
+    <dt>Chaos Monkey / Gorilla / Kong</dt><dd>Tools that kill an instance / an availability zone / a whole region in production.</dd>
+    <dt>Circuit breaker</dt><dd>CLOSED, OPEN, HALF_OPEN switch that fails fast when a dependency keeps failing.</dd>
+    <dt>Contextual bandit</dt><dd>An algorithm that balances exploring new options and exploiting the best known one, per context (used for artwork).</dd>
+    <dt>Control plane / data plane</dt><dd>The decision-making part (small messages) / the byte-moving part (huge volume).</dd>
+    <dt>Convex hull (encoding)</dt><dd>The best quality reachable at each bitrate across all resolutions; ladder rungs are picked on it.</dd>
+    <dt>DRM licence</dt><dd>The key that lets one device decrypt protected segments.</dd>
+    <dt>Egress</dt><dd>Data leaving a network or cloud, usually billed per GB.</dd>
+    <dt>EVCache</dt><dd>Netflix&rsquo;s Memcached-based cache (RAM plus SSD) for sub-millisecond reads.</dd>
+    <dt>Fill window</dt><dd>Off-peak hours (about 02:00&ndash;06:00 local) when OCAs download new titles.</dd>
+    <dt>IXP</dt><dd>Internet exchange point, where networks connect directly.</dd>
+    <dt>Jitter</dt><dd>Random spread added to retry delays or TTLs so clients do not act in sync.</dd>
+    <dt>Keystone</dt><dd>Netflix&rsquo;s Kafka + Flink stream-processing pipeline.</dd>
+    <dt>OCA</dt><dd>Open Connect Appliance: Netflix&rsquo;s cache server inside ISPs and at exchanges.</dd>
+    <dt>Origin shield / request collapsing</dt><dd>A middle cache that merges identical misses into one origin request.</dd>
+    <dt>Peering / transit</dt><dd>Direct, usually free traffic exchange / paid carriage to the rest of the internet.</dd>
+    <dt>Per-title / per-shot encoding</dt><dd>A custom ladder per title / per camera shot, chosen with VMAF.</dd>
+    <dt>RTO</dt><dd>Recovery time objective: how long until service is back after a failure.</dd>
+    <dt>Scryer</dt><dd>Netflix&rsquo;s predictive autoscaler that adds capacity before forecast peaks.</dd>
+    <dt>Singleflight</dt><dd>Letting only one of many concurrent identical requests do the work; the rest share its result.</dd>
+    <dt>Steering service</dt><dd>Picks which OCAs a device should stream from.</dd>
+    <dt>Stale-while-revalidate / stale-if-error</dt><dd>Cache rules: serve the old copy while refreshing / when the origin is failing.</dd>
+    <dt>Thundering herd</dt><dd>Many clients hitting a backend at the same moment (a launch, a cache expiry).</dd>
+    <dt>VMAF</dt><dd>Netflix&rsquo;s perceptual video quality score (0&ndash;100).</dd>
+    <dt>Zuul</dt><dd>Netflix&rsquo;s API gateway at the edge of the control plane.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="netflix--quiz" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">C</div><div class="ch-label">Appendix</div><h2>Check yourself</h2></div>
+  <details class="q"><summary>Why did Netflix build Open Connect instead of using a commercial CDN?</summary><div><p>At ~15% of world downstream traffic, CDN transit bills would be enormous. Custom FreeBSD/Nginx boxes in ISPs cost far less: ISPs host them free (saving their own backbone traffic) and Netflix pays zero egress for locally served bytes.</p></div></details>
+  <details class="q"><summary>What is the per-title encoding convex hull?</summary><div><p>Trial encodes at several resolutions and quality settings give one bitrate-vs-VMAF curve per resolution. The upper envelope across them (best quality per bit) is the hull; ladder rungs are chosen on it. It needs less than half the bits of a fixed ladder at matched quality.</p></div></details>
+  <details class="q"><summary>What are the three states of a Hystrix circuit breaker?</summary><div><p>CLOSED (calls flow), OPEN (fail fast after the error threshold), HALF_OPEN (after a sleep window, one probe; success closes, failure reopens).</p></div></details>
+  <details class="q"><summary>Why is Hystrix deprecated and what replaced it?</summary><div><p>Maintenance mode since 2018: fixed thresholds became a liability at scale. Adaptive concurrency limits (Little&rsquo;s Law, live latency) and service-mesh resilience via Envoy replaced it.</p></div></details>
+  <details class="q"><summary>Chaos Monkey vs Chaos Gorilla vs Chaos Kong?</summary><div><p>One instance / one availability zone / one whole region. Each tier needs the previous tier&rsquo;s prerequisites proven first.</p></div></details>
+  <details class="q"><summary>How does EVCache stay consistent across regions?</summary><div><p>A write in one region asynchronously invalidates the key in the others via SQS, accepting a few hundred milliseconds of staleness in exchange for cheap, latency-tolerant replication.</p></div></details>
+  <details class="q"><summary>What is the economic crossover for building your own CDN?</summary><div><p>Roughly 10% of peak internet traffic. Below ~5% a commercial CDN is cheaper; above ~10% custom hardware wins.</p></div></details>
+  <details class="q"><summary>How does Netflix handle a thundering herd on a popular launch?</summary><div><p>Scryer pre-provisions from historical load shapes, EVCache warming moves petabytes at deploy time, Zuul admission control sheds excess, and the home page degrades to cached generic rows if personalisation is slow.</p></div></details>
+  <details class="q"><summary>How much Netflix viewing used AV1 in 2025, and what did it buy?</summary><div><p>About 30%. VMAF ~4.3 points higher than AVC and 45% fewer buffering interruptions, with roughly a third less bandwidth.</p></div></details>
+  <details class="q"><summary>How does the two-stage recommendation funnel fit in ~200 ms?</summary><div><p>Cheap embedding retrieval picks ~1,000 of 20,000 titles; only those go to the expensive deep ranker, which yields ~100 scored; a re-ranker applies rules. Fast retrieval plus expensive ranking on a small set keeps it feasible.</p></div></details>
+  <details class="q"><summary>65 M streams at 5 Mbps: how many 200 Gbps OCAs if perfectly packed?</summary><div><p>65 M &times; 5 Mbps = 325 Tbps; 325,000 Gbps &divide; 200 = 1,625. The real fleet (~18,000) is sized by geography and redundancy.</p></div></details>
+  <details class="q"><summary>In HLD-223, why does an origin shield bound origin load at K/TTL?</summary><div><p>With request collapsing, each cache key triggers at most one origin fetch per TTL, however many viewers ask. 240,000 keys &divide; 60 s = 4,000 origin reads/s at most, independent of viewer RPS.</p></div></details>
+  <details class="q"><summary>In HLD-223, why can a 6&times; slower origin not hurt the p99?</summary><div><p>The request path ends at the edge or in Redis, which holds the whole 30 GB working set with soft TTLs. The origin is only hit by background refreshes (behind a breaker) and by true cold misses, far below 1% of requests.</p></div></details>
+  <details class="q"><summary>In HLD-223, how is the monthly cost computed, and what is the biggest lever?</summary><div><p>HLD Arena&rsquo;s formula: sum of component costs (tier unit price &times; instances, with special rules for queues, caches and databases) &times; 1.05 for Multi-AZ, plus egress at $55 per 10K average RPS, or $32 behind an Edge CDN. Our design comes to ~$3,524 against a $5,700 cap; the levers are queue partitions (charged per 8), cache nodes versus cheap extra RAM, and the CDN, which cuts both egress and backend load.</p></div></details>
+</section>
+
+
+<section class="chapter" id="netflix--refs" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">D</div><div class="ch-label">Appendix</div><h2>References</h2></div>
+  <ol class="refs">
+    <li><a href="https://hld.handbook.academy/curriculum/case-studies/netflix/">8.11 Design Netflix (End-to-End)</a><small>HLD Handbook · case study (CC BY-SA 4.0) · source of chapters 1&ndash;15, 17</small></li>
+    <li><a href="https://www.hldarena.com/problems/netflix-video-streaming-cdn">HLD-223 Adaptive Bitrate Video Streaming &amp; Edge Manifest CDN</a><small>HLD Arena · practice problem · chapter 16</small></li>
+    <li><a href="https://www.hldarena.com/rules">HLD Arena: Evaluation Rules, Cloud Costing &amp; Rubric</a><small>HLD Arena · grading rubric and monthly cost formula · chapter 16 g</small></li>
+    <li><a href="https://openconnect.netflix.com/en/appliances/">Open Connect Appliances</a><small>Netflix Open Connect · hardware and software specs · cited by the handbook</small></li>
+    <li><a href="https://openconnect.netflix.com/en/">Netflix Open Connect program overview</a><small>Netflix · cited by the handbook</small></li>
+    <li><a href="https://www.sandvine.com/inthenews/netflix-eats-up-15-of-global-downstream-traffic">Netflix eats up 15% of global downstream traffic</a><small>Sandvine · cited by the handbook</small></li>
+    <li><a href="https://netflixtechblog.com/per-title-encode-optimization-7e99442b62a2">Per-Title Encode Optimization</a><small>Aaron et al., Netflix Tech Blog, 2015 · cited by the handbook</small></li>
+    <li><a href="https://netflixtechblog.com/optimized-shot-based-encodes-now-streaming-4b9464204830">Optimized shot-based encodes: Now Streaming!</a><small>Netflix Tech Blog, 2018 · cited by the handbook</small></li>
+    <li><a href="https://netflixtechblog.com/toward-a-practical-perceptual-video-quality-metric-653f208b9652">Toward a Practical Perceptual Video Quality Metric (VMAF)</a><small>Netflix Tech Blog, 2016 · cited by the handbook</small></li>
+    <li><a href="https://github.com/Netflix/vmaf">Netflix/vmaf</a><small>GitHub · cited by the handbook</small></li>
+    <li><a href="https://netflixtechblog.com/av1-now-powering-30-of-netflix-streaming-02f592242d80">AV1: Now Powering 30% of Netflix Streaming</a><small>Netflix Tech Blog, 2025 · cited by the handbook</small></li>
+    <li><a href="https://netflixtechblog.com/artwork-personalization-c589f074ad76">Artwork Personalization at Netflix</a><small>Netflix Tech Blog, 2017 · cited by the handbook</small></li>
+    <li><a href="https://dl.acm.org/doi/10.1145/2843948">The Netflix Recommender System: Algorithms, Business Value, and Innovation</a><small>Gomez-Uribe and Hunt, ACM TMIS, 2015 · cited by the handbook</small></li>
+    <li><a href="https://netflixtechblog.com/active-active-for-multi-regional-resiliency-c47719f6685b">Active-Active for Multi-Regional Resiliency</a><small>Netflix Tech Blog, 2013 · cited by the handbook</small></li>
+    <li><a href="https://netflixtechblog.com/chaos-engineering-upgraded-878d341f15fa">Chaos Engineering Upgraded (Chaos Kong)</a><small>Netflix Tech Blog · cited by the handbook</small></li>
+    <li><a href="https://github.com/Netflix/chaosmonkey">Netflix/chaosmonkey</a><small>GitHub · cited by the handbook</small></li>
+    <li><a href="https://principlesofchaos.org/">Principles of Chaos Engineering</a><small>Community manifesto · cited by the handbook</small></li>
+    <li><a href="https://github.com/Netflix/Hystrix">Netflix/Hystrix (maintenance mode)</a><small>GitHub · cited by the handbook</small></li>
+    <li><a href="https://netflixtechblog.com/open-sourcing-zuul-2-82ea476cb2b3">Open Sourcing Zuul 2</a><small>Netflix Tech Blog, 2018 · cited by the handbook</small></li>
+    <li><a href="https://netflixtechblog.medium.com/cache-warming-leveraging-ebs-for-moving-petabytes-of-data-adcf7a4a78c3">Cache warming: Leveraging EBS for moving petabytes of data</a><small>Netflix Tech Blog, 2021 · cited by the handbook</small></li>
+    <li><a href="https://netflixtechblog.com/evolution-of-application-data-caching-from-ram-to-ssd-a33d6fa7a690">Evolution of Application Data Caching: From RAM to SSD</a><small>Netflix Tech Blog, 2018 · cited by the handbook</small></li>
+    <li><a href="https://netflixtechblog.com/scryer-netflixs-predictive-auto-scaling-engine-a3f8fc922270">Scryer: Netflix&rsquo;s Predictive Auto-Scaling Engine</a><small>Netflix Tech Blog · cited by the handbook</small></li>
+    <li><a href="https://about.netflix.com/en/news/completing-the-netflix-cloud-migration">Completing the Netflix Cloud Migration</a><small>Netflix, 2016 · cited by the handbook</small></li>
+    <li><a href="https://www.sportsbusinessjournal.com/Articles/2026/01/13/netflix-makes-improvements-to-live-events-as-push-into-area-grows/">Netflix makes improvements to live events as push into area grows</a><small>Sports Business Journal, 2026 · cited by the handbook</small></li>
+    <li><a href="https://streaminglearningcenter.com/blogs/netflixs-live-platform-what-streaming-engineers-can-learn-and-what-they-cant.html">Netflix&rsquo;s Live Platform: What Streaming Engineers Can Learn</a><small>Streaming Learning Center, 2025 · cited by the handbook</small></li>
+    <li><a href="https://current.confluent.io/2024-sessions/building-a-scalable-flink-platform-a-tale-of-15-000-jobs-at-netflix">Building a Scalable Flink Platform: 15,000 Jobs at Netflix</a><small>Confluent Current 2024 · cited by the handbook</small></li>
+    <li><a href="https://news.apache.org/foundation/entry/the-apache-cassandra-project-releases">Apache Cassandra 4.0 release (Netflix scale statistics)</a><small>Apache Software Foundation · cited by the handbook</small></li>
+  </ol>
+</section>
+<p class="origin">Notes made from the HLD Handbook case study 8.11 (CC BY-SA 4.0) and the HLD Arena problem HLD-223, written for complete beginners. The HLD Arena solution is our own, not the official editorial. All credit for the original material goes to its authors.</p>
+</main>
+</html>

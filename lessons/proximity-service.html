@@ -1,0 +1,1571 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Design a proximity service (Yelp / nearby friends)</title>
+<!-- Loaded into ../index.html. Adapted from https://coderraj07.github.io/system-design-notes/search/proximity-service.html by coderraj07, CC BY-SA 4.0 -->
+<main>
+
+
+<section class="chapter" id="proximity-service--ch1" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">01</div><div class="ch-label">The problem</div><h2>&ldquo;What is near me?&rdquo; in plain words</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What a proximity service does and who uses it</li><li>Why &ldquo;near me&rdquo; is really two different workloads</li><li>Why the obvious one-table solution breaks at scale</li><li>The two big ideas the whole lesson is built on</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/proximity-service/#intuition">Read · HLD 8.25 Intuition</a></div>
+
+  <p>A <b>proximity service</b> answers one question: <i>who or what is close to this point on the map?</i> You use one every day. Yelp and Google Maps show restaurants near you. Uber finds drivers near you. Snap Map and Find My show friends near you.</p>
+  <p>Every answer has the same shape: you send your position (a <b>latitude</b> and a <b>longitude</b>), a <b>radius</b> such as 5 km, and maybe a filter such as &ldquo;restaurants, open now&rdquo;. The service sends back a short list, sorted by distance or by a score.</p>
+
+  <h3>Two workloads hiding behind one question</h3>
+  <div class="compare">
+    <div style="--hue:var(--c6)"><h4>Static places (Yelp)</h4><p>Restaurants, shops, petrol stations. About 200 million of them. A place almost never moves; its rating or opening hours change a few times a day. Lots of reads, few writes.</p></div>
+    <div style="--hue:var(--c5)"><h4>Live people (nearby friends)</h4><p>About a million people sharing their location at the same moment, each phone sending a new position every 10 seconds. Lots of writes, comparatively few reads, and the data is useless after a few minutes.</p></div>
+  </div>
+  <p>The handbook uses Yelp (244 million reviews by the end of 2021) as the example of the first kind and Snap Map (over 400 million monthly users) as the example of the second.</p>
+
+  <div class="story"><p>Picture a city library. The <b>books</b> sit on fixed shelves; once you have a good catalogue, finding &ldquo;all cookery books on floor 2&rdquo; is easy, and the catalogue only changes when a new book arrives. Now picture the <b>visitors</b> walking around the same library. To answer &ldquo;which of my friends are on floor 2 right now?&rdquo; you need a whiteboard that people update every few seconds as they move, and you wipe a name off if it has not been updated for five minutes. You would never use the slow, careful book catalogue for the visitors, and you would never rebuild the catalogue on a whiteboard. Same building, two different tools.</p></div>
+
+  <h3>Why the obvious solution breaks</h3>
+  <p>The first idea: one database table with columns <code>user_id, lat, lng</code>, and a query &ldquo;give me every row within 5 km&rdquo;. PostgreSQL with the PostGIS extension can do this with a function called <code>ST_DWithin</code>. For 100 users it works perfectly.</p>
+  <p>Now scale it. One million people sharing, each updating every 10 seconds:</p>
+  <p><code>1,000,000 &divide; 10 s = 100,000 writes per second</code></p>
+  <p>The handbook notes that community benchmarks put a single PostGIS primary at roughly <b>10,000 to 30,000 writes per second</b> before its spatial index locks become the bottleneck. 100,000 is three to ten times too many. The read side is worse: a concert ends, 60,000 people open the app in the same few minutes, and all their queries hit the same small piece of the map, so the same database shard melts.</p>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 270" role="img" aria-label="One service front door splits into a static place store and a live location store">
+      <defs><marker id="px-a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="105" width="120" height="60" rx="12" class="d-box"/><text x="80" y="132" text-anchor="middle" class="d-tb">Phone</text><text x="80" y="152" text-anchor="middle" class="d-ts">lat, lng, radius</text>
+      <line x1="140" y1="135" x2="206" y2="135" class="d-line" marker-end="url(#px-a1)"/>
+      <rect x="210" y="95" width="150" height="80" rx="12" class="d-soft"/><text x="285" y="128" text-anchor="middle" class="d-tb">One /nearby API</text><text x="285" y="150" text-anchor="middle" class="d-ts">query service</text>
+      <line x1="360" y1="115" x2="436" y2="70" class="d-line" marker-end="url(#px-a1)"/>
+      <line x1="360" y1="155" x2="436" y2="200" class="d-line" marker-end="url(#px-a1)"/>
+      <rect x="440" y="25" width="220" height="90" rx="12" class="d-box"/><text x="550" y="52" text-anchor="middle" class="d-tb">Static places</text><text x="550" y="74" text-anchor="middle" class="d-ts">PostGIS · 200M rows · exact SQL</text><text x="550" y="96" text-anchor="middle" class="d-ts">changes hourly · read-heavy</text>
+      <rect x="440" y="155" width="220" height="90" rx="12" class="d-box"/><text x="550" y="182" text-anchor="middle" class="d-tb">Live locations</text><text x="550" y="204" text-anchor="middle" class="d-ts">Redis geosets · in memory</text><text x="550" y="226" text-anchor="middle" class="d-ts">changes every 10 s · write-heavy</text>
+    </svg>
+    <figcaption>The first big idea: one API, two stores. Anything that changes faster than every 5 minutes goes to the in-memory live store; everything else goes to the database built for exact spatial queries.</figcaption>
+  </figure>
+
+  <h3>The two big ideas</h3>
+  <ol class="steps">
+    <li><b>Split the workloads.</b> Static places live in PostGIS, which is excellent at exact distance and shapes. Live friend locations live in memory (Redis), grouped by map cell. The message log (Kafka) that carries location updates is split by <i>map cell</i>, not by user, so a crowded cell can be cut into smaller cells without touching the rest of the system.</li>
+    <li><b>No cell index is exact, so always check twice.</b> Cutting the map into cells gives fast &ldquo;who is in these cells?&rdquo; answers, but a cell near the edge of your circle also contains people outside the circle. So step one is a cheap <b>coarse filter</b> (cell membership) and step two is a <b>fine filter</b>: compute the exact distance for each candidate and drop the ones too far away. The handbook calls this non-negotiable.</li>
+  </ol>
+  <div class="note key"><span class="k">Remember this</span><p>The handbook&rsquo;s one-line summary: the hard part is not the index. It is the sharing graph (who may see whom), the hotspot controller (stadiums), and phones that stop sending GPS when they are in a pocket underground.</p></div>
+  <div class="note interview"><span class="k">Interview angle</span><p>Open by asking &ldquo;nearby places, nearby friends, or both?&rdquo; Saying out loud that these are different workloads with different stores is the single strongest first move in this question.</p></div>
+</section>
+
+
+<section class="chapter" id="proximity-service--ch2" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">02</div><div class="ch-label">Vocabulary</div><h2>Words you need first</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Map words: latitude, longitude, radius, cell, resolution</li><li>Index words: geohash, quadtree, S2, H3, PostGIS, geoset</li><li>System words, each linked to the foundations lesson that explains it</li></ul></div>
+
+  <h3>Map words</h3>
+  <dl class="glossary">
+    <dt>Latitude / longitude</dt><dd>Two numbers that pin a point on Earth. <b>Latitude</b> runs from &minus;90 (South Pole) to +90 (North Pole). <b>Longitude</b> runs from &minus;180 to +180 around the globe. San Francisco is about (37.7749, &minus;122.4194).</dd>
+    <dt>Radius query</dt><dd>&ldquo;Everything within R metres of this point.&rdquo;</dd>
+    <dt>k-NN query</dt><dd>&ldquo;The k nearest things to this point,&rdquo; for example the closest 20 restaurants, however far they are.</dd>
+    <dt>Cell</dt><dd>One tile of a grid laid over the map. Each cell has an ID. &ldquo;Who is in cell X?&rdquo; is a fast lookup.</dd>
+    <dt>Resolution</dt><dd>How small the cells are. Higher resolution means smaller cells and more of them.</dd>
+    <dt>Haversine</dt><dd>A formula for the straight-over-the-globe (&ldquo;great-circle&rdquo;) distance between two points, treating the Earth as a perfect sphere. Error under 0.5%.</dd>
+    <dt>Vincenty</dt><dd>A slower formula that treats the Earth as the slightly squashed ball it really is (the <b>WGS84 ellipsoid</b>). Sub-millimetre accurate.</dd>
+  </dl>
+
+  <h3>Index words</h3>
+  <dl class="glossary">
+    <dt>Spatial index</dt><dd>A data structure that makes &ldquo;what is near here?&rdquo; fast, instead of checking every row. Explained for beginners in <a href="#blocks-async">Building blocks 3 (geo-indexing)</a>.</dd>
+    <dt>Geohash</dt><dd>A short text code for a rectangle on the map, like <code>9q8yy</code>. Longer code = smaller rectangle. Codes that share a prefix are usually close together.</dd>
+    <dt>Quadtree</dt><dd>A tree that splits a square into four smaller squares, again and again, only where there are many points.</dd>
+    <dt>S2</dt><dd>Google&rsquo;s cell system: the globe projected onto a cube, each face cut by a space-filling curve, giving 64-bit cell IDs.</dd>
+    <dt>H3</dt><dd>Uber&rsquo;s cell system: the globe tiled with hexagons at 16 resolutions.</dd>
+    <dt>k-ring (gridDisk)</dt><dd>A cell plus all cells within k steps of it. In H3 it has <code>1 + 3k(k+1)</code> cells.</dd>
+    <dt>PostGIS / GiST</dt><dd>PostGIS adds maps to PostgreSQL. Its <b>GiST</b> index is an R-tree: nested bounding boxes that make radius and nearest-neighbour SQL fast.</dd>
+    <dt>Geoset</dt><dd>Redis&rsquo;s geo data type: a sorted set where each member&rsquo;s score is a 52-bit geohash of its position, searched with <code>GEOSEARCH</code>.</dd>
+  </dl>
+
+  <h3>System words (links go to the foundations lessons)</h3>
+  <dl class="glossary">
+    <dt>Load balancer</dt><dd>Spreads requests over many identical servers. See <a href="#blocks-traffic">Building blocks 1</a>.</dd>
+    <dt>Cache</dt><dd>A fast memory copy of data so most reads skip the slow store. See <a href="#blocks-traffic">Building blocks 1</a>.</dd>
+    <dt>CDN / edge</dt><dd>Servers close to users that keep copies of responses. See <a href="#blocks-traffic">Building blocks 1</a>.</dd>
+    <dt>Sharding</dt><dd>Splitting data across machines by a key (here: map cell). See <a href="#blocks-data">Building blocks 2</a>.</dd>
+    <dt>Replication</dt><dd>Keeping copies of data on several machines so one can fail. See <a href="#blocks-data">Building blocks 2</a>.</dd>
+    <dt>Eventual consistency</dt><dd>Readers may see slightly old data for a short time; all copies agree soon. See <a href="#blocks-data">Building blocks 2</a>.</dd>
+    <dt>Queue / stream (Kafka)</dt><dd>A durable log that producers append to and consumers read from, split into <b>partitions</b>. See <a href="#blocks-async">Building blocks 3</a>.</dd>
+    <dt>Rate limiting</dt><dd>Capping how often one client may call. See <a href="#blocks-async">Building blocks 3</a> and <a href="#rate-limiter">the rate limiter design</a>.</dd>
+    <dt>TTL</dt><dd>Time to live: data deletes itself after this long.</dd>
+    <dt>p99 latency</dt><dd>99% of requests are faster than this. See <a href="#numbers-and-estimation">Numbers and estimation</a>.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="proximity-service--ch3" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">03</div><div class="ch-label">Scope</div><h2>Requirements: what we build and what we skip</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The seven clarifying questions and the answers we assume</li><li>Functional and non-functional requirements from the handbook</li><li>What the two HLD Arena problems add</li><li>What is out of scope</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/proximity-service/#requirements">Read · HLD 8.25 Requirements</a></div>
+
+  <h3>Clarifying questions (ask these first)</h3>
+  <div class="tbl"><table>
+    <tr><th>Question</th><th>Assumed answer</th><th>Why it matters</th></tr>
+    <tr><td>Nearby friends, nearby places, or both?</td><td>Both. One query API, different storage and freshness.</td><td>Decides whether you need one store or two.</td></tr>
+    <tr><td>Fixed or user-chosen radius? Need k-NN?</td><td>User-chosen radius, default 5 km. k-NN for &ldquo;closest 20 restaurants&rdquo;.</td><td>Radius sets the cell size; k-NN needs an index that can walk outward.</td></tr>
+    <tr><td>How fresh must live locations be?</td><td>Under 30 s for shared friends, under 60 s for discovery.</td><td>Sets the update interval and TTLs.</td></tr>
+    <tr><td>Sharing model?</td><td>Per-friend grants with an optional expiry. <b>Ghost Mode</b> (invisible) by default; sharing is opt-in.</td><td>Privacy is enforced on every read.</td></tr>
+    <tr><td>GPS or cell-tower accuracy?</td><td>GPS (about 5 m) on mobile; coarsened to a cell centre before showing it to others.</td><td>Precision is a privacy risk.</td></tr>
+    <tr><td>Global from day one?</td><td>Single region first, multi-region on the roadmap.</td><td>Keeps the first design simple.</td></tr>
+    <tr><td>Battery budget?</td><td>The app asks for 10 s updates; expect iOS to throttle to 20&ndash;60 s in practice.</td><td>Your real write rate is lower and staler than the ideal.</td></tr>
+  </table></div>
+
+  <h3>Functional requirements (what the system does)</h3>
+  <ul>
+    <li>Update location from the phone: lat, lng, accuracy, timestamp.</li>
+    <li>Fetch friends within radius R, filtered by the sharing graph and grant expiry.</li>
+    <li>Search businesses by category, text query and radius.</li>
+    <li>Per-friend sharing grants with configurable expiry.</li>
+    <li>Notify when a shared friend crosses a configured <b>geofence</b> (an invisible circle, e.g. &ldquo;within 200 m of home&rdquo;).</li>
+  </ul>
+
+  <h3>Non-functional requirements (how well it does it)</h3>
+  <div class="tbl"><table>
+    <tr><th>Quality</th><th>Target</th><th>Plain meaning</th></tr>
+    <tr><td>Load</td><td>100M users, 50M friendships, 1M concurrent sharers; 100k location updates/s peak, 200k/s commute spike</td><td>Mostly a write problem</td></tr>
+    <tr><td>Latency</td><td>Nearby query p99 &lt; 500 ms; location ingest p99 &lt; 100 ms</td><td>Fast enough to feel instant</td></tr>
+    <tr><td>Availability</td><td>99.95% read path, 99.9% write path</td><td>About 22 min/month of read downtime allowed (0.05% of 43,200 min)</td></tr>
+    <tr><td>Consistency</td><td>Eventual for locations (30 s staleness OK); <b>strong</b> for sharing-graph changes</td><td>A position can be a bit old; a revoked grant must stop working</td></tr>
+    <tr><td>Privacy</td><td>Per-friend TTL enforced on the server; auto-fade after 24 h inactive; encrypted at rest</td><td>Location is the most sensitive thing most apps store</td></tr>
+  </table></div>
+
+  <h3>What the HLD Arena problems add</h3>
+  <p>The two practice problems at the end narrow the scope and add test conditions. They are restated fully in chapters <a href="#proximity-service--ch15">15</a> and <a href="#proximity-service--ch16">16</a>; the short version:</p>
+  <div class="compare">
+    <div style="--hue:var(--c3)"><h4>HLD-214 places search</h4><ul><li>Search by geohash cell, ranked open venues</li><li>Live kitchen wait times; index lag &lt; 10 s is fine; merchant edits must be durable</li><li>Invalidate a cell&rsquo;s entries on demand</li><li>p99 under 45 ms even when storage is 6&times; slower (a <b>brownout</b>)</li><li>36k reads/s baseline, 109k at the Friday peak, ,000/month cap</li></ul></div>
+    <div style="--hue:var(--c4)"><h4>HLD-228 nearby friends</h4><ul><li>GPS pings into a cell cache plus a history store</li><li>Opted-in friends in adjacent cells, 5-mile radius</li><li>Retention TTL and cleanup per cell</li><li>Stadium hotspots and storage-node crashes</li><li>24k reads + 12k pings/s baseline, 96k RPS festival peak, ,550/month cap</li></ul></div>
+  </div>
+
+  <h3>Out of scope</h3>
+  <ul>
+    <li>Turn-by-turn routing and ETAs (see <a href="#google-maps">Design Google Maps</a>).</li>
+    <li>Driver dispatch and matching (see <a href="#ride-hailing">Design a ride-hailing app</a>).</li>
+    <li>Writing and moderating reviews, photos, payments.</li>
+    <li>Full-text search relevance tuning beyond a simple score (see <a href="#search-engine">Design a web search engine</a>).</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="proximity-service--ch4" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">04</div><div class="ch-label">Estimates</div><h2>Back-of-the-envelope numbers, worked</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Every number in the handbook&rsquo;s capacity table, computed step by step</li><li>Read/write ratio and why it flips</li><li>Our own estimate for the place-search side (labelled as an assumption)</li><li>One place where the handbook&rsquo;s table and the arithmetic disagree</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/proximity-service/#capacity-estimation">Read · HLD 8.25 Capacity</a><a class="watch" href="#numbers-and-estimation">Foundations · estimation</a></div>
+
+  <p>Estimates tell you which part of the system is hard. Here they will show that the live side is a write problem that fits in very little memory, and the place side is a storage-and-read problem.</p>
+
+  <h3>Live locations</h3>
+  <ol class="steps">
+    <li><b>Writes per second.</b> 1,000,000 sharers each sending one update every 10 s: <code>1,000,000 &divide; 10 = 100,000 writes/s</code>. The morning commute doubles it: <code>100,000 &times; 2 = 200,000 writes/s</code> peak.</li>
+    <li><b>Reads per second (normal).</b> Assume 5M &ldquo;nearby friends&rdquo; screen views per day: <code>5,000,000 &divide; 86,400 s &asymp; 58, call it 60 reads/s</code>. Tiny.</li>
+    <li><b>Reads per second (concert).</b> The handbook budgets a 15-minute burst of <b>10,000 reads/s</b> when a big event ends.</li>
+    <li><b>Read : write ratio.</b> Normal: <code>60 : 100,000 &asymp; 1 : 1,667</code>, which the handbook rounds to about 1 : 1,600. Almost all traffic is writes. The handbook adds that during concert spikes the picture inverts (it quotes about 100 : 1 reads to writes). Our own one-stadium numbers in <a href="#proximity-service--ch10">chapter 10</a> give 333 reads/s against 6,000 writes/s, so treat the &ldquo;100 : 1&rdquo; as &ldquo;reads can suddenly become the problem in one place&rdquo;, not as a precise figure.</li>
+    <li><b>Hot-set memory.</b> At most 5M people sharing in a day&rsquo;s window, each stored in a geoset as about 64 bytes (id + 52-bit score + overhead): <code>5,000,000 &times; 64 B = 320,000,000 B = 320 MB</code>. That fits on one Redis node. Replicas handle read fan-out.</li>
+    <li><b>Bandwidth in.</b> 100,000 writes/s &times; 200 bytes per update: <code>20,000,000 B/s = 20 MB/s</code>.</li>
+    <li><b>Bandwidth out.</b> Peak 10,000 reads/s, each returning 20 friends &times; 100 bytes: <code>10,000 &times; 20 &times; 100 = 20,000,000 B/s = 20 MB/s</code>. The handbook&rsquo;s table writes 50 MB/s for this line; the arithmetic it shows gives 20 MB/s. A charitable reading is that 50 MB/s includes HTTP headers, JSON field names and TLS framing (about 2.5&times; overhead). Either way it is small.</li>
+  </ol>
+
+  <h3>Static places</h3>
+  <ol class="steps">
+    <li><b>Storage.</b> 200M businesses &times; 2 KB each (name, address, category, hours, rating, a few attributes): <code>200,000,000 &times; 2,000 B = 400 GB</code>. Too big for one machine&rsquo;s RAM, comfortable for one PostgreSQL disk, so we use PostGIS with a GiST index on a <code>geography(Point, 4326)</code> column and read replicas per region.</li>
+    <li><b>Reads (our assumption, not in the handbook).</b> Suppose 20M place searches per day: <code>20,000,000 &divide; 86,400 &asymp; 230/s</code> average. Friday dinner time is about 5&times; average: <code>230 &times; 5 &asymp; 1,150/s</code>. Three or four PostGIS replicas handle that, and a cache keyed by cell absorbs most of it.</li>
+    <li><b>Cache for places (our assumption).</b> If 1M distinct cells are searched in a day and each cached answer is 5 KB (20 places &times; 250 B): <code>1,000,000 &times; 5 KB = 5 GB</code>. One cache node.</li>
+  </ol>
+
+  <div class="tbl"><table>
+    <tr><th>Metric</th><th>Value</th><th>How</th><th>Source</th></tr>
+    <tr><td>Location writes/s (peak)</td><td>200k</td><td>1M sharers &divide; 10 s &times; 2 commute spike</td><td>Handbook</td></tr>
+    <tr><td>Nearby-friends reads/s (avg)</td><td>60</td><td>5M views/day &divide; 86,400</td><td>Handbook</td></tr>
+    <tr><td>Nearby-friends reads/s (concert)</td><td>10k</td><td>15-minute burst</td><td>Handbook</td></tr>
+    <tr><td>Hot-set memory</td><td>320 MB</td><td>5M &times; 64 B</td><td>Handbook</td></tr>
+    <tr><td>POI storage</td><td>400 GB</td><td>200M &times; 2 KB</td><td>Handbook</td></tr>
+    <tr><td>Bandwidth in</td><td>20 MB/s</td><td>100k &times; 200 B</td><td>Handbook</td></tr>
+    <tr><td>Bandwidth out</td><td>20&ndash;50 MB/s</td><td>20 &times; 100 B &times; 10k = 20 MB/s; handbook lists 50</td><td>Handbook + our check</td></tr>
+    <tr><td>Place searches/s (peak)</td><td>~1,150</td><td>20M/day &divide; 86,400 &times; 5</td><td>Assumed</td></tr>
+    <tr><td>Place cache</td><td>~5 GB</td><td>1M cells &times; 5 KB</td><td>Assumed</td></tr>
+  </table></div>
+  <div class="note key"><span class="k">What the numbers tell us</span><p>The live side is tiny in bytes (320 MB) but huge in write rate (200k/s). That points to an in-memory store, partitioned so no single partition takes all the writes. The place side is big in bytes (400 GB) but modest in rate, which points to a proper database plus a cache.</p></div>
+</section>
+
+
+<section class="chapter" id="proximity-service--ch5" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">05</div><div class="ch-label">API</div><h2>API design: five endpoints</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The handbook&rsquo;s five endpoints with example requests and responses</li><li>Why the location update returns 202 and is rate limited</li><li>Why responses carry <code>last_seen_s</code> and a cursor</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/proximity-service/#api-design">Read · HLD 8.25 API design</a></div>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>The phone reports where it is. The server answers &ldquo;got it, will process&rdquo; without waiting for the position to be stored.</p>
+    <div class="code"><pre><code>POST /v1/location
+{ "lat": 37.7749, "lng": -122.4194, "accuracy_m": 5,
+  "timestamp": "2026-12-05T18:30:12Z" }
+
+202 Accepted
+Rate limit: 1 request per 3 seconds per user (server-side dedup)</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>202 Accepted</dt><dd>&ldquo;I have queued this.&rdquo; The phone does not wait for Kafka and Redis, which keeps ingest p99 under 100 ms</dd>
+      <dt>accuracy_m</dt><dd>how sure the GPS is, in metres; a 2,000 m reading from a cell tower can be stored at coarser precision or ignored</dd>
+      <dt>timestamp</dt><dd>when the phone took the reading. The server still uses its own <i>receive time</i> as the truth for staleness, because phone clocks lie</dd>
+      <dt>1 per 3 s</dt><dd>a buggy or malicious app cannot flood the system; extra pings are dropped</dd>
+    </dl>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Lists friends who share with you and are within the radius, nearest first.</p>
+    <div class="code"><pre><code>GET /v1/nearby/friends?radius_m=5000
+
+200 OK
+{ "friends": [
+    { "user_id": "u_812", "distance_m": 340,  "last_seen_s": 12 },
+    { "user_id": "u_077", "distance_m": 2210, "last_seen_s": 41 } ],
+  "next_cursor": "eyJvZmYiOjIwfQ" }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>radius_m</dt><dd>search radius in metres; the server picks the cell resolution and ring size from it</dd>
+      <dt>distance_m</dt><dd>rounded distance. Raw coordinates are never returned (privacy, <a href="#proximity-service--ch11">chapter 11</a>)</dd>
+      <dt>last_seen_s</dt><dd>seconds since the server last heard from that friend, so the app can grey out stale friends</dd>
+      <dt>next_cursor</dt><dd>an opaque token for the next page</dd>
+    </dl>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Searches businesses near a point, with category and text filters.</p>
+    <div class="code"><pre><code>GET /v1/nearby/places?lat=37.77&amp;lng=-122.41&amp;radius_m=2000&amp;category=restaurant&amp;q=sushi
+
+200 OK
+{ "places": [
+    { "id": "p_19", "name": "Sushi Ran", "distance_m": 450,
+      "rating": 4.6, "review_count": 1840, "open_now": true } ],
+  "next_cursor": "..." }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>lat, lng</dt><dd>for places, sharing the exact search point is fine: it is your own position and is not stored</dd>
+      <dt>category, q</dt><dd>filters; the ranking fuses text relevance, distance, rating and review count (<a href="#proximity-service--ch12">chapter 12</a>)</dd>
+    </dl>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Grants one friend permission to see you for a limited time, or takes it back.</p>
+    <div class="code"><pre><code>PUT /v1/sharing
+{ "friend_id": "u_812", "ttl_seconds": 3600 }
+200 OK  { "expires_at": "2026-12-05T19:30:12Z" }
+
+DELETE /v1/sharing/u_812
+204 No Content      (revocation visible within 5 seconds)</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>ttl_seconds</dt><dd>the grant ends by itself after one hour; no grant = Ghost Mode for that friend</dd>
+      <dt>204, within 5 s</dt><dd>revocation is a delete in the sharing graph; it must take effect quickly, so this path is strongly consistent</dd>
+    </dl>
+  </div>
+  <div class="note tip"><span class="k">Design note</span><p>All endpoints are <b>idempotent</b> or naturally safe to retry: sending the same location twice just overwrites the position, and PUT/DELETE on a grant give the same end state however many times they run. See <a href="#blocks-async">idempotency</a>.</p></div>
+</section>
+
+
+<section class="chapter" id="proximity-service--ch6" style="--hue:var(--c6)">
+  <div class="ch-head"><div class="ch-num">06</div><div class="ch-label">Data model</div><h2>Data model: four stores, four jobs</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The per-cell Redis geoset and its 5-minute expiry</li><li>The sharing graph in Redis with Cassandra behind it</li><li>The PostGIS places table and its GiST index</li><li>Optional location history in Cassandra</li><li>A correction: core Redis has no per-member TTL, and what to do instead</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/proximity-service/#data-model">Read · HLD 8.25 Data model</a></div>
+
+  <div class="tbl"><table>
+    <tr><th>Data</th><th>Store</th><th>Key / partition</th><th>Why this store</th></tr>
+    <tr><td>Live positions</td><td>Redis geoset, one per H3 res-7 cell (~5.16 km&sup2;)</td><td><code>live:cell:{h3_cell_id}</code></td><td>In memory, sub-ms <code>GEOSEARCH</code>, 200k writes/s spread over cells</td></tr>
+    <tr><td>Sharing grants</td><td>Redis hash, backed by Cassandra</td><td><code>share:{user_id}</code> &rarr; {friend_id: expiry_ts}</td><td>Checked on every read; must be fast and durable</td></tr>
+    <tr><td>Places</td><td>PostgreSQL + PostGIS</td><td><code>places.id</code>, GiST on <code>geog</code></td><td>Exact distance, polygons, k-NN, SQL filters</td></tr>
+    <tr><td>Location history</td><td>Cassandra (optional, analytics)</td><td>partition <code>user_id</code>, cluster <code>bucket_ts</code> (1 min), TTL 7 days</td><td>Huge append-only volume, time-ordered per user</td></tr>
+  </table></div>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Stores each sharer in the geoset of the map cell they are in, and records which friends may see whom.</p>
+    <div class="code"><pre><code># one geoset per H3 resolution-7 cell
+GEOADD live:cell:872830828ffffff -122.4194 37.7749 u_812
+#   member = user id, score = 52-bit geohash of (lng, lat)
+
+# sharing graph: who may see me, and until when
+HSET share:u_812  u_077 1765000000  u_455 1765003600</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>live:cell:{h3}</dt><dd>one sorted set per cell. Partitioning by cell keeps each key small and lets hot cells be split (<a href="#proximity-service--ch10">chapter 10</a>)</dd>
+      <dt>GEOADD lng lat member</dt><dd>note the order: <b>longitude first</b>. Redis stores the position as a 52-bit interleaved geohash score</dd>
+      <dt>share:{user}</dt><dd>a hash from friend id to the Unix time the grant expires; an expired or missing entry means &ldquo;cannot see&rdquo;</dd>
+    </dl>
+  </div>
+
+  <div class="note careful"><span class="k">Correction worth knowing</span><p>The handbook says each geoset member has a 300-second TTL and its sequence diagram uses <code>EXPIREMEMBER</code>. Core Redis cannot expire single members of a sorted set: <code>EXPIRE</code> works on whole keys, and the per-field commands (<code>HEXPIRE</code>, Redis 7.4+) work only on hashes. <code>EXPIREMEMBER</code> exists in the KeyDB fork. On core Redis, get the same effect with a <b>companion sorted set</b> scored by last-update time, and a sweeper that removes stale members from both sets every few seconds:</p></div>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Emulates a 5-minute per-member expiry on core Redis, atomically, inside one Lua script.</p>
+    <div class="code"><pre><code>-- KEYS[1] = live:cell:{c}   KEYS[2] = live:cell:{c}:ts
+-- ARGV[1] = now (s)         ARGV[2] = ttl (300)
+local cutoff = tonumber(ARGV[1]) - tonumber(ARGV[2])
+local stale = redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', cutoff)
+if #stale &gt; 0 then
+  redis.call('ZREM', KEYS[1], unpack(stale))   -- drop from geoset
+  redis.call('ZREM', KEYS[2], unpack(stale))   -- drop from time index
+end
+return #stale</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>:ts set</dt><dd>every <code>GEOADD</code> is paired with <code>ZADD live:cell:{c}:ts now user</code></dd>
+      <dt>ZRANGEBYSCORE ... cutoff</dt><dd>finds everyone not heard from in 300 s</dd>
+      <dt>Lua</dt><dd>runs atomically on the Redis server, so a fresh update cannot slip in between the two removals</dd>
+      <dt>{c} hash tag</dt><dd>in Redis Cluster, name both keys with the same <code>{cell}</code> tag so they live on the same shard and one script can touch both</dd>
+    </dl>
+    <p class="result">Readers also check the timestamp, so even if the sweeper runs late nobody older than 300 s is shown.</p>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Creates the places table with a spatial index (from the handbook).</p>
+    <div class="code"><pre><code>CREATE TABLE places (
+  id           uuid PRIMARY KEY,
+  name         text,
+  category     text,
+  geog         geography(Point, 4326),
+  rating       numeric(2,1),
+  review_count int
+);
+CREATE INDEX ON places USING GIST (geog);</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>geography(Point, 4326)</dt><dd>a point on the globe; 4326 is the code for the standard GPS coordinate system (WGS84). Distances come out in metres</dd>
+      <dt>USING GIST</dt><dd>builds an R-tree: nested boxes, so a radius query only looks inside boxes that overlap the circle</dd>
+      <dt>rating, review_count</dt><dd>kept on the row so ranking needs no join</dd>
+    </dl>
+  </div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 280" role="img" aria-label="Layout of the four stores and their keys">
+      <rect x="20" y="20" width="310" height="115" rx="12" class="d-soft"/>
+      <text x="175" y="45" text-anchor="middle" class="d-tb">Redis: live geosets (by cell)</text>
+      <rect x="40" y="60" width="85" height="55" rx="8" class="d-box"/><text x="82" y="84" text-anchor="middle" class="d-tm">cell A</text><text x="82" y="102" text-anchor="middle" class="d-ts">3,100 users</text>
+      <rect x="135" y="60" width="85" height="55" rx="8" class="d-box"/><text x="177" y="84" text-anchor="middle" class="d-tm">cell B</text><text x="177" y="102" text-anchor="middle" class="d-ts">820 users</text>
+      <rect x="230" y="60" width="85" height="55" rx="8" class="d-box"/><text x="272" y="84" text-anchor="middle" class="d-tm">cell C</text><text x="272" y="102" text-anchor="middle" class="d-ts">60,000 (!)</text>
+      <rect x="350" y="20" width="310" height="115" rx="12" class="d-box"/>
+      <text x="505" y="45" text-anchor="middle" class="d-tb">Redis + Cassandra: sharing graph</text>
+      <text x="505" y="75" text-anchor="middle" class="d-tm">share:u_812</text>
+      <text x="505" y="97" text-anchor="middle" class="d-ts">u_077 &rarr; expires 19:00</text>
+      <text x="505" y="117" text-anchor="middle" class="d-ts">u_455 &rarr; expires 20:00</text>
+      <rect x="20" y="150" width="310" height="115" rx="12" class="d-box"/>
+      <text x="175" y="175" text-anchor="middle" class="d-tb">PostGIS: places</text>
+      <text x="175" y="203" text-anchor="middle" class="d-ts">200M rows · 400 GB</text>
+      <text x="175" y="225" text-anchor="middle" class="d-ts">GiST (R-tree) on geog</text>
+      <text x="175" y="247" text-anchor="middle" class="d-ts">read replicas per region</text>
+      <rect x="350" y="150" width="310" height="115" rx="12" class="d-box"/>
+      <text x="505" y="175" text-anchor="middle" class="d-tb">Cassandra: history (optional)</text>
+      <text x="505" y="203" text-anchor="middle" class="d-ts">partition = user_id</text>
+      <text x="505" y="225" text-anchor="middle" class="d-ts">cluster = 1-minute bucket</text>
+      <text x="505" y="247" text-anchor="middle" class="d-ts">TTL 7 days</text>
+    </svg>
+    <figcaption>Each store has one job. Cell C is a stadium: partitioning by cell makes the hotspot visible and fixable, which is the subject of chapter 10.</figcaption>
+  </figure>
+</section>
+
+
+<section class="chapter" id="proximity-service--ch7" style="--hue:var(--c7)">
+  <div class="ch-head"><div class="ch-num">07</div><div class="ch-label">Architecture</div><h2>High-level architecture and the life of a request</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Every box in the design and what it does</li><li>The write path: phone &rarr; ingest &rarr; Kafka &rarr; cell updater &rarr; Redis</li><li>The read path: query service &rarr; k-ring &rarr; Redis &rarr; sharing graph &rarr; Haversine</li><li>The hotspot path: a controller that splits crowded cells</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/proximity-service/#high-level-architecture">Read · HLD 8.25 Architecture</a></div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 360" role="img" aria-label="Architecture: phone, geo-DNS and load balancer, ingest, Kafka by cell, cell updater, Redis, query service, sharing graph, PostGIS, hotspot controller">
+      <defs><marker id="px-a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="15" y="150" width="90" height="56" rx="10" class="d-box"/><text x="60" y="176" text-anchor="middle" class="d-tb">Mobile</text><text x="60" y="194" text-anchor="middle" class="d-ts">app</text>
+      <line x1="105" y1="178" x2="131" y2="178" class="d-line" marker-end="url(#px-a2)"/>
+      <rect x="135" y="140" width="95" height="76" rx="10" class="d-box"/><text x="182" y="170" text-anchor="middle" class="d-tb">Geo-DNS</text><text x="182" y="190" text-anchor="middle" class="d-tb">+ LB</text>
+      <line x1="230" y1="160" x2="266" y2="75" class="d-line" marker-end="url(#px-a2)"/>
+      <line x1="230" y1="200" x2="266" y2="268" class="d-line" marker-end="url(#px-a2)"/>
+      <text x="300" y="22" text-anchor="middle" class="d-th">WRITE PATH</text>
+      <rect x="270" y="40" width="110" height="60" rx="10" class="d-soft"/><text x="325" y="66" text-anchor="middle" class="d-tb">Location</text><text x="325" y="86" text-anchor="middle" class="d-tb">Ingest</text>
+      <line x1="380" y1="70" x2="406" y2="70" class="d-line" marker-end="url(#px-a2)"/>
+      <rect x="410" y="40" width="120" height="60" rx="10" class="d-box"/><text x="470" y="66" text-anchor="middle" class="d-tb">Kafka</text><text x="470" y="86" text-anchor="middle" class="d-ts">partitioned by cell</text>
+      <line x1="530" y1="70" x2="556" y2="70" class="d-line" marker-end="url(#px-a2)"/>
+      <rect x="560" y="40" width="125" height="60" rx="10" class="d-box"/><text x="622" y="66" text-anchor="middle" class="d-tb">Cell Updater</text><text x="622" y="86" text-anchor="middle" class="d-ts">GEOADD</text>
+      <line x1="622" y1="100" x2="622" y2="146" class="d-line" marker-end="url(#px-a2)"/>
+      <rect x="410" y="125" width="120" height="50" rx="10" class="d-box"/><text x="470" y="148" text-anchor="middle" class="d-tb">Hotspot</text><text x="470" y="166" text-anchor="middle" class="d-tb">Controller</text>
+      <line x1="470" y1="100" x2="470" y2="121" class="d-line d-dash" marker-end="url(#px-a2)"/>
+      <rect x="560" y="150" width="125" height="66" rx="10" class="d-soft"/><text x="622" y="176" text-anchor="middle" class="d-tb">Redis geosets</text><text x="622" y="196" text-anchor="middle" class="d-ts">one key per cell</text>
+      <text x="300" y="248" text-anchor="middle" class="d-th">READ PATH</text>
+      <rect x="270" y="262" width="110" height="60" rx="10" class="d-soft"/><text x="325" y="288" text-anchor="middle" class="d-tb">Query</text><text x="325" y="308" text-anchor="middle" class="d-tb">Service</text>
+      <line x1="380" y1="280" x2="556" y2="200" class="d-line" marker-end="url(#px-a2)"/>
+      <line x1="380" y1="300" x2="406" y2="300" class="d-line" marker-end="url(#px-a2)"/>
+      <rect x="410" y="275" width="120" height="50" rx="10" class="d-box"/><text x="470" y="298" text-anchor="middle" class="d-tb">Sharing</text><text x="470" y="316" text-anchor="middle" class="d-ts">graph cache</text>
+      <line x1="325" y1="322" x2="325" y2="340" class="d-line"/><line x1="325" y1="340" x2="556" y2="340" class="d-line" marker-end="url(#px-a2)"/>
+      <rect x="560" y="300" width="125" height="52" rx="10" class="d-box"/><text x="622" y="323" text-anchor="middle" class="d-tb">PostGIS</text><text x="622" y="341" text-anchor="middle" class="d-ts">places</text>
+    </svg>
+    <figcaption>Updates flow left to right through cell-partitioned Kafka into per-cell Redis geosets. Queries fan out to the right cells, join the sharing graph and, for places, go to PostGIS. The hotspot controller watches Kafka and splits crowded cells.</figcaption>
+  </figure>
+
+  <h3>The boxes</h3>
+  <dl class="glossary">
+    <dt>Geo-DNS + LB</dt><dd>DNS sends the phone to the nearest region; the <a href="#blocks-traffic">load balancer</a> spreads requests over servers.</dd>
+    <dt>Location Ingest</dt><dd>Stateless. Validates the ping, rate-limits it, computes the H3 cell, publishes to Kafka, returns 202.</dd>
+    <dt>Kafka (by cell)</dt><dd>A durable buffer. The message key is the cell ID, so all updates for one area land on one partition in order.</dd>
+    <dt>Cell Updater</dt><dd>Kafka consumers that write each update into the right Redis geoset.</dd>
+    <dt>Hotspot Controller</dt><dd>Watches per-partition write rate and consumer lag; splits cells that get too busy.</dd>
+    <dt>Redis geosets</dt><dd>The live, in-memory index of who is where.</dd>
+    <dt>Query Service</dt><dd>Stateless. Turns &ldquo;friends within 5 km&rdquo; into cell lookups, joins grants, checks exact distance, sorts.</dd>
+    <dt>Sharing graph cache</dt><dd>Grants in Redis, durable copy in Cassandra.</dd>
+    <dt>PostGIS</dt><dd>The places database with read replicas.</dd>
+  </dl>
+
+  <h3>Write path, step by step</h3>
+  <ol class="steps">
+    <li>The phone sends <code>POST /v1/location</code> with lat, lng, accuracy and time.</li>
+    <li>Ingest checks the token and the rate limit (1 per 3 s), rejects impossible values, then computes the cell: <code>h3.latlng_to_cell(lat, lng, 9)</code>. (The handbook computes resolution 9 at ingest and stores in resolution-7 geosets; a res-9 cell always has a single res-7 parent, so the updater can derive the key with <code>cell_to_parent</code>.)</li>
+    <li>Ingest publishes <code>{user, lat, lng, server_ts}</code> to Kafka with the cell ID as the key, and immediately returns <b>202</b>.</li>
+    <li>A Cell Updater consumes the message and runs <code>GEOADD live:cell:{h3} lng lat user</code>, plus the timestamp entry that gives a 300-second expiry.</li>
+    <li>If the user moved to a new cell, the updater also removes them from the old cell&rsquo;s geoset (it keeps <code>last_cell:{user}</code> to know which one).</li>
+  </ol>
+
+  <h3>Read path, step by step</h3>
+  <ol class="steps">
+    <li>The phone calls <code>GET /v1/nearby/friends?radius_m=5000</code>.</li>
+    <li>The Query Service finds the caller&rsquo;s own position and cell, then expands a <b>k-ring</b> of neighbouring cells big enough to cover 5 km (19 cells at res 7, <a href="#proximity-service--ch9">chapter 9</a>).</li>
+    <li>It sends <code>GEOSEARCH</code> to each cell&rsquo;s Redis shard <i>in parallel</i> (coarse filter).</li>
+    <li>It keeps only candidates who have a grant for the caller with <code>expiry_ts &gt; now</code> (privacy filter).</li>
+    <li>It computes exact Haversine distance and drops anyone beyond 5 km (fine filter).</li>
+    <li>It sorts by distance, adds <code>last_seen_s</code>, and returns the page.</li>
+  </ol>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 380" role="img" aria-label="Sequence diagram of the write path and read path">
+      <defs><marker id="px-a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="60" y="24" text-anchor="middle" class="d-tb">Mobile</text>
+      <text x="180" y="24" text-anchor="middle" class="d-tb">Ingest</text>
+      <text x="300" y="24" text-anchor="middle" class="d-tb">Kafka</text>
+      <text x="420" y="24" text-anchor="middle" class="d-tb">Updater</text>
+      <text x="540" y="24" text-anchor="middle" class="d-tb">Redis</text>
+      <text x="645" y="24" text-anchor="middle" class="d-tb">Query</text>
+      <line x1="60" y1="34" x2="60" y2="370" class="d-line d-dash"/>
+      <line x1="180" y1="34" x2="180" y2="200" class="d-line d-dash"/>
+      <line x1="300" y1="34" x2="300" y2="200" class="d-line d-dash"/>
+      <line x1="420" y1="34" x2="420" y2="200" class="d-line d-dash"/>
+      <line x1="540" y1="34" x2="540" y2="370" class="d-line d-dash"/>
+      <line x1="645" y1="34" x2="645" y2="370" class="d-line d-dash"/>
+      <line x1="60" y1="55" x2="176" y2="55" class="d-hue" marker-end="url(#px-a3)"/><text x="118" y="49" text-anchor="middle" class="d-ts">POST /location</text>
+      <text x="186" y="76" class="d-tm">h3(lat,lng,9)</text>
+      <line x1="180" y1="104" x2="296" y2="104" class="d-hue" marker-end="url(#px-a3)"/><text x="238" y="98" text-anchor="middle" class="d-ts">publish(cell)</text>
+      <line x1="180" y1="125" x2="64" y2="125" class="d-line" marker-end="url(#px-a3)"/><text x="118" y="119" text-anchor="middle" class="d-ts">202 Accepted</text>
+      <line x1="300" y1="150" x2="416" y2="150" class="d-hue" marker-end="url(#px-a3)"/><text x="358" y="144" text-anchor="middle" class="d-ts">consume</text>
+      <line x1="420" y1="180" x2="536" y2="180" class="d-hue" marker-end="url(#px-a3)"/><text x="478" y="174" text-anchor="middle" class="d-ts">GEOADD + ts</text>
+      <line x1="20" y1="215" x2="680" y2="215" class="d-line"/>
+      <text x="30" y="235" class="d-th">READ</text>
+      <path d="M60,255 L641,255" class="d-hue" marker-end="url(#px-a3)"/><text x="350" y="249" text-anchor="middle" class="d-ts">GET /nearby/friends (via LB)</text>
+      <line x1="645" y1="285" x2="544" y2="285" class="d-hue" marker-end="url(#px-a3)"/><text x="594" y="279" text-anchor="middle" class="d-ts">19 × GEOSEARCH</text>
+      <line x1="540" y1="310" x2="641" y2="310" class="d-line" marker-end="url(#px-a3)"/><text x="594" y="304" text-anchor="middle" class="d-ts">candidates</text>
+      <text x="592" y="335" text-anchor="middle" class="d-tm">grants · Haversine · sort</text>
+      <line x1="645" y1="360" x2="64" y2="360" class="d-line" marker-end="url(#px-a3)"/><text x="350" y="354" text-anchor="middle" class="d-ts">200 friends[] with distance_m, last_seen_s</text>
+    </svg>
+    <figcaption>The phone gets its 202 before Redis is touched; that is why ingest p99 stays low. The read path is one parallel fan-out plus in-memory filtering.</figcaption>
+  </figure>
+
+  <h3>Hotspot path</h3>
+  <p>The Hotspot Controller reads per-cell write rates from Kafka metrics. When a res-7 cell passes <b>10,000 writes/s</b>, it splits the cell into its 7 res-8 children, gives them their own partitions in a routing table, and tells ingest to compute res-8 cells for people in that zone. Queries expand their ring at the finer resolution. Details in <a href="#proximity-service--ch10">chapter 10</a>.</p>
+</section>
+
+
+<section class="chapter" id="proximity-service--ch8" style="--hue:var(--c8)">
+  <div class="ch-head"><div class="ch-num">08</div><div class="ch-label">Deep dive 1</div><h2>Picking a geo index: geohash, quadtree, S2, H3, PostGIS</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>How a geohash is built, bit by bit, with a real example</li><li>The edge-straddle flaw: two points 9 m apart with different codes</li><li>Quadtrees, S2 and H3 in plain words, and why hexagons help</li><li>PostGIS GiST and its write ceiling</li><li>Which one we pick for which job, and why</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/proximity-service/#geospatial-index-choice-why-h3">Read · HLD 8.25 Index choice</a><a class="watch" href="#blocks-async">Foundations · geo-indexing</a></div>
+
+  <p>A normal database index sorts by one number. A map position is two numbers. The trick behind every geo index is to turn (lat, lng) into <b>one</b> key such that nearby points usually get nearby keys. Then &ldquo;what is near me?&rdquo; becomes &ldquo;which keys are in this range?&rdquo;.</p>
+  <div class="story"><p>Think of postcodes. You cannot sort houses by &ldquo;closeness&rdquo;, but you can sort them by postcode, and houses with postcodes that start the same are usually in the same area. A geo index invents postcodes for the whole planet. The catch is the same as with real postcodes: two houses facing each other across a boundary road can have completely different codes.</p></div>
+
+  <h3>Geohash: halve, halve, halve</h3>
+  <p>A <b>geohash</b> repeatedly cuts the world in half and writes down which half the point is in: 1 for the upper/right half, 0 for the lower/left half. It alternates: one bit for longitude, one for latitude, one for longitude, and so on. Every 5 bits become one character from a 32-letter alphabet (<code>0123456789bcdefghjkmnpqrstuvwxyz</code>; the letters a, i, l, o are left out).</p>
+  <div class="term">
+    <p class="does"><span class="tag">Worked example</span>Encode San Francisco (lat 37.7749, lng &minus;122.4194). We computed these bits ourselves.</p>
+    <div class="code"><pre><code>bit 1 (lng): is -122.42 &gt;= 0 (middle of -180..180)?      no  -&gt; 0, keep -180..0
+bit 2 (lat): is  37.77  &gt;= 0 (middle of -90..90)?        yes -&gt; 1, keep 0..90
+bit 3 (lng): is -122.42 &gt;= -90?                          no  -&gt; 0, keep -180..-90
+bit 4 (lat): is  37.77  &gt;= 45?                           no  -&gt; 0, keep 0..45
+bit 5 (lng): is -122.42 &gt;= -135?                         yes -&gt; 1, keep -135..-90
+first 5 bits  01001 = 9  -&gt; "9"
+next  5 bits  10110 = 22 -&gt; "q"
+...continue -&gt; 9q8yyk (6 chars), 9q8yyk8yt (9 chars)</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>alternate lng / lat</dt><dd>this <b>interleaving</b> traces a Z-shaped path over the map (a <b>Z-order curve</b>)</dd>
+      <dt>base-32 character</dt><dd>5 bits per character; each extra character makes the cell 32 times smaller in area</dd>
+      <dt>prefix</dt><dd><code>9q8yyk</code> is inside <code>9q8yy</code>, which is inside <code>9q8y</code>: the code is a hierarchy</dd>
+    </dl>
+  </div>
+  <div class="tbl"><table>
+    <tr><th>Length</th><th>Cell error (&plusmn;)</th><th>Rough cell size</th><th>Good for</th></tr>
+    <tr><td>4</td><td>&plusmn;20 km</td><td>~39 &times; 19.5 km</td><td>&ldquo;this region&rdquo;</td></tr>
+    <tr><td>5</td><td>&plusmn;2.4 km</td><td>~4.9 &times; 4.9 km</td><td>5-mile friend radar, city districts</td></tr>
+    <tr><td>6</td><td>&plusmn;0.61 km</td><td>~1.2 &times; 0.61 km</td><td>restaurants within 1&ndash;2 km</td></tr>
+    <tr><td>7</td><td>&plusmn;76 m</td><td>~153 &times; 153 m</td><td>a street block</td></tr>
+    <tr><td>8</td><td>&plusmn;19 m</td><td>~38 &times; 19 m</td><td>a building</td></tr>
+  </table></div>
+  <p class="d-ts">Errors from the Wikipedia geohash article; sizes are twice the error, at the equator. Elastic&rsquo;s documentation notes that a length-12 cell is smaller than a square metre.</p>
+
+  <p><b>Redis uses geohash inside.</b> <code>GEOADD</code> stores 52 bits of this interleave as the sorted-set score, which is why <code>GEOSEARCH</code> is sub-millisecond: a range scan over sorted numbers.</p>
+
+  <h3>The flaw: edges</h3>
+  <figure class="figure">
+    <svg viewBox="0 0 680 290" role="img" aria-label="A 4 by 4 grid with a Z-order curve; two points either side of a cell edge have far-apart curve positions">
+      <defs><marker id="px-a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="130" y="30" text-anchor="middle" class="d-th">Z-ORDER OVER A 4 × 4 GRID</text>
+      <rect x="30" y="50" width="200" height="200" class="d-box"/>
+      <line x1="80" y1="50" x2="80" y2="250" class="d-line"/><line x1="130" y1="50" x2="130" y2="250" class="d-line"/><line x1="180" y1="50" x2="180" y2="250" class="d-line"/>
+      <line x1="30" y1="100" x2="230" y2="100" class="d-line"/><line x1="30" y1="150" x2="230" y2="150" class="d-line"/><line x1="30" y1="200" x2="230" y2="200" class="d-line"/>
+      <polyline points="55,75 105,75 55,125 105,125 155,75 205,75 155,125 205,125 55,175 105,175 55,225 105,225 155,175 205,175 155,225 205,225" class="d-hue" marker-end="url(#px-a4)"/>
+      <text x="44" y="66" class="d-tm">0</text><text x="94" y="66" class="d-tm">1</text><text x="144" y="66" class="d-tm">4</text><text x="194" y="66" class="d-tm">5</text>
+      <text x="44" y="116" class="d-tm">2</text><text x="94" y="116" class="d-tm">3</text><text x="144" y="116" class="d-tm">6</text><text x="194" y="116" class="d-tm">7</text>
+      <text x="44" y="166" class="d-tm">8</text><text x="94" y="166" class="d-tm">9</text><text x="137" y="166" class="d-tm">12</text><text x="187" y="166" class="d-tm">13</text>
+      <text x="37" y="216" class="d-tm">10</text><text x="87" y="216" class="d-tm">11</text><text x="137" y="216" class="d-tm">14</text><text x="187" y="216" class="d-tm">15</text>
+      <circle cx="215" cy="143" r="6" class="d-fill"/><circle cx="215" cy="157" r="6" class="d-fill"/>
+      <text x="130" y="275" text-anchor="middle" class="d-ts">two dots touching, in cells 7 and 13</text>
+      <rect x="275" y="50" width="390" height="200" rx="12" class="d-soft"/>
+      <text x="295" y="80" class="d-tb">Neighbours on the map, far apart on the curve</text>
+      <text x="295" y="108" class="d-t">Cell 7 = 0111, cell 13 = 1101: no shared prefix.</text>
+      <text x="295" y="140" class="d-t">Real example (our calculation):</text>
+      <text x="295" y="162" class="d-tm">lng -122.3438 → 9q8yz   lng -122.3437 → 9q9nb</text>
+      <text x="295" y="182" class="d-ts">about 9 m apart, share only "9q"</text>
+      <text x="295" y="210" class="d-tm">lat +0.0001 → s0p       lat -0.0001 → kpz</text>
+      <text x="295" y="230" class="d-ts">22 m apart across the equator, share nothing</text>
+    </svg>
+    <figcaption>The Z-order curve jumps. Prefix search alone misses close neighbours that sit across a boundary, so every geohash query must also look at the neighbouring cells. Redis does this for you by scanning the centre cell plus its 8 neighbours.</figcaption>
+  </figure>
+  <p>Two more problems. Geohash cells are rectangles in degrees, and a degree of longitude shrinks as you move away from the equator: about <b>111 km at the equator but only 56 km at 60&deg; latitude</b>. So the same code length means very different cell shapes in Singapore and in Oslo. And the curve is discontinuous at the equator and at the 180&deg; meridian, so a ship crossing 180&deg; can vanish from prefix searches (the <b>antimeridian</b> problem).</p>
+
+  <h3>Quadtree: split only where it is crowded</h3>
+  <p>A <b>quadtree</b> starts with one square for the whole map. Any square holding more than, say, 100 points splits into four smaller squares, and so on. Dense Manhattan gets tiny squares; empty desert stays one huge square. To search, walk down the tree to the square containing you, then look at it and its neighbours.</p>
+  <p>Rough size, our own estimate: 200M places &divide; 100 per leaf = 2M leaves; with internal nodes about 2.7M nodes. At ~100 bytes per node that is ~270 MB of tree, plus 200M place IDs &times; 8 B = 1.6 GB. It fits in one server&rsquo;s memory and can be rebuilt at start-up in minutes.</p>
+  <p><b>Good:</b> adapts to density, trivial in memory. <b>Bad:</b> the splits depend on the data, so two servers built at different times have different trees, which makes it hard to shard deterministically and awkward for constant updates. The handbook recommends it for games and bounded single-node maps.</p>
+
+  <h3>S2: the globe on a cube</h3>
+  <p><b>S2</b> (Google) projects the sphere onto the six faces of a cube and draws a <b>Hilbert curve</b> on each face. A Hilbert curve is a space-filling path like the Z-curve but without long jumps, so numerically close IDs are almost always spatially close. Each cell gets a 64-bit <code>S2CellId</code> with 31 levels (0 to 30; <code>kMaxLevel = 30</code>, leaf cells about 1 cm). Because the key is one integer, <b>any ordinary B-tree becomes a geo index</b>. Google Maps, MongoDB&rsquo;s <code>2dsphere</code> index and CockroachDB use S2 inside.</p>
+  <p>The cost: a complex API (an <code>S2RegionCoverer</code> with <code>min_level</code>, <code>max_level</code>, <code>max_cells</code> to describe a circle as a set of cells), and neighbour expansion is less clean, because cells on different cube faces are numerically far apart.</p>
+
+  <h3>H3: hexagons</h3>
+  <p><b>H3</b> (Uber, 2018) tiles the globe with hexagons at 16 resolutions (0 to 15). The key property: a hexagon has exactly <b>6 neighbours, all the same distance away</b>. A square has 4 edge neighbours at distance 1 and 4 corner neighbours at distance &radic;2 &asymp; 1.41. So rings of squares make diamonds or boxes; rings of hexagons make something close to a circle.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 300" role="img" aria-label="Square grid neighbours at two distances versus hexagon neighbours at one distance, with a 19-cell k-ring">
+      <text x="150" y="30" text-anchor="middle" class="d-th">SQUARES: TWO KINDS OF NEIGHBOUR</text>
+      <rect x="60" y="60" width="60" height="60" class="d-box"/><rect x="120" y="60" width="60" height="60" class="d-box"/><rect x="180" y="60" width="60" height="60" class="d-box"/>
+      <rect x="60" y="120" width="60" height="60" class="d-box"/><rect x="120" y="120" width="60" height="60" class="d-fill"/><rect x="180" y="120" width="60" height="60" class="d-box"/>
+      <rect x="60" y="180" width="60" height="60" class="d-box"/><rect x="120" y="180" width="60" height="60" class="d-box"/><rect x="180" y="180" width="60" height="60" class="d-box"/>
+      <line x1="150" y1="150" x2="210" y2="150" class="d-hue"/><line x1="150" y1="150" x2="210" y2="90" class="d-bad"/>
+      <circle cx="150" cy="150" r="4" class="d-ink"/>
+      <text x="214" y="166" class="d-th">1.0</text><text x="210" y="82" class="d-th">1.41</text>
+      <text x="150" y="268" text-anchor="middle" class="d-ts">edge neighbour 1.0, corner neighbour 1.41</text>
+      <text x="520" y="30" text-anchor="middle" class="d-th">HEXAGONS: gridDisk(cell, 2) = 19 CELLS</text>
+<polygon points="457.6,162.0 436.9,174.0 416.1,162.0 416.1,138.0 436.9,126.0 457.6,138.0" class="d-box"/>
+<polygon points="478.4,198.0 457.6,210.0 436.9,198.0 436.9,174.0 457.6,162.0 478.4,174.0" class="d-box"/>
+<polygon points="499.2,234.0 478.4,246.0 457.6,234.0 457.6,210.0 478.4,198.0 499.2,210.0" class="d-box"/>
+<polygon points="478.4,126.0 457.6,138.0 436.9,126.0 436.9,102.0 457.6,90.0 478.4,102.0" class="d-box"/>
+<polygon points="499.2,162.0 478.4,174.0 457.6,162.0 457.6,138.0 478.4,126.0 499.2,138.0" class="d-soft"/>
+<polygon points="520.0,198.0 499.2,210.0 478.4,198.0 478.4,174.0 499.2,162.0 520.0,174.0" class="d-soft"/>
+<polygon points="540.8,234.0 520.0,246.0 499.2,234.0 499.2,210.0 520.0,198.0 540.8,210.0" class="d-box"/>
+<polygon points="499.2,90.0 478.4,102.0 457.6,90.0 457.6,66.0 478.4,54.0 499.2,66.0" class="d-box"/>
+<polygon points="520.0,126.0 499.2,138.0 478.4,126.0 478.4,102.0 499.2,90.0 520.0,102.0" class="d-soft"/>
+<polygon points="540.8,162.0 520.0,174.0 499.2,162.0 499.2,138.0 520.0,126.0 540.8,138.0" class="d-fill"/>
+<polygon points="561.6,198.0 540.8,210.0 520.0,198.0 520.0,174.0 540.8,162.0 561.6,174.0" class="d-soft"/>
+<polygon points="582.4,234.0 561.6,246.0 540.8,234.0 540.8,210.0 561.6,198.0 582.4,210.0" class="d-box"/>
+<polygon points="540.8,90.0 520.0,102.0 499.2,90.0 499.2,66.0 520.0,54.0 540.8,66.0" class="d-box"/>
+<polygon points="561.6,126.0 540.8,138.0 520.0,126.0 520.0,102.0 540.8,90.0 561.6,102.0" class="d-soft"/>
+<polygon points="582.4,162.0 561.6,174.0 540.8,162.0 540.8,138.0 561.6,126.0 582.4,138.0" class="d-soft"/>
+<polygon points="603.1,198.0 582.4,210.0 561.6,198.0 561.6,174.0 582.4,162.0 603.1,174.0" class="d-box"/>
+<polygon points="582.4,90.0 561.6,102.0 540.8,90.0 540.8,66.0 561.6,54.0 582.4,66.0" class="d-box"/>
+<polygon points="603.1,126.0 582.4,138.0 561.6,126.0 561.6,102.0 582.4,90.0 603.1,102.0" class="d-box"/>
+<polygon points="623.9,162.0 603.1,174.0 582.4,162.0 582.4,138.0 603.1,126.0 623.9,138.0" class="d-box"/>
+      <text x="520" y="268" text-anchor="middle" class="d-ts">centre + 6 (k=1) + 12 (k=2); all 6 neighbours equidistant</text>
+    </svg>
+    <figcaption>Hexagon rings approximate a circle; square rings do not. That is why H3 makes radius expansion clean. Each ring k adds 6k cells, so a disk has 1 + 6(1 + 2 + &hellip; + k) = 1 + 3k(k+1) cells.</figcaption>
+  </figure>
+  <div class="tbl"><table>
+    <tr><th>H3 resolution</th><th>Average area</th><th>Average edge</th><th>Typical use</th></tr>
+    <tr><td>5</td><td>252.9 km&sup2;</td><td>9.85 km</td><td>50 km radius queries</td></tr>
+    <tr><td>6</td><td>36.1 km&sup2;</td><td>3.72 km</td><td>regional heatmaps</td></tr>
+    <tr><td>7</td><td>5.16 km&sup2;</td><td>1.41 km</td><td>5 km friend radius; Uber surge</td></tr>
+    <tr><td>8</td><td>0.737 km&sup2;</td><td>0.53 km</td><td>children of a hot res-7 cell</td></tr>
+    <tr><td>9</td><td>0.105 km&sup2;</td><td>0.20 km</td><td>ride matching; privacy snapping</td></tr>
+    <tr><td>10</td><td>0.015 km&sup2;</td><td>0.076 km</td><td>building level</td></tr>
+  </table></div>
+  <p class="d-ts">Values from the official H3 resolution table (h3geo.org). There are about 98.8 million cells at resolution 7 and 4.84 billion at resolution 9.</p>
+  <p>Two small catches. Each resolution has <b>12 pentagons</b> (you cannot tile a sphere with hexagons only), but H3&rsquo;s orientation puts them all over ocean, so they never affect city queries. And a parent hexagon does not contain its 7 children exactly; containment across levels is approximate.</p>
+
+  <h3>PostGIS GiST: exact, but limited on writes</h3>
+  <p>PostGIS&rsquo;s GiST index is an <b>R-tree</b>: each tree node stores a bounding box around its children. It handles exact distance, polygons (&ldquo;is this point inside this delivery zone?&rdquo;) and nearest-neighbour search with the <code>&lt;-&gt;</code> operator. It is the right tool for static places. But inserting into an R-tree sometimes splits nodes, which takes page locks; under heavy concurrent writes these locks dominate, and community benchmarks put the ceiling at roughly 10k&ndash;30k writes/s per primary.</p>
+
+  <h3>Our pick</h3>
+  <div class="compare">
+    <div style="--hue:var(--c5)"><h4>Live sharing: H3 + Redis GEO</h4><p>Partition by H3 cell (uniform neighbours, clean k-ring, a 64-bit integer key). Inside each cell&rsquo;s Redis geoset, Redis still uses geohash scores, but because we partition by H3 outside, the geohash edge problem is contained inside each small set.</p></div>
+    <div style="--hue:var(--c6)"><h4>Places: PostGIS</h4><p>Exact distance, polygons, k-NN, SQL filters on category and rating, and only a few writes per second.</p></div>
+  </div>
+  <div class="note interview"><span class="k">Interview angle</span><p>Do not just name an index. Say what query shape, write rate and neighbour behaviour you need, then pick. &ldquo;Geohash is fine for a single-region prototype with Redis; H3 when I need uniform rings and hotspot splitting; S2 when I want to store cells in a B-tree; PostGIS for static places and polygons.&rdquo;</p></div>
+</section>
+
+
+<section class="chapter" id="proximity-service--ch9" style="--hue:var(--c9)">
+  <div class="ch-head"><div class="ch-num">09</div><div class="ch-label">Deep dive 2</div><h2>The read path: k-ring fan-out and two-step refinement</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>How to choose a resolution and ring size for a given radius</li><li>How much the cells over-fetch, worked out</li><li>The five read steps with real Redis commands and Haversine code</li><li>A second read strategy, &ldquo;friend-first&rdquo;, and when it wins</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/proximity-service/#read-path-k-ring-fan-out-and-refinement">Read · HLD 8.25 Read path</a></div>
+
+  <h3>Choose the cell size from the radius</h3>
+  <p>The handbook&rsquo;s rule of thumb: make the <b>cell edge about one third to one quarter of the radius</b>. For a 5 km radius: <code>5 km &divide; 3.5 &asymp; 1.4 km</code>, which is the H3 resolution 7 edge (1.41 km).</p>
+  <p>Next, how many rings? Neighbouring hexagon centres are <code>&radic;3 &times; edge = 1.732 &times; 1.41 &asymp; 2.44 km</code> apart. Two rings reach about <code>2 &times; 2.44 = 4.9 km</code> from your cell&rsquo;s centre, plus the half-width of the outer cells, which covers 5 km. So <b>k = 2</b>, and the number of cells is:</p>
+  <p><code>1 + 3k(k+1) = 1 + 3 &times; 2 &times; 3 = 19 cells</code></p>
+  <div class="tbl"><table>
+    <tr><th>k</th><th>Cells = 1 + 3k(k+1)</th><th>Example</th></tr>
+    <tr><td>1</td><td>7</td><td>small radius, fine resolution</td></tr>
+    <tr><td>2</td><td>19</td><td>5 km at res 7 (our default)</td></tr>
+    <tr><td>3</td><td>37</td><td>~7.5 km at res 7</td></tr>
+    <tr><td>7</td><td>169</td><td>Uber&rsquo;s dispatch ring at res 9 (~1.3 km)</td></tr>
+  </table></div>
+
+  <h3>How much do the cells over-fetch?</h3>
+  <p>The 19 cells cover <code>19 &times; 5.16 km&sup2; = 98 km&sup2;</code>. The circle we want is <code>&pi; &times; 5&sup2; = 78.5 km&sup2;</code>. So about <code>78.5 &divide; 98 = 80%</code> of the fetched area is inside the circle, and roughly <b>one candidate in five is a false positive</b>. That is fine: the fine filter removes them, and the cost is proportional to the candidates, which are bounded by cell size.</p>
+
+  <h3>The five steps</h3>
+  <ol class="steps">
+    <li><b>Cell expansion.</b> Compute the caller&rsquo;s res-7 cell; <code>gridDisk(cell, 2)</code> returns 19 cells.</li>
+    <li><b>Parallel GEOSEARCH</b> (coarse filter). For each cell: <code>GEOSEARCH live:cell:{c} FROMLONLAT lng lat BYRADIUS 5000 m</code>. All 19 calls go out at once, so the latency is the slowest call, not the sum.</li>
+    <li><b>Sharing-graph join.</b> For each candidate, check that <code>share:{candidate}</code> holds the caller with <code>expiry_ts &gt; now</code>. Revocations show up within 5 s because the graph lives in Redis with Cassandra behind it.</li>
+    <li><b>Haversine refinement</b> (fine filter). Exact great-circle distance for each survivor; discard anyone beyond the radius. The error against the true ellipsoid is under 0.5%, fine for &ldquo;nearby&rdquo;.</li>
+    <li><b>Sort and return</b> by distance, with <code>last_seen_s = server_now &minus; last_update</code> so the app can grey out stale friends.</li>
+  </ol>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Asks one cell&rsquo;s geoset for members within 5 km of the caller, nearest first, with distances.</p>
+    <div class="code"><pre><code>GEOSEARCH live:cell:872830828ffffff
+          FROMLONLAT -122.4194 37.7749
+          BYRADIUS 5000 m
+          ASC WITHDIST COUNT 200</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>FROMLONLAT</dt><dd>centre of the search (longitude first). <code>FROMMEMBER u_812</code> would use a stored member&rsquo;s position instead</dd>
+      <dt>BYRADIUS / BYBOX</dt><dd>a circle, or an axis-aligned rectangle</dd>
+      <dt>ASC WITHDIST</dt><dd>nearest first, and return each distance</dd>
+      <dt>COUNT 200 [ANY]</dt><dd>cap the result; adding <code>ANY</code> returns as soon as 200 are found, faster but unsorted</dd>
+      <dt>cost</dt><dd>Redis documents it as O(N + log M): N is the members in the grid-aligned box around the circle. Available since Redis 6.2 and replaces the deprecated <code>GEORADIUS</code></dd>
+    </dl>
+    <p class="result">Redis already applies a distance check here. If you instead read whole cells (for example <code>ZRANGE</code> on a hot cell, or friend positions stored in hashes), you must run the Haversine step yourself. We keep step 4 in the service either way so every service uses one formula.</p>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Computes the great-circle distance in metres between two points (Haversine).</p>
+    <div class="code"><pre><code>from math import radians, sin, cos, asin, sqrt
+
+def haversine_m(lat1, lng1, lat2, lng2):
+    R = 6_371_000                      # mean Earth radius, metres
+    p1, p2 = radians(lat1), radians(lat2)
+    dp = p2 - p1
+    dl = radians(lng2 - lng1)
+    h = sin(dp/2)**2 + cos(p1) * cos(p2) * sin(dl/2)**2
+    return 2 * R * asin(sqrt(h))
+
+haversine_m(37.7749, -122.4194, 37.7849, -122.4094)   # 1417.3</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>R = 6,371,000</dt><dd>the Earth as a sphere of this radius; this simplification is where the &lt; 0.5% error comes from</dd>
+      <dt>h</dt><dd>&ldquo;half the chord length squared&rdquo;; numerically stable for small distances</dd>
+      <dt>1417.3</dt><dd>moving 0.01&deg; north and 0.01&deg; east in San Francisco is about 1.4 km (our run)</dd>
+    </dl>
+  </div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 250" role="img" aria-label="Refinement funnel from 19 cells to sorted results with example counts">
+      <defs><marker id="px-a5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="15" y="40" width="120" height="120" rx="12" class="d-box"/><text x="75" y="70" text-anchor="middle" class="d-tb">k-ring</text><text x="75" y="95" text-anchor="middle" class="d-ts">19 cells</text><text x="75" y="130" text-anchor="middle" class="d-th">~9,000 people</text>
+      <line x1="135" y1="100" x2="151" y2="100" class="d-line" marker-end="url(#px-a5)"/>
+      <rect x="155" y="50" width="120" height="100" rx="12" class="d-soft"/><text x="215" y="78" text-anchor="middle" class="d-tb">GEOSEARCH</text><text x="215" y="100" text-anchor="middle" class="d-ts">coarse filter</text><text x="215" y="130" text-anchor="middle" class="d-th">~7,200</text>
+      <line x1="275" y1="100" x2="291" y2="100" class="d-line" marker-end="url(#px-a5)"/>
+      <rect x="295" y="60" width="120" height="80" rx="12" class="d-soft"/><text x="355" y="85" text-anchor="middle" class="d-tb">Grants</text><text x="355" y="105" text-anchor="middle" class="d-ts">ACL + TTL</text><text x="355" y="128" text-anchor="middle" class="d-th">14</text>
+      <line x1="415" y1="100" x2="431" y2="100" class="d-line" marker-end="url(#px-a5)"/>
+      <rect x="435" y="65" width="110" height="70" rx="12" class="d-soft"/><text x="490" y="90" text-anchor="middle" class="d-tb">Haversine</text><text x="490" y="108" text-anchor="middle" class="d-ts">fine filter</text><text x="490" y="126" text-anchor="middle" class="d-th">11</text>
+      <line x1="545" y1="100" x2="561" y2="100" class="d-line" marker-end="url(#px-a5)"/>
+      <rect x="565" y="70" width="100" height="60" rx="12" class="d-fill"/><text x="615" y="98" text-anchor="middle" class="d-tw">Sorted</text><text x="615" y="117" text-anchor="middle" class="d-tw">11 friends</text>
+      <text x="340" y="200" text-anchor="middle" class="d-ts">Counts are an illustration for a dense city, not measurements.</text>
+      <text x="340" y="222" text-anchor="middle" class="d-ts">Cheap steps first, exact steps last; privacy is enforced before anything is returned.</text>
+    </svg>
+    <figcaption>The two-step refinement pattern: the H3 k-ring gives the coarse filter, exact distance gives the fine filter, and the sharing graph enforces privacy.</figcaption>
+  </figure>
+
+  <h3>A second strategy: friend-first</h3>
+  <p>Look at the funnel: we fetched about 9,000 people to return 11 friends. For <i>friends</i> (not strangers), you can flip the order. Read the caller&rsquo;s list of friends who share with them (say 20), fetch each friend&rsquo;s last position by key (<code>MGET loc:{friend}</code>), and compute distance. That is 20 key reads instead of 9,000 candidates, and it does not care whether those friends are in a stadium.</p>
+  <div class="tbl"><table>
+    <tr><th>Strategy</th><th>Work per query</th><th>Best for</th><th>Weak spot</th></tr>
+    <tr><td>Cell-first (handbook)</td><td>O(people in the 19 cells)</td><td>Discovery of strangers, places, dispatch, heatmaps, geofences</td><td>Hot cells return huge candidate sets</td></tr>
+    <tr><td>Friend-first</td><td>O(friends who share with me)</td><td>&ldquo;Which of my friends are near?&rdquo;</td><td>Users with thousands of sharing friends; no discovery</td></tr>
+  </table></div>
+  <p>Real systems keep both: a per-user last-position key for friend lookups, and per-cell sets for discovery and hotspot management. We use friend-first in the HLD-228 solution (<a href="#proximity-service--ch16">chapter 16</a>).</p>
+  <div class="note careful"><span class="k">Pitfall</span><p><b>Cell-boundary false positives.</b> A &ldquo;within 1 km&rdquo; query returns someone 1.3 km away because they sit in a boundary cell. Always refine with exact distance after the cell lookup.</p></div>
+</section>
+
+
+<section class="chapter" id="proximity-service--ch10" style="--hue:var(--c10)">
+  <div class="ch-head"><div class="ch-num">10</div><div class="ch-label">Deep dive 3</div><h2>The write path and hotspot containment</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why Kafka is partitioned by cell, not by user</li><li>How the hotspot controller detects and splits a crowded cell</li><li>What &ldquo;splitting a partition&rdquo; really means in Kafka</li><li>The handbook&rsquo;s concert exercise, fully worked</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/proximity-service/#write-path-and-hotspot-containment">Read · HLD 8.25 Write path</a><a class="watch" href="#message-queue">Lesson · message queues</a></div>
+
+  <h3>Normal flow</h3>
+  <p>Ingest computes <code>h3.latlng_to_cell(lat, lng, 9)</code> and publishes to Kafka with the cell ID as the <b>partition key</b>. Kafka sends every message with the same key to the same partition, in order. The Cell Updater consumes and runs <code>GEOADD</code>. Because of this, every Redis shard and every partition takes a write rate proportional to the <i>population of its cells</i>.</p>
+  <div class="story"><p>A post office sorts letters by postcode, not by the sender&rsquo;s surname. All letters for one neighbourhood land in one bag. If one neighbourhood suddenly gets ten times the post (a festival), you see exactly which bag is overflowing and can split that bag into seven street-level bags, without re-sorting the rest of the country. Sorting by surname would scatter that neighbourhood&rsquo;s letters over every bag, and the overload would be everywhere and nowhere.</p></div>
+  <p>That is the handbook&rsquo;s argument: partitioning by cell co-locates nearby updates, which makes hotspot <i>detection</i> and <i>splitting</i> tractable. Partitioning by user spreads load evenly but scatters co-located users over all partitions.</p>
+
+  <h3>Detecting a hotspot</h3>
+  <p>A stadium holds 60,000 fans. Each sends an update every 10 s: <code>60,000 &divide; 10 = 6,000 writes/s</code>, plus spectators outside. The controller watches per-partition write rate and consumer lag. When a res-7 cell passes <b>10,000 writes/s</b>, it acts. A second alarm from the pitfalls section: alert when the busiest cell&rsquo;s rate is more than <b>20&times; the median</b> cell.</p>
+
+  <h3>Splitting the cell</h3>
+  <figure class="figure">
+    <svg viewBox="0 0 680 300" role="img" aria-label="One hot resolution-7 cell with 60,000 users split into seven resolution-8 children of about 8,500 users">
+      <defs><marker id="px-a6" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <polygon points="219.3,190.0 150.0,230.0 80.7,190.0 80.7,110.0 150.0,70.0 219.3,110.0" class="d-soft"/>
+      <text x="150" y="140" text-anchor="middle" class="d-tb">res-7 cell</text><text x="150" y="162" text-anchor="middle" class="d-th">60,000 users</text><text x="150" y="182" text-anchor="middle" class="d-ts">1 partition</text>
+      <text x="150" y="262" text-anchor="middle" class="d-ts">~6,000+ writes/s on one shard</text>
+      <line x1="240" y1="150" x2="410" y2="150" class="d-hue" marker-end="url(#px-a6)"/>
+      <text x="325" y="138" text-anchor="middle" class="d-tm">rate &gt; 10k/s</text><text x="325" y="172" text-anchor="middle" class="d-tm">or pre-split</text>
+<polygon points="490.6,167.0 461.1,184.0 431.7,167.0 431.7,133.0 461.1,116.0 490.6,133.0" class="d-soft"/>
+<polygon points="520.0,218.0 490.6,235.0 461.1,218.0 461.1,184.0 490.6,167.0 520.0,184.0" class="d-soft"/>
+<polygon points="520.0,116.0 490.6,133.0 461.1,116.0 461.1,82.0 490.6,65.0 520.0,82.0" class="d-soft"/>
+<polygon points="549.4,167.0 520.0,184.0 490.6,167.0 490.6,133.0 520.0,116.0 549.4,133.0" class="d-soft"/>
+<polygon points="578.9,218.0 549.4,235.0 520.0,218.0 520.0,184.0 549.4,167.0 578.9,184.0" class="d-soft"/>
+<polygon points="578.9,116.0 549.4,133.0 520.0,116.0 520.0,82.0 549.4,65.0 578.9,82.0" class="d-soft"/>
+<polygon points="608.3,167.0 578.9,184.0 549.4,167.0 549.4,133.0 578.9,116.0 608.3,133.0" class="d-soft"/>
+      <text x="520" y="155" text-anchor="middle" class="d-ts">8.5k</text><text x="579" y="155" text-anchor="middle" class="d-ts">8.5k</text><text x="549" y="206" text-anchor="middle" class="d-ts">8.5k</text><text x="491" y="206" text-anchor="middle" class="d-ts">8.5k</text><text x="461" y="155" text-anchor="middle" class="d-ts">8.5k</text><text x="491" y="104" text-anchor="middle" class="d-ts">8.5k</text><text x="549" y="104" text-anchor="middle" class="d-ts">8.5k</text>
+      <text x="520" y="262" text-anchor="middle" class="d-ts">7 res-8 children, 7 partitions, ~860 writes/s each</text>
+    </svg>
+    <figcaption>The controller computes the 7 res-8 children of the hot cell, gives each its own partition in a routing table, and switches ingest to res-8 for that zone. The old partition drains; queries expand their ring at the finer resolution.</figcaption>
+  </figure>
+  <ol class="steps">
+    <li>Compute the hot res-7 cell&rsquo;s 7 res-8 children (<code>cell_to_children(cell, 8)</code>).</li>
+    <li>Assign each child a partition (new or under-used) in a <b>routing table</b>: <code>cell &rarr; partition</code>, stored in a small consistent store and cached by ingest.</li>
+    <li>Ingest starts computing res-8 IDs for users in the hot zone and routes them by the new table.</li>
+    <li>The old res-7 partition drains; its geoset entries expire within 300 s.</li>
+    <li>Queries that touch the zone expand their k-ring at res 8 instead of res 7.</li>
+  </ol>
+  <div class="note careful"><span class="k">How Kafka really behaves</span><p>Kafka cannot split one partition into seven. You can only <i>add</i> partitions to a topic, and Kafka&rsquo;s default partitioner hashes the key over the partition count, so adding partitions remaps many keys at once. That is why the design uses its <b>own</b> routing table (cell &rarr; partition) and computes the partition in the producer. &ldquo;Splitting&rdquo; then just means pointing seven child cells at seven partitions, with no effect on any other cell.</p></div>
+  <p>A cheaper alternative inside Redis: keep the res-7 key but shard it into sub-keys by user, <code>live:cell:{c}:{hash(user) mod 8}</code>. Writes spread over 8 keys (and shards); a read of that cell fans out to 8 keys. Use it when you cannot change resolution quickly.</p>
+  <p>If the controller itself fails to split, the Redis shard for the hot cell saturates. The handbook adds a <b>circuit breaker</b> on the Cell Updater: it drops updates for that cell and pages on-call; queries return slightly stale data until the split completes.</p>
+
+  <h3>Exercise: the concert, worked</h3>
+  <div class="arena"><span class="k">Handbook exercise 1</span><p>A big concert ends. 60,000 fans in 0.5 km&sup2; open the app within 3 minutes. Each has about 8 friends at the concert. Estimate read QPS on the Redis shard for that cell and propose a fix that keeps p99 under 500 ms.</p></div>
+  <ol class="steps">
+    <li><b>Read rate.</b> <code>60,000 queries &divide; 180 s = 333 queries/s</code>. Each query&rsquo;s 19-cell ring includes the hot cell, and the hot cell dominates the cost.</li>
+    <li><b>Work per query.</b> The hot geoset has 60,000 members. A 5 km <code>GEOSEARCH</code> from inside it touches all of them; after the sharing filter, about 480 candidates remain (the handbook&rsquo;s figure). At this size a <code>GEOSEARCH</code> costs about 1&ndash;2 ms.</li>
+    <li><b>CPU.</b> <code>333/s &times; 2 ms = 666 ms of CPU per second</code>. Redis runs commands on one main thread, so one shard is at about two-thirds of a core: it works, but there is no headroom for bursts.</li>
+    <li><b>Fix: pre-split.</b> The venue&rsquo;s cell is known in advance. Split it into 7 res-8 children before doors open: <code>60,000 &divide; 7 &asymp; 8,500 users per child</code>, and read load per shard drops to <code>333 &divide; 7 &asymp; 48 queries/s</code>. Add a read replica per child for safety.</li>
+    <li><b>Trade-off.</b> Pre-splitting needs event awareness (a calendar feed or manual ops). Unexpected crowds rely on the reactive controller, which needs 30&ndash;60 s to detect and split.</li>
+  </ol>
+  <div class="note tip"><span class="k">Senior addition</span><p>With friend-first reads (<a href="#proximity-service--ch9">chapter 9</a>), each fan&rsquo;s query reads only their ~8 friends&rsquo; keys, which are spread over all shards by user ID. The concert stops being a read hotspot at all; only the per-cell discovery sets need splitting.</p></div>
+</section>
+
+
+<section class="chapter" id="proximity-service--ch11" style="--hue:var(--c11)">
+  <div class="ch-head"><div class="ch-num">11</div><div class="ch-label">Deep dive 4</div><h2>Location privacy: per-friend TTLs and Ghost Mode</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why a per-friend grant beats a global on/off switch</li><li>The grant state machine: Ghost, Granted, Expired</li><li>Precision fuzzing: snap to a cell centre, worked in metres</li><li>Two layers of auto-expiry</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/proximity-service/#privacy-per-friend-ttl-and-ghost-mode">Read · HLD 8.25 Privacy</a></div>
+
+  <p>Location is the most sensitive attribute most apps store. It reveals where you live, work, worship and sleep. The handbook follows Snap Map&rsquo;s published practice: <b>Ghost Mode</b> is on after install; sharing is opt-in per friend; people who have not opened the app disappear from the map after 24 hours of inactivity.</p>
+  <div class="story"><p>A house key is a better model than an open door. You do not leave the front door open for &ldquo;all friends&rdquo;; you hand a key to one friend, maybe one that stops working on Sunday, and you can take it back. A per-friend grant with an expiry is that key.</p></div>
+
+  <h3>Per-friend grants</h3>
+  <p>The sharing graph stores <code>{friend_id &rarr; expiry_ts}</code> per user. Ghost Mode is simply an <b>empty grant set</b>. An exception for one friend is one <code>PUT /sharing</code> entry. Revocation is a delete, not a mode switch. Every read checks grants, so there is no separate toggle that can get out of sync.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 230" role="img" aria-label="State diagram of a sharing grant: Ghost, Granted, Expired">
+      <defs><marker id="px-a7" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <circle cx="40" cy="110" r="10" class="d-fill"/>
+      <line x1="50" y1="110" x2="96" y2="110" class="d-line" marker-end="url(#px-a7)"/>
+      <rect x="100" y="80" width="130" height="60" rx="30" class="d-soft"/><text x="165" y="107" text-anchor="middle" class="d-tb">Ghost</text><text x="165" y="126" text-anchor="middle" class="d-ts">default, invisible</text>
+      <rect x="420" y="20" width="130" height="60" rx="30" class="d-fill"/><text x="485" y="47" text-anchor="middle" class="d-tw">Granted</text><text x="485" y="66" text-anchor="middle" class="d-tw">friend sees me</text>
+      <rect x="420" y="150" width="130" height="60" rx="30" class="d-box"/><text x="485" y="177" text-anchor="middle" class="d-tb">Expired</text><text x="485" y="196" text-anchor="middle" class="d-ts">TTL passed</text>
+      <path d="M230,95 C300,40 350,40 416,45" class="d-hue" marker-end="url(#px-a7)"/><text x="300" y="38" text-anchor="middle" class="d-tm">PUT /sharing {friend, ttl}</text>
+      <path d="M420,62 C350,90 300,100 234,108" class="d-line" marker-end="url(#px-a7)"/><text x="330" y="108" text-anchor="middle" class="d-tm">DELETE (&lt; 5 s)</text>
+      <line x1="485" y1="80" x2="485" y2="146" class="d-line" marker-end="url(#px-a7)"/><text x="495" y="118" class="d-tm">ttl exceeded</text>
+      <path d="M420,180 C340,180 280,160 230,130" class="d-line" marker-end="url(#px-a7)"/><text x="320" y="196" text-anchor="middle" class="d-tm">auto-cleanup</text>
+    </svg>
+    <figcaption>A grant moves Ghost &rarr; Granted &rarr; Expired &rarr; Ghost. Revocation returns to Ghost within seconds. The per-friend TTL is the privacy primitive.</figcaption>
+  </figure>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>The privacy check every read runs before a friend is returned (pseudocode).</p>
+    <div class="code"><pre><code>def visible_to(caller, candidate, now):
+    expiry = redis.hget(f"share:{candidate}", caller)   # candidate's grants
+    if expiry is None or int(expiry) &lt;= now:
+        return False                                      # Ghost or expired
+    last = redis.hget(f"loc:{candidate}", "ts")
+    return last is not None and now - int(last) &lt;= 300   # stale = hidden</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>share:{candidate}</dt><dd>we look up the <i>candidate&rsquo;s</i> grants: they decide who sees them</dd>
+      <dt>expiry &lt;= now</dt><dd>an expired grant blocks the read even if cleanup has not run yet</dd>
+      <dt>now &minus; last &lt;= 300</dt><dd>second layer: a position older than 5 minutes is never shown</dd>
+    </dl>
+  </div>
+
+  <h3>Precision fuzzing</h3>
+  <p>Never return raw GPS. Six decimal places is sub-metre, enough to find a front door. The handbook snaps the position to the <b>H3 res-9 cell centre</b> before responding. A res-9 hexagon has an edge of about 201 m; its <b>apothem</b> (centre to the middle of an edge) is <code>201 &times; &radic;3 &divide; 2 &asymp; 174 m</code>. So the shown position is typically 100&ndash;200 m from the true one, and a person is only ever placed &ldquo;somewhere in this block&rdquo;. That blocks address-level stalking while &ldquo;nearby&rdquo; still works.</p>
+
+  <h3>Two layers of auto-expiry</h3>
+  <ol class="steps">
+    <li><b>Location TTL (300 s).</b> A user who stops updating (phone dies, subway) drops out of queries within 5 minutes.</li>
+    <li><b>Grant TTL.</b> Even if a stale position survives somewhere, an expired grant blocks the read.</li>
+    <li><b>Inactivity fade (24 h).</b> Product-level: users who have not opened the app vanish from the map.</li>
+  </ol>
+  <p>Everything is enforced <b>on the server</b>. A client-side check can be bypassed by anyone who calls the API directly. Location history is encrypted at rest and kept only 7 days.</p>
+  <div class="note careful"><span class="k">Pitfall</span><p><b>Privacy leaks through precision.</b> Raw coordinates in responses reveal home addresses. Snap to a cell centre, default to Ghost Mode, enforce per-friend TTLs on the server.</p></div>
+</section>
+
+
+<section class="chapter" id="proximity-service--ch12" style="--hue:var(--c12)">
+  <div class="ch-head"><div class="ch-num">12</div><div class="ch-label">Deep dive 5</div><h2>Place search (the Yelp side) and how real systems do it</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Radius and nearest-neighbour SQL in PostGIS</li><li>Ranking that mixes relevance, distance, rating and reviews, with a worked score</li><li>Caching place results by cell</li><li>Uber, Snap Map, Yelp and Foursquare: what each teaches</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/proximity-service/#real-world-example">Read · HLD 8.25 Real-world example</a></div>
+
+  <h3>Two SQL queries that do most of the work</h3>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Finds open restaurants within 2 km whose name matches &ldquo;sushi&rdquo;, using the GiST index.</p>
+    <div class="code"><pre><code>SELECT id, name, rating, review_count,
+       ST_Distance(geog, ST_MakePoint(-122.41, 37.77)::geography) AS dist_m
+FROM   places
+WHERE  category = 'restaurant'
+  AND  name ILIKE '%sushi%'
+  AND  ST_DWithin(geog, ST_MakePoint(-122.41, 37.77)::geography, 2000)
+ORDER  BY dist_m
+LIMIT  50;</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>ST_MakePoint(lng, lat)</dt><dd>longitude first again; cast to <code>geography</code> so distances are in metres on the globe</dd>
+      <dt>ST_DWithin(..., 2000)</dt><dd>&ldquo;within 2,000 m&rdquo;. It can use the GiST index; <code>ST_Distance(...) &lt; 2000</code> in the WHERE clause cannot</dd>
+      <dt>name ILIKE</dt><dd>fine for a demo; real text search uses a full-text or search index</dd>
+    </dl>
+  </div>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Returns the 20 nearest restaurants, however far they are (k-NN).</p>
+    <div class="code"><pre><code>SELECT id, name
+FROM   places
+WHERE  category = 'restaurant'
+ORDER  BY geog &lt;-&gt; ST_MakePoint(-122.41, 37.77)::geography
+LIMIT  20;</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>&lt;-&gt;</dt><dd>the PostGIS distance operator. In <code>ORDER BY ... LIMIT</code> it walks the GiST tree outward from the point, so it stops after 20 results instead of sorting everything</dd>
+    </dl>
+  </div>
+
+  <h3>Ranking: more than distance</h3>
+  <p>Yelp says its search fuses relevance, proximity, rating and review count together. Here is a simple scoring formula of our own to make that concrete (weights are illustrative, not Yelp&rsquo;s):</p>
+  <p><code>score = 0.4 &times; text_match + 0.3 &times; (1 &minus; dist/R) + 0.2 &times; rating/5 + 0.1 &times; min(1, log10(1+reviews)/4)</code></p>
+  <div class="tbl"><table>
+    <tr><th></th><th>A: 300 m, 4.1&#9733;, 90 reviews</th><th>B: 1,500 m, 4.8&#9733;, 2,400 reviews</th></tr>
+    <tr><td>text match (0&ndash;1)</td><td>0.9 &rarr; 0.36</td><td>0.9 &rarr; 0.36</td></tr>
+    <tr><td>distance, R = 2,000 m</td><td>1 &minus; 0.15 = 0.85 &rarr; 0.255</td><td>1 &minus; 0.75 = 0.25 &rarr; 0.075</td></tr>
+    <tr><td>rating</td><td>0.82 &rarr; 0.164</td><td>0.96 &rarr; 0.192</td></tr>
+    <tr><td>reviews</td><td>log10(91) = 1.96 &divide; 4 = 0.49 &rarr; 0.049</td><td>log10(2401) = 3.38 &divide; 4 = 0.85 &rarr; 0.085</td></tr>
+    <tr><td><b>total</b></td><td><b>0.828</b></td><td><b>0.712</b></td></tr>
+  </table></div>
+  <p>The nearer place wins here; cut the distance weight from 0.3 to 0.1 and B edges ahead (0.662 against 0.658). That is the point: ranking is a product decision, tuned with A/B tests.</p>
+
+  <h3>Caching places by cell</h3>
+  <p>Places change slowly, so cache aggressively. Snap the search point to a geohash-6 cell (~1.2 &times; 0.6 km) and use <code>places:{gh6}:{category}:{normalised q}</code> as the key with a TTL of a minute or two. Everyone searching &ldquo;sushi&rdquo; from the same block shares one cache entry; the service then re-sorts by each caller&rsquo;s exact distance. Read replicas of PostGIS per region absorb the misses. HLD-214 (<a href="#proximity-service--ch15">chapter 15</a>) builds on exactly this idea.</p>
+
+  <h3>How real systems do it</h3>
+  <div class="compare">
+    <div style="--hue:var(--c7)"><h4>Uber (dispatch)</h4><p>Driver locations reportedly every 4 s. At an estimated 5M active drivers: <code>5,000,000 &divide; 4 = 1.25M updates/s</code>. H3 res 9 for matching, res 7 for surge heatmaps; Kafka partitioned by H3 cell so co-located drivers share a broker. Dispatch looks at <code>gridDisk(cell, 7)</code> = 169 res-9 cells (~1.3 km) and scores by predicted ETA.</p></div>
+    <div style="--hue:var(--c5)"><h4>Snap Map (social)</h4><p>Over 400M monthly users (about 435M in Q4 2025 by third-party tallies, on a platform of 474M daily users). Privacy over freshness: Ghost Mode default, per-friend opt-in, 24 h fade, stylised Bitmoji map, anonymised heatmaps. Lesson: infrequent, coarse updates with aggressive TTLs serve hundreds of millions cheaply.</p></div>
+    <div style="--hue:var(--c6)"><h4>Yelp (static places)</h4><p>244M cumulative reviews by end of 2021, 22M more added in 2023. Millions of daily visitors find businesses through search that fuses relevance, proximity, rating and review count.</p></div>
+    <div style="--hue:var(--c9)"><h4>Foursquare (POI data)</h4><p>About 100M places across 200+ countries, with 16 billion human-verified check-ins, sold as a places API.</p></div>
+  </div>
+  <p>Two tools worth naming: <b>Tile38</b>, a geofence server that pushes enter/exit events over WebSockets (AWS Location Service offers managed geofences too), and <b>MongoDB 2dsphere</b>, which uses S2 inside and suits mid-scale place search when MongoDB is already in the stack.</p>
+</section>
+
+
+<section class="chapter" id="proximity-service--ch13" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">13</div><div class="ch-label">Scale &amp; failure</div><h2>Scaling, failure modes, abuse and operations</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What changes at 10&times;, 100&times; and 1000&times; the load</li><li>Three failure modes and how the system survives each</li><li>GPS spoofing, abuse, geofences and edge compute</li><li>Rolling back a bad resolution change with Kafka replay</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/proximity-service/#scaling-and-failure-modes">Read · HLD 8.25 Scaling and failure</a></div>
+
+  <h3>Growing the system</h3>
+  <div class="tbl"><table>
+    <tr><th>Load</th><th>What breaks</th><th>What we do</th></tr>
+    <tr><td>10&times;: 1M updates/s, 10M sharers</td><td>Hot set grows to <code>10 &times; 320 MB = 3.2 GB</code> (still one node), but hot cells (Times Square, airports) saturate single shards</td><td>Dynamic resolution splitting (res 7 &rarr; 8); Redis Cluster with cell-aware slot assignment</td></tr>
+    <tr><td>100&times;: 10M updates/s</td><td>Kafka needs thousands of partitions; Redis Cluster alone is not enough</td><td>Regional read replicas per metro so nearby queries resolve locally; PostGIS replicas per region</td></tr>
+    <tr><td>1000&times;</td><td>One global tier is too far from users</td><td>Edge-local proximity: each metro runs its own Kafka and Redis. A friend in Paris and a querier in New York go through a global coordination layer that merges results from both metros</td></tr>
+  </table></div>
+  <p>See <a href="#blocks-data">sharding and replication</a> and <a href="#blocks-data">consistent hashing</a> for how keys move between shards as you add nodes.</p>
+
+  <h3>Failure modes</h3>
+  <figure class="figure">
+    <svg viewBox="0 0 700 300" role="img" aria-label="Three failure modes with detection, response and user impact">
+      <defs><marker id="px-a8" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="85" y="24" text-anchor="middle" class="d-th">FAULT</text><text x="265" y="24" text-anchor="middle" class="d-th">RESPONSE</text><text x="445" y="24" text-anchor="middle" class="d-th">WHILE IT HEALS</text><text x="615" y="24" text-anchor="middle" class="d-th">BOUND</text>
+      <rect x="15" y="40" width="140" height="66" rx="10" class="d-box"/><text x="85" y="68" text-anchor="middle" class="d-tb">Redis shard</text><text x="85" y="88" text-anchor="middle" class="d-ts">primary dies</text>
+      <line x1="155" y1="73" x2="181" y2="73" class="d-bad" marker-end="url(#px-a8)"/>
+      <rect x="185" y="40" width="160" height="66" rx="10" class="d-soft"/><text x="265" y="68" text-anchor="middle" class="d-t">replica promoted</text><text x="265" y="88" text-anchor="middle" class="d-ts">within seconds</text>
+      <line x1="345" y1="73" x2="371" y2="73" class="d-line" marker-end="url(#px-a8)"/>
+      <rect x="375" y="40" width="140" height="66" rx="10" class="d-box"/><text x="445" y="68" text-anchor="middle" class="d-t">stale reads</text><text x="445" y="88" text-anchor="middle" class="d-ts">last replicated state</text>
+      <rect x="545" y="40" width="140" height="66" rx="10" class="d-box"/><text x="615" y="68" text-anchor="middle" class="d-t">&le; 300 s stale</text><text x="615" y="88" text-anchor="middle" class="d-ts">TTL bounds it</text>
+      <rect x="15" y="125" width="140" height="66" rx="10" class="d-box"/><text x="85" y="153" text-anchor="middle" class="d-tb">Kafka leader</text><text x="85" y="173" text-anchor="middle" class="d-ts">partition leader dies</text>
+      <line x1="155" y1="158" x2="181" y2="158" class="d-bad" marker-end="url(#px-a8)"/>
+      <rect x="185" y="125" width="160" height="66" rx="10" class="d-soft"/><text x="265" y="153" text-anchor="middle" class="d-t">new leader + rebalance</text><text x="265" y="173" text-anchor="middle" class="d-ts">phone buffers 60 s</text>
+      <line x1="345" y1="158" x2="371" y2="158" class="d-line" marker-end="url(#px-a8)"/>
+      <rect x="375" y="125" width="140" height="66" rx="10" class="d-box"/><text x="445" y="153" text-anchor="middle" class="d-t">updates delayed</text><text x="445" y="173" text-anchor="middle" class="d-ts">no data loss</text>
+      <rect x="545" y="125" width="140" height="66" rx="10" class="d-box"/><text x="615" y="153" text-anchor="middle" class="d-t">5&ndash;15 s spike</text><text x="615" y="173" text-anchor="middle" class="d-ts">freshness only</text>
+      <rect x="15" y="210" width="140" height="66" rx="10" class="d-box"/><text x="85" y="238" text-anchor="middle" class="d-tb">Hotspot ctrl</text><text x="85" y="258" text-anchor="middle" class="d-ts">fails to split</text>
+      <line x1="155" y1="243" x2="181" y2="243" class="d-bad" marker-end="url(#px-a8)"/>
+      <rect x="185" y="210" width="160" height="66" rx="10" class="d-soft"/><text x="265" y="238" text-anchor="middle" class="d-t">circuit breaker</text><text x="265" y="258" text-anchor="middle" class="d-ts">drop hot-cell updates, page</text>
+      <line x1="345" y1="243" x2="371" y2="243" class="d-line" marker-end="url(#px-a8)"/>
+      <rect x="375" y="210" width="140" height="66" rx="10" class="d-box"/><text x="445" y="238" text-anchor="middle" class="d-t">hot cell stale</text><text x="445" y="258" text-anchor="middle" class="d-ts">rest unaffected</text>
+      <rect x="545" y="210" width="140" height="66" rx="10" class="d-box"/><text x="615" y="238" text-anchor="middle" class="d-t">until split done</text><text x="615" y="258" text-anchor="middle" class="d-ts">30&ndash;60 s typical</text>
+    </svg>
+    <figcaption>Every failure degrades freshness, never privacy or correctness of grants. Live location is ephemeral: within one update interval after recovery, every active phone has re-reported and the store has rebuilt itself.</figcaption>
+  </figure>
+  <ul>
+    <li><b>Redis shard failure.</b> With Redis Sentinel (or Redis Cluster&rsquo;s built-in failover) a replica is promoted within seconds. During failover, queries to that cell see the last replicated state; the 300 s TTL bounds the staleness. Even total data loss heals: phones re-report every 10&ndash;60 s.</li>
+    <li><b>Kafka partition leader failure.</b> A new leader is elected and the consumer group rebalances. The mobile SDK buffers up to 60 s of updates. No data loss; a 5&ndash;15 s freshness spike.</li>
+    <li><b>Hotspot controller lag.</b> If no split happens, the hot cell&rsquo;s shard saturates. The circuit breaker drops updates for that one cell and pages on-call; the rest of the map is unaffected.</li>
+    <li><b>Sharing-graph store failure</b> (our addition). Fail <i>closed</i>: if grants cannot be read, return no friends rather than everyone. Privacy beats availability here.</li>
+  </ul>
+
+  <h3>Abuse and security</h3>
+  <ul>
+    <li><b>Spoofed GPS.</b> Cross-check reported location against IP geolocation and cell-tower data. Flag physically impossible jumps (1,000 km in 10 s is 100 km/s). Rate-limit updates that jump more than k = 3 cells in one interval.</li>
+    <li><b>Location scraping.</b> Someone moves a fake position around to triangulate a friend. Cell-centre snapping plus a cap on distance precision (round to 100 m) and rate limits per caller defeat it.</li>
+    <li><b>Flooding.</b> 1 update per 3 s per user at the gateway; see <a href="#rate-limiter">the rate limiter design</a>.</li>
+    <li><b>Data at rest.</b> History encrypted, 7-day TTL; grants and positions deleted on account deletion.</li>
+  </ul>
+
+  <h3>Geofences, edge compute and rollback</h3>
+  <p><b>Geofence alerts</b> (&ldquo;tell me when Alice is within 200 m of home&rdquo;): store each geofence as an H3 cell covering. On every location update, check whether the user&rsquo;s new cell is in any active covering; only then compute exact distance and fire an ENTER/EXIT push. Tile38 provides this as a ready-made primitive.</p>
+  <p><b>Edge compute</b> (Cloudflare Workers): the read path can partly move to the edge (cache the sharing graph, query a regional Redis replica). The write path cannot: Kafka ingest and hotspot control need stateful coordination. So: edge for reads, origin for writes.</p>
+  <p><b>Rollback</b> of a bad resolution deploy: Kafka keeps 24 h of raw location events. Replay from the last good offset into a parallel Redis cluster at the right resolution, switch traffic with the Query Service&rsquo;s cell-routing config, then drain and delete the corrupted cluster.</p>
+</section>
+
+
+<section class="chapter" id="proximity-service--ch14" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">14</div><div class="ch-label">Trade-offs</div><h2>Trade-offs and common mistakes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The handbook&rsquo;s seven-way comparison of geo approaches</li><li>Our design decisions: what we chose, why, and what we gave up</li><li>Six pitfalls to name in an interview</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/proximity-service/#trade-offs">Read · HLD 8.25 Trade-offs</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/proximity-service/#common-pitfalls">Read · HLD 8.25 Pitfalls</a></div>
+
+  <div class="tbl"><table>
+    <tr><th>Approach</th><th>Pros</th><th>Cons</th><th>When to use</th></tr>
+    <tr><td>Geohash (Redis GEO)</td><td>Prefix = hierarchy; sub-ms GEOSEARCH</td><td>Edge straddle; rectangles stretch with latitude</td><td>Live sharing with Redis; single-region prototypes</td></tr>
+    <tr><td>H3 (Uber)</td><td>Uniform 6-neighbour distance; clean gridDisk(k); 16 resolutions</td><td>12 pentagons per resolution; approximate cross-level containment</td><td>Social proximity, dispatch, surge gradients</td></tr>
+    <tr><td>S2 (Google)</td><td>Hilbert-curve 64-bit key in any B-tree; levels 0&ndash;30 (~1 cm leaves)</td><td>Complex API; k-ring less clean</td><td>Large-scale mapping; MongoDB 2dsphere; Foursquare</td></tr>
+    <tr><td>Quadtree</td><td>Adapts to density; trivial in memory</td><td>Data-dependent splits; hard to shard deterministically</td><td>Games; bounded single-node maps</td></tr>
+    <tr><td>PostGIS GiST</td><td>Exact SQL distance; polygons; k-NN operator</td><td>~10&ndash;30k writes/s per primary</td><td>Static places; geofences; analytics</td></tr>
+    <tr><td>MongoDB 2dsphere</td><td>Built into the document store; S2 inside</td><td>Slower on large ranges</td><td>Mid-scale places where Mongo is already used</td></tr>
+    <tr><td>Tile38</td><td>Geofence as a service; WebSocket enter/exit push</td><td>Another system to operate</td><td>Real-time fleet geofencing</td></tr>
+  </table></div>
+  <p>The single biggest meta-decision, in the handbook&rsquo;s words paraphrased: where to draw the line between the live layer (Redis, H3-partitioned, write-heavy) and the cold layer (PostGIS, read-heavy, exact). The answer: anything updated more often than every 5 minutes goes to Redis; everything else to PostGIS; one <code>/nearby/*</code> API hides both.</p>
+
+  <h3>Our decisions</h3>
+  <div class="tbl"><table>
+    <tr><th>Choice</th><th>Why</th><th>What we give up</th><th>Alternative</th></tr>
+    <tr><td>Two stores (Redis live, PostGIS places)</td><td>Opposite read/write shapes</td><td>Two systems to run; two query paths</td><td>One PostGIS (only below ~10k writes/s)</td></tr>
+    <tr><td>Kafka keyed by cell</td><td>Hotspots visible and splittable</td><td>Uneven partitions by design; needs a routing table</td><td>Key by user: even, but hotspots invisible</td></tr>
+    <tr><td>H3 res 7, k = 2</td><td>Edge &asymp; radius/3.5; 19-cell disk</td><td>~20% over-fetch; pentagon edge cases</td><td>Geohash-5 with 3&times;3 neighbours</td></tr>
+    <tr><td>Eventual location, 300 s TTL</td><td>Cheap, ephemeral, self-healing</td><td>Friends can be up to 30 s stale</td><td>Synchronous writes: slower, no real gain</td></tr>
+    <tr><td>Strong grants, fail closed</td><td>Privacy cannot be eventual</td><td>Grant-store outage hides all friends</td><td>Fail open (unacceptable)</td></tr>
+    <tr><td>202 + async ingest</td><td>Ingest p99 &lt; 100 ms</td><td>Phone cannot know the write landed</td><td>Synchronous GEOADD from ingest</td></tr>
+  </table></div>
+
+  <h3>Six common mistakes</h3>
+  <ol class="steps">
+    <li><b>Cell-boundary false positives.</b> Skipping the exact-distance check. Tune the edge to radius/3&ndash;radius/4 and always refine.</li>
+    <li><b>Hotspot cells collapse a shard.</b> 60,000 people in one cell, one shard, one partition. Monitor per-cell rate; alert when max/median &gt; 20&times;.</li>
+    <li><b>Stale locations shown as current.</b> Phones throttle GPS on low battery; a &ldquo;last known&rdquo; position may be 3 minutes old. Use server receive time, TTL every entry, return <code>last_seen_s</code>.</li>
+    <li><b>Antimeridian wraparound.</b> Geohash is discontinuous at 180&deg;; a ship crossing it disappears. Use H3 or S2 for global services.</li>
+    <li><b>Privacy leaks through precision.</b> Sub-metre coordinates reveal homes. Snap to cell centres, Ghost Mode by default, server-side TTLs.</li>
+    <li><b>Haversine vs Vincenty mismatch.</b> Mixing formulas across services causes silent drift on long distances. Standardise: Haversine for radius filters under 100 km, Vincenty for legal boundaries.</li>
+  </ol>
+  <div class="note key"><span class="k">Key takeaways (handbook)</span><ul><li>Pick the index to fit the query: H3 for live &ldquo;near me&rdquo;, PostGIS for place search; both behind one API.</li><li>Partition Kafka by cell, not user, so hot cells can be split alone.</li><li>Per-friend TTLs are the privacy primitive.</li><li>Always refine after the cell lookup.</li><li>The hard part is the sharing graph, the hotspot controller and phones that stop sending GPS.</li></ul></div>
+</section>
+
+
+<section class="chapter" id="proximity-service--ch15" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">15</div><div class="ch-label">HLD Arena</div><h2>Solve it on HLD Arena: HLD-214 nearby places search</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The full spec in plain words: requirements, scale, SLO, budget, waves, hints</li><li>Every sample test case, and the waves the hidden cases are built from</li><li>Our solution with HLD Arena&rsquo;s component names, sized for each case and the peak</li><li>A latency budget that survives the 6&times; storage brownout, availability maths, a cost table under $5,000/month</li><li>A ready-to-paste write-up</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://www.hldarena.com/problems/local-places-geo-search">Open · HLD-214 on HLD Arena</a></div>
+
+  <div class="arena"><span class="k">HLD-214 · Medium · Search &amp; Indexing · 1,000 points</span>
+    <p><b>Nearby Restaurant &amp; Local Business Geo-Search.</b> Build the back end that serves nearby <i>open</i> restaurants with ratings and <b>live kitchen wait times</b> during Friday dinner rushes.</p>
+    <ul>
+      <li><b>Consistency model:</b> eventual index propagation under 10 s is fine for wait times; merchant edits must be persisted durably.</li>
+      <li><b>Relevant practice for:</b> Uber, Airbnb, Google.</li>
+      <li><b>Scale:</b> baseline 36,000 read RPS / 2,500 merchant write RPS; Friday dinner peak 109,000 read / 7,000 write RPS; active working set 24 GB (metro spatial index and venue cards); dense hotspot skew on downtown geohash cells.</li>
+      <li><b>SLO:</b> p99 &le; 45 ms, availability &ge; 99.5%. <b>Budget cap:</b> $5,000/month.</li>
+      <li><b>FR-1</b> <code>GET /places/search?cell={geohash}</code> returns ranked open venues within the caller&rsquo;s radius.</li>
+      <li><b>FR-2</b> <code>PUT /places/{place_id}</code> updates live wait time, open/closed hours, or the review-rating aggregate.</li>
+      <li><b>FR-3</b> <code>PATCH</code> and <code>DELETE /places/search/{geohash}</code> update, revoke or delete geohash entries, with a bounded TTL or explicit cache/index invalidation.</li>
+      <li><b>FR-4</b> search p99 must stay under <b>45 ms</b> even when the underlying search/storage nodes suffer a <b>6&times; latency brownout</b>.</li>
+      <li><b>Public hints (paraphrased):</b> absorb the ~3&times; read surge with caching, a CDN or autoscaling rather than provisioning static peak compute; use request coalescing (singleflight) and jittered TTLs so a viral cell never stampedes storage; hash-partition the durable store on a salted geohash with Multi-AZ failover replicas.</li>
+    </ul>
+  </div>
+  <p class="d-ts">Our solution &mdash; written for these notes, not HLD Arena&rsquo;s official editorial.</p>
+
+  <h3>a&ndash;b. Test cases and waves</h3>
+  <div class="tbl"><table>
+    <tr><th>Case</th><th>Read RPS</th><th>Write RPS</th><th>Key skew</th><th>Chaos fault</th><th>Pass criteria</th></tr>
+    <tr><td>1 Smoke &amp; API contract</td><td>2,000</td><td>250</td><td>Uniform (low)</td><td>None (healthy)</td><td>p99 &le; 90 ms; &ge; 99.5%; valid Client &rarr; Compute &rarr; Storage topology</td></tr>
+    <tr><td>2 Baseline steady state</td><td>36,000</td><td>2,500</td><td>Normal production skew</td><td>None (healthy)</td><td>p99 &le; 45 ms; &ge; 99.5%</td></tr>
+    <tr><td>3 Monthly budget gate</td><td>36,000</td><td>2,500</td><td>Baseline provisioned cost</td><td>None (cost audit)</td><td>p99 &le; 45 ms; &ge; 99.5%; estimated cluster + egress cost &le; $5,000/month</td></tr>
+  </table></div>
+  <p>There are 7 test cases in total, so 4 are hidden and run on Submit. The spec describes a 60-second run in three <b>waves</b>; we treat the hidden cases as built from them:</p>
+  <div class="tbl"><table>
+    <tr><th>Wave</th><th>Time</th><th>Type</th><th>What it does to us</th></tr>
+    <tr><td>1 Midday nearby searches</td><td>0&ndash;20 s</td><td>baseline</td><td>~36k reads / 2.5k writes, normal skew</td></tr>
+    <tr><td>2 Friday 7 pm downtown spike</td><td>20&ndash;40 s</td><td>burst + skew</td><td>116k RPS (109k reads / 7k writes) concentrated on downtown cells</td></tr>
+    <tr><td>3 Geo-index storage 6&times; brownout</td><td>40&ndash;60 s</td><td>chaos</td><td>search/storage nodes 6&times; slower; p99 must stay &le; 45 ms</td></tr>
+  </table></div>
+
+  <h3>c. Our solution</h3>
+  <p>The key idea: <b>never put the slow search index on the read path</b>. Precompute a ranked list of venues for every populated geohash cell (the &ldquo;cell list&rdquo;), keep it in the Cache, and fetch fast-changing fields (wait time, open now) per venue at read time. The search index is used only to <i>build</i> cell lists and for free-text queries. A 6&times; slower index then cannot hurt the read p99. Read skew is absorbed in three layers before it reaches Redis: the Edge CDN (cell-keyed URLs), an in-process L1 cache, and salted copies of hot cell lists.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 380" role="img" aria-label="HLD-214 topology: Client, DNS, Edge CDN, Load Balancer, API Gateway, Search and Places services, Indexer, Cache, Search Index, SQL DB, Queue / Stream">
+      <defs><marker id="px-a9" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="15" y="80" width="80" height="44" rx="10" class="d-box"/><text x="55" y="107" text-anchor="middle" class="d-tb">DNS</text>
+      <rect x="15" y="165" width="80" height="50" rx="10" class="d-box"/><text x="55" y="195" text-anchor="middle" class="d-tb">Client</text>
+      <line x1="55" y1="165" x2="55" y2="128" class="d-line d-dash" marker-end="url(#px-a9)"/>
+      <line x1="95" y1="190" x2="116" y2="190" class="d-line" marker-end="url(#px-a9)"/>
+      <rect x="120" y="165" width="85" height="50" rx="10" class="d-box"/><text x="162" y="187" text-anchor="middle" class="d-tb">Edge</text><text x="162" y="205" text-anchor="middle" class="d-tb">CDN</text>
+      <line x1="205" y1="190" x2="221" y2="190" class="d-line" marker-end="url(#px-a9)"/>
+      <rect x="225" y="165" width="85" height="50" rx="10" class="d-box"/><text x="267" y="187" text-anchor="middle" class="d-tb">Load</text><text x="267" y="205" text-anchor="middle" class="d-tb">Balancer</text>
+      <line x1="310" y1="190" x2="326" y2="190" class="d-line" marker-end="url(#px-a9)"/>
+      <rect x="330" y="165" width="85" height="50" rx="10" class="d-box"/><text x="372" y="187" text-anchor="middle" class="d-tb">API</text><text x="372" y="205" text-anchor="middle" class="d-tb">Gateway</text>
+      <line x1="415" y1="180" x2="440" y2="100" class="d-hue" marker-end="url(#px-a9)"/>
+      <line x1="415" y1="200" x2="440" y2="290" class="d-line" marker-end="url(#px-a9)"/>
+      <rect x="443" y="55" width="110" height="50" rx="10" class="d-soft"/><text x="498" y="77" text-anchor="middle" class="d-tb">Search</text><text x="498" y="95" text-anchor="middle" class="d-ts">Service + L1</text>
+      <rect x="443" y="165" width="110" height="50" rx="10" class="d-box"/><text x="498" y="187" text-anchor="middle" class="d-tb">Indexer</text><text x="498" y="205" text-anchor="middle" class="d-ts">Service</text>
+      <rect x="443" y="275" width="110" height="50" rx="10" class="d-box"/><text x="498" y="297" text-anchor="middle" class="d-tb">Places</text><text x="498" y="315" text-anchor="middle" class="d-ts">Service</text>
+      <rect x="585" y="15" width="105" height="56" rx="10" class="d-soft"/><text x="637" y="38" text-anchor="middle" class="d-tb">Cache</text><text x="637" y="57" text-anchor="middle" class="d-ts">cell lists + live</text>
+      <rect x="585" y="100" width="105" height="56" rx="10" class="d-box"/><text x="637" y="123" text-anchor="middle" class="d-tb">Search</text><text x="637" y="142" text-anchor="middle" class="d-tb">Index</text>
+      <rect x="585" y="235" width="105" height="56" rx="10" class="d-box"/><text x="637" y="258" text-anchor="middle" class="d-tb">SQL DB</text><text x="637" y="277" text-anchor="middle" class="d-ts">2 shards, Multi-AZ</text>
+      <rect x="585" y="315" width="105" height="56" rx="10" class="d-box"/><text x="637" y="338" text-anchor="middle" class="d-tb">Queue /</text><text x="637" y="357" text-anchor="middle" class="d-tb">Stream</text>
+      <line x1="553" y1="70" x2="581" y2="48" class="d-hue" marker-end="url(#px-a9)"/>
+      <line x1="553" y1="95" x2="581" y2="120" class="d-line d-dash" marker-end="url(#px-a9)"/>
+      <line x1="553" y1="295" x2="581" y2="268" class="d-line" marker-end="url(#px-a9)"/>
+      <line x1="637" y1="291" x2="637" y2="311" class="d-line" marker-end="url(#px-a9)"/>
+      <line x1="585" y1="330" x2="557" y2="210" class="d-line" marker-end="url(#px-a9)"/>
+      <line x1="553" y1="180" x2="581" y2="140" class="d-line" marker-end="url(#px-a9)"/>
+      <line x1="553" y1="170" x2="581" y2="62" class="d-line" marker-end="url(#px-a9)"/>
+      <text x="20" y="300" class="d-th">READ: CDN → LB → Gateway → Search → Cache</text>
+      <text x="20" y="322" class="d-tm">WRITE: Places → SQL → CDC stream → Indexer</text>
+      <text x="20" y="344" class="d-tm">Indexer → Search Index + Cache (+ CDN purge)</text>
+    </svg>
+    <figcaption>Reads touch only the Cache (dashed line: fallback to the Search Index on a cold miss). Writes commit to the SQL DB, flow through change data capture into the Queue / Stream, and the Indexer updates the Search Index, the Cache and the CDN.</figcaption>
+  </figure>
+  <dl class="glossary">
+    <dt>Client, DNS</dt><dd>The app resolves the regional endpoint.</dd>
+    <dt>Edge CDN</dt><dd>Caches <code>GET /places/search?cell=...&amp;r=...</code> responses for 5 s with &plusmn;1 s jitter (the URL is keyed by cell, radius bucket and filter, so it is shareable). Each response carries a surrogate key <code>cell-{gh}</code> for purges.</dd>
+    <dt>Load Balancer</dt><dd>Spreads requests over gateway nodes in three AZs.</dd>
+    <dt>API Gateway</dt><dd>Envoy fleet: auth, rate limits, request validation, per-route deadlines.</dd>
+    <dt>Search Service</dt><dd>Stateless. Reads the cell list (and neighbour lists for larger radii), hydrates live fields with one <code>MGET</code>, drops closed venues, ranks by distance &times; rating &times; wait time. Holds an in-process <b>L1 cache</b> (2 s, jittered) of the hottest cell lists and uses <b>singleflight</b>: concurrent misses for the same key share one fetch.</dd>
+    <dt>Cache (Redis Cluster)</dt><dd><code>cell:{gh6}:v{n}</code> &rarr; up to 300 venue IDs with static score; for hot downtown cells, 8 <b>salted copies</b> <code>cell:{gh6}:v{n}:{0..7}</code> on different shards, readers pick one at random; <code>live:{place_id}</code> hash &rarr; wait_min, open_hours, rating, version; <code>cellver:{gh6}</code> &rarr; current version.</dd>
+    <dt>Search Index</dt><dd>OpenSearch-style index with a <code>geo_point</code> field, used by the Indexer to rebuild cell lists and for text queries. Off the hot read path.</dd>
+    <dt>Places Service</dt><dd>Handles FR-2/FR-3 writes: validates, writes the SQL DB in one transaction with an outbox row.</dd>
+    <dt>SQL DB</dt><dd>PostgreSQL/PostGIS, <b>2 shards</b> hash-partitioned on <code>place_id</code>, each a primary with a Multi-AZ synchronous standby: durable merchant edits.</dd>
+    <dt>Queue / Stream</dt><dd>Change-data-capture events keyed by <code>place_id</code> (order per venue).</dd>
+    <dt>Indexer Service</dt><dd>Consumes events; updates <code>live:{id}</code> (version-checked, so an old event never overwrites a newer one), updates the index document, rebuilds affected cell lists only when position, category or rating bucket changes, and purges the CDN key.</dd>
+  </dl>
+
+  <h3>d. Sizing for every case and the peak</h3>
+  <p>Assumptions (all ours, labelled A1&ndash;A7; validate them with a load test):</p>
+  <ul>
+    <li><b>A1</b> Search Service: ~1,000 rps per vCPU when most reads hit L1 or one Redis round trip &rarr; an 8-vCPU node &asymp; 8,000 rps.</li>
+    <li><b>A2</b> One Redis node (2 vCPU, 13 GB): ~100,000 simple ops/s.</li>
+    <li><b>A3</b> Edge CDN hit rate on cell-keyed GETs: ~40% under normal skew, ~70% under dense downtown skew.</li>
+    <li><b>A4</b> L1 hit rate on origin traffic: ~30% normal skew, ~50% dense skew.</li>
+    <li><b>A5</b> One PostgreSQL primary (2 vCPU): ~4,000 single-row commits/s.</li>
+    <li><b>A6</b> Places Service: ~5,000 writes/s per 2-vCPU node. <b>A7</b> Envoy: ~5,000 rps per vCPU.</li>
+  </ul>
+  <div class="tbl"><table>
+    <tr><th>Component</th><th>Case 1 (2k r / 250 w)</th><th>Cases 2&ndash;3 (36k r / 2.5k w)</th><th>Wave 2 peak (109k r / 7k w)</th></tr>
+    <tr><td>Origin reads after CDN</td><td>2,000 (CDN optional)</td><td>36,000 &times; 0.6 = <b>21,600</b></td><td>109,000 &times; 0.3 = <b>32,700</b></td></tr>
+    <tr><td>Search Service (8,000 rps each)</td><td>1 needed; deploy 3 (one per AZ)</td><td>21.6k &divide; 8k = 2.7; to survive losing 1 of 3 AZs: 21.6k &divide; (2/3) = 32.4k &rarr; <b>6 nodes</b> (48k)</td><td>32.7k &divide; 8k = 4.1 &rarr; the same <b>6 nodes</b> at 68% (Friday: scheduled +2)</td></tr>
+    <tr><td>API Gateway (20k rps per 4-vCPU node)</td><td>3 nodes</td><td><b>3 nodes</b> (60k)</td><td>3 nodes at 55%</td></tr>
+    <tr><td>Redis ops = origin &times; (1 &minus; L1) &times; 2</td><td>~4k/s</td><td>21.6k &times; 0.7 &times; 2 &asymp; <b>30k/s</b> on 3 primaries</td><td>32.7k &times; 0.5 &times; 2 &asymp; <b>33k/s</b>; hot cells spread by 8 salted copies</td></tr>
+    <tr><td>Redis memory</td><td colspan="3">24 GB working set &times; 1.3 overhead &asymp; 31 GB &rarr; <b>3 shards &times; 13 GB</b> (39 GB) + 1 replica each = 6 nodes</td></tr>
+    <tr><td>Places Service (5k w/s each)</td><td>3 nodes</td><td><b>3 nodes</b> (15k)</td><td>7k &rarr; 3 nodes at 47%</td></tr>
+    <tr><td>SQL DB (4k commits/s per primary)</td><td>2 shards</td><td>2,500 &rarr; <b>2 shards</b> at 31%</td><td>7,000 &rarr; 2 shards at 88% (tight; see cost notes)</td></tr>
+    <tr><td>Queue / Stream</td><td colspan="3"><b>12 partitions</b>, replication factor 3, 3 brokers (7k msgs/s &times; ~500 B = 3.5 MB/s at peak)</td></tr>
+    <tr><td>Search Index</td><td colspan="3">List rebuilds (~5% of writes change position/category/rating bucket: 125&ndash;350 qps) + cold misses (&lt; 1% of origin: &le; 330 qps) &rarr; <b>2 nodes</b> (~500 qps each, assumed)</td></tr>
+  </table></div>
+  <p><b>Cache hit rate needed.</b> The Search Index can take about 1,000 qps. At the peak origin rate of 32,700 rps, the cache must answer at least <code>1 &minus; 1,000 &divide; 32,700 = 97%</code> of reads. Because cell lists are <b>precomputed and kept current by change data capture</b> (not filled on demand), the hit rate is ~100% for populated cells; only unknown cells miss, and singleflight collapses concurrent misses into one index query.</p>
+
+  <h3>e. Latency budget and availability</h3>
+  <div class="tbl"><table>
+    <tr><th>Hop (read path, origin)</th><th>p99 healthy</th><th>p99 in wave 3 brownout</th><th>Why it holds</th></tr>
+    <tr><td>Edge CDN (pass-through on miss)</td><td>2 ms</td><td>2 ms</td><td>a CDN hit ends here at ~5 ms total</td></tr>
+    <tr><td>Load Balancer</td><td>1 ms</td><td>1 ms</td><td></td></tr>
+    <tr><td>API Gateway (auth, limits)</td><td>3 ms</td><td>3 ms</td><td>token verified locally</td></tr>
+    <tr><td>Search Service compute + ranking</td><td>4 ms</td><td>4 ms</td><td>&le; 300 candidates in memory</td></tr>
+    <tr><td>Cache GET cell list</td><td>2 ms</td><td>L1 hit 0; else hedged to replica after 4 ms &rarr; &le; 8 ms</td><td>hot cells live in L1</td></tr>
+    <tr><td>Cache MGET live fields</td><td>2 ms</td><td>hedged, 10 ms deadline; on timeout use L1 copy (&le; 2 s old)</td><td>the spec allows 10 s staleness</td></tr>
+    <tr><td>Search Index</td><td>0 (off path)</td><td>0 (off path)</td><td>cold misses only, 20 ms deadline</td></tr>
+    <tr><td>In-region network (4 hops)</td><td>2 ms</td><td>2 ms</td><td></td></tr>
+    <tr><td><b>Total</b></td><td><b>~16 ms</b></td><td><b>~30 ms</b></td><td>target 45 ms (case 1: 90 ms)</td></tr>
+  </table></div>
+  <p>Hop latencies are assumptions for one cloud region, not measurements. What makes FR-4 pass is structural: every storage call has a deadline, a hedge and a stale fallback, and the slowest store (the index) is off the path.</p>
+  <p><b>Availability.</b> 99.5% allows <code>0.5% &times; 30 days &times; 24 h = 3.6 hours/month</code> of failure. Serial chain with typical managed-service figures (assumed): DNS 99.99% &times; LB 99.99% &times; Gateway (3 nodes) 99.99% &times; Search Service (6 nodes; one node at 99.5% gives three-way redundancy <code>1 &minus; 0.005&sup3; &asymp; 99.99999%</code> already) &times; data layer. The data layer is Cache <i>or</i> Search Index: <code>1 &minus; (1 &minus; 0.9995)(1 &minus; 0.999) &asymp; 99.99995%</code>. Product &asymp; <code>0.9999&sup3; &asymp; 99.97%</code>, comfortably above 99.5%.</p>
+
+  <h3>f. Waves, chaos faults and FR coverage</h3>
+  <ol class="steps">
+    <li><b>Wave 1 (baseline).</b> 6 Search nodes at 45% CPU; CDN and L1 take ~58% of reads before Redis.</li>
+    <li><b>Wave 2 (downtown spike, 116k RPS).</b> Dense skew is the friendliest skew for caches: CDN hits rise to ~70%, L1 to ~50%. The hottest cell lists exist as 8 salted copies on different shards, so no single Redis key or shard takes the burst. Singleflight and &plusmn;1 s TTL jitter stop synchronised expiries from stampeding Redis. Writes (7k/s) go to two SQL shards.</li>
+    <li><b>Wave 3 (6&times; brownout).</b> Index slows from ~20 ms to ~120 ms: invisible, it is off the read path; the Indexer falls a little behind but stays well under 10 s. Cache slows from 2 to 12 ms: hot cells come from L1, the rest are hedged to the replica after 4 ms, and on a 10 ms deadline the L1 copy is returned. SQL slows from 5 to 30 ms: only writes notice.</li>
+    <li><b>Node crash / AZ loss (likely in a hidden case).</b> The LB health check ejects a dead node in ~4 s; 6 nodes are sized to survive losing a whole AZ (4 left = 32k rps &ge; 21.6k). A Redis primary failure promotes its replica in seconds; meanwhile L1 and the index fallback serve. SQL standby promotion pauses writes for ~30 s on one shard.</li>
+  </ol>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>How it is satisfied</th></tr>
+    <tr><td>FR-1 search by cell</td><td>Search Service reads <code>cell:{gh}:v{n}</code> (salted copy if hot, + neighbours for larger radii), hydrates <code>live:{id}</code>, filters open venues, ranks, returns. Cell-keyed URL makes it CDN-cacheable.</td></tr>
+    <tr><td>FR-2 update place</td><td>Places Service writes the SQL shard (durable) + outbox; CDC &rarr; Indexer updates <code>live:{id}</code> (version-checked), the index, affected cell lists and the CDN key. End-to-end &lt; 1 s typical, &le; 10 s promised.</td></tr>
+    <tr><td>FR-3 patch / delete cell entries</td><td><code>DELETE</code> bumps <code>cellver:{gh}</code> (every variant and salted copy of the old list becomes unreachable at once), purges CDN surrogate key <code>cell-{gh}</code>, records the action in SQL, and queues a rebuild. <code>PATCH</code> rewrites the list or sets a bounded TTL (<code>EXPIRE</code> with jitter). Both idempotent.</td></tr>
+    <tr><td>FR-4 &lt; 45 ms in brownout</td><td>Index off the hot path; L1 cache; hedged reads to replicas; per-hop deadlines; serve-stale on timeout.</td></tr>
+  </table></div>
+
+  <h3>g. Cost table (budget gate: $5,000/month)</h3>
+  <div class="note key"><span class="k">How HLD Arena grades</span><p>Every problem splits its marks 60/40 (<a href="https://www.hldarena.com/rules">HLD Arena rules</a>). <b>Part A, 60%, is the write-up</b>: A1 every FR covered end to end (22.5%), A2 plain-English explanation (10.5%), A3 data model, keys and partitioning (10.5%), A4 consistency and failure handling (9%), A5 diagram and write-up matching one to one, with sizing for every box (7.5%). <b>Part B, 40%, is the simulation</b>: B1 latency against the SLO (11%), B2 throughput and burst goodput (11%), B3 resilience and availability (9%), B4 monthly cost efficiency (6%), B5 topology clarity (3%). For this Medium problem that is 600 + 400 of the 1,000 points. A design over the budget cap gets the verdict <code>MLE_OVER_BUDGET</code>, and each opt-in hint you reveal costs 5% of the maximum.</p></div>
+  <p>HLD Arena publishes its exact cost formula on its <a href="https://www.hldarena.com/rules">rules page</a>: each drawn box costs a Small, Medium or Large unit price times its scaling formula, times a Multi-AZ multiplier, plus network egress. Only these inputs are ours (<b>assumed</b>):</p>
+  <ul>
+    <li><b>Tier per box</b>, mapped from our sizing: about 2 vCPU = Small, 4 vCPU = Medium, 8 vCPU = Large. Redis nodes (2 vCPU, 13 GB) are Small plus $3 per GB above the 8 GB included per node; the Indexer (1 vCPU) is Small; the two search nodes are one Small shard plus one replica. The Load Balancer is two Small instances (~24K origin RPS) and DNS one Small node.</li>
+    <li><b>Multi-AZ multiplier per box</b>: 1.05 for a box with more than one instance or at least one replica, 1.30 for a single-instance box, 1.0 for the global Edge CDN.</li>
+    <li><b>Average RPS for egress</b> = the baseline load the budget gate audits, 36,000 + 2,500 = 38,500 RPS, rounded up to whole 10K blocks. With an Edge CDN drawn, egress is $32 per 10K instead of $55.</li>
+    <li><b>Auto-scaling</b>: where our design scales a tier up for the peak, we tick HLD Arena&rsquo;s Auto-scaling option on that box, which adds 25% to its cost. The rules page says only &ldquo;+25% burst pool&rdquo;; we read it as the price of elastic capacity, not a promise of exactly 25% more instances.</li>
+  </ul>
+  <div class="tbl"><table>
+    <tr><th>Box</th><th>Our sizing &rarr; tier (assumed)</th><th>Arena formula, worked</th><th>$/month</th></tr>
+    <tr><td>Anycast DNS</td><td>1 node &rarr; Small</td><td>$25 &times; 1 &times; 1.30</td><td>32.50</td></tr>
+    <tr><td>Edge CDN</td><td>1 &rarr; Small</td><td>$75 &times; 1</td><td>75</td></tr>
+    <tr><td>Load Balancer</td><td>2 instances &rarr; Small (~24K origin RPS)</td><td>$35 &times; 2 &times; 1.05</td><td>73.50</td></tr>
+    <tr><td>API Gateway (Envoy)</td><td>3 &times; 4 vCPU &rarr; Medium</td><td>$115 &times; 3 &times; 1.05</td><td>362.25</td></tr>
+    <tr><td>Service: Search Service</td><td>6 &times; 8 vCPU &rarr; Large; Auto-scaling on (+2 on Friday evenings)</td><td>$195 &times; 6 &times; 1.25 &times; 1.05</td><td>1,535.62</td></tr>
+    <tr><td>Service: Places Service</td><td>3 &times; 2 vCPU &rarr; Small</td><td>$45 &times; 3 &times; 1.05</td><td>141.75</td></tr>
+    <tr><td>Service: Indexer</td><td>2 &times; 1 vCPU &rarr; Small</td><td>$45 &times; 2 &times; 1.05</td><td>94.50</td></tr>
+    <tr><td>Cache (Redis Cluster)</td><td>3 shards &times; 13 GB, 1 replica each &rarr; Small</td><td>($65 &times; 3 + 15 GB &times; $3) &times; (1+1) &times; 1.05</td><td>504</td></tr>
+    <tr><td>Search Index</td><td>2 small nodes = 1 shard + 1 replica &rarr; Small</td><td>$110 &times; 1 &times; (1+1) &times; 1.05</td><td>231</td></tr>
+    <tr><td>SQL DB (PostgreSQL/PostGIS)</td><td>2 shards, 2 vCPU, 1 sync standby each &rarr; Small</td><td>$115 &times; 2 &times; (1+1) &times; 1.05</td><td>483</td></tr>
+    <tr><td>Queue / Stream</td><td>3 small brokers, 12 partitions, RF 3 &rarr; Small</td><td>$60 &times; max(3, &lceil;12/8&rceil;) &times; (1+2) &times; 1.05</td><td>567</td></tr>
+    <tr><td>Network egress</td><td>avg 38,500 RPS (assumed = baseline read + write), Edge CDN rate</td><td>&lceil;38,500/10,000&rceil; = 4 &times; $32</td><td>128</td></tr>
+    <tr><td><b>Total</b></td><td></td><td></td><td><b>4,228.12</b> (cap $5,000; headroom $771.88)</td></tr>
+  </table></div>
+  <div class="note careful"><span class="k">Honest caveat on egress</span><p>The formula charges egress by request rate: $32 per 10K average RPS behind an Edge CDN, $128 here. A real cloud bill charges by bytes and requests: 36,000 rps sustained for a month is about 93 billion requests, and at ~600 bytes per gzipped response that is ~56 TB of egress. At public CDN list prices, request fees and egress alone would exceed $5,000, so a real deployment needs committed-use pricing and a daily traffic curve. In an interview, say this out loud; it shows you know where the money really goes.</p></div>
+  <ul>
+    <li><b>Peak without over-provisioning:</b> the 6 Search nodes already carry the Friday peak at 68%; the +2 Friday-evening nodes are what the Auto-scaling tick pays for ($307.12 of the $1,535.62 line). Provisioning 8 always-on nodes instead would cost $195 &times; 8 &times; 1.05 = $1,638, $102.38 more and still under the cap. The CDN and L1 absorb the rest.</li>
+    <li><b>If over budget:</b> fold the API Gateway into the LB tier or a sidecar (&minus;$362.25); use one SQL shard with a larger instance and let the stream buffer peak writes for 20 s (accepting a few seconds of extra index lag).</li>
+    <li><b>If the SQL shards run hot at peak (88%):</b> add a third shard with its standby: $115 &times; 3 &times; 2 &times; 1.05 = $724.50 instead of $483, so +$241.50, which fits in the $771.88 of headroom.</li>
+  </ul>
+
+  <h3>h. Ready-to-paste write-up</h3>
+  <pre><code>### Architecture
+Client -&gt; DNS -&gt; Edge CDN (5 s +/- 1 s cache on cell-keyed GETs, surrogate key cell-{gh})
+ -&gt; Load Balancer (3 AZs) -&gt; API Gateway (Envoy: auth, rate limit, deadlines)
+ -&gt; Search Service (stateless, 6 x 8 vCPU, in-process L1 2 s, singleflight)
+ -&gt; Cache (Redis Cluster 3 shards x primary+replica, 39 GB for the 24 GB working set):
+    cell:{gh6}:v{n} = precomputed ranked venue ids (8 salted copies for hot cells),
+    live:{place_id} = wait_min/open_hours/rating/version, cellver:{gh6} = version.
+Writes: Places Service -&gt; SQL DB (Postgres/PostGIS, 2 shards hashed on place_id,
+ Multi-AZ sync standby, outbox row) -&gt; CDC -&gt; Queue / Stream (12 partitions, key place_id)
+ -&gt; Indexer Service -&gt; live:{id} (version-checked), Search Index (geo_point),
+    affected cell lists, CDN purge. Search Index is off the read path.
+
+### Functional requirements
+FR-1 GET /places/search?cell={geohash}: read cell list (+ neighbours), MGET live fields,
+     drop closed venues, rank by distance x rating x wait time.
+FR-2 PUT /places/{place_id}: durable SQL commit + outbox; CDC propagates to cache, index
+     and CDN in &lt; 1 s typical, &lt;= 10 s guaranteed (eventual, as specified).
+FR-3 PATCH/DELETE /places/search/{geohash}: DELETE bumps cellver (instant invalidation of
+     every variant and salted copy), purges CDN key, queues rebuild; PATCH rewrites or sets TTL.
+FR-4 &lt; 45 ms p99 under 6x storage brownout: index off the read path, L1, hedged replica
+     reads, per-hop deadlines, serve-stale on timeout.
+
+### Sizing
+Case 1 (2k/250): minimum HA footprint. Cases 2-3 (36k/2.5k): CDN 40% -&gt; 21.6k origin rps,
+6 Search nodes (survive 1 of 3 AZs), ~30k Redis ops/s, 2 SQL shards at 31%.
+Wave 2 peak (109k/7k, downtown skew): CDN 70% + L1 50% -&gt; 32.7k origin, 33k Redis ops/s,
+salted hot-cell copies, same 6 nodes at 68% (+2 scheduled on Friday evenings).
+Wave 3 (6x brownout): p99 ~30 ms via L1 + hedging + deadlines.
+
+### Latency, availability, cost
+p99 ~16 ms healthy, ~30 ms brownout (target 45). Availability ~99.97% (target 99.5).
+Cost $4,228.12/month by HLD Arena's price formula, egress included (cap $5,000).</code></pre>
+</section>
+
+
+<section class="chapter" id="proximity-service--ch16" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">16</div><div class="ch-label">HLD Arena</div><h2>Solve it on HLD Arena: HLD-228 live nearby friends</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The full spec: requirements, scale, SLO, budget, waves, hints</li><li>A friend-first design that makes a concert a non-event for reads</li><li>Sizing for every case and the festival peak; surviving a location-store crash</li><li>Latency, availability, a cost table under $6,550/month, FR mapping and a write-up</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://www.hldarena.com/problems/proximity-nearby-friends">Open · HLD-228 on HLD Arena</a></div>
+
+  <div class="arena"><span class="k">HLD-228 · Medium · Geo &amp; Telemetry · 1,000 points</span>
+    <p><b>Live &ldquo;Nearby Friends&rdquo; Geohash Proximity Radar.</b> Snap Map / Find My style: phones stream periodic GPS pings, and users ask which friends are within a <b>5-mile</b> geohash radius right now.</p>
+    <ul>
+      <li><b>Consistency model:</b> bounded eventual freshness, GPS ping lag under 5 s is acceptable.</li>
+      <li><b>Relevant practice for:</b> Meta, Uber.</li>
+      <li><b>Scale:</b> baseline 24,000 radar read RPS / 12,000 GPS write RPS; festival surge 68,000 read / 28,000 write RPS; working set 18 GB of ephemeral live coordinates; dense hotspots on venue <code>geohash_cell</code> keys.</li>
+      <li><b>SLO:</b> p99 &le; 52 ms, availability &ge; 99.5%. <b>Budget cap:</b> $6,550/month.</li>
+      <li><b>FR-1</b> <code>POST /location/ping</code> updates ephemeral coordinates in a geohash_cell cache and a history store.</li>
+      <li><b>FR-2</b> <code>GET /location/nearby/{user_id}</code> returns opted-in friends currently inside adjacent geohash cells.</li>
+      <li><b>FR-3</b> <code>DELETE /location/ping/{geohash_cell}</code> supports retention TTL expiry, rule updates or stream cleanup while keeping recent rollup caches fresh.</li>
+      <li><b>FR-4</b> handle stadium/festival geohash hotspots and survive storage node crashes.</li>
+      <li><b>Public hints (paraphrased):</b> absorb the ~2.7&times; surge with caching or autoscaling rather than static peak compute; use singleflight and jittered TTLs so a viral cell never stampedes storage; hash-partition on a salted <code>geohash_cell</code> with Multi-AZ failover replicas.</li>
+    </ul>
+  </div>
+  <p class="d-ts">Our solution &mdash; written for these notes, not HLD Arena&rsquo;s official editorial.</p>
+
+  <h3>a&ndash;b. Test cases and waves</h3>
+  <div class="tbl"><table>
+    <tr><th>Case</th><th>Read RPS</th><th>Write RPS</th><th>Key skew</th><th>Chaos fault</th><th>Pass criteria</th></tr>
+    <tr><td>1 Smoke &amp; API contract</td><td>2,000</td><td>400</td><td>Uniform (low)</td><td>None (healthy)</td><td>p99 &le; 104 ms; &ge; 99.5%; valid Client &rarr; Compute &rarr; Storage topology</td></tr>
+    <tr><td>2 Baseline steady state</td><td>24,000</td><td>12,000</td><td>Normal production skew</td><td>None (healthy)</td><td>p99 &le; 52 ms; &ge; 99.5%</td></tr>
+    <tr><td>3 Monthly budget gate</td><td>24,000</td><td>12,000</td><td>Baseline provisioned cost</td><td>None (cost audit)</td><td>p99 &le; 52 ms; &ge; 99.5%; cost &le; $6,550/month</td></tr>
+  </table></div>
+  <p>7 test cases in total (4 hidden). We treat the hidden cases as built from the spec&rsquo;s three waves:</p>
+  <div class="tbl"><table>
+    <tr><th>Wave</th><th>Time</th><th>Type</th><th>What it does to us</th></tr>
+    <tr><td>1 Periodic background pings</td><td>0&ndash;20 s</td><td>baseline</td><td>24k reads / 12k writes</td></tr>
+    <tr><td>2 Concert venue hotspot</td><td>20&ndash;40 s</td><td>burst + skew</td><td>96k RPS (68k reads / 28k writes), many pings in a few cells</td></tr>
+    <tr><td>3 Location store node crash</td><td>40&ndash;60 s</td><td>chaos</td><td>one live-location storage node dies</td></tr>
+  </table></div>
+
+  <h3>c. Our solution</h3>
+  <p>Two indexes, written on every ping. A <b>per-user key</b> <code>loc:{user}</code> (last position, cell, time) serves the friends query <i>friend-first</i>, so its load is spread by user ID and a concert does not concentrate reads. A <b>per-cell geoset</b> <code>cell:{gh5}</code> is the &ldquo;geohash_cell cache&rdquo; FR-1 asks for; it feeds rollups (crowd counts, heatmaps) and is the part that needs hotspot salting. History goes to cheap object storage in batches.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 370" role="img" aria-label="HLD-228 topology: Client, DNS, Load Balancer, API Gateway, Location Service, Cache, Lock / Consensus, Queue / Stream, History writer, Object Store, Cleanup worker, SQL DB">
+      <defs><marker id="px-a10" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="15" y="75" width="80" height="44" rx="10" class="d-box"/><text x="55" y="102" text-anchor="middle" class="d-tb">DNS</text>
+      <rect x="15" y="160" width="80" height="50" rx="10" class="d-box"/><text x="55" y="190" text-anchor="middle" class="d-tb">Client</text>
+      <line x1="55" y1="160" x2="55" y2="123" class="d-line d-dash" marker-end="url(#px-a10)"/>
+      <line x1="95" y1="185" x2="116" y2="185" class="d-line" marker-end="url(#px-a10)"/>
+      <rect x="120" y="160" width="85" height="50" rx="10" class="d-box"/><text x="162" y="182" text-anchor="middle" class="d-tb">Load</text><text x="162" y="200" text-anchor="middle" class="d-tb">Balancer</text>
+      <line x1="205" y1="185" x2="221" y2="185" class="d-line" marker-end="url(#px-a10)"/>
+      <rect x="225" y="160" width="85" height="50" rx="10" class="d-box"/><text x="267" y="182" text-anchor="middle" class="d-tb">API</text><text x="267" y="200" text-anchor="middle" class="d-tb">Gateway</text>
+      <line x1="310" y1="185" x2="326" y2="185" class="d-line" marker-end="url(#px-a10)"/>
+      <rect x="330" y="160" width="115" height="50" rx="10" class="d-soft"/><text x="387" y="182" text-anchor="middle" class="d-tb">Location</text><text x="387" y="200" text-anchor="middle" class="d-ts">Service</text>
+      <rect x="330" y="40" width="115" height="50" rx="10" class="d-box"/><text x="387" y="62" text-anchor="middle" class="d-tb">Lock /</text><text x="387" y="80" text-anchor="middle" class="d-tb">Consensus</text>
+      <line x1="387" y1="160" x2="387" y2="94" class="d-line d-dash" marker-end="url(#px-a10)"/>
+      <rect x="480" y="20" width="205" height="62" rx="10" class="d-soft"/><text x="582" y="44" text-anchor="middle" class="d-tb">Cache (Redis Cluster)</text><text x="582" y="66" text-anchor="middle" class="d-ts">loc:{user} · cell:{gh5} · grants</text>
+      <line x1="445" y1="172" x2="500" y2="86" class="d-hue" marker-end="url(#px-a10)"/>
+      <rect x="480" y="150" width="100" height="50" rx="10" class="d-box"/><text x="530" y="172" text-anchor="middle" class="d-tb">Queue /</text><text x="530" y="190" text-anchor="middle" class="d-tb">Stream</text>
+      <line x1="445" y1="190" x2="476" y2="178" class="d-line" marker-end="url(#px-a10)"/>
+      <rect x="600" y="150" width="85" height="50" rx="10" class="d-box"/><text x="642" y="172" text-anchor="middle" class="d-tb">History</text><text x="642" y="190" text-anchor="middle" class="d-ts">writer</text>
+      <line x1="580" y1="175" x2="596" y2="175" class="d-line" marker-end="url(#px-a10)"/>
+      <rect x="600" y="250" width="85" height="50" rx="10" class="d-box"/><text x="642" y="272" text-anchor="middle" class="d-tb">Object</text><text x="642" y="290" text-anchor="middle" class="d-tb">Store</text>
+      <line x1="642" y1="200" x2="642" y2="246" class="d-line" marker-end="url(#px-a10)"/>
+      <rect x="480" y="250" width="100" height="50" rx="10" class="d-box"/><text x="530" y="272" text-anchor="middle" class="d-tb">Cleanup</text><text x="530" y="290" text-anchor="middle" class="d-ts">worker</text>
+      <line x1="530" y1="200" x2="530" y2="246" class="d-line" marker-end="url(#px-a10)"/>
+      <line x1="580" y1="275" x2="596" y2="275" class="d-line" marker-end="url(#px-a10)"/>
+      <rect x="330" y="290" width="115" height="50" rx="10" class="d-box"/><text x="387" y="312" text-anchor="middle" class="d-tb">SQL DB</text><text x="387" y="330" text-anchor="middle" class="d-ts">friends + grants</text>
+      <line x1="387" y1="210" x2="387" y2="286" class="d-line" marker-end="url(#px-a10)"/>
+      <text x="20" y="262" class="d-th">PING: Service → Cache + Stream</text>
+      <text x="20" y="284" class="d-tm">NEARBY: Service → Cache only</text>
+      <text x="20" y="306" class="d-tm">GRANTS: SQL → CDC → Cache</text>
+    </svg>
+    <figcaption>Pings update the Cache synchronously and the Queue / Stream asynchronously (history, rollups, cleanup). The nearby query touches only the Cache. Grants live durably in the SQL DB and are mirrored into the Cache. The hot-cell routing table lives in Lock / Consensus.</figcaption>
+  </figure>
+  <dl class="glossary">
+    <dt>API Gateway</dt><dd>Envoy fleet: auth; rate limit 1 ping per 3 s per user; rejects impossible jumps (spoofing).</dd>
+    <dt>Location Service</dt><dd>Stateless. Ping: one Lua script on the user&rsquo;s shard sets <code>loc:{user}</code> (EXPIRE 300 s), a second call does <code>GEOADD cell:{gh5}[:salt]</code> + <code>ZADD ...:ts</code>; then produces the ping to the stream and returns 202. Nearby: checks a per-user <b>result cache</b> <code>near:{user}</code> (TTL 2 s &plusmn; 0.5 s jitter, well inside the 5 s freshness bound), else reads <code>visible_to:{user}</code>, MGETs friends&rsquo; <code>loc:</code> keys grouped by shard (from replicas; they lag milliseconds), filters by cell adjacency and exact distance. Singleflight collapses duplicate concurrent polls.</dd>
+    <dt>Cache (Redis Cluster)</dt><dd>4 shards &times; (primary + replica) in different AZs. Per-user keys spread by user ID; cell sets by (salted) cell.</dd>
+    <dt>Lock / Consensus</dt><dd>etcd-style store for the hot-cell salting table (which cells are split into how many sub-keys) and the hotspot controller&rsquo;s leader lease.</dd>
+    <dt>Queue / Stream</dt><dd>Pings keyed by cell (for rollups), plus a <b>log-compacted</b> topic keyed by user (latest ping per user) used to rebuild the cache after a crash.</dd>
+    <dt>History writer &rarr; Object Store</dt><dd>Batches pings into hourly Parquet files partitioned by date and cell; object lifecycle rules enforce each tenant&rsquo;s retention. Far cheaper than a write-heavy database for 12&ndash;28k writes/s.</dd>
+    <dt>Cleanup worker</dt><dd>Runs FR-3 jobs and keeps rollups (<code>rollup:{gh4}</code> counts) fresh.</dd>
+    <dt>SQL DB</dt><dd>Friendships and sharing grants: strongly consistent. Each grant is written owner-side and viewer-side in one transaction and mirrored to <code>share:{owner}</code> / <code>visible_to:{viewer}</code> in the Cache via CDC.</dd>
+  </dl>
+
+  <h3>The 5-mile radius in geohash terms</h3>
+  <p>5 miles = 8,047 m. Geohash length-5 cells are about 4.9 km wide at the equator. The 3&times;3 block around your cell only guarantees one full cell (4.9 km) in every direction, less than 8 km, so we use the <b>5&times;5 block</b> (guaranteed <code>2 &times; 4.9 = 9.8 km</code>). East&ndash;west widths shrink with latitude (at 60&deg; a length-5 cell is only about 2.4 km wide), so the service computes the ring count per axis as <code>ceil(8,047 &divide; cell_width_at_this_latitude)</code>. After the cell check, exact Haversine &le; 8,047 m is the final word.</p>
+
+  <h3>d. Sizing for every case and the peak</h3>
+  <p>Assumptions (ours, labelled B1&ndash;B5):</p>
+  <ul>
+    <li><b>B1</b> Location Service: ~1,000 rps per vCPU (ping = one Lua call + async produce; nearby = 1 GET + &le; 4 parallel MGETs) &rarr; 8-vCPU node &asymp; 8,000 rps.</li>
+    <li><b>B2</b> Redis node (2 vCPU, 13 GB): ~100,000 ops/s.</li>
+    <li><b>B3</b> Per-user nearby result cache hit rate: ~15% at baseline, ~30% at a festival (radar screens poll repeatedly).</li>
+    <li><b>B4</b> Envoy: ~5,000 rps per vCPU. <b>B5</b> A small Kafka broker sustains ~30 MB/s.</li>
+  </ul>
+  <div class="tbl"><table>
+    <tr><th>Component</th><th>Case 1 (2k r / 400 w)</th><th>Cases 2&ndash;3 (24k r / 12k w)</th><th>Wave 2 peak (68k r / 28k w)</th></tr>
+    <tr><td>Service load (reads after result cache + writes)</td><td>2,400 rps</td><td>24k &times; 0.85 + 12k = <b>32,400</b></td><td>68k &times; 0.7 + 28k = <b>75,600</b></td></tr>
+    <tr><td>Location Service (8,000 rps each)</td><td>1 needed; deploy 3</td><td>32.4k &divide; (2/3) for AZ loss = 48.6k &rarr; 7 needed</td><td>75.6k &divide; 8k = 9.5 &rarr; <b>10 nodes</b>, run all month (budget allows; no cold autoscaling)</td></tr>
+    <tr><td>API Gateway (20k rps per 4-vCPU node)</td><td>3</td><td>36k raw &rarr; 5 nodes at 36%</td><td>96k raw &rarr; <b>5 nodes</b> at 96% (scale to 6 on alarm)</td></tr>
+    <tr><td>Redis ops</td><td>~10k/s</td><td>writes 12k &times; 2 = 24k; reads 20.4k &times; 5 = 102k &rarr; <b>126k/s</b>, writes on 4 primaries, reads mostly on replicas</td><td>writes 56k + reads 238k = <b>294k/s</b>; per primary ~14k writes + share of reads; ~37k ops/s per node over 8 nodes</td></tr>
+    <tr><td>Redis memory</td><td colspan="3">18 GB &times; 1.3 = 23.4 GB &rarr; <b>4 shards &times; 13 GB</b> (52 GB, sized for throughput) + 1 replica each</td></tr>
+    <tr><td>Hot cell</td><td>&mdash;</td><td>&mdash;</td><td>if 30% of 28k pings hit one cell: 8,400 GEOADD/s &rarr; salted into 16 sub-keys &asymp; 525/s each</td></tr>
+    <tr><td>Queue / Stream</td><td colspan="3">12k&ndash;28k msgs &times; 150 B = 1.8&ndash;4.2 MB/s &rarr; <b>24 partitions</b>, RF 3, 3 brokers</td></tr>
+    <tr><td>History (Object Store)</td><td colspan="3">12k &times; 100 B &times; 2.59M s/month &asymp; 3.1 TB raw, ~0.8 TB as Parquet; writer flushes every 60 s</td></tr>
+  </table></div>
+
+  <h3>e. Latency budget and availability</h3>
+  <div class="tbl"><table>
+    <tr><th>Hop (nearby read)</th><th>p99 healthy</th><th>p99 during wave 3 crash</th></tr>
+    <tr><td>Load Balancer</td><td>1 ms</td><td>1 ms</td></tr>
+    <tr><td>API Gateway</td><td>3 ms</td><td>3 ms</td></tr>
+    <tr><td>Location Service compute</td><td>2 ms</td><td>2 ms</td></tr>
+    <tr><td>Result cache / <code>visible_to:{user}</code></td><td>2 ms</td><td>2 ms (replica if its primary is the dead one)</td></tr>
+    <tr><td>MGET friends, parallel per shard</td><td>3 ms</td><td>15 ms deadline on the failed shard, then return partial</td></tr>
+    <tr><td>Haversine + sort (&le; 50 friends)</td><td>1 ms</td><td>1 ms</td></tr>
+    <tr><td>Network + serialisation</td><td>3 ms</td><td>3 ms</td></tr>
+    <tr><td><b>Total</b></td><td><b>~15 ms</b></td><td><b>~27 ms</b> (target 52; case 1: 104)</td></tr>
+  </table></div>
+  <p>Hop numbers are assumptions for one region. Ping path: gateway 3 + service 2 + Redis script 2 + async produce 1 &asymp; 8 ms.</p>
+  <p><b>Availability.</b> Target 99.5% (3.6 h/month budget). LB 99.99% &times; Gateway 99.99% &times; Location Service (10 nodes, effectively 100%) &times; Cache. One Redis shard pair with automatic failover is about 99.95% (assumed). With 4 shards, a shard outage affects only a quarter of friends, and we still return 200 with <code>partial: true</code>. Even counting a full shard outage as failure: <code>0.9999 &times; 0.9999 &times; 0.9995 &asymp; 99.93%</code>.</p>
+
+  <h3>f. Waves, chaos faults and FR coverage</h3>
+  <ol class="steps">
+    <li><b>Wave 1 (baseline).</b> 10 Location nodes at ~40%; Redis primaries mostly absorbing writes.</li>
+    <li><b>Wave 2 (concert hotspot).</b> <code>loc:{user}</code> writes stay spread over all shards (keyed by user). For the cell set, the hotspot controller (leader via Lock / Consensus) sees the venue cell pass its threshold and flips it to <b>16 salted sub-keys</b> <code>cell:{gh5}:{hash(user) mod 16}</code>. Rollup reads of that cell fan out to 16 keys. Nearby reads never touch cell sets, and the 2 s result cache plus singleflight soak up repeated radar polls from the crowd.</li>
+    <li><b>Wave 3 (location store node crash).</b> The replica is promoted (we set <code>cluster-node-timeout</code> to 5 s; the default is 15 s). During the gap, reads to that shard hit a 15 ms deadline and return <code>partial: true</code>; pings for users on that shard are still accepted (they reach the stream). After promotion, a rebuild consumer replays the compacted latest-ping topic for that shard&rsquo;s slots. Even without it, every active phone re-pings within 10&ndash;60 s and the data heals itself.</li>
+    <li><b>AZ loss.</b> Replicas live in other AZs; 10 service nodes leave 6&ndash;7 after an AZ loss, enough for baseline.</li>
+  </ol>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>How it is satisfied</th></tr>
+    <tr><td>FR-1 ping</td><td>Location Service writes <code>loc:{user}</code> (TTL 300 s) and the geohash_cell cache <code>cell:{gh5}</code> (salted when hot, + ts set), produces to the stream; the History writer persists batches to the Object Store. Returns 202; freshness &lt; 1 s, inside the 5 s bound.</td></tr>
+    <tr><td>FR-2 nearby</td><td>Friend-first: <code>visible_to:{user}</code> (opted-in, unexpired grants) &rarr; MGET <code>loc:</code> &rarr; keep friends whose cell is in the 5&times;5 adjacent block and Haversine &le; 8,047 m &rarr; sort; positions snapped to cell centres; 2 s result cache.</td></tr>
+    <tr><td>FR-3 delete cell</td><td>Returns 202 with a job id; Cleanup worker <code>UNLINK</code>s <code>cell:{gh5}*</code> keys (non-blocking), updates the tenant&rsquo;s retention rule (Object Store lifecycle; deletes the cell&rsquo;s past partitions), then recomputes <code>rollup:{gh4}</code> from the remaining live members so rollups stay fresh. Idempotent.</td></tr>
+    <tr><td>FR-4 hotspots + crashes</td><td>Per-user keys for reads; salted sub-keys for hot cell sets via Lock / Consensus; result cache + singleflight; Redis replicas with fast failover, partial results, compacted-topic rebuild.</td></tr>
+  </table></div>
+
+  <h3>g. Cost table (budget gate: $6,550/month)</h3>
+  <div class="note key"><span class="k">How HLD Arena grades</span><p>Every problem splits its marks 60/40 (<a href="https://www.hldarena.com/rules">HLD Arena rules</a>). <b>Part A, 60%, is the write-up</b>: A1 every FR covered end to end (22.5%), A2 plain-English explanation (10.5%), A3 data model, keys and partitioning (10.5%), A4 consistency and failure handling (9%), A5 diagram and write-up matching one to one, with sizing for every box (7.5%). <b>Part B, 40%, is the simulation</b>: B1 latency against the SLO (11%), B2 throughput and burst goodput (11%), B3 resilience and availability (9%), B4 monthly cost efficiency (6%), B5 topology clarity (3%). For this Medium problem that is 600 + 400 of the 1,000 points. A design over the budget cap gets the verdict <code>MLE_OVER_BUDGET</code>, and each opt-in hint you reveal costs 5% of the maximum.</p></div>
+  <p>HLD Arena publishes its exact cost formula on its <a href="https://www.hldarena.com/rules">rules page</a>: each drawn box costs a Small, Medium or Large unit price times its scaling formula, times a Multi-AZ multiplier, plus network egress. Only these inputs are ours (<b>assumed</b>):</p>
+  <ul>
+    <li><b>Tier per box</b>, mapped from our sizing: about 2 vCPU = Small, 4 vCPU = Medium, 8 vCPU = Large. Redis nodes (2 vCPU, 13 GB) are Small plus $3 per GB above the 8 GB included per node; the three tiny etcd nodes are Small. The Load Balancer is two Small instances (36K RPS), DNS one Small node, the Object Store one Small instance (the formula prices boxes, not stored GB).</li>
+    <li><b>Multi-AZ multiplier per box</b>: 1.05 for a box with more than one instance or at least one replica, 1.30 for a single-instance box, 1.0 for the global Edge CDN.</li>
+    <li><b>Average RPS for egress</b> = the baseline load the budget gate audits, 24,000 + 12,000 = 36,000 RPS, rounded up to whole 10K blocks at $55 each (no Edge CDN: answers are personal and seconds old).</li>
+    <li><b>Auto-scaling</b>: where our design scales a tier up for the peak, we tick HLD Arena&rsquo;s Auto-scaling option on that box, which adds 25% to its cost. The rules page says only &ldquo;+25% burst pool&rdquo;; we read it as the price of elastic capacity, not a promise of exactly 25% more instances.</li>
+  </ul>
+  <div class="tbl"><table>
+    <tr><th>Box</th><th>Our sizing &rarr; tier (assumed)</th><th>Arena formula, worked</th><th>$/month</th></tr>
+    <tr><td>Anycast DNS</td><td>1 node &rarr; Small</td><td>$25 &times; 1 &times; 1.30</td><td>32.50</td></tr>
+    <tr><td>Load Balancer</td><td>2 instances &rarr; Small (36K RPS)</td><td>$35 &times; 2 &times; 1.05</td><td>73.50</td></tr>
+    <tr><td>API Gateway (Envoy)</td><td>5 &times; 4 vCPU &rarr; Medium; Auto-scaling on (6 on alarm)</td><td>$115 &times; 5 &times; 1.25 &times; 1.05</td><td>754.69</td></tr>
+    <tr><td>Service: Location Service</td><td>10 &times; 8 vCPU &rarr; Large (peak fleet, always on)</td><td>$195 &times; 10 &times; 1.05</td><td>2,047.50</td></tr>
+    <tr><td>Service: History writer + Cleanup worker</td><td>3 &times; 2 vCPU &rarr; Small</td><td>$45 &times; 3 &times; 1.05</td><td>141.75</td></tr>
+    <tr><td>Cache (Redis Cluster)</td><td>4 shards &times; 13 GB, 1 replica each &rarr; Small</td><td>($65 &times; 4 + 20 GB &times; $3) &times; (1+1) &times; 1.05</td><td>672</td></tr>
+    <tr><td>Queue / Stream</td><td>3 small brokers, 24 partitions, RF 3 &rarr; Small</td><td>$60 &times; max(3, &lceil;24/8&rceil;) &times; (1+2) &times; 1.05</td><td>567</td></tr>
+    <tr><td>SQL DB (grants)</td><td>1 primary (2 vCPU) + 1 Multi-AZ standby &rarr; Small</td><td>$115 &times; 1 &times; (1+1) &times; 1.05</td><td>241.50</td></tr>
+    <tr><td>Lock / Consensus (etcd)</td><td>3 tiny nodes &rarr; Small</td><td>$55 &times; 3 &times; 1.05</td><td>173.25</td></tr>
+    <tr><td>Object Store</td><td>1 instance &rarr; Small</td><td>$35 &times; 1 &times; 1.30</td><td>45.50</td></tr>
+    <tr><td>Network egress</td><td>avg 36,000 RPS (assumed = baseline read + write), no Edge CDN</td><td>&lceil;36,000/10,000&rceil; = 4 &times; $55</td><td>220</td></tr>
+    <tr><td><b>Total</b></td><td></td><td></td><td><b>4,969.19</b> (cap $6,550; headroom $1,580.81)</td></tr>
+  </table></div>
+  <ul>
+    <li>The $1,580.81 of headroom is what lets us keep the peak Location fleet (10 nodes) always on instead of relying on scaling that may not react within a 20-second wave. Only the API Gateway, which runs at 96% at the peak, gets the Auto-scaling tick (5 &rarr; 6 nodes).</li>
+    <li>Pings every 10 s are the main cost driver. Adaptive intervals (60 s when stationary, 10 s when moving) cut writes several times over.</li>
+    <li>A write-heavy history database would cost far more than files. In the formula, a NoSQL / KV store sized for 28k writes/s (say 3 Medium shards with RF 3, assumed: $210 &times; 3 &times; 3 &times; 1.05 = $1,984.50) is over 40 times the Object Store line ($45.50); batching to files is the biggest single saving.</li>
+    <li>Skip the per-cell geoset if the product has no heatmaps or discovery, but FR-1 asks for it here.</li>
+  </ul>
+
+  <h3>h. Ready-to-paste write-up</h3>
+  <pre><code>### Architecture
+Client -&gt; DNS -&gt; Load Balancer (3 AZs) -&gt; API Gateway (Envoy x5: auth, 1 ping/3 s, spoof checks)
+ -&gt; Location Service (stateless, 10 x 8 vCPU, singleflight)
+ -&gt; Cache (Redis Cluster, 4 shards x primary+replica, 52 GB for the 18 GB working set):
+    loc:{user} = lat,lng,gh5,ts (TTL 300 s); cell:{gh5} geoset + ts set (geohash_cell cache,
+    16 salted sub-keys when hot); near:{user} result cache (2 s +/- jitter);
+    visible_to:{viewer} / share:{owner} grant mirrors.
+ -&gt; Queue / Stream (24 partitions): pings keyed by cell + compacted latest-ping topic by user
+ -&gt; History writer -&gt; Object Store (hourly Parquet, lifecycle = tenant retention)
+ -&gt; Cleanup worker (FR-3 jobs, rollup:{gh4} counts).
+SQL DB = friendships and grants (strong), mirrored to cache via CDC.
+Lock / Consensus = hot-cell salting table + hotspot-controller leader lease.
+
+### Functional requirements
+FR-1 POST /location/ping: write loc:{user} + cell:{gh5}, produce to stream, history batched
+     to object storage; 202; freshness &lt; 1 s (bound 5 s).
+FR-2 GET /location/nearby/{user_id}: friend-first; visible_to -&gt; MGET loc keys -&gt; keep
+     friends in the 5x5 adjacent gh5 block with Haversine &lt;= 8,047 m; sorted; 2 s cache.
+FR-3 DELETE /location/ping/{geohash_cell}: async; UNLINK cell keys, apply retention to history,
+     recompute rollup caches from remaining live members; idempotent.
+FR-4 hotspots: per-user keys keep reads flat; hot cells salted into 16 sub-keys.
+     Node crash: replica promotion (5 s), partial results, compacted-topic rebuild.
+
+### Sizing
+Case 1 (2k/400): 3 service nodes. Cases 2-3 (24k/12k): 32.4k service rps, ~126k Redis ops/s.
+Wave 2 (68k/28k): 75.6k service rps on 10 nodes, ~294k Redis ops/s over 8 nodes, salted cell.
+Wave 3 crash: p99 ~27 ms with 15 ms per-shard deadline.
+
+### Latency, availability, cost
+p99 ~15 ms healthy, ~27 ms during a crash (target 52). Availability ~99.93% (target 99.5).
+Cost $4,969.19/month by HLD Arena's price formula, egress included (cap $6,550).</code></pre>
+</section>
+
+
+<section class="chapter" id="proximity-service--ch17" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">17</div><div class="ch-label">Interview</div><h2>Interview playbook</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>A 45-minute plan and what to draw first</li><li>Twelve likely follow-up questions with model answers, including the handbook&rsquo;s six</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/proximity-service/#follow-up-questions">Read · HLD 8.25 Follow-ups</a><a class="watch" href="#how-to-approach">Foundations · interview framework</a></div>
+
+  <div class="tbl"><table>
+    <tr><th>Minutes</th><th>What you do</th></tr>
+    <tr><td>0&ndash;5</td><td>Clarify: places, friends or both? radius, k-NN, freshness, sharing model, regions, battery.</td></tr>
+    <tr><td>5&ndash;10</td><td>Estimate: 1M sharers &divide; 10 s = 100k writes/s (200k peak); 320 MB hot set; 400 GB places. Conclude: write-heavy live store, read-heavy place store.</td></tr>
+    <tr><td>10&ndash;15</td><td>API (5 endpoints) and data model (cell geosets, grants, places table).</td></tr>
+    <tr><td>15&ndash;25</td><td>Draw the architecture: ingest &rarr; Kafka by cell &rarr; updater &rarr; Redis; query service &rarr; k-ring &rarr; grants &rarr; Haversine; PostGIS for places.</td></tr>
+    <tr><td>25&ndash;40</td><td>Deep dives the interviewer picks: index choice, k-ring maths, hotspots, privacy.</td></tr>
+    <tr><td>40&ndash;45</td><td>Failures, trade-offs, what you would do at 10&times;.</td></tr>
+  </table></div>
+  <p><b>Draw first:</b> the split into two stores behind one API (the chapter 1 diagram). It shows you understood the problem before any box about Redis appears.</p>
+
+  <details class="q"><summary>How do you add Ghost Mode with per-friend exceptions?</summary><div><p>The sharing graph is the source of truth. Ghost Mode is an empty grant set; an exception is one <code>PUT /sharing {friend, ttl}</code> entry. The query path checks grants, never a global toggle. Revocation is a delete.</p></div></details>
+  <details class="q"><summary>What changes for geofenced alerts (&ldquo;notify me when Alice is within 200 m of home&rdquo;)?</summary><div><p>Store geofences as H3 cell coverings. On each location update, check whether the new cell intersects an active covering; only then compute exact distance and fire ENTER/EXIT via push. Tile38 offers this as a primitive.</p></div></details>
+  <details class="q"><summary>How do you serve a 50 km radius in a dense city without fan-out explosion?</summary><div><p>Switch to a coarser resolution (res 5, ~253 km&sup2; cells) for the ring and accept more false positives, or cap at the 50 nearest and use PostGIS k-NN (<code>&lt;-&gt;</code>) for long-range queries.</p></div></details>
+  <details class="q"><summary>How do you detect spoofed GPS?</summary><div><p>Cross-check with IP geolocation and cell-tower data; flag impossible speeds (1,000 km in 10 s); rate-limit updates that jump more than 3 rings per interval.</p></div></details>
+  <details class="q"><summary>Can this run on edge compute?</summary><div><p>Reads partly: cache the sharing graph at the edge and query a regional Redis replica. Writes no: Kafka ingest and hotspot control need stateful coordination. Hybrid: edge for reads, origin for writes.</p></div></details>
+  <details class="q"><summary>A new H3 resolution deploy corrupted locations. Rollback plan?</summary><div><p>Kafka keeps 24 h of raw events. Replay from the last good offset into a parallel Redis cluster at the right resolution, switch the query service&rsquo;s cell-routing config, then drain the bad cluster.</p></div></details>
+  <details class="q"><summary>Why partition Kafka by cell instead of by user?</summary><div><p>Cell keys co-locate nearby updates, so a hotspot is one visible partition that can be split by remapping its child cells. User keys scatter co-located users everywhere, hiding the hotspot and making it impossible to fix locally.</p></div></details>
+  <details class="q"><summary>Why not just use PostGIS for live locations too?</summary><div><p>GiST maintenance takes page locks on node splits; community benchmarks put a primary at ~10&ndash;30k writes/s, and we need 100&ndash;200k. Live positions are also ephemeral, so durability on every write is wasted work.</p></div></details>
+  <details class="q"><summary>The cache with live locations is lost entirely. What happens?</summary><div><p>Freshness drops to zero for a moment, then every active phone re-pings within one interval (10&ndash;60 s) and the store rebuilds itself. A log-compacted latest-ping topic can rebuild it faster. Grants are durable in Cassandra/SQL and are not lost.</p></div></details>
+  <details class="q"><summary>Friends query: cell-first or friend-first?</summary><div><p>Friend-first when the number of sharing friends is small (tens): O(friends) reads, immune to stadiums. Cell-first for discovery of strangers, places, dispatch and heatmaps, where candidates are unknown in advance.</p></div></details>
+  <details class="q"><summary>How do you handle a friend in Paris when you are in New York at 1000&times; scale?</summary><div><p>Each metro runs its own ingest and Redis. A global coordination layer routes the query to both metros and merges results; for &ldquo;nearby&rdquo; with a small radius, only the caller&rsquo;s metro is usually needed.</p></div></details>
+  <details class="q"><summary>How would you rank places?</summary><div><p>Blend text relevance, distance, rating and review count (Yelp says it fuses these), with live signals like wait time and open-now. Tune weights with A/B tests; cache candidate lists per cell and re-rank per caller.</p></div></details>
+</section>
+
+
+<section class="chapter" id="proximity-service--timeline" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">A</div><div class="ch-label">Appendix</div><h2>Sources, part by part</h2></div>
+  <p>Every source used for this page, section by section, with where each part is covered. This lesson has no videos.</p>
+  <div class="vtools"><span>1 reading · 2 practice problems</span></div>
+  <div class="vids">
+
+  <details class="vdet" style="--hue:var(--c3)">
+    <summary><span class="vnum">1</span><span class="vtitle"><b>HLD Handbook 8.25: Design a Proximity Service (Nearby Friends / Yelp)</b><small>hld.handbook.academy · case study · CC BY-SA 4.0</small></span></summary>
+    <div class="vbody">
+      <p>A dual-workload design for 100M users and 1M concurrent sharers: PostGIS for static places, Redis geosets partitioned by H3 cell for live friends, Kafka partitioned by cell with a hotspot controller, k-ring fan-out with Haversine refinement, and per-friend TTL privacy.</p>
+      <p class="vk">Key takeaways</p>
+      <ul><li>Split live (write-heavy, ephemeral) and static (read-heavy, exact) workloads</li><li>Coarse filter by cell, fine filter by exact distance, always</li><li>Partition by cell so hotspots can be split; per-friend TTL grants for privacy</li></ul>
+      <div class="tbl"><table><tr><th>Section</th><th>What it covers</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/proximity-service/">TL;DR, learning objectives</a></td><td>Two workloads, H3, Kafka by cell, refinement</td><td><a href="#proximity-service--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/proximity-service/#intuition">Intuition</a></td><td>PostGIS write ceiling, concert melt-down, two insights</td><td><a href="#proximity-service--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/proximity-service/#requirements">Requirements</a></td><td>7 clarifying questions, FRs, NFRs</td><td><a href="#proximity-service--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/proximity-service/#capacity-estimation">Capacity estimation</a></td><td>200k writes/s, 60 and 10k reads/s, 320 MB, 400 GB, bandwidth</td><td><a href="#proximity-service--ch4">Ch 4</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/proximity-service/#api-design">API design</a></td><td>Five endpoints, 202, rate limit, revoke in 5 s</td><td><a href="#proximity-service--ch5">Ch 5</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/proximity-service/#data-model">Data model</a></td><td>Cell geosets, sharing graph, places table, history</td><td><a href="#proximity-service--ch6">Ch 6</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/proximity-service/#high-level-architecture">High-level architecture</a></td><td>Diagram; write, read and hotspot paths</td><td><a href="#proximity-service--ch7">Ch 7</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/proximity-service/#geospatial-index-choice-why-h3">Geospatial index choice: why H3</a></td><td>Geohash, H3, S2, PostGIS GiST; our pick; refinement diagram</td><td><a href="#proximity-service--ch8">Ch 8</a>, <a href="#proximity-service--ch9">Ch 9</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/proximity-service/#write-path-and-hotspot-containment">Write path and hotspot containment</a></td><td>Normal flow, detection, dynamic split, sequence diagram</td><td><a href="#proximity-service--ch7">Ch 7</a>, <a href="#proximity-service--ch10">Ch 10</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/proximity-service/#read-path-k-ring-fan-out-and-refinement">Read path: k-ring fan-out and refinement</a></td><td>Five steps, 19 cells, Haversine error</td><td><a href="#proximity-service--ch9">Ch 9</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/proximity-service/#privacy-per-friend-ttl-and-ghost-mode">Privacy: per-friend TTL and Ghost Mode</a></td><td>Grants, fuzzing to res-9 centre, auto-expire, state diagram</td><td><a href="#proximity-service--ch11">Ch 11</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/proximity-service/#real-world-example">Real-world example</a></td><td>Uber H3, Snap Map, Yelp, Foursquare</td><td><a href="#proximity-service--ch12">Ch 12</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/proximity-service/#trade-offs">Trade-offs</a></td><td>Seven approaches; live vs cold meta-decision</td><td><a href="#proximity-service--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/proximity-service/#scaling-and-failure-modes">Scaling and failure modes</a></td><td>10&times;/100&times;/1000&times;; Redis, Kafka, controller failures</td><td><a href="#proximity-service--ch13">Ch 13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/proximity-service/#common-pitfalls">Common pitfalls</a></td><td>Six warnings</td><td><a href="#proximity-service--ch14">Ch 14</a>, <a href="#proximity-service--ch9">Ch 9</a>, <a href="#proximity-service--ch11">Ch 11</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/proximity-service/#follow-up-questions">Follow-up questions</a></td><td>Six questions with answers</td><td><a href="#proximity-service--ch17">Ch 17</a>, <a href="#proximity-service--ch13">Ch 13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/proximity-service/#exercise">Exercise</a></td><td>Concert hotspot sizing</td><td><a href="#proximity-service--ch10">Ch 10</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/proximity-service/#key-takeaways">Key takeaways</a></td><td>Five lessons</td><td><a href="#proximity-service--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/proximity-service/#flashcards">Flashcards</a></td><td>Ten cards</td><td><a href="#proximity-service--quiz">Appendix C</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+
+  <details class="vdet" style="--hue:var(--c3)">
+    <summary><span class="vnum">2</span><span class="vtitle"><b>HLD Arena HLD-214: Nearby Restaurant &amp; Local Business Geo-Search</b><small>hldarena.com · Medium · Search &amp; Indexing · practice problem</small></span></summary>
+    <div class="vbody">
+      <p>Geospatial point-of-interest search serving open venues, ratings and live wait times during dinner rushes; must keep p99 under 45 ms in a 6&times; storage brownout.</p>
+      <p class="vk">Spec items</p>
+      <div class="tbl"><table><tr><th>Item</th><th>Content</th><th>Where on this page</th></tr>
+        <tr><td>Summary &amp; consistency</td><td>Eventual &lt; 10 s for wait times; durable merchant edits</td><td><a href="#proximity-service--ch15">Ch 15</a></td></tr>
+        <tr><td>Companies</td><td>Uber, Airbnb, Google</td><td><a href="#proximity-service--ch15">Ch 15</a></td></tr>
+        <tr><td>FR-1 &hellip; FR-4</td><td>Search by cell; update place; patch/delete cell entries; brownout p99</td><td><a href="#proximity-service--ch15">Ch 15 (f)</a></td></tr>
+        <tr><td>Scale, SLO, budget</td><td>36k/2.5k baseline, 109k/7k peak, 24 GB working set, downtown skew; p99 &le; 45 ms, &ge; 99.5%; $5,000/month; 1,000 points</td><td><a href="#proximity-service--ch15">Ch 15</a></td></tr>
+        <tr><td>Sample cases 1&ndash;3</td><td>Smoke 2k/250 (p99 &le; 90); baseline 36k/2.5k (p99 &le; 45); budget gate 36k/2.5k (&le; $5,000; our design $4,228.12)</td><td><a href="#proximity-service--ch15">Ch 15 (b, d, e, g)</a></td></tr>
+        <tr><td>Waves &amp; hidden cases</td><td>7 cases total; waves: baseline, Friday downtown spike (116k RPS), 6&times; geo-index brownout</td><td><a href="#proximity-service--ch15">Ch 15 (b, f)</a></td></tr>
+        <tr><td>Hints</td><td>CDN/caching/autoscaling; singleflight + jittered TTLs; salted geohash partitioning, Multi-AZ</td><td><a href="#proximity-service--ch15">Ch 15 (c, f)</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+
+  <details class="vdet" style="--hue:var(--c4)">
+    <summary><span class="vnum">3</span><span class="vtitle"><b>HLD Arena HLD-228: Live &ldquo;Nearby Friends&rdquo; Geohash Proximity Radar</b><small>hldarena.com · Medium · Geo &amp; Telemetry · practice problem</small></span></summary>
+    <div class="vbody">
+      <p>Snap Map / Find My style live sharing: GPS pings and a 5-mile friends query, with stadium hotspots and storage-node crashes.</p>
+      <p class="vk">Spec items</p>
+      <div class="tbl"><table><tr><th>Item</th><th>Content</th><th>Where on this page</th></tr>
+        <tr><td>Summary &amp; consistency</td><td>Bounded eventual, &lt; 5 s ping lag</td><td><a href="#proximity-service--ch16">Ch 16</a></td></tr>
+        <tr><td>Companies</td><td>Meta, Uber</td><td><a href="#proximity-service--ch16">Ch 16</a></td></tr>
+        <tr><td>FR-1 &hellip; FR-4</td><td>Ping; nearby; delete cell with rollups fresh; hotspots + crashes</td><td><a href="#proximity-service--ch16">Ch 16 (f)</a></td></tr>
+        <tr><td>Scale, SLO, budget</td><td>24k/12k baseline, 68k/28k festival peak, 18 GB working set, venue hotspots; p99 &le; 52 ms, &ge; 99.5%; $6,550/month; 1,000 points</td><td><a href="#proximity-service--ch16">Ch 16</a></td></tr>
+        <tr><td>Sample cases 1&ndash;3</td><td>Smoke 2k/400 (p99 &le; 104); baseline 24k/12k (p99 &le; 52); budget gate 24k/12k (&le; $6,550; our design $4,969.19)</td><td><a href="#proximity-service--ch16">Ch 16 (b, d, e, g)</a></td></tr>
+        <tr><td>Waves &amp; hidden cases</td><td>7 cases total; waves: background pings, concert hotspot (96k RPS), location store node crash</td><td><a href="#proximity-service--ch16">Ch 16 (b, f)</a></td></tr>
+        <tr><td>Hints</td><td>Caching/autoscaling; singleflight + jittered TTLs; salted geohash_cell partitioning, Multi-AZ</td><td><a href="#proximity-service--ch16">Ch 16 (c, f)</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+  </div>
+</section>
+
+
+<section class="chapter" id="proximity-service--words" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">B</div><div class="ch-label">Appendix</div><h2>Word list</h2></div>
+  <dl class="glossary">
+    <dt>202 Accepted</dt><dd>HTTP status meaning &ldquo;queued, will process&rdquo;.</dd>
+    <dt>Antimeridian</dt><dd>The 180&deg; longitude line where geohash codes jump.</dd>
+    <dt>Apothem</dt><dd>Distance from a hexagon&rsquo;s centre to the middle of an edge.</dd>
+    <dt>Brownout</dt><dd>A component is still up but much slower than normal.</dd>
+    <dt>Cell / resolution</dt><dd>A map tile with an ID / how small the tiles are.</dd>
+    <dt>Circuit breaker</dt><dd>Stops calling (or accepting work for) something that is failing.</dd>
+    <dt>Coarse / fine filter</dt><dd>Cheap cell-membership check / exact distance check.</dd>
+    <dt>Compacted topic</dt><dd>A Kafka topic that keeps only the latest message per key.</dd>
+    <dt>Fail closed</dt><dd>When unsure, deny (show nothing) rather than allow.</dd>
+    <dt>Friend-first</dt><dd>Read the friend list, then look up each friend&rsquo;s position.</dd>
+    <dt>Geofence</dt><dd>An invisible boundary that triggers an event on enter/exit.</dd>
+    <dt>Geohash</dt><dd>Base-32 code for a rectangle built by interleaving lat/lng bits.</dd>
+    <dt>Geoset</dt><dd>Redis sorted set of positions, scored by a 52-bit geohash.</dd>
+    <dt>Ghost Mode</dt><dd>Sharing with nobody; an empty grant set.</dd>
+    <dt>GiST / R-tree</dt><dd>PostGIS index of nested bounding boxes.</dd>
+    <dt>gridDisk / k-ring</dt><dd>A cell plus every cell within k steps: 1 + 3k(k+1) cells.</dd>
+    <dt>H3</dt><dd>Uber&rsquo;s hexagonal grid with 16 resolutions.</dd>
+    <dt>Haversine / Vincenty</dt><dd>Sphere distance (&lt; 0.5% error) / ellipsoid distance (sub-mm).</dd>
+    <dt>Hedged request</dt><dd>Send a second copy to another replica if the first is slow.</dd>
+    <dt>Hilbert / Z-order curve</dt><dd>Paths that visit every cell; Hilbert has no long jumps.</dd>
+    <dt>Hotspot controller</dt><dd>Service that detects crowded cells and splits them.</dd>
+    <dt>k-NN</dt><dd>The k nearest items.</dd>
+    <dt>Partition key</dt><dd>The value Kafka uses to choose a partition.</dd>
+    <dt>Pentagon (H3)</dt><dd>12 per resolution, placed over ocean.</dd>
+    <dt>PostGIS</dt><dd>Spatial extension for PostgreSQL.</dd>
+    <dt>Precision fuzzing</dt><dd>Snapping a position to a cell centre before sharing it.</dd>
+    <dt>Quadtree</dt><dd>Tree that splits crowded squares into four.</dd>
+    <dt>S2</dt><dd>Google&rsquo;s cube-projected Hilbert-curve cells, 64-bit IDs, levels 0&ndash;30.</dd>
+    <dt>Sharing grant</dt><dd>Permission for one friend to see you until an expiry time.</dd>
+    <dt>Surrogate key</dt><dd>A tag on CDN objects used to purge many at once.</dd>
+    <dt>TTL</dt><dd>Time to live; data removes itself after it.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="proximity-service--quiz" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">C</div><div class="ch-label">Appendix</div><h2>Check yourself</h2></div>
+  <details class="q"><summary>Why do hexagons beat squares for proximity queries?</summary><div><p>A hexagon has one class of neighbour: 6, all equidistant, so rings approximate circles. Squares have edge neighbours at 1 and corner neighbours at &radic;2 &asymp; 1.41, so rings become diamonds or boxes.</p></div></details>
+  <details class="q"><summary>What is the two-step refinement pattern?</summary><div><p>Coarse filter: everyone in the k-ring of cells covering the radius. Fine filter: exact Haversine distance for each candidate, discarding those beyond the radius.</p></div></details>
+  <details class="q"><summary>How many cells does gridDisk(cell, 3) return?</summary><div><p>1 + 3 &times; 3 &times; 4 = 37. (k = 1 gives 7, k = 2 gives 19, k = 7 gives 169.)</p></div></details>
+  <details class="q"><summary>1.5M people share their location, updating every 15 s, with a 2&times; commute spike. Peak writes?</summary><div><p>1,500,000 &divide; 15 = 100,000/s; &times; 2 = 200,000 writes/s.</p></div></details>
+  <details class="q"><summary>Why partition Kafka by H3 cell rather than user ID?</summary><div><p>Nearby updates land on the same partition, so a hotspot is visible and can be split by remapping its child cells. User keys scatter co-located users over all partitions.</p></div></details>
+  <details class="q"><summary>What is the geohash edge-straddle problem, and how does Redis cope?</summary><div><p>Two points a metre apart across a cell boundary can share no prefix because the Z-curve jumps. Redis GEOSEARCH scans the centre cell and its 8 neighbours.</p></div></details>
+  <details class="q"><summary>How does Snap Map protect privacy by default?</summary><div><p>Ghost Mode on install; opt-in sharing per friend; users who have not opened the app disappear after 24 h.</p></div></details>
+  <details class="q"><summary>What is Haversine&rsquo;s error, and when should you use Vincenty?</summary><div><p>Under 0.5% (sphere vs ellipsoid). Fine for radius filters under 100 km; use Vincenty for legal boundaries and long distances, and never mix formulas across services.</p></div></details>
+  <details class="q"><summary>Which H3 resolutions does Uber use for matching and surge?</summary><div><p>Res 9 (~0.105 km&sup2;, ~201 m edge) for matching; res 7 (~5.16 km&sup2;, ~1.4 km edge) for surge heatmaps.</p></div></details>
+  <details class="q"><summary>Why does PostGIS top out at 10&ndash;30k writes/s for live location?</summary><div><p>GiST maintenance takes page locks during node splits; under heavy concurrent writes those locks are the bottleneck.</p></div></details>
+  <details class="q"><summary>A 5 km query uses 19 res-7 cells. Roughly what share of candidates are false positives?</summary><div><p>Cells cover 19 &times; 5.16 = 98 km&sup2;; the circle is &pi; &times; 25 = 78.5 km&sup2;; about 80% inside, so roughly one in five is a false positive.</p></div></details>
+  <details class="q"><summary>Core Redis has no per-member TTL on sorted sets. How do you expire stale positions?</summary><div><p>Keep a companion sorted set scored by update time and sweep members older than 300 s from both sets atomically in Lua; readers also check the timestamp. (EXPIREMEMBER exists only in the KeyDB fork; HEXPIRE works only on hashes.)</p></div></details>
+  <details class="q"><summary>In HLD-214, why does a 6&times; brownout of the search index not break the 45 ms p99?</summary><div><p>The index is off the read path: reads use precomputed cell lists in the Cache, with an L1 copy, hedged replica reads, per-hop deadlines and stale fallback.</p></div></details>
+  <details class="q"><summary>In HLD-228, why does a stadium not slow down the nearby-friends query?</summary><div><p>The query is friend-first: it reads each friend&rsquo;s <code>loc:{user}</code> key, which is spread over shards by user ID. Only the per-cell set is hot, and it is split into sub-keys.</p></div></details>
+</section>
+
+
+<section class="chapter" id="proximity-service--refs" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">D</div><div class="ch-label">Appendix</div><h2>References</h2></div>
+  <ol class="refs">
+    <li><a href="https://hld.handbook.academy/curriculum/case-studies/proximity-service/">8.25 Design a Proximity Service (Nearby Friends / Yelp)</a><small>HLD Handbook · case study · CC BY-SA 4.0 · source of chapters 1&ndash;14 and 17</small></li>
+    <li><a href="https://www.hldarena.com/problems/local-places-geo-search">HLD-214 Nearby Restaurant &amp; Local Business Geo-Search</a><small>HLD Arena · practice problem spec · chapter 15</small></li>
+    <li><a href="https://www.hldarena.com/problems/proximity-nearby-friends">HLD-228 Live &ldquo;Nearby Friends&rdquo; Geohash Proximity Radar</a><small>HLD Arena · practice problem spec · chapter 16</small></li>
+    <li><a href="https://h3geo.org/docs/core-library/restable/">H3: Tables of Cell Statistics Across Resolutions</a><small>Uber H3 docs · areas, edge lengths, cell counts (opened for this page)</small></li>
+    <li><a href="https://redis.io/docs/latest/commands/geosearch/">Redis: GEOSEARCH</a><small>Redis docs · syntax, O(N+log M), since 6.2 (opened for this page)</small></li>
+    <li><a href="https://redis.io/docs/latest/commands/hexpire/">Redis: HEXPIRE</a><small>Redis docs · per-field expiry on hashes, since 7.4 (opened for this page)</small></li>
+    <li><a href="https://en.wikipedia.org/wiki/Geohash">Geohash</a><small>Wikipedia · precision table, alphabet, edge cases (opened for this page; cited by 8.25)</small></li>
+    <li><a href="https://redis.io/docs/latest/develop/data-types/geospatial/">Redis geospatial data type</a><small>Redis docs · cited by 8.25</small></li>
+    <li><a href="https://github.com/redis/redis/blob/unstable/src/geohash.c">Redis source: src/geohash.c</a><small>GitHub · interleave64 and neighbours · cited by 8.25</small></li>
+    <li><a href="https://www.uber.com/us/en/blog/h3/">H3: Uber&rsquo;s Hexagonal Hierarchical Spatial Index</a><small>Isaac Brodsky, Uber Engineering, 2018 · cited by 8.25</small></li>
+    <li><a href="https://s2geometry.io/devguide/s2cell_hierarchy">S2 Cell Hierarchy</a><small>Google S2 Geometry developer guide · cited by 8.25</small></li>
+    <li><a href="https://mongodb.com/docs/v7.0/core/indexes/index-types/index-geospatial/">MongoDB: Geospatial Indexes</a><small>MongoDB docs · cited by 8.25</small></li>
+    <li><a href="https://postgis.net/docs/ST_DWithin.html">PostGIS: ST_DWithin</a><small>PostGIS reference · cited by 8.25</small></li>
+    <li><a href="https://postgis.net/docs/performance_tips.html">PostGIS performance tips</a><small>PostGIS docs · cited by 8.25</small></li>
+    <li><a href="https://www.elastic.co/docs/reference/aggregations/search-aggregations-bucket-geohashgrid-aggregation">Elastic: Geohash grid aggregation</a><small>Elastic docs · cited by 8.25</small></li>
+    <li><a href="https://stackoverflow.com/questions/38248046/is-the-haversine-formula-or-the-vincentys-formula-better-for-calculating-distance">Haversine vs Vincenty</a><small>Stack Overflow · cited by 8.25</small></li>
+    <li><a href="https://values.snap.com/privacy/privacy-by-product#snap-map">Snap: Privacy by Product, Snap Map</a><small>Snap Inc. · cited by 8.25</small></li>
+    <li><a href="https://newsroom.snap.com/2025-snap-map-mau">Snap Map grows to over 400 million monthly active users</a><small>Snap Newsroom · cited by 8.25</small></li>
+    <li><a href="https://useqwitter.com/snapchat-statistics/">Snapchat users and trends</a><small>Third-party statistics, Q4 2025 · cited by 8.25</small></li>
+    <li><a href="https://www.statista.com/statistics/278032/cumulative-number-of-reviews-submitted-to-yelp/">Yelp cumulative reviews</a><small>Statista · cited by 8.25</small></li>
+    <li><a href="https://trust.yelp.com/trust-and-safety-report/2023-report/">Yelp Trust and Safety Report 2023</a><small>Yelp · cited by 8.25</small></li>
+    <li><a href="https://blog.yelp.com/businesses/the-guide-to-understanding-yelp-search/">Understanding Yelp search</a><small>Yelp for Business · cited by 8.25</small></li>
+    <li><a href="https://foursquare.com/products/places-api/">Foursquare Places API</a><small>Foursquare · cited by 8.25</small></li>
+    <li><a href="https://techinterview.org/system-design-rideshare-dispatch/">Ride-sharing dispatch system</a><small>Tech Interview Dot Org · Uber estimates · cited by 8.25</small></li>
+    <li><a href="https://tile38.com/topics/network-protocols">Tile38: Network protocols</a><small>Tile38 docs · geofencing · cited by 8.25</small></li>
+  </ol>
+</section>
+<p class="origin">Notes made from the HLD Handbook case study 8.25 (CC BY-SA 4.0) and the HLD Arena problem specs HLD-214 and HLD-228, written for complete beginners. The Arena solutions are our own, not HLD Arena&rsquo;s editorial. Related lessons: <a href="#ride-hailing">ride-hailing</a>, <a href="#food-delivery">food delivery</a>, <a href="#distributed-cache">distributed cache</a>.</p>
+</main>
+</html>

@@ -1,0 +1,1135 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Numbers, latency and estimation</title>
+<!-- Loaded into ../index.html. Adapted from https://coderraj07.github.io/system-design-notes/foundations/numbers-and-estimation.html by coderraj07, CC BY-SA 4.0 -->
+<main>
+
+
+<section class="chapter" id="numbers-and-estimation--ch1" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">01</div><div class="ch-label">The idea</div><h2>Why a few numbers decide the whole design</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The four questions behind every design: how many, how fast, how often broken, how much data</li><li>Why being right to within 10&times; is enough</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/core-fundamentals/back-of-envelope-estimation/#intuition">Read · HLD 1.4 Intuition</a></div>
+
+  <p>In <a href="#how-to-approach">Lesson 1</a> you learned the six steps of a design interview. Steps 2 (estimate) and 4 (architecture) both need numbers. Four questions drive almost everything:</p>
+  <ol>
+    <li><b>How many?</b> &mdash; requests per second, users, writes per day. This is <b>throughput</b> and <b>scale</b>.</li>
+    <li><b>How fast?</b> &mdash; how long one request takes. This is <b>latency</b>.</li>
+    <li><b>How often broken?</b> &mdash; how much downtime is allowed. This is <b>availability</b>.</li>
+    <li><b>How much data?</b> &mdash; storage and bandwidth.</li>
+  </ol>
+  <div class="story"><p>At the University of Chicago in the 1940s, physicist Enrico Fermi asked students: &ldquo;How many piano tuners are there in Chicago?&rdquo;. Nobody knew. That was the point. By chaining a few sensible guesses (people in Chicago, share of homes with a piano, how often a piano is tuned, how many pianos one tuner can do a year), you land within about 2&times; of the real answer in a minute. System design estimation is the same trick.</p></div>
+  <p>You are not doing an accountant&rsquo;s budget. You are answering: &ldquo;Does this fit on one server, one rack, or a data centre?&rdquo;. 10 TB versus 10 PB is the difference between &ldquo;buy a bigger disk&rdquo; and &ldquo;design sharding&rdquo;. 10 PB versus 10 EB is the difference between &ldquo;shard&rdquo; and &ldquo;start over&rdquo;.</p>
+  <p>So rounding is fine. Rounding 86,400 seconds per day to 100,000 is a 15% error; rounding 2<sup>20</sup> to a million is 5%. Stacked over a whole estimate, these errors reach about 25% at petabyte scale. No architecture decision turns on 25%. Every architecture decision turns on 10&times;. The opposite mistake is worse: spending 20 minutes computing 169,722 QPS exactly instead of saying &ldquo;about 150K&rdquo; and moving on.</p>
+  <div class="note key"><span class="k">Remember this</span><p>Aim for the right <b>order of magnitude</b> in under three minutes. 150K vs 170K QPS changes nothing; 150K vs 1.5M changes everything.</p></div>
+</section>
+
+
+<section class="chapter" id="numbers-and-estimation--ch2" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">02</div><div class="ch-label">Scalability, part one</div><h2>Growing a system: a bigger machine or more machines?</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Vertical scaling (scale up) and horizontal scaling (scale out)</li><li>The three ceilings of one big machine</li><li>Stateless vs stateful services, and how to move state out</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/core-fundamentals/scalability/#vertical-vs-horizontal-scaling">Read · HLD 1.0 Vertical vs horizontal</a><a class="watch" href="https://hld.handbook.academy/curriculum/core-fundamentals/scalability/#stateless-vs-stateful-services">Read · HLD 1.0 Stateless vs stateful</a></div>
+
+  <p><b>Scalability</b> is the ability to handle growth without a rewrite. You have two levers.</p>
+  <div class="story"><p>You run a coffee shop. One barista serves 30 customers an hour. Demand doubles. You can hire a barista who works twice as fast (vertical), or add a second barista (horizontal). The fast barista costs more per hour, has a human limit, and when she is sick you serve nobody. Two baristas cost less per coffee and keep serving when one leaves &mdash; but now you need a system: who takes the next order, how do they share one espresso machine, what if they tell a customer different things? That coordination is the price of horizontal scaling. You pay it in complexity, not hardware.</p></div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 250" role="img" aria-label="Left: one big server, one failure domain. Right: six small app servers behind a load balancer">
+      <defs><marker id="nae1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="150" y="24" text-anchor="middle" class="d-th">VERTICAL (SCALE UP)</text>
+      <rect x="50" y="50" width="200" height="140" rx="14" class="d-soft"/>
+      <text x="150" y="105" text-anchor="middle" class="d-tb">One big server</text>
+      <text x="150" y="128" text-anchor="middle" class="d-ts">96 cores, 384 GB RAM</text>
+      <text x="150" y="148" text-anchor="middle" class="d-ts">one failure domain</text>
+      <text x="150" y="222" text-anchor="middle" class="d-ts">no code change · hard ceiling</text>
+      <line x1="340" y1="30" x2="340" y2="220" class="d-line d-dash"/>
+      <text x="520" y="24" text-anchor="middle" class="d-th">HORIZONTAL (SCALE OUT)</text>
+      <rect x="455" y="44" width="130" height="34" rx="8" class="d-box"/><text x="520" y="66" text-anchor="middle" class="d-t">Load balancer</text>
+      <rect x="390" y="110" width="74" height="36" rx="8" class="d-soft"/><text x="427" y="133" text-anchor="middle" class="d-t">App 1</text>
+      <rect x="483" y="110" width="74" height="36" rx="8" class="d-soft"/><text x="520" y="133" text-anchor="middle" class="d-t">App 2</text>
+      <rect x="576" y="110" width="74" height="36" rx="8" class="d-soft"/><text x="613" y="133" text-anchor="middle" class="d-t">App 3</text>
+      <rect x="390" y="160" width="74" height="36" rx="8" class="d-soft"/><text x="427" y="183" text-anchor="middle" class="d-t">App 4</text>
+      <rect x="483" y="160" width="74" height="36" rx="8" class="d-soft"/><text x="520" y="183" text-anchor="middle" class="d-t">App 5</text>
+      <rect x="576" y="160" width="74" height="36" rx="8" class="d-soft"/><text x="613" y="183" text-anchor="middle" class="d-t">App 6</text>
+      <line x1="500" y1="78" x2="430" y2="108" class="d-line" marker-end="url(#nae1)"/>
+      <line x1="520" y1="78" x2="520" y2="108" class="d-line" marker-end="url(#nae1)"/>
+      <line x1="540" y1="78" x2="610" y2="108" class="d-line" marker-end="url(#nae1)"/>
+      <text x="520" y="222" text-anchor="middle" class="d-ts">no ceiling · needs stateless design</text>
+    </svg>
+    <figcaption>Vertical concentrates load in one failure domain; horizontal spreads it across many at the cost of coordination.</figcaption>
+  </figure>
+
+  <h3>Vertical scaling (scale up)</h3>
+  <p><b>Vertical scaling</b> means moving the same code to a more powerful machine. Nothing in the code changes. Stack Overflow is the famous example: 11 web servers (9 primary) and SQL Server boxes with 384 GB RAM and 4 TB of PCIe SSD served 209 million HTTP requests and 5.8 billion Redis operations per day, for over a decade. Within a general-purpose AWS family such as <code>m7i</code>, price per vCPU is roughly flat from smallest to largest, so scaling up is not punished in that range.</p>
+  <p>But there are three ceilings:</p>
+  <ol>
+    <li><b>Physical limits.</b> The largest AWS instance (the U7i high-memory family) has 896 vCPUs and 32 TiB of RAM. You cannot buy a 10,000-core box. And those top SKUs, built for SAP HANA, cost noticeably more per vCPU: the price curve bends right when you need it.</li>
+    <li><b>Blast radius.</b> One big machine that dies takes 100% of traffic. Ten small machines that lose one take 10%.</li>
+    <li><b>Deploy risk.</b> Restarting a giant is scary; restarting one of a hundred replicas is routine.</li>
+  </ol>
+
+  <h3>Horizontal scaling (scale out)</h3>
+  <p><b>Horizontal scaling</b> spreads work across more machines in parallel, usually behind a <a href="#blocks-traffic">load balancer</a>. Each extra machine costs the same and there is no ceiling, but the code must cope with concurrency, partial failure and shared state.</p>
+  <div class="note tip"><span class="k">Start vertical</span><p>Go horizontal when you must. Premature horizontal scaling is one of the most common and expensive early mistakes. Figma grew its database stack almost 100&times; between 2020 and 2024 with bigger machines, caches and table splits before shipping its first horizontal shard.</p></div>
+
+  <h3>Stateless and stateful</h3>
+  <p>A <b>stateless</b> service keeps nothing about a client between requests, so any copy can serve any request. The Twelve-Factor App says data that must persist belongs in a stateful backing service (usually a database), and that sticky sessions &ldquo;are a violation of twelve-factor and should never be used&rdquo;. A <b>stateful</b> service remembers something: a database primary owns the write log, a Kafka broker owns its partitions, a WebSocket gateway owns the open connection to a browser.</p>
+  <p>Kubernetes encodes the split: a <code>Deployment</code> treats pods as interchangeable (stateless); a <code>StatefulSet</code> gives each pod a stable name and a disk that follows it (databases, brokers, distributed key-value stores). To make a service stateless, move the state out:</p>
+  <ul>
+    <li><b>HTTP sessions</b> &rarr; Redis or a signed cookie (JWT).</li>
+    <li><b>In-memory caches</b> &rarr; a shared cache (Redis, Memcached).</li>
+    <li><b>Background job state</b> &rarr; a <a href="#blocks-async">queue</a> (SQS, Kafka) or a database.</li>
+    <li><b>File uploads</b> &rarr; <a href="#blocks-async">object storage</a> (S3) instead of local disk.</li>
+  </ul>
+  <div class="note key"><span class="k">The rule</span><p>Make the default path stateless. Keep the unavoidably stateful parts (databases, brokers, gateways) few, well named, and reasoned about carefully.</p></div>
+</section>
+
+
+<section class="chapter" id="numbers-and-estimation--ch3" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">03</div><div class="ch-label">Scalability, part two</div><h2>Scaling reads, scaling writes, and the order to do it in</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Read tools (replicas, caches, CDNs, CQRS) vs write tools (sharding, batching, LSM storage)</li><li>The six-stage scaling roadmap</li><li>When scaling is the wrong answer</li><li>Figma&rsquo;s path from one database to sharding</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/core-fundamentals/scalability/#read-scaling-vs-write-scaling">Read · HLD 1.0 Read vs write scaling</a><a class="watch" href="https://hld.handbook.academy/curriculum/core-fundamentals/scalability/#the-scaling-roadmap">Read · HLD 1.0 Roadmap</a></div>
+
+  <p>Most systems read far more than they write: feeds, catalogues and profile pages see 10&times; to 10,000&times; more reads. That lets you use different tools for each path.</p>
+  <div class="compare">
+    <div style="--hue:var(--c2)"><h4>Read scaling (easy)</h4><ul><li><b>Replicas</b>: the primary streams its write-ahead log to followers; read capacity grows with each replica. See <a href="#blocks-data">replication</a>.</li><li><b>Caches</b>: Redis/Memcached absorb the hot ~20% of keys. Stack Overflow&rsquo;s Redis did 5.8B ops/day under 2% CPU per instance.</li><li><b>CDNs</b>: copies near users. Shopify pushed 12 TB per minute at the edge on Black Friday 2024.</li><li><b>CQRS</b>: separate write model and read models, each shaped for its queries.</li></ul></div>
+    <div style="--hue:var(--c8)"><h4>Write scaling (hard)</h4><ul><li><b>Sharding</b>: split data by a key so writes land on different nodes. Notion: 480 logical shards on 32 physical databases. Instagram packs a 13-bit shard ID into every 64-bit key. See <a href="#blocks-data">sharding</a>.</li><li><b>Batching</b>: buffer writes in a queue, apply in bulk. Throughput up, latency up.</li><li><b>LSM-tree storage</b>: Cassandra, ScyllaDB absorb writes in memory then flush sorted files. Discord: 177 Cassandra &rarr; 72 ScyllaDB nodes, p99 reads 40&ndash;125 ms &rarr; 15 ms.</li></ul></div>
+  </div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 690 300" role="img" aria-label="Read path: client asks cache; on hit returns; on miss reads replica and fills cache. Write path: client writes primary, which streams WAL to the replica and invalidates the cache">
+      <defs><marker id="nae2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="120" width="100" height="50" rx="10" class="d-box"/><text x="70" y="150" text-anchor="middle" class="d-tb">Client</text>
+      <rect x="230" y="30" width="140" height="50" rx="10" class="d-soft"/><text x="300" y="54" text-anchor="middle" class="d-tb">Redis cache</text><text x="300" y="72" text-anchor="middle" class="d-ts">hot keys</text>
+      <rect x="500" y="30" width="160" height="50" rx="10" class="d-box"/><text x="580" y="54" text-anchor="middle" class="d-tb">Read replica</text><text x="580" y="72" text-anchor="middle" class="d-ts">ms behind</text>
+      <rect x="230" y="210" width="140" height="50" rx="10" class="d-fill"/><text x="300" y="240" text-anchor="middle" class="d-tw">Primary DB</text>
+      <line x1="120" y1="135" x2="228" y2="65" class="d-line" marker-end="url(#nae2)"/><text x="172" y="120" class="d-tm">1 GET user:42</text>
+      <line x1="370" y1="55" x2="498" y2="55" class="d-line" marker-end="url(#nae2)"/><text x="434" y="47" text-anchor="middle" class="d-tm">2 miss: SELECT</text>
+      <path d="M228,45 L150,45 L150,118" class="d-good" marker-end="url(#nae2)"/><text x="146" y="40" text-anchor="end" class="d-tm">hit: return</text>
+      <line x1="120" y1="160" x2="228" y2="228" class="d-line" marker-end="url(#nae2)"/><text x="120" y="210" class="d-tm">UPDATE</text>
+      <path d="M370,235 L580,235 L580,82" class="d-line d-dash" marker-end="url(#nae2)"/><text x="470" y="255" text-anchor="middle" class="d-tm">WAL stream (async)</text>
+      <line x1="300" y1="208" x2="300" y2="82" class="d-line d-dash" marker-end="url(#nae2)"/><text x="308" y="150" class="d-tm">invalidate user:42</text>
+      <text x="345" y="290" text-anchor="middle" class="d-ts">Reads fan out through cache and replicas; every write still goes through one primary.</text>
+    </svg>
+    <figcaption>Replicas are eventually consistent: usually milliseconds behind. A user reading their own write from a lagging replica may not see it; the fix is to pin recent writers to the primary for a few seconds.</figcaption>
+  </figure>
+
+  <h3>The scaling roadmap</h3>
+  <p>Stack Overflow, Shopify, Figma and Notion all followed a staged path where each move buys 2&ndash;10&times; runway:</p>
+  <ol class="steps">
+    <li><b>Single box.</b> One app server, one database on the biggest instance.</li>
+    <li><b>Add a cache</b> in front of the database for repeated reads.</li>
+    <li><b>Add read replicas</b> and route reads to them.</li>
+    <li><b>Add a CDN</b> for static and edge-cacheable responses.</li>
+    <li><b>Vertical partitioning</b>: move groups of tables to their own databases. Figma went from 1 RDS instance to 12 partitions.</li>
+    <li><b>Horizontal sharding</b> of the highest-write tables by a domain key. The last resort.</li>
+  </ol>
+  <p>Shopify was already on sharded MySQL by 2015 and added <b>pods</b> (isolated slices of the whole stateful stack) in 2016, after seeing that any single shard failure took that action down across the whole platform. Notion ran one &ldquo;beefy Postgres&rdquo; on RDS until 2021, and sharded only because Postgres VACUUM stalls threatened transaction-ID wraparound.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 690 330" role="img" aria-label="Decision flow: profile first; fix bad query; if read-bound add cache, replicas, CDN; if write-bound try vertical bump, then vertical partition, then shard">
+      <defs><marker id="nae3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="20" width="170" height="44" rx="10" class="d-box"/><text x="105" y="47" text-anchor="middle" class="d-t">Slow or over capacity</text>
+      <rect x="230" y="20" width="160" height="44" rx="10" class="d-soft"/><text x="310" y="47" text-anchor="middle" class="d-t">Profile the bottleneck</text>
+      <rect x="430" y="20" width="240" height="44" rx="10" class="d-soft"/><text x="550" y="47" text-anchor="middle" class="d-t">Missing index / bad query?</text>
+      <rect x="470" y="95" width="200" height="40" rx="10" class="d-good"/><text x="570" y="120" text-anchor="middle" class="d-t">Fix the query</text>
+      <rect x="230" y="95" width="180" height="44" rx="10" class="d-soft"/><text x="320" y="122" text-anchor="middle" class="d-t">Read- or write-bound?</text>
+      <rect x="20" y="170" width="190" height="44" rx="10" class="d-box"/><text x="115" y="190" text-anchor="middle" class="d-t">Cache / replicas</text><text x="115" y="206" text-anchor="middle" class="d-t">/ CDN</text>
+      <rect x="250" y="170" width="200" height="44" rx="10" class="d-soft"/><text x="350" y="197" text-anchor="middle" class="d-t">Single node still viable?</text>
+      <rect x="490" y="170" width="180" height="44" rx="10" class="d-box"/><text x="580" y="197" text-anchor="middle" class="d-t">Vertical bump</text>
+      <rect x="250" y="245" width="200" height="44" rx="10" class="d-soft"/><text x="350" y="272" text-anchor="middle" class="d-t">Vertical partition ok?</text>
+      <rect x="490" y="245" width="180" height="44" rx="10" class="d-box"/><text x="580" y="272" text-anchor="middle" class="d-t">Split table groups</text>
+      <rect x="20" y="245" width="190" height="44" rx="10" class="d-fill"/><text x="115" y="272" text-anchor="middle" class="d-tw">Shard by domain key</text>
+      <line x1="190" y1="42" x2="228" y2="42" class="d-line" marker-end="url(#nae3)"/>
+      <line x1="390" y1="42" x2="428" y2="42" class="d-line" marker-end="url(#nae3)"/>
+      <line x1="570" y1="64" x2="570" y2="93" class="d-line" marker-end="url(#nae3)"/><text x="578" y="84" class="d-tm">yes</text>
+      <path d="M480,64 L480,80 L320,80 L320,93" class="d-line" marker-end="url(#nae3)"/><text x="400" y="76" class="d-tm">no</text>
+      <path d="M230,117 L115,117 L115,168" class="d-line" marker-end="url(#nae3)"/><text x="150" y="110" class="d-tm">reads</text>
+      <line x1="340" y1="139" x2="345" y2="168" class="d-line" marker-end="url(#nae3)"/><text x="352" y="158" class="d-tm">writes</text>
+      <line x1="450" y1="192" x2="488" y2="192" class="d-line" marker-end="url(#nae3)"/><text x="469" y="185" text-anchor="middle" class="d-tm">yes</text>
+      <line x1="350" y1="214" x2="350" y2="243" class="d-line" marker-end="url(#nae3)"/><text x="358" y="234" class="d-tm">no</text>
+      <line x1="450" y1="267" x2="488" y2="267" class="d-line" marker-end="url(#nae3)"/><text x="469" y="260" text-anchor="middle" class="d-tm">yes</text>
+      <line x1="250" y1="267" x2="212" y2="267" class="d-line" marker-end="url(#nae3)"/><text x="231" y="260" text-anchor="middle" class="d-tm">no</text>
+      <text x="345" y="318" text-anchor="middle" class="d-ts">Check for cheap fixes first. Scale reads before writes. Shard last.</text>
+    </svg>
+    <figcaption>The handbook&rsquo;s scaling decision flowchart, redrawn.</figcaption>
+  </figure>
+
+  <h3>When scaling is the wrong answer</h3>
+  <ul>
+    <li><b>Fix the query.</b> A missing index turns a 100 ms query into a 10-second one; replicas just multiply the slow query. Run <code>EXPLAIN ANALYZE</code> before you run Terraform.</li>
+    <li><b>Fix the algorithm.</b> O(n<sup>2</sup>) on 1 million items is 10<sup>12</sup> steps; O(n log n) is about 2 &times; 10<sup>7</sup> (log<sub>2</sub> of a million &asymp; 20). That is a 50,000&times; gap no hardware closes.</li>
+    <li><b>Fix the access pattern.</b> The N+1 problem (100 ORM queries where one join would do) is not cured by a bigger database.</li>
+    <li><b>Shed load.</b> Reject what you cannot serve in time instead of queueing until everything falls over. AWS&rsquo;s Builders&rsquo; Library calls load shedding the first defence against overload, because retries pile up into a feedback loop.</li>
+    <li><b>Question the bill.</b> 37signals spent $3.2 million on AWS in 2022; leaving the cloud saved nearly $2 million a year by 2024. For stable workloads, owned hardware can be the cheapest &ldquo;scaling&rdquo;.</li>
+  </ul>
+
+  <h3>Real example: Figma</h3>
+  <p>Figma&rsquo;s database traffic grew about 3&times; a year. <b>2020</b>: one RDS Postgres on AWS&rsquo;s largest instance, 65% CPU at peak, no code change. <b>2022</b>: vertical partitioning &mdash; related tables (&ldquo;Figma files&rdquo;, &ldquo;Organizations&rdquo;, &ldquo;Comments&rdquo;) onto dedicated databases, 1 &rarr; 12 partitions; with caches and replicas the stack grew nearly 100&times; from 2020 to 2024 without sharding logic. <b>2023</b>: horizontal sharding via DBProxy, a Go service between the app and PgBouncer that parses SQL, finds the shard key (UserID, FileID or OrgID) and routes the query. They rejected CockroachDB, TiDB, Spanner and Vitess because they would have had to rebuild domain expertise under time pressure. No single shard key: table groups (&ldquo;colos&rdquo;) shard on their own keys; logical shards are Postgres views, so rollout is reversible by feature flag. The first sharded table took <b>9 months</b>, with only 10 seconds of partial availability impact.</p>
+
+  <div class="tbl"><table>
+    <tr><th>Lever</th><th>Gains</th><th>Costs</th><th>Reach for it when</th></tr>
+    <tr><td>Fix the bottleneck (profile)</td><td>Often free; multiplies later levers</td><td>Needs skill; may not suffice</td><td>Always first</td></tr>
+    <tr><td>Vertical scaling</td><td>No code change, fastest relief</td><td>Ceiling (~896 vCPU), one failure domain, price premium at the top</td><td>First infra move; stateful DBs</td></tr>
+    <tr><td>Caching</td><td>Orders-of-magnitude latency drop</td><td>Invalidation, staleness, stampedes</td><td>Read-heavy repeated queries</td></tr>
+    <tr><td>Read replicas</td><td>Linear read scaling, geo-locality</td><td>Replication lag; no extra write capacity</td><td>Read-heavy, tolerates seconds-old data</td></tr>
+    <tr><td>CDN</td><td>Latency near users</td><td>Invalidation races; TLS at edge</td><td>Public, cacheable content</td></tr>
+    <tr><td>Horizontal (stateless tier)</td><td>No ceiling; cheap units; fault tolerant</td><td>Stateless design; network hop; distributed failures</td><td>Single app box saturated</td></tr>
+    <tr><td>Vertical partitioning</td><td>Easy, incremental, reversible</td><td>Smallest unit is a table</td><td>Schema splits naturally</td></tr>
+    <tr><td>Sharding</td><td>Linear write scaling; isolated hot partitions</td><td>Cross-shard queries, rebalancing, months of work</td><td>Writes exceed one node</td></tr>
+  </table></div>
+
+  <h3>Practice: the B2B SaaS that grows 4&times;</h3>
+  <p>The handbook&rsquo;s exercise: 1,000 enterprise customers, 5,000 RPS average, 20,000 peak, 70% reads. One PostgreSQL <code>db.r6i.4xlarge</code> (16 vCPU, 128 GB) at 80% CPU at peak; four stateless API servers at 40%. 4&times; growth expected. The database is the bottleneck, so:</p>
+  <ol class="steps">
+    <li><b>Profile.</b> <code>pg_stat_statements</code> shows the top queries; fixing indexes and N+1 often buys 2&times; for free.</li>
+    <li><b>Read replicas.</b> 70% reads: two replicas cut primary CPU roughly in half. Pin read-your-own-write flows to the primary for 5 seconds.</li>
+    <li><b>Vertical bump.</b> r6i.4xlarge (16 vCPU) &rarr; r6i.8xlarge (32 vCPU): one failover window, double write headroom.</li>
+    <li><b>Cache hot reads</b> (accounts, feature flags, rate-limit counters): one Redis node absorbs 100K+ GETs per second.</li>
+    <li><b>Scale the app tier</b> past 70% CPU, after confirming it really is stateless.</li>
+    <li><b>Only then shard</b>, by <code>customer_id</code>. At 4&times; growth the peak is 20,000 &times; 4 = 80K RPS; sharding is a quarter of engineering work, so prove the cheaper steps fail first.</li>
+  </ol>
+  <p>Not done: a Rust rewrite, microservices or a distributed database. Shopify served 489 million edge requests per minute in BFCM 2025 ($14.6 billion in 4 days) from a monolith, by isolating failure domains into pods.</p>
+
+  <h3>Worked solution: sizing the 4&times; with numbers</h3>
+  <p>The steps above say <em>what</em> to do. This works out <em>how much</em>: first the formulas, then where each input comes from, then the instance sizes, then the maths for three different meanings of &ldquo;4&times; growth&rdquo;.</p>
+
+  <p><b>1. The formulas.</b> Grow the <b>load</b>, never the headroom. Then spread it so nothing passes your safe limit, even after one failure.</p>
+  <div class="code"><pre><code>CPU    work   = current x peak utilization x growth x skew
+       needed = ceil( work / target utilization ) + spares
+
+RAM    needed = working set x hot-data growth x skew / 0.75
+
+Disk   needed = total data x data growth x 1.2</code></pre><button class="copy" type="button">Copy</button></div>
+  <div class="tbl"><table>
+    <tr><th>Term</th><th>Meaning</th><th>Why</th></tr>
+    <tr><td>current &times; peak utilization</td><td>Work done today at the busiest moment, in machines running at 100%. 4 servers at 40% = 1.6 machines of work</td><td>Use peak (p99 of the busiest hour), never the average</td></tr>
+    <tr><td>growth</td><td>Multiplier of the resource&rsquo;s <b>driver</b>: requests for CPU, hot data for RAM, total data for disk</td><td>&ldquo;4&times;&rdquo; means different things per resource; ask &ldquo;4&times; of what?&rdquo;</td></tr>
+    <tr><td>skew (1.1&ndash;1.3)</td><td>Allowance for uneven load balancing and worse-than-linear growth</td><td>Reality is never perfectly even or linear</td></tr>
+    <tr><td>target utilization (0.70)</td><td>Max busy % you allow</td><td>Room for spikes; a policy, not a measurement</td></tr>
+    <tr><td>ceil( ) + spares</td><td>Whole machines, plus one so a failure doesn&rsquo;t overload the rest (N+1)</td><td>You can&rsquo;t buy 0.06 of a server</td></tr>
+    <tr><td>working set</td><td>Data and indexes queries touch regularly; must stay in RAM</td><td>RAM grows with <b>data</b>, not traffic</td></tr>
+    <tr><td>0.75</td><td>Share of RAM that can hold data; the rest goes to the OS, connections, sorts</td><td>Rule of thumb</td></tr>
+  </table></div>
+
+  <p><b>2. Where each input comes from.</b> Measure, don&rsquo;t guess. Only growth comes from the business, and skew needs a load test.</p>
+  <div class="tbl"><table>
+    <tr><th>Input</th><th>How to measure it</th></tr>
+    <tr><td>Peak utilization</td><td>CloudWatch / Prometheus CPU, 30 days at 1-minute resolution, p99 of the busiest hour</td></tr>
+    <tr><td>Request growth</td><td>Load-balancer request count history (year over year), plus the sales forecast &times; requests per customer (20,000 &divide; 1,000 = 20 RPS each)</td></tr>
+    <tr><td>Skew</td><td>max server CPU &divide; average server CPU; and a 2&times; load test: (CPU at 2&times; &divide; CPU at 1&times;) &divide; 2</td></tr>
+    <tr><td>Write share of DB CPU</td><td><code>pg_stat_statements</code>: sum of <code>total_exec_time</code> for SELECT vs INSERT/UPDATE/DELETE</td></tr>
+    <tr><td>Cacheable share of reads</td><td><code>pg_stat_statements</code> top SELECTs by time; add up the ones returning the same result repeatedly (config, flags, accounts)</td></tr>
+    <tr><td>Working set</td><td>Cache hit ratio from <code>pg_stat_database</code> (&ge; 99% = fits today); <code>pg_buffercache</code> pages with <code>usagecount &ge; 3</code>; plus hot-table index sizes + recent rows from <code>pg_statio_user_tables</code></td></tr>
+    <tr><td>Total data</td><td><code>pg_database_size(current_database())</code>, or RDS allocated storage &minus; <code>FreeStorageSpace</code></td></tr>
+    <tr><td>Data growth</td><td>Log <code>pg_database_size</code> daily, or the <code>FreeStorageSpace</code> trend over 90 days &rarr; GB per day; for customer growth, data per customer &times; future customers</td></tr>
+  </table></div>
+  <div class="code"><pre><code>-- Does the working set fit in RAM today? (>= 99% = yes)
+SELECT round(100.0 * sum(blks_hit) / sum(blks_hit + blks_read), 2) AS hit_pct
+FROM pg_stat_database;
+
+-- Which relations are hot right now?
+CREATE EXTENSION IF NOT EXISTS pg_buffercache;
+SELECT c.relname, pg_size_pretty(count(*) * 8192) AS hot_size
+FROM pg_buffercache b
+JOIN pg_class c ON b.relfilenode = pg_relation_filenode(c.oid)
+WHERE b.usagecount >= 3
+GROUP BY c.relname ORDER BY count(*) DESC LIMIT 20;
+
+-- Read vs write share of DB time
+SELECT CASE WHEN query ILIKE 'select%' THEN 'read' ELSE 'write' END AS kind,
+       round(100 * sum(total_exec_time) / (SELECT sum(total_exec_time) FROM pg_stat_statements), 1) AS pct
+FROM pg_stat_statements GROUP BY 1;</code></pre><button class="copy" type="button">Copy</button></div>
+
+  <p><b>3. The inputs used below.</b> Measured values come from the exercise; example values stand in until you measure them.</p>
+  <div class="tbl"><table>
+    <tr><th>Input</th><th>Value</th><th>Source</th></tr>
+    <tr><td>API servers / peak CPU</td><td>4 / 0.40</td><td>measured</td></tr>
+    <tr><td>DB vCPU / peak CPU</td><td>16 / 0.80</td><td>measured</td></tr>
+    <tr><td>Skew</td><td>1.1</td><td>example</td></tr>
+    <tr><td>Write share of DB CPU</td><td>0.30</td><td>example</td></tr>
+    <tr><td>Cacheable share of reads</td><td>0.50</td><td>example</td></tr>
+    <tr><td>Working set / total data</td><td>60 GB / 500 GB</td><td>example</td></tr>
+  </table></div>
+  <p>Note first: the database is <b>already over target today</b>. 16 &times; 0.80 &divide; 0.70 = 18.3 vCPU needed, and it has 16.</p>
+
+  <p><b>4. Instance sizes.</b> AWS r6i (memory-optimised). Each step doubles CPU, RAM and roughly price. Pick the <b>smallest size that meets both</b> the vCPU and the RAM number.</p>
+  <div class="tbl"><table>
+    <tr><th>Size</th><th>vCPU</th><th>RAM</th><th>Usable for working set (&times; 0.75)</th></tr>
+    <tr><td>r6i.4xlarge</td><td>16</td><td>128 GB</td><td>96 GB</td></tr>
+    <tr><td>r6i.8xlarge</td><td>32</td><td>256 GB</td><td>192 GB</td></tr>
+    <tr><td>r6i.12xlarge</td><td>48</td><td>384 GB</td><td>288 GB</td></tr>
+    <tr><td>r6i.16xlarge</td><td>64</td><td>512 GB</td><td>384 GB</td></tr>
+    <tr><td>r6i.32xlarge</td><td>128</td><td>1 TB</td><td>768 GB (ceiling)</td></tr>
+  </table></div>
+
+  <p><b>5. Scenario A: traffic 4&times;</b> (same customers, same data). Growth: CPU 4, RAM 1, disk 1.</p>
+  <div class="code"><pre><code>API     ceil(api_count x api_peak x growth x skew / target) + 1
+        ceil(4 x 0.40 x 4 x 1.1 / 0.70) + 1 = ceil(10.06) + 1   = 12 servers
+
+DB      db_work = db_vcpu x db_peak x growth x skew
+        16 x 0.80 x 4 x 1.1                                   = 56.3 vCPU of work
+
+Primary db_work x write_share / target
+        56.3 x 0.30 / 0.70 = 16.9 / 0.70                     = 24.1 vCPU
+        -> r6i.8xlarge (32 vCPU), 16.9 / 32 = 53% busy
+
+Replica db_work x (1 - write_share) x (1 - cacheable) / target
+        56.3 x 0.70 x 0.50 / 0.70 = 19.7 / 0.70              = 28.2 vCPU
+        -> 2 x r6i.4xlarge + 1 spare = 3; one dies: 19.7 / 32 = 62%
+
+RAM     ws x hot_growth x skew / 0.75
+        60 x 1 x 1.1 / 0.75                                   = 88 GB (fits 128)
+
+Disk    500 x 1 x 1.2                                         = 600 GB</code></pre><button class="copy" type="button">Copy</button></div>
+  <p><b>Bound by CPU.</b> Replicas and Redis do the work; RAM is fine. Without a cache the replicas need 35.8 / 0.70 = 51 vCPU (4 &times; 4xlarge). If profiling halves query cost, every DB number halves.</p>
+
+  <p><b>6. Scenario B: customers 4&times;</b> (traffic and data both grow). Growth: CPU 4, RAM 4, disk 4.</p>
+  <div class="code"><pre><code>API     same as A                                             = 12 servers
+DB work same as A                                             = 56.3 vCPU
+
+RAM     60 x 4 x 1.1 / 0.75 = 264 / 0.75                     = 352 GB per node
+Disk    500 x 4 x 1.2                                         = 2.4 TB
+
+Option 1: one database (every read node needs the whole working set)
+  Primary  24.1 vCPU + 352 GB -> 8xlarge too small -> r6i.12xlarge (48 vCPU, 384 GB), 35% CPU
+  Replicas 28.2 vCPU + 352 GB -> 1 x 12xlarge (41%) + 1 spare = 2
+  Total    3 x 12xlarge = 144 vCPU, 1.15 TB RAM  (RAM-driven, CPU idle)
+
+Option 2: N shards by customer_id
+  shard_work = db_work / N            56.3 / 4                = 14.1 vCPU
+  shard_vcpu = shard_work / target    14.1 / 0.70             = 20.1 vCPU
+  shard_ram  = (ws x hot_growth / N) x skew / 0.75
+               (60 x 4 / 4) x 1.1 / 0.75                      = 88 GB
+  -> 4 x r6i.8xlarge (32 vCPU, 256 GB), 44% CPU each
+  Total    128 vCPU, 1 TB RAM</code></pre><button class="copy" type="button">Copy</button></div>
+  <p><b>Bound by RAM.</b> Once the working set outgrows RAM, Postgres reads from disk and gets much slower. Paying for big boxes just for memory is the signal that sharding is worth its cost. Map customers to shards with a lookup table so one huge tenant can move to its own shard.</p>
+
+  <p><b>7. Scenario C: data 4&times;</b> (same traffic). Growth: CPU 1, RAM 1.5 (old data stays cold; measure it), disk 4.</p>
+  <div class="code"><pre><code>API     ceil(4 x 0.40 x 1 x 1.1 / 0.70) + 1 = ceil(2.51) + 1  = 4 servers (no change)
+
+DB CPU  16 x 0.80 x 1 x 1.1 / 0.70 = 14.1 / 0.70             = 20.1 vCPU
+RAM     60 x 1.5 x 1.1 / 0.75 = 99 / 0.75                    = 132 GB
+        -> both 16 vCPU and 128 GB too small
+        -> r6i.8xlarge: 14.1 / 32 = 44% CPU, 99 / 256 = 39% RAM
+
+Disk    500 x 4 x 1.2                                         = 2.4 TB</code></pre><button class="copy" type="button">Copy</button></div>
+  <p><b>Bound by disk.</b> No replicas or new API servers: traffic didn&rsquo;t grow. Fix full-table scans (a scan does 4&times; the work on 4&times; the rows), partition big tables by date, archive cold data, and test restores (a bigger database restores slower).</p>
+
+  <div class="tbl"><table>
+    <tr><th></th><th>Bound by</th><th>API</th><th>DB setup</th><th>Total DB vCPU</th></tr>
+    <tr><td>Today</td><td>&mdash;</td><td>4</td><td>1 &times; 4xlarge</td><td>16</td></tr>
+    <tr><td><b>A</b> traffic 4&times;</td><td>CPU</td><td>12</td><td>8xlarge + 3 &times; 4xlarge replicas + Redis</td><td>80</td></tr>
+    <tr><td><b>B</b> customers 4&times;, no shard</td><td>RAM</td><td>12</td><td>3 &times; 12xlarge</td><td>144</td></tr>
+    <tr><td><b>B</b> customers 4&times;, 4 shards</td><td>RAM</td><td>12</td><td>4 &times; 8xlarge</td><td>128</td></tr>
+    <tr><td><b>C</b> data 4&times;</td><td>Disk</td><td>4</td><td>1 &times; 8xlarge</td><td>32</td></tr>
+  </table></div>
+  <div class="note key"><span class="k">Remember this</span><p>Grow the <b>usage</b> by the growth of <b>its own driver</b>, then divide by the target. CPU follows requests, RAM follows hot data, disk follows total data. Standby databases come on top of every row; confirm with a load test before buying.</p></div>
+  <div class="note careful"><span class="k">Scaling pitfalls</span><ul><li><b>Replicas for a write bottleneck</b>: every write still goes through the primary, and each replica adds a WAL stream to it. Notion hit this before sharding.</li><li><b>Sticky sessions by default</b>: the user&rsquo;s session dies with their server during a deploy. Move sessions to Redis.</li><li><b>Premature sharding</b>: Notion warns it brings maintenance burden, application constraints and path dependence.</li><li><b>Two primaries without leader election</b>: split brain corrupts data. Use a system built for multi-writer (DynamoDB, Cassandra).</li><li><b>Planning for peak only</b>: a Black-Friday-sized fleet costs 10&times; the rest of the year. Autoscale the elastic part; buy Reserved Instances or Savings Plans (up to 72% off) for the baseline. Shopify runs five staged scale tests before BFCM.</li></ul></div>
+</section>
+
+
+<section class="chapter" id="numbers-and-estimation--ch4" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">04</div><div class="ch-label">How fast, how many</div><h2>Latency, throughput, and why averages lie</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Latency vs throughput, with the toll-booth picture</li><li>Why slowness costs money</li><li>Percentiles: p50, p95, p99, p99.9</li><li>Tail amplification in fan-out: 1 &minus; 0.99<sup>N</sup></li><li>Coordinated omission: why most load tests lie</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/core-fundamentals/latency-and-throughput/#latency-vs-throughput-and-where-the-queue-lives">Read · HLD 1.1 Latency vs throughput</a><a class="watch" href="https://hld.handbook.academy/curriculum/core-fundamentals/latency-and-throughput/#percentiles-not-averages">Read · HLD 1.1 Percentiles</a><a class="watch" href="https://hld.handbook.academy/curriculum/core-fundamentals/latency-and-throughput/#coordinated-omission">Read · HLD 1.1 Coordinated omission</a></div>
+
+  <div class="story"><p>A motorway toll booth. <b>Latency</b> is how long one car takes to get through: pull up, pay, drive off. <b>Throughput</b> is how many cars get through per hour across all lanes. Adding lanes raises throughput without changing each car&rsquo;s time. Tap-to-pay makes each car faster and raises throughput too. A mandatory inspection after the booth slows every car even if the hourly count stays the same.</p></div>
+  <p><b>Latency</b> is time per request, start to finish (nanoseconds to seconds). <b>Throughput</b> is completed work per unit time: <b>QPS</b> (queries per second), <b>RPS</b> (requests per second), or bytes per second. They are linked but different: a service with 100 ms latency and 1 worker does 1 &divide; 0.1 = 10 QPS; with 100 workers in parallel, 1,000 QPS at the same 100 ms. Once a shared resource saturates, more workers only add queueing, which raises latency while throughput flattens. <b>Bandwidth</b> is the theoretical maximum of a link (say 10 Gbps); throughput is what you actually get, often less due to TCP windows, CPU or contention.</p>
+  <p><b>Slow costs money.</b> Google&rsquo;s 2009 experiment: 400 ms of added delay cut searches per user by 0.59%, and users who had the delay for six weeks still searched 0.21% less over the five weeks after it was removed. Greg Linden reported Amazon A/B tests where even 100 ms delays caused costly revenue drops (often quoted as about 1% of sales per 100 ms). The damage lingers after the fix.</p>
+
+  <h3>Percentiles, not averages</h3>
+  <p>Back to the toll booth: 99% of cars clear in 5 seconds, 1% get a 2-minute inspection. Average = 0.99 &times; 5 + 0.01 &times; 120 = 4.95 + 1.2 = <b>6.15 s</b> (about 6.2). That number describes nobody: fast cars took 5 s, flagged cars 120 s. Real latency data is like this: mostly fast, with a slow tail caused by garbage-collection pauses, SSD garbage collection (which can spike reads 100&times;), log compaction, thermal throttling and contention. Gil Tene calls mean and standard deviation &ldquo;useless at best, highly misleading at worst&rdquo; for latency, because the data is not a bell curve. Marc Brooker&rsquo;s simulation of a service with 99% of calls at 10 ms and 1% at 100 ms shows an average that matches no real request.</p>
+  <p>Use <b>percentiles</b> instead. Sort all request times; the <b>pN</b> is the value N% of requests beat.</p>
+  <ul>
+    <li><b>p50 (median)</b>: half faster, half slower. A good health signal.</li>
+    <li><b>p95</b>: catches common slow cases (minor GC pauses, cache misses).</li>
+    <li><b>p99</b>: what your power users feel; they make enough requests to hit the 1-in-100 slow path often.</li>
+    <li><b>p99.9</b>: major GC pauses, failovers, timeouts and cold caches live here.</li>
+  </ul>
+
+  <h3>Tail amplification in fan-out</h3>
+  <p>A <b>fan-out</b> request calls N backends in parallel and waits for all of them. If each backend is slow 1% of the time (its p99), the chance that <em>at least one</em> is slow is <b>1 &minus; 0.99<sup>N</sup></b>.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 300" role="img" aria-label="Chart of probability of hitting at least one slow backend versus fan-out size: 1 percent at 1, 18 percent at 20, 40 percent at 50, 63 percent at 100, 87 percent at 200">
+      <line x1="60" y1="250" x2="650" y2="250" class="d-line"/>
+      <line x1="60" y1="250" x2="60" y2="30" class="d-line"/>
+      <text x="40" y="254" text-anchor="end" class="d-tm">0%</text>
+      <text x="40" y="144" text-anchor="end" class="d-tm">50%</text>
+      <text x="40" y="34" text-anchor="end" class="d-tm">100%</text>
+      <line x1="60" y1="140" x2="650" y2="140" class="d-line d-dash"/>
+      <text x="60" y="272" text-anchor="middle" class="d-tm">0</text>
+      <text x="200" y="272" text-anchor="middle" class="d-tm">50</text>
+      <text x="340" y="272" text-anchor="middle" class="d-tm">100</text>
+      <text x="480" y="272" text-anchor="middle" class="d-tm">150</text>
+      <text x="620" y="272" text-anchor="middle" class="d-tm">200</text>
+      <text x="355" y="292" text-anchor="middle" class="d-ts">N = backends called in parallel (each slow 1% of the time)</text>
+      <polyline points="62.8,247.8 88,229 116,210 144,192.5 200,163.1 270,133.6 340,110.5 410,92.7 480,78.6 550,67.8 620,59.5" class="d-hue"/>
+      <circle cx="116" cy="210" r="5" class="d-fill"/><text x="124" y="226" class="d-tm">N=20: 18%</text>
+      <circle cx="200" cy="163.1" r="5" class="d-fill"/><text x="208" y="180" class="d-tm">N=50: 40%</text>
+      <circle cx="340" cy="110.5" r="5" class="d-fill"/><text x="348" y="128" class="d-tm">N=100: 63%</text>
+      <circle cx="620" cy="59.5" r="5" class="d-fill"/><text x="612" y="84" text-anchor="end" class="d-tm">N=200: 87%</text>
+    </svg>
+    <figcaption>1 &minus; 0.99<sup>20</sup> = 0.18; 1 &minus; 0.99<sup>50</sup> = 0.395; 1 &minus; 0.99<sup>100</sup> = 0.634. At 100 backends, hitting a p99 outlier is the <em>typical</em> experience.</figcaption>
+  </figure>
+  <p>In Google&rsquo;s search tree (root &rarr; intermediates &rarr; leaves holding index shards), each of 100 leaves had a p99 of 10 ms, yet the root&rsquo;s p99 for waiting on all leaves was 140 ms, and the slowest 5% of leaves caused half of it. The aggregate p50 creeps toward the individual p99. Chapter 5 shows the fixes (hedged requests).</p>
+
+  <h3>Coordinated omission: when load tests lie</h3>
+  <p><b>Coordinated omission</b> (CO) happens when a load generator stops sending while the system is stalled, so the stall barely shows up in its results. Example: a system answers in 1 ms but stalls for 100 seconds now and then. A synchronous tester waits for each reply, so it records ~100,000 results at 1 ms and only ~1 at 100 s, and reports p99 = 1 ms. Real users arriving during the stall waited up to 100 s; the true p99 is around 50 s. Tene&rsquo;s log4j2 example: a reported p99.99 of 16 microseconds was really at least 582 ms after correction &mdash; a 35,000&times; error caused by GC pauses.</p>
+  <ul>
+    <li><b>Detect it:</b> pause the system under test with <code>kill -STOP</code> for a few seconds mid-run. If reported p99 does not change, the tester has CO.</li>
+    <li><b>Avoid it:</b> measure from the <em>planned</em> send time. <code>wrk2</code> fixes <code>wrk</code>; HdrHistogram&rsquo;s <code>recordValueWithExpectedInterval()</code> fills in omitted samples.</li>
+  </ul>
+  <div class="note careful"><span class="k">Most load testers lie by default</span><p>Apache Bench, JMeter in synchronous mode and plain <code>wrk</code> all show CO. If your benchmark says p99 under 10 ms and production says 500 ms, suspect CO first.</p></div>
+</section>
+
+
+<section class="chapter" id="numbers-and-estimation--ch5" style="--hue:var(--c6)">
+  <div class="ch-head"><div class="ch-num">05</div><div class="ch-label">Queues and limits</div><h2>Little&rsquo;s Law, busy servers, and the limits of adding machines</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>L = &lambda; &times; W and how to size thread and connection pools with it</li><li>Why 95% busy is far worse than 80% busy</li><li>Throughput levers: batching, pipelining, zero-copy</li><li>Amdahl&rsquo;s Law and the Universal Scalability Law</li><li>Taming the tail: hedged and tied requests</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/core-fundamentals/latency-and-throughput/#littles-law-and-queueing">Read · HLD 1.1 Little&rsquo;s Law</a><a class="watch" href="https://hld.handbook.academy/curriculum/core-fundamentals/latency-and-throughput/#throughput-patterns">Read · HLD 1.1 Throughput patterns</a><a class="watch" href="https://hld.handbook.academy/curriculum/core-fundamentals/latency-and-throughput/#real-world-example">Read · HLD 1.1 Hedged requests</a></div>
+
+  <h3>Little&rsquo;s Law</h3>
+  <div class="story"><p>A coffee shop serves 2 customers per minute, and each customer spends 10 minutes inside (queue, order, drink). How many people are inside on average? 2 &times; 10 = 20. That is Little&rsquo;s Law. It works for any stable queue, no matter how arrivals or service times vary.</p></div>
+  <p><b>L = &lambda; &times; W</b>, where <b>L</b> is the average number of requests in flight, <b>&lambda;</b> (lambda) the arrival rate per second, and <b>W</b> the average time each spends in the system. Marc Brooker calls it &ldquo;the most useful narrative tool in distributed systems&rdquo;.</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Sizes a thread pool and a database connection pool from rate and latency.</p>
+    <div class="code"><pre><code>Thread pool:  lambda = 1,000 req/s,  W = 50 ms  = 0.050 s
+              L = 1,000 x 0.050 = 50 requests in flight
+              -&gt; at least 50 workers, plus headroom
+
+DB pool:      lambda = 500 queries/s, W = 20 ms = 0.020 s
+              L = 500 x 0.020 = 10 connections busy on average
+              -&gt; pool of 20-30 (2-3x for spikes)</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>lambda</dt><dd>how many arrive per second</dd>
+      <dt>W</dt><dd>time each spends inside, in seconds (convert ms!)</dd>
+      <dt>L</dt><dd>how many are inside at once &mdash; the pool must hold at least this many</dd>
+    </dl>
+    <p class="result"><b>So:</b> it also tells incident stories: &ldquo;&lambda; spiked from retries, W rose from contention, L hit the pool limit, and requests queued without bound.&rdquo; It does not predict W under load; past capacity the law still holds but W grows without limit.</p>
+  </div>
+
+  <h3>Why 95% busy hurts so much more than 80%</h3>
+  <p><b>Utilisation</b> &rho; (rho) = arrival rate &divide; service rate. In the simplest queue model, the average number waiting-or-served is &rho; &divide; (1 &minus; &rho;): at &rho; = 0.5 it is 0.5 &divide; 0.5 = 1; at 0.8 it is 4; at 0.9 it is 9; at 0.95 it is 19; at 0.99 it is 99. The curve is not a straight line.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 300" role="img" aria-label="Queue depth versus utilisation: flat until about 70 percent, then rising steeply: 4 at 80 percent, 9 at 90 percent, 19 at 95 percent, 99 at 99 percent off the chart">
+      <line x1="60" y1="250" x2="650" y2="250" class="d-line"/>
+      <line x1="60" y1="250" x2="60" y2="30" class="d-line"/>
+      <text x="50" y="254" text-anchor="end" class="d-tm">0</text>
+      <text x="50" y="149" text-anchor="end" class="d-tm">10</text>
+      <text x="50" y="44" text-anchor="end" class="d-tm">20</text>
+      <text x="60" y="272" text-anchor="middle" class="d-tm">0%</text>
+      <text x="350" y="272" text-anchor="middle" class="d-tm">50%</text>
+      <text x="524" y="272" text-anchor="middle" class="d-tm">80%</text>
+      <text x="640" y="272" text-anchor="middle" class="d-tm">100%</text>
+      <text x="355" y="292" text-anchor="middle" class="d-ts">utilisation &rho;</text>
+      <text x="70" y="40" class="d-ts">queue depth &rho;/(1&minus;&rho;)</text>
+      <polyline points="60,250 118,248.8 234,245.5 350,239.5 408,234.3 466,225.5 524,208 553,190.5 582,155.5 599,110 611,50.5" class="d-hue"/>
+      <circle cx="350" cy="239.5" r="5" class="d-fill"/><text x="350" y="228" text-anchor="middle" class="d-tm">50%: 1</text>
+      <circle cx="524" cy="208" r="5" class="d-fill"/><text x="516" y="200" text-anchor="end" class="d-tm">80%: 4</text>
+      <circle cx="582" cy="155.5" r="5" class="d-fill"/><text x="574" y="152" text-anchor="end" class="d-tm">90%: 9</text>
+      <circle cx="611" cy="50.5" r="5" class="d-fill"/><text x="603" y="48" text-anchor="end" class="d-tm">95%: 19</text>
+      <line x1="620" y1="45" x2="630" y2="25" class="d-bad"/><text x="676" y="20" text-anchor="end" class="d-tm">99%: 99 (off chart)</text>
+    </svg>
+    <figcaption>At 95% the queue is 19 &divide; 4 &asymp; 5&times; deeper than at 80%. A five-minute average of 80% can hide second-long bursts at 100%, so watch saturation (queue length), not just utilisation.</figcaption>
+  </figure>
+
+  <h3>Throughput levers and their latency cost</h3>
+  <ul>
+    <li><b>Batching</b> spreads fixed per-call costs (TCP handshake, system call, encryption) over N items. Kafka&rsquo;s <code>batch.size</code> and bulk inserts can raise throughput 10&ndash;100&times;, but each item waits on average half the batch interval.</li>
+    <li><b>Pipelining</b> sends the next request before the last reply arrives, hiding round trips (HTTP/2 multiplexing, Redis pipelining).</li>
+    <li><b>Zero-copy I/O</b> (<code>sendfile()</code>, <code>splice()</code>) skips kernel-to-user memory copies; Nginx&rsquo;s <code>sendfile</code> lets one server saturate multi-10 Gbps NICs at low CPU.</li>
+  </ul>
+
+  <h3>Why more machines stop helping</h3>
+  <p><b>Amdahl&rsquo;s Law</b>: speedup = 1 &divide; ((1 &minus; P) + P &divide; N), where P is the part that can run in parallel and N the number of processors. If P = 0.95, the serial 5% caps speedup at 1 &divide; 0.05 = <b>20&times;</b>, however many cores you add. With N = 10: 1 &divide; (0.05 + 0.095) = 6.9&times;.</p>
+  <p>Neil Gunther&rsquo;s <b>Universal Scalability Law</b> (USL) adds a cost for keeping nodes in sync: C(N) = N &divide; (1 + &alpha;(N &minus; 1) + &beta;N(N &minus; 1)). &alpha; is <b>contention</b> (waiting for shared resources), &beta; is <b>coherency</b> (synchronising state). If &beta; &gt; 0 there is a peak at N<sub>max</sub> = &radic;((1 &minus; &alpha;) &divide; &beta;); past it, adding capacity <em>lowers</em> throughput. Worked example with &alpha; = 0.05, &beta; = 0.001: N<sub>max</sub> = &radic;(0.95 &divide; 0.001) = &radic;950 &asymp; 31. C(10) = 10 &divide; (1 + 0.45 + 0.09) = 6.5; C(30) = 30 &divide; (1 + 1.45 + 0.87) = 9.0; C(60) = 60 &divide; (1 + 2.95 + 3.54) = 8.0 &mdash; doubling from 30 to 60 nodes made it slower. Gunther showed Memcached doing exactly this on multi-core machines (Velocity 2010, arXiv:1105.4301).</p>
+
+  <h3>Taming the tail: Google&rsquo;s hedged requests</h3>
+  <p>A <b>hedged request</b> sends a backup copy to a second replica only if the first has not answered by the p95 time, then uses whichever answers first and cancels the other.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 280" role="img" aria-label="Sequence: client sends to replica A, waits 10 ms p95 threshold, then sends hedge to replica B, B answers first, client cancels A">
+      <defs><marker id="nae4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="40" y="20" width="120" height="36" rx="8" class="d-box"/><text x="100" y="43" text-anchor="middle" class="d-tb">Client</text>
+      <rect x="280" y="20" width="120" height="36" rx="8" class="d-box"/><text x="340" y="43" text-anchor="middle" class="d-tb">Replica A</text>
+      <rect x="520" y="20" width="120" height="36" rx="8" class="d-box"/><text x="580" y="43" text-anchor="middle" class="d-tb">Replica B</text>
+      <line x1="100" y1="56" x2="100" y2="260" class="d-line d-dash"/>
+      <line x1="340" y1="56" x2="340" y2="260" class="d-line d-dash"/>
+      <line x1="580" y1="56" x2="580" y2="260" class="d-line d-dash"/>
+      <line x1="100" y1="80" x2="338" y2="80" class="d-line" marker-end="url(#nae4)"/><text x="220" y="73" text-anchor="middle" class="d-tm">GET shard_42</text>
+      <rect x="20" y="92" width="150" height="40" rx="6" class="d-soft"/><text x="95" y="110" text-anchor="middle" class="d-ts">wait p95 threshold</text><text x="95" y="125" text-anchor="middle" class="d-ts">(10 ms), no reply</text>
+      <line x1="100" y1="150" x2="578" y2="150" class="d-line" marker-end="url(#nae4)"/><text x="460" y="143" text-anchor="middle" class="d-tm">GET shard_42 (hedge)</text>
+      <line x1="580" y1="190" x2="102" y2="190" class="d-good" marker-end="url(#nae4)"/><text x="460" y="183" text-anchor="middle" class="d-tm">results (faster)</text>
+      <line x1="100" y1="230" x2="338" y2="230" class="d-bad" marker-end="url(#nae4)"/><text x="220" y="223" text-anchor="middle" class="d-tm">cancel</text>
+    </svg>
+    <figcaption>Only ~2&ndash;5% extra requests, but 10&ndash;25&times; tail compression. Needs idempotent reads and a second replica that can serve.</figcaption>
+  </figure>
+  <p>In a Google BigTable benchmark reading 1,000 keys across 100 servers, p99.9 was 1,800 ms without hedging and <b>74 ms</b> with a hedge after 10 ms (the p95), for only 2% more requests: 1,800 &divide; 74 &asymp; 24&times; better. <b>Tied requests</b> send to two replicas that each know about the other; when one starts serving, the other aborts &mdash; median down 16%, p99.9 down 40%. <b>Good-enough results</b> return once enough leaves answer; for a typical query the chance a particular leaf holds the best result is under 1 in 1,000. DynamoDB&rsquo;s 2022 paper puts &ldquo;predictability over efficiency&rdquo; first; it handled 89.2M requests/s on Prime Day 2021 and 151M/s on Prime Day 2025 at single-digit-millisecond latency for 1 KB items.</p>
+  <div class="tbl"><table>
+    <tr><th>Symptom</th><th>Lever</th><th>Latency</th><th>Throughput</th><th>Caveat</th></tr>
+    <tr><td>Not enough capacity</td><td>More replicas/workers (size with Little&rsquo;s Law)</td><td>Neutral until coherency dominates</td><td>Linear up to N<sub>max</sub></td><td>Stateless only; past N<sub>max</sub> it hurts</td></tr>
+    <tr><td>Write/producer ceiling</td><td>Batching</td><td>Worse (half batch interval)</td><td>10&ndash;100&times;</td><td>Bad when a user waits synchronously</td></tr>
+    <tr><td>High p50/p95 on hot reads</td><td>Cache</td><td>Much better p50/p95</td><td>Better</td><td>Does <em>not</em> fix the tail (GC, compaction)</td></tr>
+    <tr><td>High p99/p99.9 on fan-out</td><td>Hedged / tied requests</td><td>10&ndash;25&times; at p99.9</td><td>2&ndash;5% extra load</td><td>Idempotent reads, spare replica</td></tr>
+    <tr><td>NIC saturation on file serving</td><td>Zero-copy</td><td>Neutral</td><td>Saturates NICs at low CPU</td><td>File-to-socket paths only</td></tr>
+  </table></div>
+
+  <h3>Practice: the slow dashboard</h3>
+  <p>Exercise: a dashboard renders at 1.2 s p95 and 4.5 s p99. Traces: 50 ms CDN + TLS; API gateway 200 ms p95 / 300 ms p99; backend 700 ms p95 / 3.5 s p99, fanning out to 20 microservices and waiting for all. The fan-out dominates: 1 &minus; 0.99<sup>20</sup> = 18%, so nearly 1 in 5 page loads hits a slow backend. Fixes: (1) hedge the 3&ndash;5 worst services after a ~200 ms p95 threshold (expect p99 from 3.5 s to under 1 s); (2) make some widgets optional and lazy-load them, for a first paint around 500 ms; (3) fan out less with a backend-for-frontend (BFF) that combines calls &mdash; going from 20 to 8 calls drops P(any slow) from 18% to 1 &minus; 0.99<sup>8</sup> &asymp; 8%. Expected: p95 about 600 ms, p99 about 1.2 s, without adding capacity.</p>
+</section>
+
+
+<section class="chapter" id="numbers-and-estimation--ch6" style="--hue:var(--c7)">
+  <div class="ch-head"><div class="ch-num">06</div><div class="ch-label">Memorise these</div><h2>The latency ladder every engineer knows</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Jeff Dean&rsquo;s &ldquo;numbers every programmer should know&rdquo;, updated for NVMe</li><li>Three rules of thumb that explain caching, data-centre design and global latency</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/core-fundamentals/latency-and-throughput/#the-latency-hierarchy">Read · HLD 1.1 The latency hierarchy</a><a class="watch" href="https://hld.handbook.academy/curriculum/core-fundamentals/back-of-envelope-estimation/#the-latency-hierarchy">Read · HLD 1.4 Latency anchors</a></div>
+
+  <p>Peter Norvig compiled the first list around 2002; Jeff Dean popularised and updated it in Stanford talks (2007, 2012); Colin Scott keeps an interactive version showing how it drifts by year. Learn the <em>orders of magnitude</em>: every 1,000&times; jump changes a design.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 300" role="img" aria-label="Log-scale bars from L1 cache 0.5 ns to California-Netherlands round trip 150 ms">
+      <text x="10" y="22" class="d-th">LOG SCALE: EACH 45 PX = 10&times; SLOWER</text>
+      <text x="210" y="49" text-anchor="end" class="d-t">L1 cache reference</text><rect x="220" y="36" width="31.5" height="16" rx="3" class="d-fill"/><text x="258" y="49" class="d-tm">0.5 ns</text>
+      <text x="210" y="71" text-anchor="end" class="d-t">Mutex lock/unlock</text><rect x="220" y="58" width="108" height="16" rx="3" class="d-fill"/><text x="335" y="71" class="d-tm">25 ns</text>
+      <text x="210" y="93" text-anchor="end" class="d-t">Main memory reference</text><rect x="220" y="80" width="135" height="16" rx="3" class="d-fill"/><text x="362" y="93" class="d-tm">100 ns</text>
+      <text x="210" y="115" text-anchor="end" class="d-t">Compress 1 KB (Snappy)</text><rect x="220" y="102" width="193.5" height="16" rx="3" class="d-soft"/><text x="420" y="115" class="d-tm">2 &micro;s</text>
+      <text x="210" y="137" text-anchor="end" class="d-t">Send 1 KB on 1 Gbps</text><rect x="220" y="124" width="225" height="16" rx="3" class="d-soft"/><text x="452" y="137" class="d-tm">10 &micro;s</text>
+      <text x="210" y="159" text-anchor="end" class="d-t">NVMe random 4 KB read</text><rect x="220" y="146" width="234" height="16" rx="3" class="d-soft"/><text x="461" y="159" class="d-tm">16 &micro;s</text>
+      <text x="210" y="181" text-anchor="end" class="d-t">Read 1 MB from RAM</text><rect x="220" y="168" width="288" height="16" rx="3" class="d-soft"/><text x="515" y="181" class="d-tm">250 &micro;s</text>
+      <text x="210" y="203" text-anchor="end" class="d-t">Same-DC round trip</text><rect x="220" y="190" width="301.5" height="16" rx="3" class="d-hue"/><text x="528" y="203" class="d-tm">500 &micro;s</text>
+      <text x="210" y="225" text-anchor="end" class="d-t">Read 1 MB from SSD</text><rect x="220" y="212" width="315" height="16" rx="3" class="d-hue"/><text x="542" y="225" class="d-tm">1 ms</text>
+      <text x="210" y="247" text-anchor="end" class="d-t">HDD seek</text><rect x="220" y="234" width="360" height="16" rx="3" class="d-hue"/><text x="587" y="247" class="d-tm">10 ms</text>
+      <text x="210" y="269" text-anchor="end" class="d-t">California&ndash;NL&ndash;California</text><rect x="220" y="256" width="413" height="16" rx="3" class="d-hue"/><text x="640" y="269" class="d-tm">150 ms</text>
+      <text x="350" y="294" text-anchor="middle" class="d-ts">Filled = inside the CPU/RAM · light = local devices · outline only = network and spinning disk</text>
+    </svg>
+    <figcaption>Nine orders of magnitude. 150 ms &divide; 0.5 ns = 300,000,000&times;.</figcaption>
+  </figure>
+  <div class="tbl"><table>
+    <tr><th>Operation</th><th>Latency</th><th>Relative to L1</th></tr>
+    <tr><td>L1 cache reference</td><td>0.5 ns</td><td>1&times;</td></tr>
+    <tr><td>Mutex lock/unlock</td><td>25 ns</td><td>50&times;</td></tr>
+    <tr><td>Main memory reference</td><td>100 ns</td><td>200&times;</td></tr>
+    <tr><td>Compress 1 KB (Snappy)</td><td>2 &micro;s</td><td>4,000&times;</td></tr>
+    <tr><td>Send 1 KB over 1 Gbps NIC</td><td>10 &micro;s</td><td>20,000&times;</td></tr>
+    <tr><td>NVMe SSD random 4 KB read</td><td>16 &micro;s</td><td>32,000&times;</td></tr>
+    <tr><td>Read 1 MB sequentially from RAM</td><td>250 &micro;s</td><td>500,000&times;</td></tr>
+    <tr><td>Round trip in the same data centre</td><td>500 &micro;s</td><td>1,000,000&times;</td></tr>
+    <tr><td>Read 1 MB sequentially from SSD</td><td>1 ms</td><td>2,000,000&times;</td></tr>
+    <tr><td>HDD seek</td><td>10 ms</td><td>20,000,000&times;</td></tr>
+    <tr><td>Packet California &rarr; Netherlands &rarr; California</td><td>150 ms</td><td>300,000,000&times;</td></tr>
+  </table></div>
+  <ul>
+    <li><b>RAM is ~100&times; faster than NVMe for random reads</b> (100 ns vs 16 &micro;s = 160&times;). This is why <a href="#blocks-traffic">caching</a> works.</li>
+    <li><b>A data-centre round trip is 5,000&times; slower than a RAM access</b> (500 &micro;s &divide; 100 ns). Every network hop is huge compared with local work, so count hops.</li>
+    <li><b>Crossing a continent is 300&times; slower than crossing a data centre</b> (150 ms &divide; 500 &micro;s). Light in fibre goes about 200,000 km/s; you cannot engineer around physics. If a design needs a cross-region round trip per request, its latency floor is about 150 ms.</li>
+  </ul>
+  <div class="note tip"><span class="k">What changed since 2002</span><p>NVMe: random 4 KB SSD reads dropped from ~150 &micro;s (SATA era) to 16 &micro;s, about 10&times;. Use the NVMe number for modern designs. The overall shape has barely moved since 2012, because memory physics and the speed of light do not change.</p></div>
+</section>
+
+
+<section class="chapter" id="numbers-and-estimation--ch7" style="--hue:var(--c8)">
+  <div class="ch-head"><div class="ch-num">07</div><div class="ch-label">How often broken</div><h2>Availability, the nines, and error budgets</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Availability vs reliability vs durability</li><li>The nines table and what each tier takes</li><li>MTBF and MTTR, and why shrinking MTTR wins</li><li>SLI, SLO, SLA, error budgets and burn-rate alerts</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/core-fundamentals/availability-and-reliability/#availability-vs-reliability">Read · HLD 1.2 Availability vs reliability</a><a class="watch" href="https://hld.handbook.academy/curriculum/core-fundamentals/availability-and-reliability/#the-nines">Read · HLD 1.2 The nines</a><a class="watch" href="https://hld.handbook.academy/curriculum/core-fundamentals/availability-and-reliability/#sli-slo-sla-and-error-budgets">Read · HLD 1.2 SLOs and error budgets</a></div>
+
+  <div class="story"><p>Your power company promises about 99.97% uptime. Sounds great until you do the maths: 8,760 hours &times; 0.0003 &asymp; 2.6 hours of blackout a year. For a hospital that is unacceptable, so it adds a diesel generator (redundancy) and an automatic switch (fast failover). Now the hospital beats the grid &mdash; for <em>independent</em> failures. If lightning fries both the grid transformer and the generator&rsquo;s control board at once, both fail together. That is a <b>correlated failure</b>, and no amount of redundancy helps.</p></div>
+
+  <h3>Three words that fail separately</h3>
+  <ul>
+    <li><b>Availability</b>: the share of time (or requests) the system answers successfully. Classic formula: <code>MTBF &divide; (MTBF + MTTR)</code>. Modern SRE practice counts requests instead: a service that serves 2.5M requests a day at a 99.99% target may fail 2,500,000 &times; 0.0001 = <b>250</b> of them.</li>
+    <li><b>Reliability</b>: the chance the system does the <em>right</em> thing while it is up. It can answer every health check yet return wrong data.</li>
+    <li><b>Durability</b>: the chance stored data survives. S3 Standard is designed for 99.999999999% (eleven nines): store 10 million objects and expect to lose one every 10,000 years (10,000,000 &times; 10<sup>&minus;11</sup> = 10<sup>&minus;4</sup> objects/year). The same service is designed for 99.99% availability, but its SLA only commits to 99.9%. You can lose <em>access</em> briefly without losing <em>data</em>.</li>
+  </ul>
+  <p>Ask how &ldquo;available&rdquo; is defined. If the answer is &ldquo;it responds to a ping&rdquo;, the number means nothing to users.</p>
+
+  <h3>The nines</h3>
+  <div class="tbl"><table>
+    <tr><th>Availability</th><th>Per year</th><th>Per month</th><th>Per week</th></tr>
+    <tr><td>99% (two nines)</td><td>3.65 days</td><td>7.31 hours</td><td>1.68 hours</td></tr>
+    <tr><td>99.9% (three nines)</td><td>8.76 hours</td><td>43.83 min</td><td>10.08 min</td></tr>
+    <tr><td>99.95%</td><td>4.38 hours</td><td>21.92 min</td><td>5.04 min</td></tr>
+    <tr><td>99.99% (four nines)</td><td>52.60 min</td><td>4.38 min</td><td>1.01 min</td></tr>
+    <tr><td>99.999% (five nines)</td><td>5.26 min</td><td>26.30 s</td><td>6.05 s</td></tr>
+  </table></div>
+  <p>Worked: a week is 7 &times; 24 &times; 60 = 10,080 minutes; 0.1% of it is <b>10.08 min</b>. A month here is 365.25 &divide; 12 &asymp; 30.44 days = 43,830 minutes; 0.1% = 43.83 min.</p>
+  <ul>
+    <li><b>99.9%</b>: one well-run service, human on-call. You can restart mid-week without breaking the SLO.</li>
+    <li><b>99.99%</b>: automated failover, multi-AZ redundancy, tight change control. AWS EC2 commits to this per region. The practical ceiling for most single-region services.</li>
+    <li><b>99.999%</b>: multi-region active-active, no humans on the hot path, exhaustive chaos testing. DynamoDB Global Tables commits to it. One pager escalation can eat most of the annual budget.</li>
+  </ul>
+  <div class="note key"><span class="k">Is the nine worth it?</span><p>The SRE book: improving a $1M/year service from 99.9% to 99.99% recovers 0.09% of revenue: $1,000,000 &times; 0.0009 = <b>$900</b>. If the engineering costs more than that, do not buy the nine.</p></div>
+
+  <h3>MTBF and MTTR</h3>
+  <p><b>MTBF</b> (mean time between failures) is how long things run before breaking; <b>MTTR</b> (mean time to repair/recover) is how long fixing takes. Example: a failure every 30 days (720 h) with a 1-hour fix: 720 &divide; 721 = 99.86%. Cut MTTR to 6 minutes (0.1 h): 720 &divide; 720.1 = <b>99.986%</b>, ten times less downtime with no change in how often things break. MTTR work (fast detection, one-click rollback, automatic failover) helps every failure type, including ones you have never seen. A 30-second MTTR on weekly failures beats a 10-minute MTTR on monthly ones: 30 s &times; 4 = 2 min a month vs 10 min.</p>
+
+  <h3>SLI, SLO, SLA and the error budget</h3>
+  <ul>
+    <li><b>SLI</b>: a measurement. &ldquo;Fraction of <code>POST /charges</code> requests returning 2xx within 800 ms, in 1-minute buckets.&rdquo;</li>
+    <li><b>SLO</b>: an internal target. &ldquo;99.9% over a rolling 28 days.&rdquo; Missing it triggers engineering work, not lawyers.</li>
+    <li><b>SLA</b>: a contract. &ldquo;Below 99.95% monthly, we credit 10% of the fee.&rdquo; Always looser than the internal SLO.</li>
+  </ul>
+  <p>The <b>error budget</b> is 1 &minus; SLO. With 99.9% over 28 days: 28 &times; 24 &times; 60 = 40,320 minutes &times; 0.001 = <b>40.32 minutes</b> of SLI-bad time to spend on deploys, experiments and launches. When it is gone, freeze releases until the window resets.</p>
+  <p>The <b>burn rate</b> is how fast you spend the budget compared with the window. Burn rate 1 spends a 30-day budget in exactly 30 days. Burn rate 14.4 spends 2% in one hour: one hour is 1/720 of 30 days, and 14.4 &divide; 720 = 0.02.</p>
+  <div class="tbl"><table>
+    <tr><th>Severity</th><th>Long window</th><th>Short window</th><th>Burn rate</th><th>Budget used</th></tr>
+    <tr><td>Page</td><td>1 hour</td><td>5 minutes</td><td>14.4&times;</td><td>2%</td></tr>
+    <tr><td>Page</td><td>6 hours</td><td>30 minutes</td><td>6&times;</td><td>5%</td></tr>
+    <tr><td>Ticket</td><td>3 days</td><td>6 hours</td><td>1&times;</td><td>10%</td></tr>
+  </table></div>
+  <p>Google&rsquo;s SRE Workbook recommends these multi-window, multi-burn-rate alerts. Check row two: 6 h &times; 6 = 36 h of budget = 36 &divide; 720 = 5%. The short window must also be burning (an AND), so alerts stop soon after the problem is fixed.</p>
+</section>
+
+
+<section class="chapter" id="numbers-and-estimation--ch8" style="--hue:var(--c9)">
+  <div class="ch-head"><div class="ch-num">08</div><div class="ch-label">Staying up</div><h2>Redundancy, dependency maths, and how systems fail</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Active-passive vs active-active, and failure domains</li><li>Serial dependencies multiply; parallel copies multiply failure</li><li>How things really fail: disks, networks, humans</li><li>Circuit breakers, retries with jitter, load shedding, DR tiers, chaos engineering</li><li>CrowdStrike 2024: when redundancy does not help</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/core-fundamentals/availability-and-reliability/#redundancy-and-failure-domains">Read · HLD 1.2 Redundancy</a><a class="watch" href="https://hld.handbook.academy/curriculum/core-fundamentals/availability-and-reliability/#dependency-math">Read · HLD 1.2 Dependency math</a><a class="watch" href="https://hld.handbook.academy/curriculum/core-fundamentals/availability-and-reliability/#availability-and-recovery-patterns">Read · HLD 1.2 Recovery patterns</a></div>
+
+  <h3>Two kinds of redundancy</h3>
+  <div class="compare">
+    <div style="--hue:var(--c4)"><h4>Active-passive</h4><p>One copy serves; standbys wait. A health check spots a failure and promotes a standby. Simple consistency (one writer) but a visible blip of seconds to minutes. Use for primary SQL databases. See <a href="#blocks-data">replication</a>.</p></div>
+    <div style="--hue:var(--c6)"><h4>Active-active</h4><p>All copies serve at once behind a load balancer. If one dies, the rest absorb its load instantly. Use for stateless tiers, CDNs, eventually consistent stores.</p></div>
+  </div>
+  <p>Redundancy of any kind only protects against <b>independent</b> failures. Facebook had active-active across all data centres in 2021, yet one BGP configuration command took everything down worldwide. Map your <b>failure domains</b>: availability zone (separate power, cooling, network inside a region), region (hundreds of km apart), cloud provider, deploy pipeline (a shared config push is a shared failure domain), and the human running the command.</p>
+
+  <h3>Dependency maths</h3>
+  <p>Components in <b>series</b> (a request needs all of them): multiply availabilities, <code>A = A1 &times; A2 &times; &hellip; &times; An</code>. Components in <b>parallel</b> (any one can serve): multiply the failure chances, <code>A = 1 &minus; (1 &minus; A)<sup>n</sup></code>.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 690 290" role="img" aria-label="Serial: LB, API, DB each 99.99 percent give 99.97 percent. Parallel: three nodes each 99 percent behind a load balancer give 99.9999 percent">
+      <defs><marker id="nae5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="20" y="24" class="d-th">SERIAL: 0.9999 &times; 0.9999 &times; 0.9999 = 99.97%</text>
+      <rect x="20" y="40" width="90" height="44" rx="10" class="d-box"/><text x="65" y="67" text-anchor="middle" class="d-t">Client</text>
+      <rect x="150" y="40" width="130" height="44" rx="10" class="d-soft"/><text x="215" y="67" text-anchor="middle" class="d-t">LB 99.99%</text>
+      <rect x="320" y="40" width="130" height="44" rx="10" class="d-soft"/><text x="385" y="67" text-anchor="middle" class="d-t">API 99.99%</text>
+      <rect x="490" y="40" width="130" height="44" rx="10" class="d-soft"/><text x="555" y="67" text-anchor="middle" class="d-t">DB 99.99%</text>
+      <line x1="110" y1="62" x2="148" y2="62" class="d-line" marker-end="url(#nae5)"/>
+      <line x1="280" y1="62" x2="318" y2="62" class="d-line" marker-end="url(#nae5)"/>
+      <line x1="450" y1="62" x2="488" y2="62" class="d-line" marker-end="url(#nae5)"/>
+      <text x="20" y="134" class="d-th">PARALLEL: 1 &minus; (1 &minus; 0.99)&sup3; = 99.9999%</text>
+      <rect x="20" y="200" width="90" height="44" rx="10" class="d-box"/><text x="65" y="227" text-anchor="middle" class="d-t">Client</text>
+      <rect x="150" y="200" width="90" height="44" rx="10" class="d-box"/><text x="195" y="227" text-anchor="middle" class="d-t">LB</text>
+      <rect x="320" y="150" width="150" height="40" rx="10" class="d-soft"/><text x="395" y="175" text-anchor="middle" class="d-t">Node A 99%</text>
+      <rect x="320" y="202" width="150" height="40" rx="10" class="d-soft"/><text x="395" y="227" text-anchor="middle" class="d-t">Node B 99%</text>
+      <rect x="320" y="254" width="150" height="34" rx="10" class="d-soft"/><text x="395" y="276" text-anchor="middle" class="d-t">Node C 99%</text>
+      <line x1="110" y1="222" x2="148" y2="222" class="d-line" marker-end="url(#nae5)"/>
+      <line x1="240" y1="215" x2="318" y2="172" class="d-line" marker-end="url(#nae5)"/>
+      <line x1="240" y1="222" x2="318" y2="222" class="d-line" marker-end="url(#nae5)"/>
+      <line x1="240" y1="230" x2="318" y2="268" class="d-line" marker-end="url(#nae5)"/>
+      <text x="500" y="200" class="d-ts">all three down at once:</text>
+      <text x="500" y="220" class="d-ts">0.01 &times; 0.01 &times; 0.01</text>
+      <text x="500" y="240" class="d-ts">= 0.000001</text>
+    </svg>
+    <figcaption>Every serial hop makes things worse; parallel copies make things exponentially better &mdash; but only if failures are independent.</figcaption>
+  </figure>
+  <p>More examples: three services at 99.9% in series give 0.999<sup>3</sup> = 0.997 = 99.7%, which is 8,760 &times; 0.003 = <b>26.28 hours</b> of downtime a year. Two nodes at 99% in parallel give 1 &minus; 0.01<sup>2</sup> = 99.99%. The trap: serial maths is too pessimistic and parallel maths too optimistic, because both ignore shared fate. Fastly&rsquo;s 2021 outage beat full multi-POP redundancy: one customer&rsquo;s config change triggered a latent bug across 85% of the network within seconds.</p>
+
+  <h3>How systems actually fail</h3>
+  <ul>
+    <li><b>Disks.</b> Backblaze watches 300,000+ drives; the average annual failure rate was 1.57% in 2024 &mdash; in a fleet of 10,000 drives, about 157 die a year, roughly 3 a week. Google&rsquo;s 2007 study found SMART data correlates with failure but cannot predict an individual drive&rsquo;s death.</li>
+    <li><b>Networks.</b> Microsoft&rsquo;s SIGCOMM 2011 study found load balancers the most failure-prone device class; network redundancy reduces but does not remove impact.</li>
+    <li><b>People and config.</b> Most outages are triggered by change, not random hardware. The 2017 S3 us-east-1 outage: an authorised engineer ran an established playbook with a wrong input. Facebook 2021: a maintenance command and a broken audit tool; internal tools shared the same DNS, stretching recovery to about 6 hours.</li>
+  </ul>
+
+  <h3>Recovery patterns</h3>
+  <p>A <b>circuit breaker</b> stops calling a dependency that keeps failing, so your threads are not burned waiting on it.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 220" role="img" aria-label="Circuit breaker states: CLOSED to OPEN when error rate exceeds threshold with minimum volume; OPEN to HALF_OPEN after sleep window; HALF_OPEN to CLOSED if probe succeeds or back to OPEN if it fails">
+      <defs><marker id="nae6" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="30" y="80" width="140" height="56" rx="28" class="d-soft"/><text x="100" y="105" text-anchor="middle" class="d-tb">CLOSED</text><text x="100" y="123" text-anchor="middle" class="d-ts">calls pass</text>
+      <rect x="490" y="80" width="160" height="56" rx="28" class="d-box"/><text x="570" y="105" text-anchor="middle" class="d-tb">OPEN</text><text x="570" y="123" text-anchor="middle" class="d-ts">fail fast</text>
+      <rect x="265" y="160" width="160" height="50" rx="25" class="d-box"/><text x="345" y="182" text-anchor="middle" class="d-tb">HALF_OPEN</text><text x="345" y="199" text-anchor="middle" class="d-ts">one probe</text>
+      <path d="M170,95 L488,95" class="d-bad" marker-end="url(#nae6)"/><text x="330" y="70" text-anchor="middle" class="d-tm">error rate &gt; threshold</text><text x="330" y="86" text-anchor="middle" class="d-tm">AND min volume met</text>
+      <path d="M570,136 L570,185 L427,185" class="d-line" marker-end="url(#nae6)"/><text x="500" y="207" text-anchor="middle" class="d-tm">sleep window over</text>
+      <path d="M265,185 L100,185 L100,138" class="d-good" marker-end="url(#nae6)"/><text x="120" y="170" class="d-tm">probe succeeds</text>
+      <path d="M380,160 L500,138" class="d-bad" marker-end="url(#nae6)"/><text x="450" y="160" class="d-tm">probe fails</text>
+    </svg>
+    <figcaption>The HALF_OPEN state lets a single probe test recovery without flooding a sick dependency (pattern from Netflix&rsquo;s Hystrix).</figcaption>
+  </figure>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Retries with exponential backoff and <b>full jitter</b>, the AWS SDK default. Plain backoff makes all clients retry at the same instants, in waves that knock a recovering service over again.</p>
+    <div class="code"><pre><code>import random, time
+
+def call_with_retries(op, base=0.1, cap=5.0, attempts=5):
+    for attempt in range(attempts):
+        try:
+            return op()
+        except Exception:
+            if attempt == attempts - 1:
+                raise
+            # full jitter: sleep a random time up to the backoff ceiling
+            time.sleep(random.uniform(0, min(cap, base * 2 ** attempt)))</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>base * 2 ** attempt</dt><dd>the ceiling doubles each try: 0.1, 0.2, 0.4, 0.8 s&hellip;</dd>
+      <dt>min(cap, &hellip;)</dt><dd>never wait longer than the cap</dd>
+      <dt>random.uniform(0, &hellip;)</dt><dd>spreads clients out so they do not retry together</dd>
+    </dl>
+    <p class="result"><b>So:</b> retry at one layer only. A 5-deep call stack with 3 retries per layer multiplies load on the bottom service by 3<sup>5</sup> = 243&times;. Cap retries (e.g. at 10% of baseline traffic).</p>
+  </div>
+  <p><b>Load shedding</b>: under overload, servers do less useful work (thread contention, GC, context switches). Returning 503 at the door for the excess keeps <b>goodput</b> (useful completed work) up for the requests you accept.</p>
+  <div class="tbl"><table>
+    <tr><th>DR tier (AWS)</th><th>RPO (data you may lose)</th><th>RTO (time to recover)</th><th>Cost</th></tr>
+    <tr><td>Backup / restore</td><td>Hours</td><td>Under 24 h</td><td>Lowest</td></tr>
+    <tr><td>Pilot light</td><td>Tens of minutes</td><td>Tens of minutes</td><td>Low</td></tr>
+    <tr><td>Warm standby</td><td>Seconds</td><td>Minutes</td><td>Moderate</td></tr>
+    <tr><td>Multi-site active/active</td><td>Near zero</td><td>Near zero</td><td>Highest</td></tr>
+  </table></div>
+  <p><b>Chaos engineering</b>: Netflix announced Chaos Monkey in 2011, randomly killing production EC2 instances during business hours so engineers had to write code that survives losing one. It grew into the Simian Army (Latency Monkey, Chaos Gorilla for losing a whole AZ). AWS Fault Injection Service and Gremlin sell the same idea today. HLD Arena&rsquo;s crash waves are this idea applied to your design.</p>
+
+  <h3>Real example: CrowdStrike, 19 July 2024</h3>
+  <p>At 04:09 UTC CrowdStrike pushed Channel File 291 to its Falcon agent on Windows machines worldwide. A config update caused an out-of-bounds memory read in the kernel-mode sensor and a blue screen. About 8.5 million Windows devices crashed (under 1% of all Windows devices, per Microsoft); 5,078 flights were cancelled (4.6% of scheduled); Delta cancelled 7,000+ flights over 5 days, reporting $500M in losses and 1.3 million passengers affected; Parametrix estimated about $5.4 billion in direct losses for the top 500 US companies excluding Microsoft. The update was reverted at 05:27 UTC, 78 minutes later, but machines already boot-looping needed manual repair (safe mode, delete the <code>.sys</code> file, often a BitLocker recovery key). Every victim had redundant servers, AZs and clouds; none of it mattered, because all shared one failure domain: the update pipeline, with no staged rollout and no customer control over timing. The file had passed validation because of a bug in the content validator, which parsed it differently from the sensor. CrowdStrike committed to staged rollouts, customer control of update timing and better validation. <b>Fix correlation before buying redundancy.</b></p>
+  <div class="tbl"><table>
+    <tr><th>Topology</th><th>Gain</th><th>Cost</th><th>Best when</th></tr>
+    <tr><td>Active-passive (incl. hot standby)</td><td>Simple, single-writer consistency; RTO seconds&ndash;minutes</td><td>Idle capacity; failover blip</td><td>Primary SQL; payments, trading, ticketing</td></tr>
+    <tr><td>Active-active, one region</td><td>No waste, instant absorb, no blip</td><td>Write coordination; eventual reads or quorum cost</td><td>Stateless tiers, eventually consistent stores; default request path</td></tr>
+    <tr><td>Multi-region active-active</td><td>Survives region loss; local latency</td><td>Cross-region write coordination; bigger bill</td><td>Global critical services (DynamoDB Global Tables: 99.999%)</td></tr>
+  </table></div>
+  <p>Pick the target (SLO) from user impact first, then the topology that can hit it. A tighter SLO without a topology change just burns budget faster; a topology change without an SLO reason wastes money.</p>
+
+  <h3>Practice: the payment API after an incident</h3>
+  <p>Exercise: merchants are promised 99.95% monthly (about 22 minutes/month). A bad config pushed to all regions at once caused a 15-minute outage. Proposal: <b>SLI</b> = share of <code>POST /v1/charges</code> returning 2xx within 800 ms, 1-minute buckets (slow-but-successful is not success). <b>SLO</b> = 99.97% over 28 days, tighter than the SLA: 40,320 &times; 0.0003 = <b>12.1 minutes</b> of budget against the contract&rsquo;s ~20, an 8-minute buffer. <b>Policy</b>: budget healthy &rarr; ship and experiment; half spent &rarr; freeze features, SRE review on all PRs; exhausted &rarr; freeze non-critical work. <b>Changes</b>: staged config rollout (1% &rarr; 10% &rarr; 50% &rarr; 100% over an hour with automatic rollback on SLI regression), per-region blast-radius isolation, one-click revert (MTTR 15 &rarr; 3&ndash;4 minutes), and a circuit-breaker fallback to &ldquo;accept and retry later&rdquo;. Not done: adding a region &mdash; more copies do not help against a correlated config bug. And check dependencies: three serial services at 99.9% cap you at 99.7%, so 99.95% needs better dependencies or parallel redundancy inside each hop.</p>
+  <div class="note careful"><span class="k">Availability pitfalls</span><ul><li>Multiplying &ldquo;independent&rdquo; availabilities for correlated parts (shared config, control plane, pipeline).</li><li>Thundering-herd retries right after recovery: use full jitter; cap retries.</li><li>Global config push with no staged rollout (CrowdStrike, Facebook).</li><li>Never testing failover: standbys rot; run monthly drills.</li><li>An SLO tighter than users care about (99.999% for a business-hours tool).</li><li>Confusing topology changes with SLO changes.</li></ul></div>
+</section>
+
+
+<section class="chapter" id="numbers-and-estimation--ch9" style="--hue:var(--c10)">
+  <div class="ch-head"><div class="ch-num">09</div><div class="ch-label">How much</div><h2>Back-of-the-envelope estimation, step by step</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The constants to memorise: powers of 2, seconds per day/month/year, population anchors</li><li>The pipeline: DAU &rarr; QPS &rarr; peak &rarr; bandwidth and storage</li><li>Peak multipliers by service type</li><li>Storage multipliers (replication, indexes, backups) and object sizes</li><li>Bandwidth, bits vs bytes, egress cost; memory, cache and thread sizing</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/core-fundamentals/back-of-envelope-estimation/#powers-of-ten-you-must-memorize">Read · HLD 1.4 Powers of ten</a><a class="watch" href="https://hld.handbook.academy/curriculum/core-fundamentals/back-of-envelope-estimation/#qps-estimation">Read · HLD 1.4 QPS</a><a class="watch" href="https://hld.handbook.academy/curriculum/core-fundamentals/back-of-envelope-estimation/#storage-estimation">Read · HLD 1.4 Storage</a></div>
+
+  <h3>Constants to memorise</h3>
+  <div class="tbl"><table>
+    <tr><th>Power</th><th>Exact bytes</th><th>Decimal approx</th><th>Unit</th></tr>
+    <tr><td>2<sup>10</sup></td><td>1,024</td><td>10<sup>3</sup></td><td>KB</td></tr>
+    <tr><td>2<sup>20</sup></td><td>1,048,576</td><td>10<sup>6</sup></td><td>MB</td></tr>
+    <tr><td>2<sup>30</sup></td><td>~10<sup>9</sup></td><td>10<sup>9</sup></td><td>GB</td></tr>
+    <tr><td>2<sup>40</sup></td><td>~10<sup>12</sup></td><td>10<sup>12</sup></td><td>TB</td></tr>
+    <tr><td>2<sup>50</sup></td><td>~10<sup>15</sup></td><td>10<sup>15</sup></td><td>PB</td></tr>
+  </table></div>
+  <ul>
+    <li><b>1 day</b> = 86,400 s &rarr; use <b>10<sup>5</sup></b> (15% error, always fine).</li>
+    <li><b>1 month</b> = 2.6M s &rarr; use <b>2.5 &times; 10<sup>6</sup></b>.</li>
+    <li><b>1 year</b> = 31.5M s &rarr; use <b>3 &times; 10<sup>7</sup></b>.</li>
+    <li>People: world 8 billion; smartphone users 5 billion; Facebook DAU 2.1 billion; YouTube MAU 2.7 billion; WhatsApp messages 100 billion/day (2024).</li>
+  </ul>
+
+  <h3>The pipeline</h3>
+  <figure class="figure">
+    <svg viewBox="0 0 690 200" role="img" aria-label="Pipeline: DAU times requests per user per day, divide by ten to the five, gives average QPS, times peak multiplier gives peak QPS, which feeds bandwidth equals peak QPS times payload and storage equals writes per day times size times retention">
+      <defs><marker id="nae7" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="40" width="80" height="50" rx="10" class="d-fill"/><text x="50" y="70" text-anchor="middle" class="d-tw">DAU</text>
+      <rect x="110" y="40" width="110" height="50" rx="10" class="d-box"/><text x="165" y="62" text-anchor="middle" class="d-t">&times; requests</text><text x="165" y="80" text-anchor="middle" class="d-t">per user/day</text>
+      <rect x="240" y="40" width="100" height="50" rx="10" class="d-box"/><text x="290" y="62" text-anchor="middle" class="d-t">&divide; 10<tspan baseline-shift="super" font-size="10">5</tspan></text><text x="290" y="80" text-anchor="middle" class="d-ts">s per day</text>
+      <rect x="360" y="40" width="100" height="50" rx="10" class="d-soft"/><text x="410" y="70" text-anchor="middle" class="d-tb">Avg QPS</text>
+      <rect x="480" y="40" width="90" height="50" rx="10" class="d-box"/><text x="525" y="62" text-anchor="middle" class="d-t">&times; peak</text><text x="525" y="80" text-anchor="middle" class="d-ts">2&ndash;10&times;</text>
+      <rect x="590" y="40" width="90" height="50" rx="10" class="d-soft"/><text x="635" y="70" text-anchor="middle" class="d-tb">Peak QPS</text>
+      <rect x="380" y="135" width="140" height="50" rx="10" class="d-box"/><text x="450" y="157" text-anchor="middle" class="d-tb">Bandwidth</text><text x="450" y="175" text-anchor="middle" class="d-ts">peak QPS &times; payload</text>
+      <rect x="540" y="135" width="145" height="50" rx="10" class="d-box"/><text x="612" y="157" text-anchor="middle" class="d-tb">Storage</text><text x="612" y="175" text-anchor="middle" class="d-ts">writes/day &times; size &times; days</text>
+      <line x1="90" y1="65" x2="108" y2="65" class="d-line" marker-end="url(#nae7)"/>
+      <line x1="220" y1="65" x2="238" y2="65" class="d-line" marker-end="url(#nae7)"/>
+      <line x1="340" y1="65" x2="358" y2="65" class="d-line" marker-end="url(#nae7)"/>
+      <line x1="460" y1="65" x2="478" y2="65" class="d-line" marker-end="url(#nae7)"/>
+      <line x1="570" y1="65" x2="588" y2="65" class="d-line" marker-end="url(#nae7)"/>
+      <line x1="620" y1="90" x2="470" y2="133" class="d-line" marker-end="url(#nae7)"/>
+      <line x1="635" y1="90" x2="620" y2="133" class="d-line" marker-end="url(#nae7)"/>
+    </svg>
+    <figcaption>Every estimate walks this path. The three multipliers people under-count are peak, replication and retention.</figcaption>
+  </figure>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>The QPS formula, then a worked check against Twitter&rsquo;s published 2013 numbers (150M DAU, ~300K timeline reads/s, ~6K writes/s).</p>
+    <div class="code"><pre><code>avg_QPS  = DAU x requests_per_user_per_day / 10^5
+peak_QPS = avg_QPS x peak_multiplier
+
+Write check: 400M tweets/day / 10^5 = 4,000 TPS avg
+Peak write:  4,000 x 2.5 = 10,000 TPS   (reported range 6K-12K)
+Read check:  150M x 200 reads/day / 10^5 = 300,000 QPS  (matches)</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>10^5</dt><dd>86,400 seconds rounded up to 100,000</dd>
+      <dt>peak_multiplier</dt><dd>how much busier the busiest moment is than the average (table below)</dd>
+      <dt>300,000 / 6,000</dt><dd>a 50:1 read-to-write ratio, the number that pushed Twitter toward precomputed timelines</dd>
+    </dl>
+    <p class="result"><b>So:</b> another quick one &mdash; 500M DAU &times; 20 requests/day &divide; 10<sup>5</sup> = 100,000 QPS average, 500,000 at 5&times; peak.</p>
+  </div>
+  <div class="tbl"><table>
+    <tr><th>Service type</th><th>Peak &divide; average</th><th>Evidence</th></tr>
+    <tr><td>Global consumer, always on</td><td>2&ndash;3&times;</td><td>Twitter&rsquo;s daily pattern</td></tr>
+    <tr><td>Regional consumer (one time zone)</td><td>3&ndash;5&times;</td><td>Shopify BFCM 2024: 4.7M RPS at the edge</td></tr>
+    <tr><td>B2B (business hours)</td><td>5&ndash;10&times;</td><td>Monday 9&ndash;11 am spike</td></tr>
+    <tr><td>Event-driven (sport, elections)</td><td>10&ndash;30&times;</td><td>Super Bowl ~10&times; network traffic; elections 20&ndash;50&times; for news sites; World Cup 2014 peak 618K tweets/minute</td></tr>
+  </table></div>
+  <p>Not sure? Use <b>5&times;</b>: it sits in the middle (the geometric mean) of the 2&ndash;10&times; range and rarely gets you in trouble.</p>
+
+  <h3>Storage</h3>
+  <p><code>storage = records/day &times; bytes/record &times; retention days &times; replication factor &times; 1.3 (indexes)</code>, then backups on top. The multipliers people forget:</p>
+  <ul>
+    <li><b>Replication factor</b>: 3&times; is normal for Cassandra, ScyllaDB, DynamoDB, HDFS.</li>
+    <li><b>Index overhead</b>: 1.3&ndash;1.5&times; for secondary indexes, bloom filters, tombstones.</li>
+    <li><b>Backups</b>: 2&ndash;5&times; the primary store, depending on retention.</li>
+  </ul>
+  <figure class="figure">
+    <svg viewBox="0 0 690 220" role="img" aria-label="Multiplier stack example: 100 TB raw per day becomes 300 TB with 3 times replication, 390 TB with 1.3 times indexes, 780 to 1950 TB with 2 to 5 times backups">
+      <text x="10" y="22" class="d-th">EXAMPLE: 100 TB/DAY OF RAW MESSAGES (BAR LENGTH = SIZE)</text>
+      <text x="10" y="60" class="d-t">Raw</text><rect x="150" y="45" width="26" height="22" rx="4" class="d-fill"/><text x="184" y="61" class="d-tm">100 TB</text>
+      <text x="10" y="100" class="d-t">&times; 3 replication</text><rect x="150" y="85" width="78" height="22" rx="4" class="d-fill"/><text x="236" y="101" class="d-tm">300 TB</text>
+      <text x="10" y="140" class="d-t">&times; 1.3 indexes</text><rect x="150" y="125" width="101" height="22" rx="4" class="d-fill"/><text x="259" y="141" class="d-tm">390 TB</text>
+      <text x="10" y="180" class="d-t">&times; 2&ndash;5 backups</text><rect x="150" y="165" width="203" height="22" rx="4" class="d-soft"/><rect x="353" y="165" width="304" height="22" rx="4" class="d-box"/><text x="360" y="181" class="d-tm">780 TB &hellip; 1,950 TB</text>
+      <text x="345" y="212" text-anchor="middle" class="d-ts">Missing one multiplier under-counts by 2&ndash;5&times;; missing two puts you off by an order of magnitude.</text>
+    </svg>
+    <figcaption>The multiplier stack. For request volume the matching multiplier is the 3&ndash;5&times; peak factor.</figcaption>
+  </figure>
+  <p>Discord shows every multiplier: trillions of messages, migrated to ScyllaDB with RF = 3 on 72 nodes of 9 TB each: 72 &times; 9 = <b>~650 TB</b> of replicated message data.</p>
+  <div class="tbl"><table>
+    <tr><th>Object</th><th>Typical size</th><th>Notes</th></tr>
+    <tr><td>Tweet / short message</td><td>200 B &ndash; 1 KB</td><td>Text, metadata, pointers</td></tr>
+    <tr><td>Chat message (WhatsApp)</td><td>~1 KB</td><td>E2E-encrypted payload</td></tr>
+    <tr><td>User profile row</td><td>1 &ndash; 5 KB</td><td>Name, email, prefs, avatar URL</td></tr>
+    <tr><td>GPS ping</td><td>50 B</td><td>lat, lng, timestamp, trip_id</td></tr>
+    <tr><td>Photo metadata</td><td>5 &ndash; 10 KB</td><td>EXIF, tags, permissions</td></tr>
+    <tr><td>Photo file (compressed)</td><td>2 &ndash; 5 MB</td><td>JPEG / WebP</td></tr>
+    <tr><td>1 minute of 720p video</td><td>10 &ndash; 15 MB</td><td>H.264</td></tr>
+  </table></div>
+
+  <h3>Bandwidth</h3>
+  <p><code>bandwidth = peak QPS &times; average payload</code>. The unit trap: <b>1 Gbps = 125 MB/s, not 1 GB/s</b> (divide bits by 8). Network people use bits, storage people bytes; mixing them is an 8&times; error. 10 Gbps = 1.25 GB/s.</p>
+  <p><b>Egress cost</b> (AWS us-east-1, 2025): first 100 GB/month free, then $0.09/GB for the next 10 TB, tiering down to $0.05/GB above 150 TB. Cross-AZ traffic costs $0.01/GB each way, which adds up fast between microservices. Example: 7 MB/s sustained is 7 &times; 2.6M s &asymp; 18 TB/month; priced at no more than $0.09/GB that is at most 18,000 at ~$0.09/GB for the first 10 TB plus a lower tier after, roughly $1,500/month.times; $0.09 at ~$0.09/GB for the first 10 TB plus a lower tier after, roughly $1,500/month.asymp; $1,600/month, a little less after the tier discounts.</p>
+  <p><b>YouTube sanity check:</b> 2.7B MAU, about 1B daily viewers, 30 min/day each at 2 Mbps. Viewing minutes per day: 1B &times; 30 = 30B; a day has 1,440 minutes, so average concurrent streams = 30B &divide; 1,440 &asymp; <b>20M</b>. At 3&times; peak, 60M &times; 2 Mbps = <b>120 Tbps</b> of egress &mdash; which is why Google&rsquo;s edge serves from 100+ metro cache locations plus many more peering PoPs. A <a href="#blocks-traffic">CDN</a> is not optional at that size.</p>
+
+  <h3>Memory, cache and CPU sizing</h3>
+  <ul>
+    <li><b>Redis per-key overhead</b>: 50&ndash;100 bytes of metadata per key beyond the value. 10M small keys &times; 50&ndash;100 B = 500 MB&ndash;1 GB of overhead before any data. Hash encoding (listpack) for small collections saves up to 10&times;, typically 5&times;.</li>
+    <li><b>Cache size</b>: working set &times; 1.2 is the usual LRU target. If evictions exceed 1%, add memory or reduce key count. Example: 20M hot keys &times; (500 B value + 80 B overhead) = 11.6 GB &times; 1.2 &asymp; 14 GB.</li>
+    <li><b>Threads</b>: CPU-bound work, one per core. I/O-bound, 2&ndash;4&times; cores, or <code>cores &times; (1 + wait &divide; compute)</code>: 8 cores, 40 ms waiting and 10 ms computing per request &rarr; 8 &times; (1 + 4) = 40 threads.</li>
+    <li><b>Populations</b>: MAU is usually 3&ndash;5&times; DAU; peak concurrent users are 1&ndash;10% of DAU.</li>
+    <li><b>CDN hit rate</b>: static content 90%+; personalised feeds ~0%. Assume 0% for dynamic APIs unless you have a per-user caching story.</li>
+  </ul>
+  <div class="note interview"><span class="k">Interview angle</span><p>The estimate&rsquo;s job is to pick the architecture <em>class</em> (one server, a sharded cluster, a multi-region fleet), not to write a purchase order. Say the number, say what it implies (&ldquo;7 MB/s is trivial; storage of 10 TB fits a sharded Postgres&rdquo;), and move on. Even a 60-second pass beats designing blind.</p></div>
+</section>
+
+
+<section class="chapter" id="numbers-and-estimation--ch10" style="--hue:var(--c11)">
+  <div class="ch-head"><div class="ch-num">10</div><div class="ch-label">Worked examples</div><h2>Twitter&rsquo;s timeline and a WhatsApp-sized estimate</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>How 2013 Twitter&rsquo;s numbers forced a hybrid fan-out design</li><li>A full storage, bandwidth and server-count estimate for 100 billion messages a day</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/core-fundamentals/back-of-envelope-estimation/#real-world-example">Read · HLD 1.4 Twitter example</a><a class="watch" href="https://hld.handbook.academy/curriculum/core-fundamentals/back-of-envelope-estimation/#exercise">Read · HLD 1.4 WhatsApp exercise</a></div>
+
+  <h3>Twitter, 2013</h3>
+  <p>From Raffi Krikorian&rsquo;s QCon talk and the HighScalability write-up: 150M DAU, 400M tweets/day, 300K QPS timeline reads vs 6K writes, a 22 MB/s firehose of all public tweets, and 30 billion home-timeline deliveries a day.</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Storage and fan-out estimates that explain Twitter&rsquo;s architecture.</p>
+    <div class="code"><pre><code>Storage
+  Tweets/day:        400M = 4 x 10^8
+  Bytes/tweet:       ~1 KB (280 chars + metadata + media pointers)
+  Raw/day:           4 x 10^8 x 10^3 = 4 x 10^11 B = 400 GB/day
+  Per year:          400 GB x 365 = 146 TB/year
+  Replicated (3x):   ~450 TB/year
+  Indexes (1.3x):    ~585 TB/year -&gt; round to 600 TB/year
+
+Fan-out (the hard part)
+  Avg followers:     ~200 (median far lower; celebrities skew it)
+  Writes per tweet:  200 Redis list inserts
+  Per day:           400M x 200 = 80 billion inserts
+  Per second:        80B / 10^5 = 800K Redis writes/s</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>Redis timeline</dt><dd>each user&rsquo;s cached timeline holds 800 entries of 12 bytes (8-byte tweet ID + 4-byte flags) = 9,600 bytes &asymp; 9.6 KB per user</dd>
+      <dt>800K writes/s</dt><dd>enormous on its own; a single celebrity with 20M followers turns one tweet into 20M inserts</dd>
+    </dl>
+    <p class="result"><b>So:</b> delivery to 1M followers took about 3.5 s at p50, and queues for celebrity tweets backed up badly. The maths forced the design below.</p>
+  </div>
+  <figure class="figure">
+    <svg viewBox="0 0 680 270" role="img" aria-label="Incoming tweet: if poster has over 20 million followers, fan out on read and merge at read time; otherwise fan out on write into each follower's Redis timeline; both lead to the reader fetching a prebuilt timeline">
+      <defs><marker id="nae8" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="260" y="10" width="160" height="40" rx="10" class="d-box"/><text x="340" y="35" text-anchor="middle" class="d-tb">Incoming tweet</text>
+      <rect x="240" y="75" width="200" height="44" rx="10" class="d-soft"/><text x="340" y="102" text-anchor="middle" class="d-t">Poster has 20M+ followers?</text>
+      <rect x="20" y="145" width="270" height="56" rx="10" class="d-box"/><text x="155" y="168" text-anchor="middle" class="d-tb">Fan-out on write</text><text x="155" y="188" text-anchor="middle" class="d-ts">insert into each follower&rsquo;s Redis list</text>
+      <rect x="390" y="145" width="270" height="56" rx="10" class="d-box"/><text x="525" y="168" text-anchor="middle" class="d-tb">Fan-out on read</text><text x="525" y="188" text-anchor="middle" class="d-ts">merge celebrity tweets at read time</text>
+      <rect x="230" y="220" width="220" height="44" rx="10" class="d-fill"/><text x="340" y="247" text-anchor="middle" class="d-tw">Reader: prebuilt timeline</text>
+      <line x1="340" y1="50" x2="340" y2="73" class="d-line" marker-end="url(#nae8)"/>
+      <line x1="280" y1="119" x2="200" y2="143" class="d-line" marker-end="url(#nae8)"/><text x="215" y="128" class="d-tm">no</text>
+      <line x1="400" y1="119" x2="480" y2="143" class="d-line" marker-end="url(#nae8)"/><text x="452" y="128" class="d-tm">yes</text>
+      <line x1="155" y1="201" x2="260" y2="222" class="d-line" marker-end="url(#nae8)"/>
+      <line x1="525" y1="201" x2="420" y2="222" class="d-line" marker-end="url(#nae8)"/>
+    </svg>
+    <figcaption>Write amplification for normal users buys O(1) reads; celebrities switch to read-time merge. Only users active in the last 30 days get cached timelines.</figcaption>
+  </figure>
+  <p>The &ldquo;fail whale&rdquo; era traced to celebrity fan-out (replies arriving before the original tweet because the fan-out queue had not drained); the 2014 move to read-time merge for top accounts was the fix the estimate predicted. Peak check: the 2014 World Cup final hit 618,725 tweets per minute, about 1.8&times; the ~342K/minute daily average (~5,700/s). The full design is in <a href="#news-feed">Design a news feed</a>.</p>
+
+  <h3>Exercise: WhatsApp scale</h3>
+  <p>3 billion MAU, 100 billion messages a day, 1 KB per message. Estimate storage, bandwidth and storage nodes.</p>
+  <ol class="steps">
+    <li><b>QPS.</b> 10<sup>11</sup> &divide; 10<sup>5</sup> = <b>1M messages/s</b> average; 3M at 3&times; peak. Sanity check: 100B &divide; 86,400 = 1.16M/s; our 1M is within 15%.</li>
+    <li><b>Daily storage.</b> 10<sup>11</sup> &times; 1 KB = 10<sup>14</sup> B = 100 TB raw; &times; 3 = 300 TB; &times; 1.3 = 390 TB &asymp; <b>400 TB/day</b>.</li>
+    <li><b>Yearly.</b> 400 TB &times; 365 = 146 PB &asymp; 150 PB/year; 5 years = 750 PB = 0.75 EB.</li>
+    <li><b>Bandwidth.</b> Ingress 3M/s &times; 1 KB = 3 GB/s = <b>24 Gbps</b> peak. Egress assuming each message is read 1.5&times; (groups): 3M &times; 1.5 &times; 1 KB = 4.5 GB/s = 36 Gbps. Total ~60 Gbps, spread over regions.</li>
+    <li><b>Storage nodes</b> at 8 TB usable each: 400 TB/day &divide; 8 = 50 new nodes <em>per day</em>; a year of hot data = 150 PB &divide; 8 TB &asymp; 18,750 nodes.</li>
+  </ol>
+  <p>That is enormous, which is the point: <b>retention is the real decision</b>. WhatsApp deletes end-to-end-encrypted messages after delivery. With 30-day retention: 400 TB &times; 30 = 12 PB &divide; 8 TB = <b>1,500 nodes</b>. The design implications: 1M+ writes/s needs a write-optimised LSM store (Cassandra, ScyllaDB); 60 Gbps is manageable across 5+ regions; server count swings 12&times; with retention policy. See <a href="#chat-system">Design a chat system</a>.</p>
+</section>
+
+
+<section class="chapter" id="numbers-and-estimation--ch11" style="--hue:var(--c12)">
+  <div class="ch-head"><div class="ch-num">11</div><div class="ch-label">Avoid these</div><h2>Common mistakes with numbers</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Every numeric pitfall from the four readings, with the fix</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/core-fundamentals/back-of-envelope-estimation/#common-pitfalls">Read · HLD 1.4 Pitfalls</a><a class="watch" href="https://hld.handbook.academy/curriculum/core-fundamentals/latency-and-throughput/#common-pitfalls">Read · HLD 1.1 Pitfalls</a></div>
+  <div class="tbl"><table>
+    <tr><th>Mistake</th><th>Why it hurts</th><th>Fix</th></tr>
+    <tr><td>Peak = average</td><td>Dividing by 86,400 gives the average; peaks are 2&ndash;10&times; higher</td><td>Always multiply by a peak factor (5&times; if unsure)</td></tr>
+    <tr><td>Forgetting replication</td><td>Storage 3&times; too low</td><td>RF = 3 for Cassandra, HDFS, DynamoDB</td></tr>
+    <tr><td>Forgetting indexes and backups</td><td>Indexes add 30&ndash;50%; backups 2&ndash;5&times;. 100 TB raw is 130&ndash;150 TB on disk before backups</td><td>Apply the whole multiplier stack</td></tr>
+    <tr><td>Mbps vs MB/s</td><td>8&times; error</td><td>Write the unit every time; 10 Gbps = 1.25 GB/s</td></tr>
+    <tr><td>Uniform traffic assumed</td><td>Real traffic is Zipf-shaped: one celebrity tweet to 20M timelines; one Discord @everyone hammers one partition</td><td>Design for the hot key, not the average key</td></tr>
+    <tr><td>CDN hit rate on dynamic APIs</td><td>Personalised responses cache at ~0%</td><td>Assume 0% unless you have a per-user cache story</td></tr>
+    <tr><td>MAU vs DAU vs concurrent</td><td>Order-of-magnitude errors</td><td>MAU &asymp; 3&ndash;5&times; DAU; concurrent &asymp; 1&ndash;10% of DAU</td></tr>
+    <tr><td>Skipping estimation</td><td>Wrong architecture class costs engineer-quarters</td><td>Always do at least a 60-second pass</td></tr>
+    <tr><td>Reporting only the mean</td><td>&ldquo;50 ms average&rdquo; hides a 2 s p99</td><td>Report p50 and p99 together</td></tr>
+    <tr><td>Benchmarks with coordinated omission</td><td>p99 100&ndash;35,000&times; too optimistic</td><td><code>wrk2</code>, HdrHistogram correction</td></tr>
+    <tr><td>Ignoring p99.9 on fan-out</td><td>20-way fan-out: 18% of requests hit a slow backend</td><td>Hedge, make calls optional, fan out less</td></tr>
+    <tr><td>Timeouts set at p99</td><td>A stalled dependency burns threads for the whole p99</td><td>Set timeouts from the latency budget, working back from the user</td></tr>
+    <tr><td>Retry storms</td><td>3 retries &times; 5 layers = 243&times; load</td><td>Retry at one layer, full jitter, retry budgets</td></tr>
+    <tr><td>Averaging percentiles across servers</td><td>Mathematically meaningless</td><td>Aggregate histogram buckets (below)</td></tr>
+    <tr><td>Replicas for a write bottleneck; premature sharding; sticky sessions</td><td>Wrong lever, months lost, broken sessions</td><td>Follow the roadmap in Chapter 3</td></tr>
+    <tr><td>Multiplying availabilities of correlated parts</td><td>Real availability lower than the maths</td><td>Map shared failure domains; staged rollouts</td></tr>
+  </table></div>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>The right and wrong way to get a fleet-wide p95 in Prometheus.</p>
+    <div class="code"><pre><code># WRONG: averages per-instance quantiles -&gt; meaningless number
+avg(http_request_duration_seconds{quantile="0.95"})
+
+# RIGHT: sum the histogram buckets, then compute the quantile
+histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket[5m])))</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>quantile="0.95"</dt><dd>a summary metric: each server computed its own p95; these cannot be combined</dd>
+      <dt>_bucket, le</dt><dd>histogram counters per latency bucket (&ldquo;less than or equal&rdquo;); counts <em>can</em> be added across servers</dd>
+      <dt>rate(&hellip;[5m])</dt><dd>per-second rate over the last 5 minutes</dd>
+    </dl>
+    <p class="result"><b>So:</b> use histograms whenever you need percentiles across more than one machine.</p>
+  </div>
+</section>
+
+
+<section class="chapter" id="numbers-and-estimation--ch12" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">12</div><div class="ch-label">Practice</div><h2>Using these numbers on HLD Arena</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Turning an Arena test case&rsquo;s pass criteria into budgets</li><li>Sizing with Little&rsquo;s Law, utilisation headroom and N+1</li><li>Planning for the hidden burst, hot-key and crash phases, and the cost cap</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://www.hldarena.com/rules">Read · HLD Arena rules</a><a class="watch" href="https://www.hldarena.com/problems/url-shortener">Practice · HLD-201</a></div>
+
+  <p><a href="#how-to-approach--ch13">Lesson 1, Chapter 13</a> explained how HLD Arena grades: a write-up check plus a simulator running 3 sample and 4 hidden test cases, each with a workload (read/write RPS, key skew, chaos fault) and pass criteria (p99, availability), plus a monthly cost cap. Every number in a case maps to a chapter of this lesson. Here is the HLD-201 URL shortener worked through. Its spec gives an SLO of p99 &le; 45 ms and &ge; 99.5% availability, a $3,100 monthly cap, and three sample cases: a smoke test (2,000 read + 180 write RPS, p99 &le; 90 ms), a baseline (32,000 + 1,800 RPS, p99 &le; 45 ms) and a budget gate (same load, cost &le; $3,100). We size for the baseline, because the smoke test is easy once the baseline passes.</p>
+  <div class="arena"><span class="k">HLD Arena · HLD-201 · sample case 2</span>
+    <p>Read 32,000 RPS · Write 1,800 RPS · Normal production skew · No fault · 20 s · Pass: p99 &le; 45 ms, availability &ge; 99.5%. Case 3 repeats this load and adds: estimated cluster + egress cost &le; $3,100/month.</p>
+  </div>
+  <ol class="steps">
+    <li><b>Availability budget</b> (Chapter 7). 99.5% over a 30-day month = 0.005 &times; 43,200 = 216 minutes. Per test case it is even more concrete: 33,800 RPS &times; 20 s = 676,000 requests, so at most 0.005 &times; 676,000 = <b>3,380 failed requests</b> (if the simulator counts per request, which is our reading of the rules).</li>
+    <li><b>Latency budget</b> (Chapters 4 and 6). A redirect is a serial chain, and serial hops add up. With an Edge CDN in front and assumed per-hop p99s: client &rarr; CDN 10 ms, CDN &rarr; origin 15, load balancer 1, service 2, cache 2 = <b>30 ms</b> on a cache hit; a cache miss adds a 10 ms database read = 40 ms. Both fit under 45 ms, but only just: case 1&rsquo;s 90 ms hid how tight this is. A single cross-region call (~150 ms round trip) would break the target three times over. And remember what p99 means: if more than 1% of requests take the slow path, the slow path <i>is</i> your p99, so the cache miss rate matters as much as the hop list.</li>
+    <li><b>Concurrency</b> (Chapter 5). Assume (labelled) the CDN answers 60% of reads, so origin sees 32,000 &times; 0.4 + 1,800 = 14,600 RPS. Little&rsquo;s Law: 14,600 &times; 0.030 s &asymp; <b>438 requests in flight</b> across the fleet; with 9 services, ~49 each. If 3% of origin reads miss the cache: 384 reads/s &times; 0.010 s &asymp; 4 busy database connections, so a small pool per node is plenty.</li>
+    <li><b>Headroom</b> (Chapter 5). Keep each node well below 80% busy, because queueing explodes past it. With an <i>assumed</i> 5,000 RPS per medium service node, planned at 60% = 3,000 usable: 14,600 &divide; 3,000 = 4.9 &rarr; 5 nodes, +1 for N+1 = 6. The burst phase sends ~20,000 RPS to origin (assumed 85% CDN hits on 100,000 reads, plus 5,000 writes) &rarr; 7 nodes, and it lasts only 20 s, too short for new machines to boot, so the lesson runs 9.</li>
+    <li><b>Redundancy</b> (Chapter 8). With 3 copies of each row and writes needing 2 (W = 2), reads needing 1 (R = 1), and each node up an assumed 99%: reads fail only if all 3 copies are down, 1 &minus; 0.01<sup>3</sup> = 99.9999%; writes need 2 of 3, 99.97%. Now test it against the crash phase: if a single-primary shard took writes at 300/s and needed 20 s to fail over, it would lose 300 &times; 20 = 6,000 writes, more than the 3,380 allowed. That one multiplication tells you to choose a store with no single primary, or one that fails over in a few seconds.</li>
+    <li><b>Cost</b> (Chapter 9). Case 3 checks the cluster against $3,100 using the rules&rsquo; price table: component unit prices &times; counts, &times; 1.05 for multi-AZ with redundancy, plus egress at $32 per 10K average RPS behind a CDN. For HLD-201 the lesson&rsquo;s design comes to about $2,540 a month, so the budget forces a lean design but not a weak one.</li>
+  </ol>
+  <h3>Planning for the hidden cases</h3>
+  <p>The spec names the three 20-second phases of each 60-second run: steady redirects, a <b>viral link spike at 105,000 RPS</b>, and a <b>primary storage node crash</b>. Which hidden case (#4&ndash;#7) stresses which phase is not published; the plan below is <i>inferred</i>:</p>
+  <ul>
+    <li><b>Burst.</b> Peak over baseline is 105,000 &divide; 33,800 &asymp; 3.1&times; (Chapter 9&rsquo;s peak multiplier, given to you). Without a CDN that would be 105,000 &divide; 3,000 usable RPS = 35 nodes; with one it is ~7&ndash;9. Auto-scaling is the other lever, which the cost rules price as a 25% burst pool.</li>
+    <li><b>Hot key.</b> Heavy Zipfian skew sends most reads to a few viral codes (Chapter 11). A single cache shard would take the whole load; an Edge CDN caching the redirect absorbs it closer to users, and also lowers egress cost ($32 instead of $55 per 10K RPS).</li>
+    <li><b>Storage node crash.</b> N+1 per tier and multi-AZ (Chapter 8), and the failover arithmetic from step 5. A cache crash must fall back to the database without a stampede; keep the database able to absorb the full miss traffic for a short time.</li>
+    <li><b>Working set.</b> The spec&rsquo;s 24 GB of hot mappings is your cache size. A cache node includes 8 GB in the cost rules, so 24 GB means extra RAM ($3/GB) or more nodes.</li>
+    <li><b>Cost.</b> Each extra node, replica or region shows up directly in the cost formula (multi-region is 2.35&times;). The &ldquo;is the nine worth it?&rdquo; question from Chapter 7 becomes literal.</li>
+  </ul>
+  <p>The full HLD-201 solution, with sizing for every case and phase, a cost table and the latency budget, is in <a href="#url-shortener">Design a URL shortener</a>.</p>
+</section>
+
+
+<section class="chapter" id="numbers-and-estimation--ch13" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">13</div><div class="ch-label">Next steps</div><h2>Where you&rsquo;ll use this</h2></div>
+  <ul>
+    <li><b>Next:</b> <a href="#blocks-traffic">Building blocks 1: traffic and caching</a> &mdash; load balancers, gateways, CDNs and caches, the tools of read scaling.</li>
+    <li><a href="#blocks-data">Building blocks 2: storing data</a> &mdash; replication, sharding, consistency and CAP, the tools of write scaling.</li>
+    <li><a href="#blocks-async">Building blocks 3: async, real-time and files</a> &mdash; queues, batching, rate limiting and idempotent retries.</li>
+    <li>Every design lesson opens with an estimates chapter built on Chapter 9. Good first ones: <a href="#url-shortener">URL shortener</a> (read-heavy, cache hit rate), <a href="#rate-limiter">rate limiter</a> (latency budget on every request), <a href="#unique-id-generator">unique ID generator</a> (throughput per node).</li>
+    <li>Fan-out and tail latency: <a href="#news-feed">news feed</a>, <a href="#search-engine">web search engine</a>. Availability and failover: <a href="#key-value-store">key-value store</a>, <a href="#payment-system">payment system</a>. Bandwidth at scale: <a href="#video-streaming">video platform</a>.</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="numbers-and-estimation--timeline" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">A</div><div class="ch-label">Appendix</div><h2>Sources, part by part</h2></div>
+  <p>Every reading used for this page, section by section, with where each part is covered here. Handbook text is CC BY-SA 4.0 and is paraphrased throughout.</p>
+  <div class="vtools"><span>5 readings · 0 videos</span></div>
+  <div class="vids">
+
+  <details class="vdet" style="--hue:var(--c2)">
+    <summary><span class="vnum">1</span><span class="vtitle"><b>1.0 Scalability: Growing a System Without Breaking It</b><small>HLD Handbook · core-fundamentals · reading</small></span></summary>
+    <div class="vbody">
+      <p>Vertical vs horizontal scaling, stateless design, read vs write scaling, the staged roadmap, when not to scale, and Figma&rsquo;s path to sharding.</p>
+      <p class="vk">Key takeaways</p>
+      <ul><li>Start vertical; statelessness makes horizontal cheap</li><li>Read and write scaling use different tools</li><li>Profile first, shard last</li></ul>
+      <div class="tbl"><table><tr><th>Section</th><th>What it covers</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/core-fundamentals/scalability/#intuition">Intuition</a></td><td>Coffee-shop baristas</td><td><a href="#numbers-and-estimation--ch2">Ch 2</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/core-fundamentals/scalability/#vertical-vs-horizontal-scaling">Vertical vs horizontal</a></td><td>Stack Overflow, 896 vCPU ceiling, three ceilings</td><td><a href="#numbers-and-estimation--ch2">Ch 2</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/core-fundamentals/scalability/#stateless-vs-stateful-services">Stateless vs stateful</a></td><td>Twelve-Factor, Deployment vs StatefulSet, moving state out</td><td><a href="#numbers-and-estimation--ch2">Ch 2</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/core-fundamentals/scalability/#read-scaling-vs-write-scaling">Read vs write scaling</a></td><td>Replicas, caches, CDNs, CQRS; sharding, batching, LSM</td><td><a href="#numbers-and-estimation--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/core-fundamentals/scalability/#the-scaling-roadmap">The scaling roadmap</a></td><td>Six stages; Shopify pods; Notion; decision flowchart</td><td><a href="#numbers-and-estimation--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/core-fundamentals/scalability/#when-scaling-is-the-wrong-answer">When scaling is wrong</a></td><td>Query, algorithm, access pattern, load shedding, cloud bill</td><td><a href="#numbers-and-estimation--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/core-fundamentals/scalability/#real-world-example">Real-world example</a></td><td>Figma 2020&ndash;2023</td><td><a href="#numbers-and-estimation--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/core-fundamentals/scalability/#trade-offs">Trade-offs, pitfalls, exercise</a></td><td>Levers table; five pitfalls; B2B SaaS roadmap</td><td><a href="#numbers-and-estimation--ch3">Ch 3</a>, <a href="#numbers-and-estimation--ch11">Ch 11</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+
+  <details class="vdet" style="--hue:var(--c5)">
+    <summary><span class="vnum">2</span><span class="vtitle"><b>1.1 Latency and Throughput</b><small>HLD Handbook · core-fundamentals · reading</small></span></summary>
+    <div class="vbody">
+      <p>Latency vs throughput, percentiles, coordinated omission, Little&rsquo;s Law, the latency hierarchy, throughput patterns, Amdahl and USL, and Google&rsquo;s hedged requests.</p>
+      <p class="vk">Key takeaways</p>
+      <ul><li>Measure percentiles; the mean lies</li><li>L = &lambda;W sizes pools; utilisation past 80% explodes queues</li><li>Hedging compresses the tail with ~2% extra load</li></ul>
+      <div class="tbl"><table><tr><th>Section</th><th>What it covers</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/core-fundamentals/latency-and-throughput/#latency-vs-throughput-and-where-the-queue-lives">Latency vs throughput</a></td><td>Definitions, Google and Amazon business cases</td><td><a href="#numbers-and-estimation--ch4">Ch 4</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/core-fundamentals/latency-and-throughput/#percentiles-not-averages">Percentiles</a></td><td>p50&ndash;p99.9; fan-out 1 &minus; 0.99<sup>N</sup></td><td><a href="#numbers-and-estimation--ch4">Ch 4</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/core-fundamentals/latency-and-throughput/#coordinated-omission">Coordinated omission</a></td><td>Detection and mitigation</td><td><a href="#numbers-and-estimation--ch4">Ch 4</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/core-fundamentals/latency-and-throughput/#littles-law-and-queueing">Little&rsquo;s Law and queueing</a></td><td>Pool sizing, utilisation curve</td><td><a href="#numbers-and-estimation--ch5">Ch 5</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/core-fundamentals/latency-and-throughput/#the-latency-hierarchy">The latency hierarchy</a></td><td>Dean&rsquo;s table, rules of thumb, NVMe</td><td><a href="#numbers-and-estimation--ch6">Ch 6</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/core-fundamentals/latency-and-throughput/#throughput-patterns">Throughput patterns</a></td><td>Batching, pipelining, zero-copy, Amdahl, USL</td><td><a href="#numbers-and-estimation--ch5">Ch 5</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/core-fundamentals/latency-and-throughput/#real-world-example">Real-world example</a></td><td>Hedged/tied requests, DynamoDB</td><td><a href="#numbers-and-estimation--ch5">Ch 5</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/core-fundamentals/latency-and-throughput/#trade-offs">Trade-offs, pitfalls, exercise</a></td><td>Symptom-to-lever table; six pitfalls; dashboard exercise</td><td><a href="#numbers-and-estimation--ch5">Ch 5</a>, <a href="#numbers-and-estimation--ch11">Ch 11</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+
+  <details class="vdet" style="--hue:var(--c8)">
+    <summary><span class="vnum">3</span><span class="vtitle"><b>1.2 Availability and Reliability</b><small>HLD Handbook · core-fundamentals · reading</small></span></summary>
+    <div class="vbody">
+      <p>Availability vs reliability vs durability, nines, SLI/SLO/SLA and burn rates, redundancy and failure domains, dependency maths, failure modes, recovery patterns, and CrowdStrike 2024.</p>
+      <p class="vk">Key takeaways</p>
+      <ul><li>Each nine costs much more; derive targets from user impact</li><li>Serial multiplies availability; parallel multiplies failure</li><li>Correlated failures defeat redundancy</li></ul>
+      <div class="tbl"><table><tr><th>Section</th><th>What it covers</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/core-fundamentals/availability-and-reliability/#availability-vs-reliability">Availability vs reliability</a></td><td>Definitions, request-based SLIs, S3 durability</td><td><a href="#numbers-and-estimation--ch7">Ch 7</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/core-fundamentals/availability-and-reliability/#the-nines">The nines</a></td><td>Table, tiers, cost of a nine</td><td><a href="#numbers-and-estimation--ch7">Ch 7</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/core-fundamentals/availability-and-reliability/#sli-slo-sla-and-error-budgets">SLI, SLO, SLA, error budgets</a></td><td>Budget maths, burn-rate alerts</td><td><a href="#numbers-and-estimation--ch7">Ch 7</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/core-fundamentals/availability-and-reliability/#redundancy-and-failure-domains">Redundancy and failure domains</a></td><td>Active-passive, active-active, domains</td><td><a href="#numbers-and-estimation--ch8">Ch 8</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/core-fundamentals/availability-and-reliability/#dependency-math">Dependency math</a></td><td>Serial and parallel formulas</td><td><a href="#numbers-and-estimation--ch8">Ch 8</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/core-fundamentals/availability-and-reliability/#failure-modes">Failure modes</a></td><td>Disks, networks, humans</td><td><a href="#numbers-and-estimation--ch8">Ch 8</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/core-fundamentals/availability-and-reliability/#availability-and-recovery-patterns">Recovery patterns</a></td><td>Circuit breaker, jitter, load shedding, DR tiers, chaos</td><td><a href="#numbers-and-estimation--ch8">Ch 8</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/core-fundamentals/availability-and-reliability/#real-world-example">Real-world example</a></td><td>CrowdStrike 2024</td><td><a href="#numbers-and-estimation--ch8">Ch 8</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/core-fundamentals/availability-and-reliability/#trade-offs">Trade-offs, pitfalls, exercise</a></td><td>Topology table; six pitfalls; payment API SLO</td><td><a href="#numbers-and-estimation--ch8">Ch 8</a>, <a href="#numbers-and-estimation--ch11">Ch 11</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+
+  <details class="vdet" style="--hue:var(--c10)">
+    <summary><span class="vnum">4</span><span class="vtitle"><b>1.4 Back-of-the-Envelope Estimation</b><small>HLD Handbook · core-fundamentals · reading</small></span></summary>
+    <div class="vbody">
+      <p>Constants, the latency anchors, QPS with peak multipliers, storage multipliers, bandwidth and egress, memory/CPU sizing, Twitter 2013 and a WhatsApp exercise.</p>
+      <p class="vk">Key takeaways</p>
+      <ul><li>Order of magnitude in three minutes</li><li>Always apply peak, replication, index and backup multipliers</li><li>Bits vs bytes is an 8&times; error</li></ul>
+      <div class="tbl"><table><tr><th>Section</th><th>What it covers</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/core-fundamentals/back-of-envelope-estimation/#intuition">Intuition</a></td><td>Fermi problems, rounding error</td><td><a href="#numbers-and-estimation--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/core-fundamentals/back-of-envelope-estimation/#powers-of-ten-you-must-memorize">Powers of ten</a></td><td>Powers of 2, time constants, population anchors</td><td><a href="#numbers-and-estimation--ch9">Ch 9</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/core-fundamentals/back-of-envelope-estimation/#the-latency-hierarchy">The latency hierarchy</a></td><td>Six anchors</td><td><a href="#numbers-and-estimation--ch6">Ch 6</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/core-fundamentals/back-of-envelope-estimation/#qps-estimation">QPS estimation</a></td><td>Formula, peak table, Twitter check</td><td><a href="#numbers-and-estimation--ch9">Ch 9</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/core-fundamentals/back-of-envelope-estimation/#storage-estimation">Storage estimation</a></td><td>Multipliers, Discord, object sizes</td><td><a href="#numbers-and-estimation--ch9">Ch 9</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/core-fundamentals/back-of-envelope-estimation/#bandwidth-estimation">Bandwidth estimation</a></td><td>Bits vs bytes, egress pricing, YouTube</td><td><a href="#numbers-and-estimation--ch9">Ch 9</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/core-fundamentals/back-of-envelope-estimation/#memory-and-cpu-sizing">Memory and CPU sizing</a></td><td>Redis overhead, cache rule, threads, multiplier stack</td><td><a href="#numbers-and-estimation--ch9">Ch 9</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/core-fundamentals/back-of-envelope-estimation/#real-world-example">Real-world example</a></td><td>Twitter timeline fan-out</td><td><a href="#numbers-and-estimation--ch10">Ch 10</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/core-fundamentals/back-of-envelope-estimation/#common-pitfalls">Pitfalls and exercise</a></td><td>Nine pitfalls; WhatsApp estimate</td><td><a href="#numbers-and-estimation--ch10">Ch 10</a>, <a href="#numbers-and-estimation--ch11">Ch 11</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+
+  <details class="vdet" style="--hue:var(--c1)">
+    <summary><span class="vnum">5</span><span class="vtitle"><b>HLD-201 spec and HLD Arena rules</b><small>HLD Arena · public problem and rules pages</small></span></summary>
+    <div class="vbody">
+      <p>Used only as a worked example of turning pass criteria into budgets. The paid editorial was not read.</p>
+      <div class="tbl"><table><tr><th>Item</th><th>Content</th><th>Where on this page</th></tr>
+        <tr><td>Sample cases 1&ndash;3</td><td>2,000 / 180 RPS, uniform, p99 &le; 90 ms; 32,000 / 1,800 RPS, production skew, p99 &le; 45 ms; same load with a $3,100/month cost audit; all &ge; 99.5%</td><td><a href="#numbers-and-estimation--ch12">Ch 12</a></td></tr>
+        <tr><td>Scale specs</td><td>Peak 100,000 / 5,000 RPS (105K), 24 GB hot working set, heavy Zipfian skew</td><td><a href="#numbers-and-estimation--ch12">Ch 12</a></td></tr>
+        <tr><td>Waves</td><td>Rules: baseline, hot-key skew, burst, queue saturation, AZ/node crash. HLD-201: steady, 105K viral spike, primary storage node crash</td><td><a href="#numbers-and-estimation--ch12">Ch 12</a></td></tr>
+        <tr><td>Cost rules</td><td>Auto-scaling +25%, multi-region 2.35&times;, egress per 10K RPS</td><td><a href="#numbers-and-estimation--ch12">Ch 12</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+  </div>
+</section>
+
+
+<section class="chapter" id="numbers-and-estimation--words" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">B</div><div class="ch-label">Appendix</div><h2>Word list</h2></div>
+  <dl class="glossary">
+    <dt>Active-active / active-passive</dt><dd>All copies serve at once / one serves while standbys wait.</dd>
+    <dt>Amdahl&rsquo;s Law</dt><dd>Speedup is capped by the part that cannot run in parallel.</dd>
+    <dt>Availability</dt><dd>Share of time or requests answered successfully.</dd>
+    <dt>Bandwidth</dt><dd>Maximum a link can carry; throughput is what you actually get.</dd>
+    <dt>Batching</dt><dd>Grouping many items into one call to raise throughput at some latency cost.</dd>
+    <dt>Burn rate</dt><dd>How fast the error budget is being spent relative to its window.</dd>
+    <dt>Circuit breaker</dt><dd>Stops calling a failing dependency; CLOSED, OPEN, HALF_OPEN.</dd>
+    <dt>Coordinated omission</dt><dd>A load-test error that hides stalls and makes percentiles look too good.</dd>
+    <dt>Correlated failure</dt><dd>Many parts failing together from one shared cause.</dd>
+    <dt>DAU / MAU</dt><dd>Daily / monthly active users.</dd>
+    <dt>Durability</dt><dd>The chance stored data survives.</dd>
+    <dt>Egress</dt><dd>Data leaving a cloud network; usually billed per GB.</dd>
+    <dt>Error budget</dt><dd>1 &minus; SLO: allowed failure in a window.</dd>
+    <dt>Failure domain</dt><dd>A set of parts that can fail together (AZ, region, pipeline).</dd>
+    <dt>Fan-out</dt><dd>One request calling many backends.</dd>
+    <dt>Goodput</dt><dd>Useful completed work, excluding failed or timed-out requests.</dd>
+    <dt>Hedged request</dt><dd>A backup request sent to another replica after the p95 time.</dd>
+    <dt>Horizontal / vertical scaling</dt><dd>More machines / a bigger machine.</dd>
+    <dt>Jitter</dt><dd>Randomness added to retry delays so clients do not retry together.</dd>
+    <dt>Latency</dt><dd>Time for one request, start to finish.</dd>
+    <dt>Little&rsquo;s Law</dt><dd>L = &lambda; &times; W: in-flight = arrival rate &times; time in system.</dd>
+    <dt>Load shedding</dt><dd>Rejecting excess requests early to protect the rest.</dd>
+    <dt>MTBF / MTTR</dt><dd>Mean time between failures / to recover.</dd>
+    <dt>Peak multiplier</dt><dd>Busiest-moment traffic divided by average traffic.</dd>
+    <dt>Percentile (p50, p99)</dt><dd>The latency that 50% / 99% of requests beat.</dd>
+    <dt>Replication factor</dt><dd>How many copies of each piece of data are stored.</dd>
+    <dt>RPO / RTO</dt><dd>How much data you may lose / how long recovery may take.</dd>
+    <dt>Sharding</dt><dd>Splitting data across nodes by a key.</dd>
+    <dt>SLI / SLO / SLA</dt><dd>Measurement / internal target / contract with penalties.</dd>
+    <dt>Stateless / stateful</dt><dd>Keeps no client data between requests / owns some state.</dd>
+    <dt>Throughput</dt><dd>Completed work per second (QPS, RPS).</dd>
+    <dt>USL</dt><dd>Universal Scalability Law: adds contention and coherency costs; past N<sub>max</sub> more nodes hurt.</dd>
+    <dt>Utilisation (&rho;)</dt><dd>Arrival rate divided by service rate; how busy a server is.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="numbers-and-estimation--quiz" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">C</div><div class="ch-label">Appendix</div><h2>Check yourself</h2></div>
+  <details class="q"><summary>Why do read replicas not fix a write bottleneck?</summary><div><p>Every write still goes through the primary, which then streams it to each replica; more replicas add primary overhead without adding write capacity. Use sharding or batching.</p></div></details>
+  <details class="q"><summary>Name three ceilings of vertical scaling.</summary><div><p>Physical (largest AWS instance ~896 vCPUs), blast radius (one machine = one failure domain), and deploy risk; plus a per-vCPU price premium at the top.</p></div></details>
+  <details class="q"><summary>A page makes 50 parallel calls, each with p99 = 500 ms. Chance of hitting at least one slow call?</summary><div><p>1 &minus; 0.99<sup>50</sup> = 0.395, about 40%.</p></div></details>
+  <details class="q"><summary>1,000 QPS at 50 ms latency: how many requests are in flight?</summary><div><p>L = 1,000 &times; 0.05 = 50. Size the pool at 50 plus headroom.</p></div></details>
+  <details class="q"><summary>Why is 95% utilisation so much worse than 80%?</summary><div><p>Queue depth &rho;/(1 &minus; &rho;) is 4 at 80% and 19 at 95%, about 5&times; more queueing and a much worse tail.</p></div></details>
+  <details class="q"><summary>How do you detect coordinated omission in a load test?</summary><div><p>Pause the system with <code>kill -STOP</code> for a few seconds mid-run. If reported p99 does not change, the tester has CO.</p></div></details>
+  <details class="q"><summary>How much slower is a data-centre round trip than a RAM access?</summary><div><p>500 &micro;s &divide; 100 ns = 5,000&times;.</p></div></details>
+  <details class="q"><summary>Three services at 99.9% in series: system availability and yearly downtime?</summary><div><p>0.999<sup>3</sup> = 99.7%; 8,760 &times; 0.003 = 26.28 hours/year.</p></div></details>
+  <details class="q"><summary>SLO 99.9% over 28 days: how many minutes of error budget?</summary><div><p>40,320 &times; 0.001 = 40.32 minutes.</p></div></details>
+  <details class="q"><summary>Why did CrowdStrike&rsquo;s customers&rsquo; redundancy not help?</summary><div><p>The failure was correlated: every machine got the same file at the same moment from one update pipeline with no staged rollout.</p></div></details>
+  <details class="q"><summary>500M DAU, 20 requests each per day: average and peak QPS?</summary><div><p>500M &times; 20 &divide; 10<sup>5</sup> = 100,000 average; 500,000 at 5&times; peak.</p></div></details>
+  <details class="q"><summary>100B messages/day at 1 KB with RF 3 and 1.3&times; indexes: daily storage?</summary><div><p>100 TB raw &times; 3 = 300 TB &times; 1.3 = 390 TB/day.</p></div></details>
+  <details class="q"><summary>What is 10 Gbps in bytes per second?</summary><div><p>10 &divide; 8 = 1.25 GB/s.</p></div></details>
+  <details class="q"><summary>Why can you not average p95 values across Prometheus instances?</summary><div><p>Per-instance quantiles cannot be combined. Sum histogram buckets and use <code>histogram_quantile()</code>.</p></div></details>
+</section>
+
+
+<section class="chapter" id="numbers-and-estimation--refs" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">D</div><div class="ch-label">Appendix</div><h2>References</h2></div>
+  <ol class="refs">
+    <li><a href="https://hld.handbook.academy/curriculum/core-fundamentals/scalability/">1.0 Scalability: Growing a System Without Breaking It</a><small>HLD Handbook · CC BY-SA 4.0 · chapters 2, 3</small></li>
+    <li><a href="https://hld.handbook.academy/curriculum/core-fundamentals/latency-and-throughput/">1.1 Latency and Throughput</a><small>HLD Handbook · CC BY-SA 4.0 · chapters 4, 5, 6</small></li>
+    <li><a href="https://hld.handbook.academy/curriculum/core-fundamentals/availability-and-reliability/">1.2 Availability and Reliability</a><small>HLD Handbook · CC BY-SA 4.0 · chapters 7, 8</small></li>
+    <li><a href="https://hld.handbook.academy/curriculum/core-fundamentals/back-of-envelope-estimation/">1.4 Back-of-the-Envelope Estimation</a><small>HLD Handbook · CC BY-SA 4.0 · chapters 1, 6, 9, 10</small></li>
+    <li><a href="https://www.hldarena.com/problems/url-shortener">HLD-201 High-Throughput URL Shortener &amp; Redirector</a><small>HLD Arena · problem statement · chapter 12</small></li>
+    <li><a href="https://www.hldarena.com/rules">HLD Arena rules</a><small>HLD Arena · wave types and cost rules · chapter 12</small></li>
+    <li><a href="https://research.google/pubs/the-tail-at-scale/">The Tail at Scale</a><small>Dean and Barroso, CACM 2013 · cited by HLD 1.1</small></li>
+    <li><a href="https://colin-scott.github.io/personal_website/research/interactive_latency.html">Latency Numbers Every Programmer Should Know (interactive)</a><small>Colin Scott · cited by HLD 1.1, 1.4</small></li>
+    <li><a href="http://brooker.co.za/blog/2018/06/20/littles-law">Telling Stories About Little&rsquo;s Law</a><small>Marc Brooker · cited by HLD 1.1</small></li>
+    <li><a href="https://www.infoq.com/presentations/latency-pitfalls/">How NOT to Measure Latency</a><small>Gil Tene · cited by HLD 1.1</small></li>
+    <li><a href="https://prometheus.io/docs/practices/histograms/">Histograms and summaries</a><small>Prometheus docs · cited by HLD 1.1</small></li>
+    <li><a href="https://sre.google/sre-book/embracing-risk/">Embracing Risk</a><small>Google SRE Book · cited by HLD 1.2</small></li>
+    <li><a href="https://sre.google/workbook/alerting-on-slos/">Alerting on SLOs</a><small>Google SRE Workbook · cited by HLD 1.2</small></li>
+    <li><a href="https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/">Exponential Backoff and Jitter</a><small>Marc Brooker, AWS · cited by HLD 1.2</small></li>
+    <li><a href="https://aws.amazon.com/builders-library/using-load-shedding-to-avoid-overload/">Using Load Shedding to Avoid Overload</a><small>David Yanacek, AWS Builders&rsquo; Library · cited by HLD 1.0, 1.2</small></li>
+    <li><a href="https://docs.aws.amazon.com/whitepapers/latest/disaster-recovery-workloads-on-aws/disaster-recovery-options-in-the-cloud.html">Disaster Recovery Options in the Cloud</a><small>AWS whitepaper · cited by HLD 1.2</small></li>
+    <li><a href="https://en.wikipedia.org/wiki/2024_CrowdStrike-related_IT_outages">2024 CrowdStrike-related IT outages</a><small>Wikipedia · cited by HLD 1.2</small></li>
+    <li><a href="https://www.figma.com/blog/how-figmas-databases-team-lived-to-tell-the-scale/">How Figma&rsquo;s Databases Team Lived to Tell the Scale</a><small>Sammy Steele, Figma · cited by HLD 1.0</small></li>
+    <li><a href="https://12factor.net/processes">The Twelve-Factor App: Processes</a><small>Adam Wiggins · cited by HLD 1.0</small></li>
+    <li><a href="https://nickcraver.com/blog/2016/02/17/stack-overflow-the-architecture-2016-edition/">Stack Overflow: The Architecture, 2016 Edition</a><small>Nick Craver · cited by HLD 1.0</small></li>
+    <li><a href="https://www.infoq.com/presentations/twitter-timeline-scalability/">Timelines at Scale</a><small>Raffi Krikorian, InfoQ · cited by HLD 1.4</small></li>
+    <li><a href="https://discord.com/blog/how-discord-stores-trillions-of-messages">How Discord Stores Trillions of Messages</a><small>Bo Ingram, Discord · cited by HLD 1.0, 1.4</small></li>
+  </ol>
+</section>
+<p class="origin">Notes made from the readings listed under References (HLD Handbook chapters 1.0, 1.1, 1.2 and 1.4, CC BY-SA 4.0, paraphrased; and HLD Arena&rsquo;s public problem and rules pages), written for complete beginners. All credit for the original material goes to its authors.</p>
+</main>
+</html>

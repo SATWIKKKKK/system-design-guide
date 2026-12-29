@@ -1,0 +1,1714 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Design a hotel / rental booking system</title>
+<!-- Loaded into ../index.html. Adapted from https://coderraj07.github.io/system-design-notes/commerce/hotel-reservation.html by coderraj07, CC BY-SA 4.0 -->
+<main>
+
+
+<section class="chapter" id="hotel-reservation--ch1" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">01</div><div class="ch-label">The problem</div><h2>What a booking system does, and why it is hard</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What the product does and who uses it</li><li>The read/write imbalance: about 100 searches per booking</li><li>Three ways hotel inventory differs from concert tickets</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/hotel-reservation/#intuition">Read · HLD 8.28 Intuition</a></div>
+
+  <p>A <b>hotel reservation system</b> lets a guest find a place to stay and reserve it for some nights. Booking.com and Expedia list hotels; Airbnb lists homes and rooms (<b>vacation rentals</b>). The product looks like a calendar app: create a room, mark dates free, let guests book.</p>
+  <p>At ten hotels that works. At Booking.com scale it does not. Booking.com lists about <b>28 million</b> places to stay. Across the Booking Holdings brands, guests book roughly <b>3 million room nights a day</b> (338 million in the first quarter of 2026 alone). A <b>room night</b> is one room for one night.</p>
+  <p>The hard part is the <b>read/write imbalance</b>. For every booking there are roughly <b>100 searches</b>. A guest types &ldquo;Paris, 3 nights, under $200&rdquo; and expects ranked results in under half a second, filtered by place, dates, price and amenities across millions of properties. That search cannot touch the booking database or the database melts. But the booking that follows must guarantee the same physical room is never sold twice for the same night, even when 50 people click &ldquo;Reserve&rdquo; on a viral listing in the same second.</p>
+
+  <div class="story"><p>Think of a big public library. Thousands of people browse the catalogue on screens all day; the catalogue might be a few seconds out of date, and nobody minds. But when you go to the desk to borrow a book for <i>two weeks</i>, the librarian checks the real shelf record, and marks those two weeks as yours in one stroke. If someone else already has the book for days 10&ndash;14 of your two weeks, you do not get days 1&ndash;9; you get &ldquo;sorry, pick other dates&rdquo;. Browsing is cheap and a bit stale. Borrowing is strict and covers a whole date range at once.</p></div>
+
+  <h3>The key idea: split search from booking</h3>
+  <p>Separate the two paths completely. <b>Search</b> reads from a denormalised search index (Elasticsearch) that tolerates seconds of staleness. <b>Booking</b> writes to PostgreSQL with an <b>exclusion constraint</b> that makes overlapping stays impossible. The two share only a <b>CDC</b> pipeline (change data capture) that copies every inventory change from the database to the search index.</p>
+
+  <h3>How hotel inventory differs from concert tickets</h3>
+  <p>In <a href="#ticketing-system">the ticketing lesson</a>, each seat is one atomic thing with zero tolerance for double-selling. Hotels add three twists:</p>
+  <ol class="steps">
+    <li><b>A booking covers a date range.</b> A 3-night stay must reserve 3 nights together. Getting 2 of them is useless.</li>
+    <li><b>Overbooking is intentional.</b> 1&ndash;5% of guests do not show up, so hotels deliberately sell a few more rooms than they have.</li>
+    <li><b>Payment is authorise now, capture later.</b> The card is checked and the money is reserved at booking, but taken at check-in or check-out. For online customer-initiated card payments, that reservation lasts only about <b>7 days</b>.</li>
+  </ol>
+  <div class="note key"><span class="k">Remember this</span><p>Strong consistency lives exactly where <b>money and uniqueness meet</b>: the inventory row at commit time. Everything else (search, prices on the results page, emails, analytics) can be eventually consistent. The same principle as ticketing, but the strict check is a <b>date-range overlap test</b> instead of a single-key lock.</p></div>
+</section>
+
+
+<section class="chapter" id="hotel-reservation--ch2" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">02</div><div class="ch-label">Vocabulary</div><h2>Words you need first</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The terms used in every later chapter, each in plain words</li><li>Links to foundations lessons for each building block</li></ul></div>
+
+  <div class="tbl"><table>
+    <tr><th>Term</th><th>Plain meaning</th><th>Learn more</th></tr>
+    <tr><td><b>Room night</b></td><td>One room for one night. A 3-night stay is 3 room nights.</td><td>Ch 4</td></tr>
+    <tr><td><b>Allotment</b></td><td>How many rooms of a type a hotel offers for one night (e.g. 20 doubles on 1 June).</td><td>Ch 16</td></tr>
+    <tr><td><b>Date range</b> / <code>DATERANGE</code></td><td>A start date and an end date stored as one value. PostgreSQL has a built-in type for it.</td><td>Ch 6</td></tr>
+    <tr><td><b>Half-open range</b> <code>[ )</code></td><td>Includes the first day, excludes the last. Check-out day is free for the next guest.</td><td>Ch 6</td></tr>
+    <tr><td><b>Exclusion constraint</b></td><td>A database rule: &ldquo;no two rows may have the same room <i>and</i> overlapping dates&rdquo;.</td><td>Ch 8</td></tr>
+    <tr><td><b>GiST index</b></td><td>A PostgreSQL index type that can answer &ldquo;does this range overlap anything?&rdquo; quickly.</td><td>Ch 8</td></tr>
+    <tr><td><b>Overbooking</b></td><td>Selling a few more rooms than exist, on purpose, because some guests never arrive.</td><td>Ch 9</td></tr>
+    <tr><td><b>Walk</b></td><td>Moving an overbooked guest to another hotel, at the hotel&rsquo;s cost.</td><td>Ch 9</td></tr>
+    <tr><td><b>Authorise / capture</b></td><td>Authorise: the bank reserves the money on the card. Capture: actually take it.</td><td>Ch 10</td></tr>
+    <tr><td><b>Saga</b></td><td>A multi-step process where each step has a matching undo (compensation).</td><td>Ch 10, <a href="#ticketing-system">ticketing</a></td></tr>
+    <tr><td><b>CDC</b> (change data capture)</td><td>Reading the database&rsquo;s change log and turning each change into an event.</td><td>Ch 11, <a href="#message-queue">message queue</a></td></tr>
+    <tr><td><b>Search index</b> (Elasticsearch)</td><td>A database built for fast filtering and ranking across many fields.</td><td>Ch 11</td></tr>
+    <tr><td><b>Re-check-on-book</b></td><td>Always confirm availability in the real database before booking, never trust search results.</td><td>Ch 11</td></tr>
+    <tr><td><b>S2 cell / geohash</b></td><td>Ways to cut the map into numbered tiles so &ldquo;what is near here?&rdquo; becomes a lookup.</td><td>Ch 12, <a href="#blocks-async">geo-indexing</a></td></tr>
+    <tr><td><b>Cache</b>, <b>replication</b>, <b>sharding</b></td><td>A fast memory copy; copies on several machines; splitting data across machines by a key.</td><td><a href="#blocks-traffic">Caching</a>, <a href="#blocks-data">Storing data</a></td></tr>
+    <tr><td><b>Idempotency key</b></td><td>A request id that makes retries safe: the booking happens once.</td><td><a href="#blocks-async">Idempotency</a></td></tr>
+    <tr><td><b>Channel manager</b></td><td>Software that keeps one hotel&rsquo;s availability in sync across many booking sites.</td><td>Ch 13</td></tr>
+  </table></div>
+  <div class="story"><p>A <b>half-open range</b> is how a hotel thinks: &ldquo;1 June to 4 June&rdquo; means you sleep there the nights of 1, 2 and 3 June, and leave on the morning of the 4th. The room is free for a new guest arriving on the 4th, after housekeeping.</p></div>
+</section>
+
+
+<section class="chapter" id="hotel-reservation--ch3" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">03</div><div class="ch-label">Requirements</div><h2>What we must build, and what we will not</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Seven clarifying questions with assumed answers</li><li>Functional and non-functional requirements, plus what HLD-302 and HLD-312 add</li><li>Out of scope</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/hotel-reservation/#requirements">Read · HLD 8.28 Requirements</a></div>
+
+  <div class="tbl"><table>
+    <tr><th>Question</th><th>Assumed answer</th><th>Why it matters</th></tr>
+    <tr><td>Aggregator or a single hotel chain?</td><td>Aggregator (Booking.com-style), with authoritative inventory from 1M+ properties</td><td>Many suppliers; inventory sync becomes a concern (Ch 13)</td></tr>
+    <tr><td>Instant confirmation or hotel approval?</td><td>Instant, once payment authorisation succeeds</td><td>The booking path must be strict and fast</td></tr>
+    <tr><td>Cancellation model?</td><td>Configurable per property: free, non-refundable, tiered</td><td>Refund amount is computed from a policy</td></tr>
+    <tr><td>When is the card charged?</td><td>Authorise at booking, capture at check-in/check-out; &ldquo;pay at hotel&rdquo; supported</td><td>Authorisations expire (Ch 10)</td></tr>
+    <tr><td>Multi-room and group bookings?</td><td>Out of scope for v1: one room per booking</td><td>Keeps the transaction small</td></tr>
+    <tr><td>Data residency?</td><td>EU and US primaries; GDPR applies to personal data</td><td>Where guest data may live</td></tr>
+    <tr><td>Overbooking allowed?</td><td>Yes. Hotels typically overbook 2&ndash;10% to offset no-shows (1&ndash;5%) and late cancellations</td><td>The &ldquo;never double-book&rdquo; rule applies to physical rooms, not the type-level pool</td></tr>
+  </table></div>
+
+  <h3>Functional requirements</h3>
+  <ul>
+    <li><b>Search</b> by location, dates, guests, price and amenities, with ranked results.</li>
+    <li><b>View</b> a property with real-time per-night availability.</li>
+    <li><b>Reserve</b> a room type for a date range with instant confirmation.</li>
+    <li><b>Pay</b> through a payment provider (PSP): authorise on booking, capture on check-in.</li>
+    <li><b>Cancel or modify</b>, with the refund computed from the property&rsquo;s policy.</li>
+    <li><b>Notify</b>: confirmation, reminders, check-in instructions.</li>
+  </ul>
+  <div class="arena"><span class="k">HLD Arena adds (two problems)</span>
+    <p><b>HLD-302</b> (hotel inventory): FR-1 <code>GET /hotels/{hotel_id}/rooms</code> for check-in/out dates; FR-2 <code>POST /hotels/{hotel_id}/book</code> atomically decrements the allotment across all requested nights, with idempotency; FR-3 <code>DELETE /hotels/{hotel_id}/rooms</code> releases cancelled or expired holds atomically and refreshes cached availability immediately; FR-4 RPO = 0 and zero overbooking when a primary database node crashes.</p>
+    <p><b>HLD-312</b> (vacation rentals): FR-1 <code>GET /listings/search?cell={s2_cell}&amp;checkin=...</code> filters available listings in a geo cell and date range; FR-2 <code>POST /listings/{listing_id}/book</code> atomically locks <code>(listing_id, night_date)</code> rows; FR-3 <code>DELETE /listings/search/{listing_id}</code> releases cancelled or expired holds and refreshes cached availability immediately; FR-4 never double-book overlapping stays or lose confirmed bookings in a primary crash.</p>
+    <p>Solved in <a href="#hotel-reservation--ch16">Chapter 16</a> and <a href="#hotel-reservation--ch17">Chapter 17</a>.</p>
+  </div>
+
+  <h3>Non-functional requirements</h3>
+  <div class="tbl"><table>
+    <tr><th>Quality</th><th>Target</th><th>Plain meaning</th></tr>
+    <tr><td>Load</td><td>10M rooms in 1M properties; 85K search QPS; 1.7K booking QPS (peak 8.5K)</td><td>Search is ~50&times; bookings</td></tr>
+    <tr><td>Latency</td><td>Search p99 &lt; 500 ms; booking confirmation p99 &lt; 3 s</td><td>Booking may be slower: it talks to the bank</td></tr>
+    <tr><td>Availability</td><td>99.99% booking path; 99.9% search path</td><td>Booking down at most ~4.3 min/month; search ~43 min</td></tr>
+    <tr><td>Consistency</td><td>Eventual for search (up to 30 s lag); strong for inventory commits</td><td>Search may be stale; booking never is</td></tr>
+    <tr><td>Durability</td><td>Zero double-booking; availability cache may lag but booking always re-checks</td><td>The database is the referee</td></tr>
+  </table></div>
+  <p>Note the unusual choice: the <b>booking</b> path has the higher availability target (99.99%) than search (99.9%). Lost bookings are lost money; a slow search page is merely annoying.</p>
+
+  <h3>Out of scope</h3>
+  <ul>
+    <li>Multi-room and group bookings (v1).</li>
+    <li>Revenue-management algorithms that set prices and overbooking levels (we only store their outputs).</li>
+    <li>Building our own card processing (see <a href="#payment-system">Design a payment system</a>).</li>
+    <li>Reviews, messaging between hosts and guests, and loyalty programmes beyond a sketch (Ch 18).</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="hotel-reservation--ch4" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">04</div><div class="ch-label">Estimates</div><h2>Back-of-the-envelope numbers, worked</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Room nights, booking rate and search rate, worked</li><li>Availability index size, cache size and yearly storage</li><li>Where the handbook&rsquo;s numbers come from, and where they are design targets</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/hotel-reservation/#capacity-estimation">Read · HLD 8.28 Capacity</a><a class="watch" href="#numbers-and-estimation">Foundations · estimation</a></div>
+
+  <div class="tbl"><table>
+    <tr><th>Metric</th><th>Value</th><th>Worked derivation</th></tr>
+    <tr><td>Listings</td><td>28M</td><td>Booking.com scale (given)</td></tr>
+    <tr><td>Room nights per day</td><td>~3,000,000</td><td>338M nights in Q1 2026 &divide; 90 days = 3.76M; the handbook rounds to ~3M</td></tr>
+    <tr><td>Booking rate (average)</td><td>~35/s</td><td>3,000,000 &divide; 86,400 s = 34.7</td></tr>
+    <tr><td>Booking rate (peak)</td><td>~300/s</td><td>~8&times; average for weekend and holiday surges: 35 &times; 8 = 280</td></tr>
+    <tr><td>Search QPS (average)</td><td>85,000</td><td>Design target from a ~100 : 1 browse-to-book ratio (single-brand slice)</td></tr>
+    <tr><td>Search QPS (peak)</td><td>250,000</td><td>3&times; average at peak hours: 85,000 &times; 3 = 255,000</td></tr>
+    <tr><td>Availability index</td><td>730 GB</td><td>10M rooms &times; 365 days &times; 200 B = 3.65B entries &times; 200 B = 730 GB</td></tr>
+    <tr><td>Redis cache (180 days)</td><td>110 GB</td><td>Hot properties only, next 6 months (see note)</td></tr>
+    <tr><td>Reservations per year</td><td>~1.1B</td><td>3M/day &times; 365 = 1.095B (Booking Holdings-wide)</td></tr>
+    <tr><td>Storage per year</td><td>~1.1 TB</td><td>1.1B &times; ~1 KB per reservation</td></tr>
+  </table></div>
+
+  <h3>Reading the numbers carefully</h3>
+  <ul>
+    <li><b>The 85K search figure is a target, not a derivation.</b> 35 bookings/s &times; 100 would give only 3,500 searches/s. The extra comes from page views, map pans, filter changes, property-page refreshes, partner APIs and bots. Treat 85K as the load you must design for.</li>
+    <li><b>The NFR&rsquo;s 1.7K booking QPS</b> is 85,000 &divide; 50 (the 50 : 1 read/write ratio), with a 5&times; peak of 8,500. It is headroom for flash promotions, well above the ~35/s average from room nights. Size the booking side for the bigger number.</li>
+    <li><b>The 110 GB cache.</b> Caching every room for 180 days would be 10M &times; 180 &times; 200 B = 360 GB. The 110 GB figure matches caching only the hottest ~30% of rooms: 360 GB &times; 0.3 = 108 GB (our interpretation).</li>
+    <li><b>Bookings vs room nights.</b> 3M room nights are fewer bookings, because one booking averages several nights. <i>Assume</i> 2.5 nights per booking: 3M &divide; 2.5 = 1.2M bookings/day = 14 bookings/s. The booking database is not big; it is <b>contended</b>.</li>
+  </ul>
+  <h3>Key ratios</h3>
+  <div class="compare">
+    <div style="--hue:var(--c4)"><h4>Read : write &asymp; 50 : 1</h4><p>The search side handles 50 &divide; 51 &asymp; <b>98%</b> of all traffic.</p></div>
+    <div style="--hue:var(--c8)"><h4>Low QPS, high contention</h4><p>Bookings are few per second overall, but bunch up on popular properties and dates.</p></div>
+    <div style="--hue:var(--c2)"><h4>One booking = N rows</h4><p>A 3-night stay touches 3 inventory nights atomically.</p></div>
+  </div>
+  <p>For scale: Booking Holdings processed <b>$53.8 billion</b> of gross bookings in Q1 2026. Every double-booking is a real guest standing at a desk with nowhere to sleep.</p>
+</section>
+
+
+<section class="chapter" id="hotel-reservation--ch5" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">05</div><div class="ch-label">API</div><h2>API design: search, check, book, cancel</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Five endpoints with examples</li><li>Cursor pagination for search, idempotency for booking, webhooks for payment callbacks</li><li>Which endpoint reads the search index and which reads the real database</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/hotel-reservation/#api-and-data-model">Read · HLD 8.28 API and data model</a></div>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Searches properties. Served from the search index, so it may be a few seconds stale.</p>
+    <div class="code"><pre><code>GET /v1/search?location=paris&amp;checkin=2026-06-01&amp;checkout=2026-06-04
+              &amp;guests=2&amp;max_price=200&amp;cursor=...&amp;limit=20
+
+200 OK
+{ "properties": [ { "id": "p-123", "name": "...", "min_price": 189 }, ... ],
+  "next_cursor": "eyJvZmZzZXQiOjIwfQ" }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>checkin / checkout</dt><dd>the half-open stay: nights of 1, 2 and 3 June</dd>
+      <dt>cursor / limit</dt><dd><b>cursor pagination</b>: the server returns a token for &ldquo;the next 20&rdquo;. Unlike page numbers, results do not shift when new data arrives</dd>
+      <dt>next_cursor</dt><dd>pass it back to get the next page</dd>
+    </dl>
+    <p class="result"><b>So:</b> fast, ranked, possibly slightly out of date.</p>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Shows live availability for one property. Reads the real database (the <b>re-check</b>).</p>
+    <div class="code"><pre><code>GET /v1/properties/{id}/availability?checkin=2026-06-01&amp;checkout=2026-06-04
+
+200 OK
+{ "room_types": [ { "type": "double", "available": 3, "rate": 189 } ] }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>available</dt><dd>rooms of that type free on <i>every</i> night of the stay (the minimum across nights)</dd>
+      <dt>rate</dt><dd>price per night at this moment</dd>
+    </dl>
+    <p class="result"><b>So:</b> the booking service makes this same check against PostgreSQL, not the search index, before it commits.</p>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Books a room type for a date range, and cancels a booking.</p>
+    <div class="code"><pre><code>POST /v1/bookings
+Idempotency-Key: 3c9e1f...-uuid
+{ "property_id": "p-123", "room_type": "double",
+  "checkin": "2026-06-01", "checkout": "2026-06-04",
+  "guest_id": "u-abc", "payment_method_id": "pm_stripe" }
+
+201 Created
+{ "booking_id": "b-xyz", "status": "confirmed", "total": 567.00 }
+Errors: 409 room unavailable · 402 payment declined · 429 rate limited
+
+POST /v1/bookings/{id}/cancel
+200 OK
+{ "refund_amount": 567.00, "refund_status": "pending" }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>Idempotency-Key</dt><dd>if the guest&rsquo;s phone loses signal and the app retries, the server returns the first result instead of booking twice</dd>
+      <dt>total: 567.00</dt><dd>3 nights &times; $189 = $567</dd>
+      <dt>409</dt><dd>&ldquo;sorry, just sold&rdquo;: the room went between search and booking</dd>
+      <dt>refund_status: pending</dt><dd>refunds are asynchronous and can take days</dd>
+    </dl>
+    <p class="result"><b>So:</b> one tap on &ldquo;Reserve&rdquo; makes exactly one booking or a clear error.</p>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Receives asynchronous callbacks from the payment provider.</p>
+    <div class="code"><pre><code>POST /v1/webhooks/payment
+{ "id": "evt_1Nx...", "type": "payment_intent.amount_capturable_updated", ... }
+-- idempotent on stripe_event_id: processing the same event twice changes nothing</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>webhook</dt><dd>the provider calls <i>us</i> when something happens (authorised, captured, refunded)</dd>
+      <dt>idempotent on event id</dt><dd>providers retry webhooks, so we store processed event ids and ignore repeats</dd>
+    </dl>
+    <p class="result"><b>So:</b> late or duplicated callbacks cannot corrupt a booking.</p>
+  </div>
+</section>
+
+
+<section class="chapter" id="hotel-reservation--ch6" style="--hue:var(--c6)">
+  <div class="ch-head"><div class="ch-num">06</div><div class="ch-label">Data model</div><h2>Data model: one row per stay, guarded by the database</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Properties, rooms and reservations in PostgreSQL</li><li>The <code>DATERANGE</code> type and the exclusion constraint that forbids overlaps</li><li>Why PostgreSQL, the partition key, and the indexes</li></ul></div>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Creates the three core tables. The last line of <code>reservations</code> makes double-booking a room impossible (schema from HLD Handbook 8.28, CC BY-SA 4.0).</p>
+    <div class="code"><pre><code>CREATE EXTENSION IF NOT EXISTS btree_gist;
+
+CREATE TABLE properties (
+  property_id   UUID PRIMARY KEY,
+  name          TEXT NOT NULL,
+  location      GEOGRAPHY(POINT) NOT NULL,
+  currency      TEXT DEFAULT 'USD',
+  cancel_policy TEXT DEFAULT 'flexible'
+);
+
+CREATE TABLE rooms (
+  room_id       UUID PRIMARY KEY,
+  property_id   UUID REFERENCES properties,
+  room_type     TEXT NOT NULL,
+  capacity      INT NOT NULL,
+  base_rate     NUMERIC(10,2)
+);
+
+CREATE TABLE reservations (
+  reservation_id UUID PRIMARY KEY,
+  room_id        UUID NOT NULL REFERENCES rooms,
+  guest_id       UUID NOT NULL,
+  stay           DATERANGE NOT NULL,
+  state          TEXT NOT NULL DEFAULT 'confirmed',
+  payment_id     TEXT,
+  total_amount   NUMERIC(10,2),
+  created_at     TIMESTAMPTZ DEFAULT now(),
+  EXCLUDE USING GIST (room_id WITH =, stay WITH &amp;&amp;)
+);</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>btree_gist</dt><dd>an extension that lets a GiST index compare plain values like <code>room_id</code> with <code>=</code>, so we can mix &ldquo;same room&rdquo; with &ldquo;overlapping dates&rdquo; in one rule</dd>
+      <dt>GEOGRAPHY(POINT)</dt><dd>latitude and longitude on the globe (a PostGIS type), for &ldquo;near here&rdquo; queries</dd>
+      <dt>stay DATERANGE</dt><dd>the whole stay as one value, e.g. <code>[2026-06-01, 2026-06-04)</code></dd>
+      <dt>EXCLUDE USING GIST (...)</dt><dd>reject any new row whose <code>room_id</code> equals an existing row&rsquo;s <b>and</b> whose <code>stay</code> overlaps (<code>&amp;&amp;</code>) it</dd>
+      <dt>NUMERIC(10,2)</dt><dd>exact decimal money; never store money as floating point</dd>
+    </dl>
+    <p class="result"><b>So:</b> even a buggy or compromised application cannot write two overlapping stays for one room; the database refuses with error <code>23P01</code> (exclusion violation).</p>
+  </div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 320" role="img" aria-label="Entity diagram: a property has many rooms; a room has many reservations; a guest makes many reservations">
+      <defs><marker id="hta1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="30" width="170" height="122" rx="10" class="d-box"/>
+      <rect x="20" y="30" width="170" height="30" rx="10" class="d-soft"/>
+      <text x="105" y="50" text-anchor="middle" class="d-tb">PROPERTY</text>
+      <text x="32" y="80" class="d-tm">property_id  PK</text>
+      <text x="32" y="100" class="d-tm">name</text>
+      <text x="32" y="120" class="d-tm">location  geo</text>
+      <text x="32" y="140" class="d-tm">cancel_policy</text>
+      <rect x="250" y="30" width="170" height="142" rx="10" class="d-box"/>
+      <rect x="250" y="30" width="170" height="30" rx="10" class="d-soft"/>
+      <text x="335" y="50" text-anchor="middle" class="d-tb">ROOM</text>
+      <text x="262" y="80" class="d-tm">room_id  PK</text>
+      <text x="262" y="100" class="d-tm">property_id  FK</text>
+      <text x="262" y="120" class="d-tm">room_type</text>
+      <text x="262" y="140" class="d-tm">capacity</text>
+      <text x="262" y="160" class="d-tm">base_rate</text>
+      <rect x="480" y="30" width="180" height="162" rx="10" class="d-box"/>
+      <rect x="480" y="30" width="180" height="30" rx="10" class="d-soft"/>
+      <text x="570" y="50" text-anchor="middle" class="d-tb">RESERVATION</text>
+      <text x="492" y="80" class="d-tm">reservation_id  PK</text>
+      <text x="492" y="100" class="d-tm">room_id  FK</text>
+      <text x="492" y="120" class="d-tm">guest_id  FK</text>
+      <text x="492" y="140" class="d-tm">stay  daterange</text>
+      <text x="492" y="160" class="d-tm">state</text>
+      <text x="492" y="180" class="d-tm">total_amount</text>
+      <rect x="480" y="230" width="180" height="50" rx="10" class="d-box"/>
+      <text x="570" y="252" text-anchor="middle" class="d-tb">GUEST</text>
+      <text x="570" y="270" text-anchor="middle" class="d-tm">guest_id  PK</text>
+      <line x1="190" y1="80" x2="248" y2="80" class="d-line" marker-end="url(#hta1)"/>
+      <text x="219" y="72" text-anchor="middle" class="d-ts">1 : N</text>
+      <line x1="420" y1="80" x2="478" y2="80" class="d-line" marker-end="url(#hta1)"/>
+      <text x="449" y="72" text-anchor="middle" class="d-ts">1 : N</text>
+      <line x1="570" y1="230" x2="570" y2="194" class="d-line" marker-end="url(#hta1)"/>
+      <text x="580" y="216" class="d-ts">makes 1 : N</text>
+      <text x="230" y="250" text-anchor="middle" class="d-tm">EXCLUDE USING GIST</text>
+      <text x="230" y="270" text-anchor="middle" class="d-tm">(room_id WITH =, stay WITH &amp;&amp;)</text>
+      <text x="230" y="292" text-anchor="middle" class="d-ts">no two reservations of one room may overlap</text>
+    </svg>
+    <figcaption>Core entities. A property has rooms; rooms have reservations whose date ranges may not overlap, enforced by the exclusion constraint.</figcaption>
+  </figure>
+
+  <h3>Half-open ranges: check-out day is free</h3>
+  <p>PostgreSQL&rsquo;s built-in <code>daterange</code> uses the canonical form <code>[)</code>: the lower bound is included, the upper bound excluded. So <code>[2026-06-01, 2026-06-04)</code> covers the nights of 1, 2 and 3 June. A guest checking in on 4 June does not overlap, which matches hotel reality: housekeeping turns the room the same day.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 250" role="img" aria-label="Timeline of three stays: A June 1 to 6 inserted, B June 3 to 6 rejected for overlap, C June 6 to 8 inserted because ranges are half-open">
+      <text x="20" y="22" class="d-th">ONE ROOM, JUNE</text>
+      <text x="20" y="64" class="d-tb">Guest A</text>
+      <rect x="100" y="44" width="325" height="30" rx="6" class="d-soft"/>
+      <text x="262" y="64" text-anchor="middle" class="d-t">[1 Jun, 6 Jun) &#10003; inserted</text>
+      <text x="20" y="114" class="d-tb">Guest B</text>
+      <rect x="230" y="94" width="195" height="30" rx="6" class="d-bad d-dash"/>
+      <text x="327" y="114" text-anchor="middle" class="d-t">[3 Jun, 6 Jun)</text>
+      <text x="436" y="114" class="d-ts">&#10007; overlaps A &rarr; 23P01, rejected</text>
+      <text x="20" y="164" class="d-tb">Guest C</text>
+      <rect x="425" y="144" width="130" height="30" rx="6" class="d-good"/>
+      <text x="490" y="164" text-anchor="middle" class="d-t">[6, 8) &#10003;</text>
+      <line x1="425" y1="34" x2="425" y2="186" class="d-line d-dash"/>
+      <line x1="100" y1="196" x2="620" y2="196" class="d-line"/>
+      <line x1="100" y1="191" x2="100" y2="201" class="d-line"/><text x="100" y="218" text-anchor="middle" class="d-tm">1</text>
+      <line x1="165" y1="191" x2="165" y2="201" class="d-line"/><text x="165" y="218" text-anchor="middle" class="d-tm">2</text>
+      <line x1="230" y1="191" x2="230" y2="201" class="d-line"/><text x="230" y="218" text-anchor="middle" class="d-tm">3</text>
+      <line x1="295" y1="191" x2="295" y2="201" class="d-line"/><text x="295" y="218" text-anchor="middle" class="d-tm">4</text>
+      <line x1="360" y1="191" x2="360" y2="201" class="d-line"/><text x="360" y="218" text-anchor="middle" class="d-tm">5</text>
+      <line x1="425" y1="191" x2="425" y2="201" class="d-line"/><text x="425" y="218" text-anchor="middle" class="d-tm">6</text>
+      <line x1="490" y1="191" x2="490" y2="201" class="d-line"/><text x="490" y="218" text-anchor="middle" class="d-tm">7</text>
+      <line x1="555" y1="191" x2="555" y2="201" class="d-line"/><text x="555" y="218" text-anchor="middle" class="d-tm">8</text>
+      <line x1="620" y1="191" x2="620" y2="201" class="d-line"/><text x="620" y="218" text-anchor="middle" class="d-tm">9</text>
+      <text x="360" y="242" text-anchor="middle" class="d-ts">A leaves the morning of 6 June, so C may arrive that afternoon.</text>
+    </svg>
+    <figcaption>The exclusion constraint at work. B overlaps A on the nights of 3, 4 and 5 June and is rejected in one atomic check. C starts on A&rsquo;s check-out day, which half-open ranges treat as no overlap.</figcaption>
+  </figure>
+
+  <h3>Why PostgreSQL, partitioning and indexes</h3>
+  <ul>
+    <li><b>Why a SQL database?</b> The booking side needs transactions, constraints and exact money arithmetic. Range types and exclusion constraints are a PostgreSQL feature that turn the hardest rule into one line. See <a href="#blocks-data">SQL vs NoSQL</a>.</li>
+    <li><b>Partition key.</b> Shard bookings by <code>property_id</code> (or region + property), so all rooms and nights of one property live on one machine and a booking never crosses shards. The handbook partitions the reservations table by month + region at 10&times; scale.</li>
+    <li><b>Indexes.</b> The exclusion constraint creates a GiST index on <code>(room_id, stay)</code>, which also serves &ldquo;is this room free for these dates?&rdquo;. Add a B-tree on <code>guest_id</code> for &ldquo;my trips&rdquo; and on <code>(property_id)</code> for rooms.</li>
+    <li><b>Search data</b> lives elsewhere: Elasticsearch documents per <code>(property_id, date_bucket)</code> and Redis keys like <code>avail:{property}:{date}</code> (Ch 11).</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="hotel-reservation--ch7" style="--hue:var(--c7)">
+  <div class="ch-head"><div class="ch-num">07</div><div class="ch-label">Architecture</div><h2>High-level architecture and the life of a request</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Two subsystems with opposite needs, joined only by a CDC pipeline</li><li>The write path (book), read path (search) and async path (events)</li><li>A sequence diagram of one booking</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/hotel-reservation/#high-level-architecture">Read · HLD 8.28 Architecture</a></div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 420" role="img" aria-label="Hotel reservation architecture: edge, search subsystem, booking subsystem, CDC pipeline">
+      <defs><marker id="hta3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="20" width="110" height="40" rx="10" class="d-box"/><text x="75" y="45" text-anchor="middle" class="d-tb">Web / apps</text>
+      <rect x="160" y="20" width="120" height="40" rx="10" class="d-box"/><text x="220" y="45" text-anchor="middle" class="d-tb">CDN + WAF</text>
+      <rect x="310" y="20" width="130" height="40" rx="10" class="d-box"/><text x="375" y="45" text-anchor="middle" class="d-tb">API Gateway</text>
+      <line x1="130" y1="40" x2="158" y2="40" class="d-line" marker-end="url(#hta3)"/>
+      <line x1="280" y1="40" x2="308" y2="40" class="d-line" marker-end="url(#hta3)"/>
+      <rect x="20" y="90" width="285" height="160" rx="14" class="d-box"/>
+      <text x="32" y="110" class="d-th">SEARCH (EVENTUAL)</text>
+      <rect x="40" y="122" width="245" height="40" rx="10" class="d-soft"/><text x="162" y="147" text-anchor="middle" class="d-tb">Search service</text>
+      <rect x="40" y="190" width="110" height="44" rx="10" class="d-box"/><text x="95" y="217" text-anchor="middle" class="d-tb">Redis</text>
+      <rect x="165" y="190" width="120" height="44" rx="10" class="d-box"/><text x="225" y="217" text-anchor="middle" class="d-tb">Elasticsearch</text>
+      <line x1="95" y1="162" x2="95" y2="188" class="d-line" marker-end="url(#hta3)"/>
+      <line x1="150" y1="212" x2="163" y2="212" class="d-line" marker-end="url(#hta3)"/>
+      <rect x="330" y="90" width="330" height="240" rx="14" class="d-box"/>
+      <text x="342" y="110" class="d-th">BOOKING (STRONG)</text>
+      <rect x="350" y="122" width="140" height="40" rx="10" class="d-soft"/><text x="420" y="147" text-anchor="middle" class="d-tb">Booking svc</text>
+      <rect x="510" y="122" width="130" height="40" rx="10" class="d-box"/><text x="575" y="147" text-anchor="middle" class="d-tb">Temporal</text>
+      <rect x="350" y="192" width="140" height="40" rx="10" class="d-box"/><text x="420" y="217" text-anchor="middle" class="d-tb">Inventory svc</text>
+      <rect x="510" y="192" width="130" height="40" rx="10" class="d-box"/><text x="575" y="217" text-anchor="middle" class="d-tb">Stripe / Adyen</text>
+      <rect x="350" y="262" width="140" height="52" rx="10" class="d-soft"/><text x="420" y="284" text-anchor="middle" class="d-tb">PostgreSQL</text><text x="420" y="302" text-anchor="middle" class="d-ts">exclusion constraint</text>
+      <line x1="490" y1="142" x2="508" y2="142" class="d-line" marker-end="url(#hta3)"/>
+      <line x1="540" y1="162" x2="492" y2="196" class="d-line" marker-end="url(#hta3)"/>
+      <line x1="590" y1="162" x2="590" y2="190" class="d-line" marker-end="url(#hta3)"/>
+      <line x1="420" y1="232" x2="420" y2="260" class="d-line" marker-end="url(#hta3)"/>
+      <line x1="350" y1="60" x2="200" y2="120" class="d-line" marker-end="url(#hta3)"/>
+      <line x1="400" y1="60" x2="420" y2="120" class="d-line" marker-end="url(#hta3)"/>
+      <rect x="20" y="300" width="285" height="104" rx="14" class="d-box"/>
+      <text x="32" y="320" class="d-th">CDC PIPELINE</text>
+      <rect x="32" y="340" width="82" height="44" rx="10" class="d-soft"/><text x="73" y="367" text-anchor="middle" class="d-tb">Indexer</text>
+      <rect x="130" y="340" width="68" height="44" rx="10" class="d-soft"/><text x="164" y="367" text-anchor="middle" class="d-tb">Kafka</text>
+      <rect x="214" y="340" width="80" height="44" rx="10" class="d-soft"/><text x="254" y="367" text-anchor="middle" class="d-tb">Debezium</text>
+      <line x1="214" y1="362" x2="200" y2="362" class="d-line" marker-end="url(#hta3)"/>
+      <line x1="130" y1="362" x2="116" y2="362" class="d-line" marker-end="url(#hta3)"/>
+      <path d="M350,288 L318,288 L318,350 L296,350" class="d-hue" marker-end="url(#hta3)"/>
+      <text x="322" y="338" class="d-ts">WAL</text>
+      <line x1="73" y1="340" x2="90" y2="236" class="d-line d-dash" marker-end="url(#hta3)"/>
+      <line x1="100" y1="340" x2="215" y2="236" class="d-line d-dash" marker-end="url(#hta3)"/>
+    </svg>
+    <figcaption>Search and booking are separate subsystems. PostgreSQL is the source of truth; Debezium reads its write-ahead log (WAL) and Kafka carries the changes to an indexer that updates Elasticsearch and invalidates Redis within seconds.</figcaption>
+  </figure>
+
+  <h3>Write path: booking</h3>
+  <ol class="steps">
+    <li>A guest clicks &ldquo;Book&rdquo;. The booking service starts a <b>Temporal saga</b> (a durable workflow).</li>
+    <li>The first activity calls the inventory service, which runs <code>INSERT INTO reservations ...</code>. The exclusion constraint is the final arbiter: success or <code>23P01</code> (&ldquo;sorry, just sold&rdquo;).</li>
+    <li>On success, the saga <b>authorises</b> the card with Stripe (money reserved, not taken).</li>
+    <li>The saga confirms the booking, which publishes an event.</li>
+  </ol>
+  <h3>Read path: search</h3>
+  <ol class="steps">
+    <li>Search queries hit Redis first (under 10 ms for hot properties).</li>
+    <li>On a miss, Elasticsearch runs the geo + facet + price query and ranks the results.</li>
+    <li>The CDN caches property photos and static metadata. (For scale: Booking.com&rsquo;s feature platform serves 200K requests/s at under 25 ms p99.9 on ElastiCache; Ch 13.)</li>
+  </ol>
+  <h3>Async path</h3>
+  <p>Kafka fans booking events out to notifications (email, SMS), analytics, loyalty points, and <b>channel-manager sync</b> for properties also listed on other sites (Ch 13).</p>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 380" role="img" aria-label="Sequence of one booking: guest, booking service, PostgreSQL, Stripe, Kafka">
+      <defs><marker id="hta4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="14" width="80" height="30" rx="8" class="d-box"/><text x="60" y="34" text-anchor="middle" class="d-tb">Guest</text>
+      <rect x="140" y="14" width="100" height="30" rx="8" class="d-soft"/><text x="190" y="34" text-anchor="middle" class="d-tb">Booking</text>
+      <rect x="290" y="14" width="100" height="30" rx="8" class="d-box"/><text x="340" y="34" text-anchor="middle" class="d-tb">PostgreSQL</text>
+      <rect x="430" y="14" width="100" height="30" rx="8" class="d-box"/><text x="480" y="34" text-anchor="middle" class="d-tb">Stripe</text>
+      <rect x="570" y="14" width="90" height="30" rx="8" class="d-box"/><text x="615" y="34" text-anchor="middle" class="d-tb">Kafka</text>
+      <line x1="60" y1="44" x2="60" y2="366" class="d-line d-dash"/>
+      <line x1="190" y1="44" x2="190" y2="366" class="d-line d-dash"/>
+      <line x1="340" y1="44" x2="340" y2="366" class="d-line d-dash"/>
+      <line x1="480" y1="44" x2="480" y2="366" class="d-line d-dash"/>
+      <line x1="615" y1="44" x2="615" y2="366" class="d-line d-dash"/>
+      <line x1="60" y1="76" x2="188" y2="76" class="d-hue" marker-end="url(#hta4)"/><text x="125" y="68" text-anchor="middle" class="d-ts">POST /bookings</text>
+      <line x1="190" y1="112" x2="338" y2="112" class="d-hue" marker-end="url(#hta4)"/><text x="265" y="104" text-anchor="middle" class="d-ts">INSERT (exclusion)</text>
+      <line x1="340" y1="146" x2="192" y2="146" class="d-line" marker-end="url(#hta4)"/><text x="265" y="138" text-anchor="middle" class="d-ts">ok, or 23P01 &rarr; 409</text>
+      <line x1="190" y1="184" x2="478" y2="184" class="d-hue" marker-end="url(#hta4)"/><text x="410" y="176" text-anchor="middle" class="d-ts">authorise, manual</text>
+      <line x1="480" y1="218" x2="192" y2="218" class="d-line" marker-end="url(#hta4)"/><text x="410" y="210" text-anchor="middle" class="d-ts">requires_capture</text>
+      <line x1="190" y1="254" x2="338" y2="254" class="d-hue" marker-end="url(#hta4)"/><text x="265" y="246" text-anchor="middle" class="d-ts">state = confirmed</text>
+      <line x1="340" y1="290" x2="613" y2="290" class="d-line d-dash" marker-end="url(#hta4)"/><text x="548" y="282" text-anchor="middle" class="d-ts">CDC event</text>
+      <line x1="190" y1="330" x2="62" y2="330" class="d-line" marker-end="url(#hta4)"/><text x="125" y="322" text-anchor="middle" class="d-ts">201 confirmed</text>
+    </svg>
+    <figcaption>One booking. The database decides availability first (fail fast), then the card is authorised with <code>capture_method=manual</code>, then the booking is confirmed. Kafka hears about it through CDC, not from the booking service.</figcaption>
+  </figure>
+</section>
+
+
+<section class="chapter" id="hotel-reservation--ch8" style="--hue:var(--c8)">
+  <div class="ch-head"><div class="ch-num">08</div><div class="ch-label">Deep dive 1</div><h2>Inventory locking with date ranges</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why a 3-night stay is harder than a concert seat</li><li>Three ways to model nights: one range row, per-night rows, per-night counters</li><li>The exclusion constraint in action, and the multi-night exercise solved</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/hotel-reservation/#deep-dives">Read · HLD 8.28 Deep dives</a><a class="watch" href="https://www.postgresql.org/docs/current/rangetypes.html">Read · PostgreSQL range types</a></div>
+
+  <p>In ticketing, a seat is one unit: one Redis key, one lock. A hotel room for 3 nights is 3 nights that must be reserved <b>together</b>, and &ldquo;do these two stays overlap?&rdquo; is not a simple equality check. There are three ways to model it.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 290" role="img" aria-label="Three inventory models: one daterange row, per-night rows, per-night counters">
+      <text x="113" y="24" text-anchor="middle" class="d-th">A · ONE RANGE ROW</text>
+      <text x="340" y="24" text-anchor="middle" class="d-th">B · PER-NIGHT ROWS</text>
+      <text x="567" y="24" text-anchor="middle" class="d-th">C · PER-NIGHT COUNTERS</text>
+      <rect x="20" y="40" width="186" height="150" rx="12" class="d-box"/>
+      <text x="113" y="66" text-anchor="middle" class="d-ts">reservations</text>
+      <rect x="34" y="80" width="158" height="40" rx="8" class="d-soft"/>
+      <text x="113" y="98" text-anchor="middle" class="d-tm">room 12</text>
+      <text x="113" y="114" text-anchor="middle" class="d-tm">[1 Jun, 4 Jun)</text>
+      <text x="113" y="150" text-anchor="middle" class="d-ts">overlap test: stay &amp;&amp; new</text>
+      <text x="113" y="172" text-anchor="middle" class="d-ts">GiST index</text>
+      <rect x="247" y="40" width="186" height="150" rx="12" class="d-box"/>
+      <text x="340" y="66" text-anchor="middle" class="d-ts">room_night</text>
+      <rect x="260" y="80" width="160" height="28" rx="6" class="d-soft"/><text x="340" y="99" text-anchor="middle" class="d-tm">12 · 1 Jun · A</text>
+      <rect x="260" y="114" width="160" height="28" rx="6" class="d-soft"/><text x="340" y="133" text-anchor="middle" class="d-tm">12 · 2 Jun · A</text>
+      <rect x="260" y="148" width="160" height="28" rx="6" class="d-soft"/><text x="340" y="167" text-anchor="middle" class="d-tm">12 · 3 Jun · A</text>
+      <rect x="474" y="40" width="186" height="150" rx="12" class="d-box"/>
+      <text x="567" y="66" text-anchor="middle" class="d-ts">room_inventory (double)</text>
+      <rect x="487" y="80" width="160" height="28" rx="6" class="d-soft"/><text x="567" y="99" text-anchor="middle" class="d-tm">1 Jun · 17 / 20</text>
+      <rect x="487" y="114" width="160" height="28" rx="6" class="d-soft"/><text x="567" y="133" text-anchor="middle" class="d-tm">2 Jun · 19 / 20</text>
+      <rect x="487" y="148" width="160" height="28" rx="6" class="d-soft"/><text x="567" y="167" text-anchor="middle" class="d-tm">3 Jun · 20 / 20</text>
+      <text x="113" y="218" text-anchor="middle" class="d-tb">1 row, 1 check</text>
+      <text x="113" y="238" text-anchor="middle" class="d-ts">specific physical room</text>
+      <text x="113" y="256" text-anchor="middle" class="d-ts">handbook&rsquo;s choice</text>
+      <text x="340" y="218" text-anchor="middle" class="d-tb">N rows, lock all</text>
+      <text x="340" y="238" text-anchor="middle" class="d-ts">unique (room, night)</text>
+      <text x="340" y="256" text-anchor="middle" class="d-ts">HLD-312&rsquo;s model</text>
+      <text x="567" y="218" text-anchor="middle" class="d-tb">N counters, decrement all</text>
+      <text x="567" y="238" text-anchor="middle" class="d-ts">room-type pool, overbooking</text>
+      <text x="567" y="256" text-anchor="middle" class="d-ts">HLD-302&rsquo;s model</text>
+      <text x="340" y="282" text-anchor="middle" class="d-ts">3 Jun is full in C, so a 1&ndash;4 June booking must fail as a whole.</text>
+    </svg>
+    <figcaption>Three ways to store &ldquo;room 12 is taken on 1, 2 and 3 June&rdquo;. A is simplest for specific rooms; B suits listings where each night is a row; C suits hotels selling a pool of identical rooms.</figcaption>
+  </figure>
+
+  <h3>Model A: the exclusion constraint (the hero)</h3>
+  <p>With <code>btree_gist</code> installed, one line does the work:</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Books a specific room for a stay; the database rejects any overlap.</p>
+    <div class="code"><pre><code>-- the rule, declared once on the table
+EXCLUDE USING GIST (room_id WITH =, stay WITH &amp;&amp;)
+
+-- booking a stay: one INSERT, no SELECT first
+INSERT INTO reservations (reservation_id, room_id, guest_id, stay, state)
+VALUES (gen_random_uuid(), $1, $2, daterange('2026-06-01', '2026-06-04'), 'held');
+-- success  -&gt; the room is ours for 1, 2 and 3 June
+-- 23P01    -&gt; exclusion_violation: someone overlaps -&gt; "sorry, just sold"
+
+-- picking any free room of a type (races are still caught by the constraint)
+INSERT INTO reservations (reservation_id, room_id, guest_id, stay, state)
+SELECT gen_random_uuid(), r.room_id, $2, daterange($3, $4), 'held'
+FROM rooms r
+WHERE r.property_id = $1 AND r.room_type = 'double'
+  AND NOT EXISTS (SELECT 1 FROM reservations x
+                  WHERE x.room_id = r.room_id AND x.stay &amp;&amp; daterange($3, $4)
+                    AND x.state IN ('held', 'confirmed'))
+LIMIT 1;          -- on 23P01, retry: another guest grabbed that room first</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>WITH =</dt><dd>same room</dd>
+      <dt>WITH &amp;&amp;</dt><dd>the range-overlap operator. <code>[1,6) &amp;&amp; [3,6)</code> is true; <code>[1,6) &amp;&amp; [6,8)</code> is false</dd>
+      <dt>daterange('2026-06-01', '2026-06-04')</dt><dd>builds a half-open range; <code>[)</code> is the default when you give two bounds</dd>
+      <dt>23P01</dt><dd>PostgreSQL&rsquo;s error code for an exclusion violation; map it to HTTP 409</dd>
+      <dt>NOT EXISTS ... LIMIT 1</dt><dd>a polite first guess at a free room. Two guests may guess the same room; the constraint lets only one insert win, and the other retries</dd>
+    </dl>
+    <p class="result"><b>So:</b> the check and the claim are one atomic step inside the database, and the GiST index keeps it fast even with millions of rows.</p>
+  </div>
+  <p>Note on cancelled rows: as written, the constraint also counts cancelled reservations. In practice add a condition, <code>EXCLUDE USING GIST (room_id WITH =, stay WITH &amp;&amp;) WHERE (state IN ('held','confirmed'))</code>, so cancelled stays do not block anyone. PostgreSQL allows such a partial exclusion constraint.</p>
+
+  <h3>Why not check in application code?</h3>
+  <ol class="steps">
+    <li><b>Race window.</b> A <code>SELECT</code> (&ldquo;is it free?&rdquo;) and then an <code>INSERT</code> are two steps. Two guests can both see &ldquo;free&rdquo; in between.</li>
+    <li><b>Optimistic concurrency gets messy.</b> Version columns need retry logic, and with date ranges you must version every night touched.</li>
+    <li><b>Declarative rules cannot be forgotten.</b> A new developer, a batch job or a buggy service cannot bypass a database constraint.</li>
+  </ol>
+
+  <h3>Models B and C, briefly</h3>
+  <p><b>Per-night rows (B)</b> give each <code>(room_or_listing, night)</code> its own row with a unique key. Booking 3 nights inserts 3 rows in one transaction; a duplicate key on any night aborts all of them. It is easy to reason about and uses an ordinary B-tree. HLD-312 asks for exactly this (<a href="#hotel-reservation--ch17">Ch 17</a>).</p>
+  <p><b>Per-night counters (C)</b> store &ldquo;how many doubles are left on 1 June&rdquo;. Booking decrements every night&rsquo;s counter in one transaction, only if each stays within the limit. This is how hotels sell a <b>pool</b> of identical rooms and how overbooking is expressed (limit = rooms + allowed overbooking). HLD-302 asks for this (<a href="#hotel-reservation--ch16">Ch 16</a>).</p>
+  <div class="note careful"><span class="k">Careful</span><p>Do not reach for <code>SELECT ... FOR UPDATE</code> across the checkout flow. Holding row locks while a human types card details serialises every booker of a hot property. Keep transactions to milliseconds; hold rooms during checkout with a Redis TTL instead (Ch 9).</p></div>
+
+  <h3>Exercise: multi-night atomicity</h3>
+  <p><b>Question (from the handbook).</b> Guest A books 5 nights (1&ndash;6 June). At the same moment guest B books nights 3&ndash;5 of the same room. How do you avoid a split where A gets nights 1&ndash;3 and B gets 3&ndash;5, leaving A with a broken stay?</p>
+  <details class="q"><summary>Hint</summary><div><p>Do you model a stay as separate night rows or as one range? What does the exclusion constraint operate on? What happens with per-night rows and <code>SELECT FOR UPDATE</code>?</p></div></details>
+  <details class="q"><summary>Solution</summary><div><p>Use one <code>DATERANGE</code> per reservation. A&rsquo;s row is <code>[2026-06-01, 2026-06-06)</code>. B&rsquo;s insert of <code>[2026-06-03, 2026-06-06)</code> on the same room trips <code>stay WITH &amp;&amp;</code> and is rejected atomically. There is no half state.</p><p>With per-night rows you would lock all 5 rows in one transaction. That serialises bookers and risks <b>deadlocks</b> when two transactions lock rows in different orders (A locks 1&rarr;5 while B locks 5&rarr;3). If you must use per-night rows, always touch them in ascending night order, so every transaction takes its locks in the same order and none can wait on another in a circle.</p><p>Trade-off accepted: &ldquo;book night 3 only&rdquo; queries need range-contains checks, but the atomicity is worth it.</p></div></details>
+</section>
+
+
+<section class="chapter" id="hotel-reservation--ch9" style="--hue:var(--c9)">
+  <div class="ch-head"><div class="ch-num">09</div><div class="ch-label">Deep dive 2</div><h2>Checkout holds in Redis, and overbooking on purpose</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Holding a room for 10 minutes while the guest pays, without database locks</li><li>Holding several nights atomically in Redis (and the hash-tag trick for clusters)</li><li>Why hotels overbook, and the money maths of walking a guest</li></ul></div>
+
+  <p>Typing card details takes a human 1&ndash;10 minutes. During that time other guests should not see the room as free. A Redis <code>SET NX</code> hold with a 10-minute TTL does this, one key per night: <code>hold:{room_id}:{date}</code>. Abandon checkout and the TTL frees it. Proceed, and the saga commits to PostgreSQL, where the exclusion constraint has the final word.</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Holds every night of a stay, or none (Lua runs atomically inside Redis).</p>
+    <div class="code"><pre><code>-- KEYS = hold:{room42}:2026-06-01, hold:{room42}:2026-06-02, hold:{room42}:2026-06-03
+-- ARGV[1] = owner token, ARGV[2] = TTL in ms (600000)
+for _, k in ipairs(KEYS) do
+  if redis.call('EXISTS', k) == 1 then return 0 end   -- any night taken: hold nothing
+end
+for _, k in ipairs(KEYS) do
+  redis.call('SET', k, ARGV[1], 'PX', ARGV[2])
+end
+return 1</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>{room42}</dt><dd>a <b>hash tag</b>. In Redis Cluster a script may only touch keys in the same slot; braces make all of this room&rsquo;s keys hash to the same slot</dd>
+      <dt>first loop</dt><dd>check every night before writing anything: all-or-nothing</dd>
+      <dt>PX 600000</dt><dd>10-minute expiry</dd>
+      <dt>owner token</dt><dd>release later with the owner-checked script from the ticketing lesson, so a slow client cannot free someone else&rsquo;s hold</dd>
+    </dl>
+    <p class="result"><b>So:</b> the room disappears from availability during checkout, but no database row is locked while the guest types.</p>
+  </div>
+  <div class="note key"><span class="k">Remember this</span><p>The Redis hold is an <b>efficiency</b> device (better user experience, fewer &ldquo;sorry&rdquo; screens). The PostgreSQL constraint is the <b>correctness</b> device. If Redis loses holds in a failover, the worst case is a guest seeing &ldquo;just sold&rdquo; at commit, never a double-booking.</p></div>
+
+  <h3>Overbooking: a feature, not a bug</h3>
+  <p>The industry reports <b>1&ndash;5% no-show</b> rates, and hotels typically overbook <b>2&ndash;10%</b> to cover no-shows plus late cancellations. A vendor guide claims smart overbooking yields 8&ndash;15% revenue uplift for boutique hotels. When more guests arrive than rooms exist, the hotel <b>walks</b> a guest: pays for a room at a partner hotel plus extras, from about <b>$150</b> for a planned relocation to <b>$300+</b> in an emergency.</p>
+  <p>The system supports it with an <code>overbooking_factor</code> (or limit) per room type. The exclusion constraint still applies to <b>confirmed physical room assignments</b>; overbooking happens on <b>soft reservations against the room-type pool</b> (model C), and physical rooms are assigned closer to arrival.</p>
+  <h3>Worked example (our assumptions)</h3>
+  <ul>
+    <li>A 200-room hotel, $189 average nightly rate, 3% no-shows. Without overbooking, 200 &times; 0.03 = 6 rooms sit empty per night: 6 &times; $189 = <b>$1,134</b> lost per night.</li>
+    <li>Overbook by 6 rooms (3%). On nights where fewer than 6 guests no-show, someone is walked. Suppose that averages 1 walk per night at $300.</li>
+    <li>Net effect: recover about $1,134, pay about $300, so roughly <b>+$834 per night</b>, or about $304,000 a year (834 &times; 365).</li>
+  </ul>
+  <p>The numbers say why the system must treat walk cost as a budgeted line item and make the overbooking limit configurable, not hard-coded to zero.</p>
+</section>
+
+
+<section class="chapter" id="hotel-reservation--ch10" style="--hue:var(--c10)">
+  <div class="ch-head"><div class="ch-num">10</div><div class="ch-label">Deep dive 3</div><h2>The booking saga and authorise-then-capture payments</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Four idempotent activities and their compensations</li><li>Authorisation windows: 7 days, 5 days, and extended holds</li><li>&ldquo;Pay at hotel&rdquo; and non-refundable rates</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://docs.stripe.com/payments/place-a-hold-on-a-payment-method">Read · Stripe: place a hold</a><a class="watch" href="https://learn.temporal.io/tutorials/python/trip-booking-app/">Read · Temporal trip booking</a></div>
+
+  <p>As in <a href="#ticketing-system--ch10">the ticketing saga</a>, two-phase commit cannot include Stripe (you cannot PREPARE a card authorisation), so we use a saga. Each activity is idempotent on <code>saga_id</code>, and the compensation list grows as steps succeed and unwinds in reverse on failure.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 300" role="img" aria-label="Booking saga state machine with compensations">
+      <defs><marker id="hta6" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="40" width="115" height="48" rx="10" class="d-soft"/><text x="77" y="61" text-anchor="middle" class="d-tb">Reserve</text><text x="77" y="78" text-anchor="middle" class="d-ts">inventory</text>
+      <rect x="195" y="40" width="115" height="48" rx="10" class="d-soft"/><text x="252" y="61" text-anchor="middle" class="d-tb">Authorise</text><text x="252" y="78" text-anchor="middle" class="d-ts">payment</text>
+      <rect x="370" y="40" width="115" height="48" rx="10" class="d-soft"/><text x="427" y="61" text-anchor="middle" class="d-tb">Confirm</text><text x="427" y="78" text-anchor="middle" class="d-ts">booking</text>
+      <rect x="545" y="40" width="115" height="48" rx="10" class="d-soft"/><text x="602" y="61" text-anchor="middle" class="d-tb">Send</text><text x="602" y="78" text-anchor="middle" class="d-ts">notification</text>
+      <rect x="20" y="190" width="115" height="48" rx="10" class="d-box"/><text x="77" y="211" text-anchor="middle" class="d-tb">Fail fast</text><text x="77" y="228" text-anchor="middle" class="d-ts">&ldquo;just sold&rdquo;</text>
+      <rect x="195" y="190" width="115" height="48" rx="10" class="d-box"/><text x="252" y="211" text-anchor="middle" class="d-tb">Release</text><text x="252" y="228" text-anchor="middle" class="d-ts">inventory</text>
+      <rect x="370" y="190" width="115" height="48" rx="10" class="d-box"/><text x="427" y="211" text-anchor="middle" class="d-tb">Refund</text><text x="427" y="228" text-anchor="middle" class="d-ts">payment</text>
+      <rect x="545" y="190" width="115" height="48" rx="10" class="d-box"/><text x="602" y="219" text-anchor="middle" class="d-tb">Complete</text>
+      <line x1="135" y1="64" x2="193" y2="64" class="d-good" marker-end="url(#hta6)"/><text x="164" y="56" text-anchor="middle" class="d-ts">inv. ok</text>
+      <line x1="310" y1="64" x2="368" y2="64" class="d-good" marker-end="url(#hta6)"/><text x="339" y="56" text-anchor="middle" class="d-ts">auth ok</text>
+      <line x1="485" y1="64" x2="543" y2="64" class="d-good" marker-end="url(#hta6)"/><text x="514" y="56" text-anchor="middle" class="d-ts">confirmed</text>
+      <line x1="77" y1="88" x2="77" y2="188" class="d-bad" marker-end="url(#hta6)"/><text x="85" y="142" class="d-ts">unavailable</text>
+      <line x1="252" y1="88" x2="252" y2="188" class="d-bad" marker-end="url(#hta6)"/><text x="260" y="142" class="d-ts">declined</text>
+      <line x1="427" y1="88" x2="427" y2="188" class="d-bad" marker-end="url(#hta6)"/><text x="435" y="142" class="d-ts">db error</text>
+      <line x1="602" y1="88" x2="602" y2="188" class="d-good" marker-end="url(#hta6)"/><text x="610" y="142" class="d-ts">done</text>
+      <line x1="370" y1="214" x2="312" y2="214" class="d-line" marker-end="url(#hta6)"/><text x="341" y="206" text-anchor="middle" class="d-ts">undo</text>
+      <line x1="252" y1="238" x2="252" y2="272" class="d-line" marker-end="url(#hta6)"/>
+      <text x="262" y="286" class="d-ts">saga failed; guest told</text>
+      <text x="20" y="22" class="d-th">FORWARD STEPS</text>
+      <text x="20" y="272" class="d-th">COMPENSATIONS</text>
+    </svg>
+    <figcaption>The booking saga. Four idempotent activities run forward; on failure, compensations run in reverse. A crash anywhere is recovered by Temporal replaying the workflow history.</figcaption>
+  </figure>
+  <ul>
+    <li><b>Reserve inventory</b> inserts into PostgreSQL under the exclusion constraint. If the room sold since the search, fail fast: &ldquo;sorry, just sold&rdquo;.</li>
+    <li><b>Authorise payment</b> calls Stripe with <code>capture_method=manual</code> and an idempotency key. Money is held on the card, not taken. The hotel captures at check-in.</li>
+    <li><b>Confirm booking</b> moves the reservation to <code>confirmed</code> and publishes an event.</li>
+    <li><b>Send notification</b> is fire-and-forget with at-least-once delivery. A sent email cannot be unsent; only a follow-up &ldquo;booking cancelled&rdquo; email can correct it.</li>
+  </ul>
+  <p><b>Compensation is not rollback.</b> A refund is a new business operation: it shows on the statement, may take 5&ndash;10 business days and can fail. Failed compensations go to a dead-letter queue for people to resolve.</p>
+
+  <h3>How long does an authorisation last?</h3>
+  <div class="tbl"><table>
+    <tr><th>Card brand</th><th>Customer-initiated (online)</th><th>Merchant-initiated</th><th>In person (card present)</th></tr>
+    <tr><td>Visa</td><td>7 days</td><td>5 days (exactly 4 days 18 hours)</td><td>5 days</td></tr>
+    <tr><td>Mastercard</td><td>7 days</td><td>7 days</td><td>2 days</td></tr>
+    <tr><td>American Express</td><td>7 days</td><td>7 days</td><td>2 days</td></tr>
+    <tr><td>Discover</td><td>7 days</td><td>7 days</td><td>2 days</td></tr>
+  </table></div>
+  <p>(From Stripe&rsquo;s documentation.) If the authorisation expires before capture, the funds are released and the payment is cancelled.</p>
+  <div class="note careful"><span class="k">The authorisation-expiry trap</span><p>A guest books a non-refundable rate <b>14 days</b> before arrival. The authorisation dies on day 7; capture at check-in on day 14 fails. Fixes: request an <b>extended authorisation</b> (the handbook cites up to 30 days; eligibility depends on card and merchant type), or <b>capture immediately</b> for non-refundable rates and refund if cancelled within policy.</p></div>
+
+  <h3>&ldquo;Pay at the hotel&rdquo;</h3>
+  <p>Authorise only the first night (or a no-show fee) with <code>capture_method=manual</code>. That blocks part of the card&rsquo;s credit without settling. If the guest does not show, capture the fee. If they arrive, cancel (void) the authorisation and charge the full stay at check-out.</p>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>The hotel saga, with activities idempotent on <code>saga_id</code> (pseudocode in the style of a Temporal workflow).</p>
+    <div class="code"><pre><code>def book_stay(saga_id, property_id, room_type, stay, guest_id, pm):
+    undo = []
+    try:
+        res = run(reserve_inventory, saga_id, property_id, room_type, stay)  # 23P01 -&gt; fail fast
+        undo.append(lambda: run(release_inventory, saga_id, res.id))
+        auth = run(authorize_payment, saga_id, pm, res.total,
+                   capture_method="manual", idempotency_key=saga_id)
+        undo.append(lambda: run(void_or_refund, saga_id, auth.id))
+        run(confirm_booking, saga_id, res.id)          # publishes booking.confirmed
+        run_async(send_confirmation, saga_id, res.id)  # at-least-once
+        schedule(capture_payment, at=check_in_date(stay), auth=auth.id)
+        return res.id
+    except Failure:
+        for step in reversed(undo): step()
+        raise</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>saga_id</dt><dd>doubles as the idempotency key for every activity, so a replay after a crash does not double-reserve or double-authorise</dd>
+      <dt>void_or_refund</dt><dd>before capture, cancelling the authorisation releases the hold instantly; after capture it must be a refund</dd>
+      <dt>schedule(capture_payment ...)</dt><dd>a durable timer: the workflow sleeps until check-in, then captures. Must happen inside the authorisation window</dd>
+    </dl>
+    <p class="result"><b>So:</b> no crash, retry or decline can leave a guest charged without a room or a room taken without a valid payment.</p>
+  </div>
+</section>
+
+
+<section class="chapter" id="hotel-reservation--ch11" style="--hue:var(--c11)">
+  <div class="ch-head"><div class="ch-num">11</div><div class="ch-label">Deep dive 4</div><h2>Search pipeline and CDC freshness</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>How a booking reaches the search index in 1&ndash;10 seconds</li><li>The re-check-on-book pattern and the &ldquo;sorry&rdquo; rate, worked</li><li>CDC lag during bulk price updates, and the Elasticsearch document design</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://debezium.io/documentation/reference/stable/connectors/postgresql.html">Read · Debezium PostgreSQL connector</a></div>
+
+  <p>The search side must answer geo + date + price + amenity queries at 85K QPS. PostgreSQL cannot do that directly. So we keep a <b>denormalised</b> copy (data pre-joined and shaped for reading) in Elasticsearch, and keep it fresh with <b>CDC</b>: Debezium reads PostgreSQL&rsquo;s write-ahead log (WAL), the journal every database change is written to first, and turns each row change into a Kafka event.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 330" role="img" aria-label="CDC sequence: booking inserts into Postgres, WAL event to Debezium, Kafka, indexer, Elasticsearch upsert and Redis invalidation">
+      <defs><marker id="hta7" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="15" y="14" width="80" height="30" rx="8" class="d-box"/><text x="55" y="34" text-anchor="middle" class="d-tb">Booking</text>
+      <rect x="125" y="14" width="80" height="30" rx="8" class="d-soft"/><text x="165" y="34" text-anchor="middle" class="d-tb">Postgres</text>
+      <rect x="235" y="14" width="80" height="30" rx="8" class="d-box"/><text x="275" y="34" text-anchor="middle" class="d-tb">Debezium</text>
+      <rect x="345" y="14" width="80" height="30" rx="8" class="d-box"/><text x="385" y="34" text-anchor="middle" class="d-tb">Kafka</text>
+      <rect x="455" y="14" width="80" height="30" rx="8" class="d-box"/><text x="495" y="34" text-anchor="middle" class="d-tb">Indexer</text>
+      <rect x="560" y="14" width="105" height="30" rx="8" class="d-box"/><text x="612" y="34" text-anchor="middle" class="d-tb">ES + Redis</text>
+      <line x1="55" y1="44" x2="55" y2="316" class="d-line d-dash"/>
+      <line x1="165" y1="44" x2="165" y2="316" class="d-line d-dash"/>
+      <line x1="275" y1="44" x2="275" y2="316" class="d-line d-dash"/>
+      <line x1="385" y1="44" x2="385" y2="316" class="d-line d-dash"/>
+      <line x1="495" y1="44" x2="495" y2="316" class="d-line d-dash"/>
+      <line x1="612" y1="44" x2="612" y2="316" class="d-line d-dash"/>
+      <line x1="55" y1="76" x2="163" y2="76" class="d-hue" marker-end="url(#hta7)"/><text x="110" y="68" text-anchor="middle" class="d-ts">INSERT</text>
+      <line x1="165" y1="110" x2="273" y2="110" class="d-line" marker-end="url(#hta7)"/><text x="220" y="102" text-anchor="middle" class="d-ts">WAL change</text>
+      <line x1="275" y1="144" x2="383" y2="144" class="d-line" marker-end="url(#hta7)"/><text x="330" y="136" text-anchor="middle" class="d-ts">produce</text>
+      <line x1="385" y1="178" x2="493" y2="178" class="d-line" marker-end="url(#hta7)"/><text x="440" y="170" text-anchor="middle" class="d-ts">consume</text>
+      <line x1="495" y1="212" x2="610" y2="212" class="d-hue" marker-end="url(#hta7)"/><text x="552" y="204" text-anchor="middle" class="d-ts">upsert doc</text>
+      <line x1="495" y1="246" x2="610" y2="246" class="d-hue" marker-end="url(#hta7)"/><text x="552" y="238" text-anchor="middle" class="d-ts">invalidate</text>
+      <rect x="150" y="270" width="400" height="34" rx="8" class="d-soft"/>
+      <text x="350" y="292" text-anchor="middle" class="d-t">typical propagation: 1&ndash;10 seconds</text>
+    </svg>
+    <figcaption>PostgreSQL writes flow to Elasticsearch through Debezium and Kafka; the indexer also invalidates Redis keys. Search is eventually consistent within seconds. The booking service never has to remember to &ldquo;also update search&rdquo;.</figcaption>
+  </figure>
+
+  <h3>Re-check-on-book</h3>
+  <p>Search results may be seconds stale. When a guest clicks &ldquo;Book&rdquo;, the booking service <b>always</b> checks PostgreSQL directly. If the room sold meanwhile, the guest sees &ldquo;sorry, just sold, here are similar rooms&rdquo;. This trades a small &ldquo;sorry&rdquo; rate for orders of magnitude more read throughput.</p>
+  <p><b>How small is &ldquo;small&rdquo;? (our assumptions)</b> A property has 3 doubles left and sells one every 10 minutes (600 s). Search is 10 s stale. The chance a double sold within the stale window is about 10 &divide; 600 = 1.7%. So roughly 1 in 60 guests clicking that property gets a &ldquo;sorry&rdquo;, and only on hot, nearly full properties.</p>
+
+  <h3>CDC lag during bulk updates</h3>
+  <p>A revenue manager pushes a 1-million-row seasonal rate update. The indexer falls behind and <i>availability</i> changes queue behind <i>price</i> changes. Fixes:</p>
+  <ul>
+    <li><b>Separate Kafka topics</b> for <code>price</code> and <code>availability</code>, with independent consumer groups, so rate updates cannot starve availability freshness.</li>
+    <li><b>Back-pressure</b> on the ingestion side (slow the bulk job down).</li>
+    <li>A <b>&ldquo;price verified&rdquo;</b> step before payment, so a stale price on the results page is corrected before money moves.</li>
+  </ul>
+
+  <h3>The Elasticsearch document</h3>
+  <p>One document per <code>(property_id, date_bucket)</code> with: <code>geo_point</code> location, available room types, minimum price, amenities and star rating. Geo queries use <code>geo_distance</code> filters; <b>faceted aggregations</b> (counts per filter value) power the sidebar.</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Finds properties within 5 km of central Paris under $200 with Wi-Fi in June, and counts them by star rating (our example query).</p>
+    <div class="code"><pre><code>{
+  "query": { "bool": { "filter": [
+    { "geo_distance": { "distance": "5km",
+                        "location": { "lat": 48.8566, "lon": 2.3522 } } },
+    { "term":  { "date_bucket": "2026-06" } },
+    { "range": { "min_price": { "lte": 200 } } },
+    { "terms": { "amenities": ["wifi"] } }
+  ] } },
+  "aggs": { "by_stars": { "terms": { "field": "star_rating" } } }
+}</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>bool.filter</dt><dd>yes/no conditions; filters are cacheable and do not affect ranking scores</dd>
+      <dt>geo_distance</dt><dd>keeps documents whose <code>location</code> lies within 5 km</dd>
+      <dt>date_bucket</dt><dd>which month&rsquo;s availability document to read</dd>
+      <dt>aggs.by_stars</dt><dd>a facet: &ldquo;3 stars (120), 4 stars (85) ...&rdquo; for the sidebar</dd>
+    </dl>
+    <p class="result"><b>So:</b> one request returns both the results list and the sidebar counts.</p>
+  </div>
+</section>
+
+
+<section class="chapter" id="hotel-reservation--ch12" style="--hue:var(--c12)">
+  <div class="ch-head"><div class="ch-num">12</div><div class="ch-label">Deep dive 5</div><h2>Geo cells: S2, geohash and H3 for &ldquo;near here&rdquo;</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why we cut the map into numbered cells</li><li>S2 cell levels and their sizes; geohash and H3 as alternatives</li><li>How cells drive search (HLD-312) and sharding at 10&times; scale</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://s2geometry.io/resources/s2cell_statistics">Read · S2 cell statistics</a><a class="watch" href="#proximity-service">Lesson · proximity service</a></div>
+
+  <p>&ldquo;Find homes near here&rdquo; is slow if you measure the distance to every home. Instead, cut the world into <b>cells</b>, give each a number, and store each listing&rsquo;s cell number. Now &ldquo;near here&rdquo; becomes &ldquo;listings whose cell is this one (or a neighbour)&rdquo;, which is an ordinary index lookup. See <a href="#blocks-async">geospatial indexing</a> and <a href="#proximity-service">the proximity service lesson</a> for the full story.</p>
+  <div class="story"><p>A city map book divides the city into numbered pages, and each page into a grid of squares, &ldquo;page 12, square C4&rdquo;. To find cafés near you, you look at your square and the eight around it. You never read the whole book.</p></div>
+  <figure class="figure">
+    <svg viewBox="0 0 680 300" role="img" aria-label="A grid of S2-style cells: one level-12 cell is split into four level-13 children, with listings as dots">
+      <rect x="20" y="30" width="240" height="240" class="d-box"/>
+      <line x1="80" y1="30" x2="80" y2="270" class="d-line"/>
+      <line x1="140" y1="30" x2="140" y2="270" class="d-line"/>
+      <line x1="200" y1="30" x2="200" y2="270" class="d-line"/>
+      <line x1="20" y1="90" x2="260" y2="90" class="d-line"/>
+      <line x1="20" y1="150" x2="260" y2="150" class="d-line"/>
+      <line x1="20" y1="210" x2="260" y2="210" class="d-line"/>
+      <rect x="140" y="90" width="60" height="60" class="d-soft"/>
+      <line x1="170" y1="90" x2="170" y2="150" class="d-hue"/>
+      <line x1="140" y1="120" x2="200" y2="120" class="d-hue"/>
+      <circle cx="152" cy="104" r="4" class="d-fill"/>
+      <circle cx="186" cy="132" r="4" class="d-fill"/>
+      <circle cx="160" cy="140" r="4" class="d-fill"/>
+      <circle cx="60" cy="60" r="4" class="d-fill"/>
+      <circle cx="230" cy="190" r="4" class="d-fill"/>
+      <circle cx="100" cy="230" r="4" class="d-fill"/>
+      <text x="140" y="22" text-anchor="middle" class="d-th">MAP CUT INTO CELLS</text>
+      <text x="140" y="290" text-anchor="middle" class="d-ts">shaded: one level-12 cell, split into 4</text>
+      <text x="300" y="50" class="d-tb">S2 levels (average cell area)</text>
+      <text x="300" y="78" class="d-tm">level 10</text><text x="470" y="78" text-anchor="end" class="d-tm">81.07 km&#178;</text>
+      <text x="300" y="100" class="d-tm">level 11</text><text x="470" y="100" text-anchor="end" class="d-tm">20.27 km&#178;</text>
+      <text x="300" y="122" class="d-tm">level 12</text><text x="470" y="122" text-anchor="end" class="d-tm">5.07 km&#178;</text>
+      <text x="300" y="144" class="d-tm">level 13</text><text x="470" y="144" text-anchor="end" class="d-tm">1.27 km&#178;</text>
+      <text x="300" y="166" class="d-tm">level 14</text><text x="470" y="166" text-anchor="end" class="d-tm">0.32 km&#178;</text>
+      <text x="300" y="200" class="d-ts">Each level splits every cell into 4 children,</text>
+      <text x="300" y="218" class="d-ts">so area shrinks 4&times; per level. A cell id is a</text>
+      <text x="300" y="236" class="d-ts">64-bit number; a child&rsquo;s id falls inside its</text>
+      <text x="300" y="254" class="d-ts">parent&rsquo;s id range, so &ldquo;all listings in this</text>
+      <text x="300" y="272" class="d-ts">cell&rdquo; is one range scan.</text>
+    </svg>
+    <figcaption>S2 cuts the sphere into a hierarchy of cells. Dots are listings. Searching a cell means looking up the listings stored under its id; a bigger area means a coarser level or a handful of neighbouring cells.</figcaption>
+  </figure>
+  <ul>
+    <li><b>S2</b> (from Google) projects the globe onto a cube and cuts each face into a quadtree. Cell areas from S2&rsquo;s statistics: level 12 averages 5.07 km&sup2;, level 13 averages 1.27 km&sup2; (81.07 &divide; 4 = 20.27; &divide; 4 = 5.07; &divide; 4 = 1.27). A city-district search fits level 12; a neighbourhood fits level 13.</li>
+    <li><b>Geohash</b> encodes latitude/longitude as a base-32 string; a shared prefix means &ldquo;near each other&rdquo;. Simple, but cells are distorted near the poles and neighbours across a boundary can have very different strings.</li>
+    <li><b>H3</b> (from Uber) uses hexagons. All six neighbours are the same distance away, which suits sharding and heat maps. The handbook shards Elasticsearch by H3 or S2 cell at 10&times; scale.</li>
+    <li><b>Covering a circle.</b> &ldquo;Within 5 km&rdquo; is answered by a <b>covering</b>: a small set of cells (often 4&ndash;8) that together contain the circle. Query each, then drop results outside the true radius.</li>
+    <li><b>Hot cells.</b> Central Paris has far more listings and searches than a rural cell. Use finer levels where dense, replicas for hot cells, and caching (Ch 17).</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="hotel-reservation--ch13" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">13</div><div class="ch-label">Real world</div><h2>Booking.com&rsquo;s feature platform and channel managers</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>How Booking.com serves 200K requests/s under 25 ms</li><li>Availability as a ranking feature</li><li>Keeping one hotel in sync across many sites: channel managers vs iCal</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/hotel-reservation/#real-world-example">Read · HLD 8.28 Real-world example</a><a class="watch" href="https://aws.amazon.com/blogs/database/inside-booking-coms-ultra-low-latency-feature-platform-with-amazon-elasticache/">Read · Booking.com on ElastiCache</a></div>
+
+  <h3>The feature platform</h3>
+  <ul>
+    <li>Booking.com&rsquo;s ML <b>feature platform</b>, built on Amazon ElastiCache, serves <b>200,000 requests/s</b> with p99.9 client-side latency under <b>25 ms</b>.</li>
+    <li>Features (prices, availability signals, user history, fraud scores) arrive through Kafka at <b>50,000 records/s per feature group</b>. Snowflake, Flink and Spark compute them and publish to per-group topics.</li>
+    <li><b>Workload isolation:</b> one ElastiCache cluster per use case, so a spike in fraud scoring cannot slow search ranking.</li>
+    <li><b>Serialisation:</b> Key-JSON (readable, easy partial updates) where debugging matters; Key-Kryo (compact binary) where p99 latency matters.</li>
+  </ul>
+  <div class="note key"><span class="k">The insight</span><p>Availability is a <b>feature</b>, not just a column. A property with one room left gets boosted (&ldquo;Only 1 left!&rdquo;), not only as urgency design, but because the ranking model learned that scarcity correlates with conversion.</p></div>
+
+  <h3>Channel managers vs iCal</h3>
+  <p>Many hotels sell the same rooms on Booking.com, Expedia and their own website. A <b>channel manager</b> such as SiteMinder keeps a single inventory pool: when any channel books a room, it pushes an availability update to every other channel within seconds. Small hosts often rely instead on <b>iCal</b> calendar sync, which refreshes every <b>2&ndash;4 hours</b>. During that window the same night can be confirmed on two platforms: a real-world double-booking that no database constraint can stop, because the two bookings live in two companies&rsquo; databases.</p>
+  <p>Our system exposes a webhook for inbound availability updates and publishes outbound changes through the CDC pipeline.</p>
+  <h3>The law: rate parity</h3>
+  <p>The EU Court of Justice (Case C-264/23) found that &ldquo;narrow MFN&rdquo; (most-favoured-nation) clauses, where a hotel promises an OTA it will not sell cheaper on its own site, may be anti-competitive. The system must therefore support <b>per-channel pricing</b> and must not enforce price parity technically.</p>
+</section>
+
+
+<section class="chapter" id="hotel-reservation--ch14" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">14</div><div class="ch-label">Scale and failure</div><h2>Scaling up, and how the system survives failures</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What changes at 10&times;, 100&times; and 1000&times;</li><li>CDC lag spikes, database failover and payment-provider outages</li><li>A picture of a primary failover that loses nothing</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/hotel-reservation/#scaling-and-failure-modes">Read · HLD 8.28 Scaling and failure modes</a></div>
+
+  <div class="lstack">
+    <div class="layer" style="--hue:var(--c4)"><span class="ln">1</span><span class="lt"><b>10&times;: 12M nights/day, 850K search QPS</b><span>Shard Elasticsearch by geographic cell (H3 or S2). Run Redis in cluster mode. Partition reservations by month + region. Add CDC consumer groups per topic.</span></span><em>shard by place</em></div>
+    <div class="layer" style="--hue:var(--c8)"><span class="ln">2</span><span class="lt"><b>100&times;: 120M nights/day</b><span>The booking service is the bottleneck. Partition Temporal namespaces by property region; spread payments across several PSPs. Tier the search index: next 30 days in memory, 30&ndash;180 days on SSD, beyond 180 days archived.</span></span><em>split booking</em></div>
+    <div class="layer" style="--hue:var(--c1)"><span class="ln">3</span><span class="lt"><b>1000&times;: CDN-first</b><span>Availability becomes a static asset updated by invalidation. Only the booking commit reaches the origin.</span></span><em>edge reads</em></div>
+  </div>
+
+  <h3>Failure modes</h3>
+  <div class="tbl"><table>
+    <tr><th>Failure</th><th>Effect</th><th>Response</th></tr>
+    <tr><td>CDC lag spike</td><td>Search shows stale availability; more &ldquo;sold out at checkout&rdquo;</td><td>Alert on per-topic consumer lag; show &ldquo;prices may have changed&rdquo; banners; separate price and availability topics</td></tr>
+    <tr><td>PostgreSQL primary failover</td><td>5&ndash;30 s of booking failures in one region</td><td>In-flight sagas retry against the new primary; the exclusion constraint exists on the promoted replica too, so promotion cannot open a double-booking window</td></tr>
+    <tr><td>PSP outage (Stripe down 10 minutes)</td><td>Authorisations fail or hang</td><td>Holds sit in Redis with TTL and auto-release; when Stripe recovers, a <b>webhook thundering herd</b> arrives: partition the webhook consumer by booking id and dedupe by <code>stripe_event_id</code></td></tr>
+    <tr><td>Region cut off from its home region</td><td>Booking for properties homed there is impossible</td><td>Search continues from local Elasticsearch and Redis replicas (stale but working); booking returns &ldquo;temporarily unavailable for this property&rdquo;; never accept cross-region writes (split-brain inventory)</td></tr>
+  </table></div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 290" role="img" aria-label="Primary failover with synchronous standbys: before, primary streams WAL to two standbys; after, standby 1 is promoted with all acknowledged commits">
+      <defs><marker id="hta8" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="170" y="22" text-anchor="middle" class="d-th">BEFORE</text>
+      <text x="510" y="22" text-anchor="middle" class="d-th">AFTER PRIMARY CRASH</text>
+      <rect x="95" y="40" width="150" height="50" rx="10" class="d-soft"/><text x="170" y="61" text-anchor="middle" class="d-tb">Primary</text><text x="170" y="79" text-anchor="middle" class="d-ts">AZ a</text>
+      <rect x="20" y="170" width="140" height="50" rx="10" class="d-box"/><text x="90" y="191" text-anchor="middle" class="d-tb">Standby 1</text><text x="90" y="209" text-anchor="middle" class="d-ts">AZ b · sync</text>
+      <rect x="180" y="170" width="140" height="50" rx="10" class="d-box"/><text x="250" y="191" text-anchor="middle" class="d-tb">Standby 2</text><text x="250" y="209" text-anchor="middle" class="d-ts">AZ c · sync</text>
+      <line x1="140" y1="90" x2="95" y2="168" class="d-good" marker-end="url(#hta8)"/>
+      <line x1="200" y1="90" x2="245" y2="168" class="d-good" marker-end="url(#hta8)"/>
+      <text x="170" y="130" text-anchor="middle" class="d-ts">WAL</text>
+      <text x="170" y="250" text-anchor="middle" class="d-ts">commit waits for ANY 1 standby ack</text>
+      <line x1="340" y1="40" x2="340" y2="270" class="d-line d-dash"/>
+      <rect x="435" y="40" width="150" height="50" rx="10" class="d-bad d-dash"/><text x="510" y="61" text-anchor="middle" class="d-tb">Old primary</text><text x="510" y="79" text-anchor="middle" class="d-ts">down, fenced</text>
+      <rect x="360" y="170" width="140" height="50" rx="10" class="d-soft"/><text x="430" y="191" text-anchor="middle" class="d-tb">New primary</text><text x="430" y="209" text-anchor="middle" class="d-ts">was standby 1</text>
+      <rect x="520" y="170" width="140" height="50" rx="10" class="d-box"/><text x="590" y="191" text-anchor="middle" class="d-tb">Standby 2</text><text x="590" y="209" text-anchor="middle" class="d-ts">now follows it</text>
+      <line x1="500" y1="195" x2="518" y2="195" class="d-good" marker-end="url(#hta8)"/>
+      <text x="510" y="130" text-anchor="middle" class="d-ts">etcd elects one leader</text>
+      <text x="510" y="250" text-anchor="middle" class="d-ts">every acknowledged booking is present</text>
+      <text x="510" y="268" text-anchor="middle" class="d-ts">sagas retry with the same idempotency key</text>
+    </svg>
+    <figcaption>Synchronous replication plus consensus-based failover. Because a commit is acknowledged only after a standby has it, promoting that standby loses no booking (RPO = 0). The constraint lives in the schema, so it is on every replica.</figcaption>
+  </figure>
+</section>
+
+
+<section class="chapter" id="hotel-reservation--ch15" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">15</div><div class="ch-label">Trade-offs</div><h2>Trade-offs, and the mistakes everyone makes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Each choice: why, what we give up, the alternative</li><li>Why there is no &ldquo;2PC&rdquo; row</li><li>Six common pitfalls</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/hotel-reservation/#trade-offs">Read · HLD 8.28 Trade-offs</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/hotel-reservation/#common-pitfalls">Read · HLD 8.28 Pitfalls</a></div>
+
+  <div class="tbl"><table>
+    <tr><th>Choice</th><th>Why</th><th>What we give up</th><th>Alternative</th></tr>
+    <tr><td>Elasticsearch availability index</td><td>Flexible geo + facet + price at scale</td><td>CDC lag; rebuild cost</td><td>Materialised Postgres views: strongly consistent but poor at geo + facets at 250K QPS (fine for a single-property system)</td></tr>
+    <tr><td>Redis in front of Elasticsearch</td><td>Sub-10 ms hot reads</td><td>One more staleness layer</td><td>Elasticsearch only (slower, simpler)</td></tr>
+    <tr><td>PostgreSQL exclusion constraint (GiST)</td><td>Database-enforced, bug-proof</td><td>GiST is slower than a B-tree</td><td>Optimistic concurrency with versions: lock-free, but retries under contention</td></tr>
+    <tr><td>Redis <code>SETNX</code> checkout holds + DB commit</td><td>~100K ops/s, natural TTL</td><td>Holds can be lost on failover</td><td>DB row locks during checkout (serialises a hot property)</td></tr>
+    <tr><td>Saga on Temporal</td><td>Compensation, replayable history</td><td>Operational complexity</td><td>Hand-rolled retries and state tables</td></tr>
+    <tr><td>Channel manager (SiteMinder)</td><td>Near-real-time OTA sync</td><td>Vendor cost</td><td>iCal: open and free, but 2&ndash;4 h refresh means double-book risk</td></tr>
+  </table></div>
+  <div class="note key"><span class="k">Why no &ldquo;2PC across payment + inventory&rdquo; row</span><p>Two-phase commit needs every participant to support PREPARE. Stripe and Adyen do not expose XA semantics; you cannot PREPARE a card authorisation. 2PC is not on the menu, and the saga replaces it. See <a href="#payment-ledger">the ledger lesson</a> for distributed transactions in general.</p></div>
+
+  <h3>Common mistakes</h3>
+  <div class="note careful"><span class="k">1 · Trusting the search index for booking decisions</span><p>The index is eventually consistent. Skip the PostgreSQL re-check and you will double-book when CDC lags during a traffic spike. Re-check in the saga&rsquo;s first activity, always.</p></div>
+  <div class="note careful"><span class="k">2 · <code>SELECT FOR UPDATE</code> for date-range inventory</span><p>Pessimistic locks serialise every booker on a hot property. Let the exclusion constraint reject overlaps at insert time, without holding locks during checkout.</p></div>
+  <div class="note careful"><span class="k">3 · Matching the authorisation to the stay date</span><p>Online customer-initiated authorisations last 7 days (Visa merchant-initiated: 5). A booking 14 days ahead has a dead authorisation at capture. Use extended authorisation or capture immediately for non-refundable rates.</p></div>
+  <div class="note careful"><span class="k">4 · Treating overbooking as a bug</span><p>Hotels overbook 2&ndash;10% on purpose. Support configurable factors per room type and budget $150&ndash;300+ per walk.</p></div>
+  <div class="note careful"><span class="k">5 · One Kafka topic for all CDC events</span><p>A 1-million-row rate update starves availability changes. Use separate <code>price</code> and <code>availability</code> topics with independent consumer groups.</p></div>
+  <div class="note careful"><span class="k">6 · Enforcing rate parity in code</span><p>After EU Case C-264/23, narrow parity clauses may be anti-competitive. Design for per-channel pricing.</p></div>
+</section>
+
+
+<section class="chapter" id="hotel-reservation--ch16" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">16</div><div class="ch-label">HLD Arena</div><h2>Solve it on HLD Arena: HLD-302 Global Hotel Room Inventory &amp; Overbooking Guard</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The spec in plain words and its test cases</li><li>A per-night allotment design with a database-enforced overbooking guard</li><li>Sizing, latency budget, availability maths, chaos survival, FR mapping, cost, and a paste-ready write-up</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://www.hldarena.com/problems/hotel-room-booking">Practice · HLD-302</a></div>
+
+  <div class="arena"><span class="k">HLD Arena · HLD-302 · Hard · Transactions &amp; Locking · 1,500 points</span>
+    <p><b>Global Hotel Room Inventory &amp; Overbooking Guard.</b> A travel reservation engine managing date-range room allotments across properties during peak holiday flash promotions, with zero double-bookings.</p>
+    <p><b>Consistency model:</b> strict serializable room-night inventory locking; RPO = 0 with synchronous or quorum replication; zero stale-cache double-sells.</p>
+    <p><b>Scale:</b> baseline 26,000 read RPS / 4,500 booking write RPS; holiday promo surge 60,000 read RPS / 22,000 concurrent write RPS (82,000 total); active working set 16 GB (the 365-day room allotment matrix); high skew on destination-resort <code>hotel_id</code>s. <b>SLO:</b> p99 &le; 140 ms, availability &ge; 99.4%. <b>Budget:</b> &le; $6,600/month. <b>Test cases:</b> 7 (3 sample + 4 hidden).</p>
+    <p><b>Relevant practice for:</b> Airbnb, Amazon. <b>Related:</b> HLD-301 Flash-Sale Concert Ticket Checkout (<a href="#ticketing-system--ch15">solved here</a>), HLD-401 Low-Latency Equity Order Gateway &amp; Risk Pre-Check (Expert), HLD-323 High-Concurrency Timed Online Auction &amp; Sniping Guard.</p>
+    <p><b>Our solution &mdash; written for these notes, not HLD Arena&rsquo;s official editorial.</b></p>
+  </div>
+
+  <h3>a) The spec, plainly</h3>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>Endpoint</th><th>Plain meaning</th></tr>
+    <tr><td>FR-1</td><td><code>GET /hotels/{hotel_id}/rooms</code></td><td>For given check-in/out dates, how many rooms of each type are free on every night?</td></tr>
+    <tr><td>FR-2</td><td><code>POST /hotels/{hotel_id}/book</code></td><td>Take one room off the allotment for <i>every</i> night of the stay, atomically; a retried request must not book twice</td></tr>
+    <tr><td>FR-3</td><td><code>DELETE /hotels/{hotel_id}/rooms</code></td><td>Give a cancelled or expired hold back atomically, and make the cached availability correct immediately (the body names the booking/hold)</td></tr>
+    <tr><td>FR-4</td><td>(durability)</td><td>A primary database crash must lose nothing (RPO = 0) and must not cause overbooking</td></tr>
+  </table></div>
+  <p>&ldquo;Allotment&rdquo; tells us the model: <b>per-night counters per room type</b> (model C in <a href="#hotel-reservation--ch8">Ch 8</a>). &ldquo;Overbooking guard&rdquo; means the counters may never exceed the limit the hotel set, which for this problem is the physical room count (zero overbooking) unless a hotel explicitly configures more.</p>
+
+  <h3>b) Test cases and waves</h3>
+  <div class="tbl"><table>
+    <tr><th>Case</th><th>Read RPS</th><th>Write RPS</th><th>Key skew</th><th>Chaos fault</th><th>Pass criteria</th></tr>
+    <tr><td>Sample 1 · Smoke &amp; API contract (20 s)</td><td>2,000</td><td>400</td><td>Uniform (low skew)</td><td>None (healthy)</td><td>p99 &le; 280 ms; availability &ge; 99.4%; valid Client &rarr; Compute &rarr; Storage topology</td></tr>
+    <tr><td>Sample 2 · Baseline steady state (20 s)</td><td>26,000</td><td>4,500</td><td>Normal production skew</td><td>None (healthy)</td><td>p99 &le; 140 ms; availability &ge; 99.4%</td></tr>
+    <tr><td>Sample 3 · Monthly budget gate (20 s)</td><td>26,000</td><td>4,500</td><td>Baseline provisioned cost</td><td>None (cost audit)</td><td>p99 &le; 140 ms; availability &ge; 99.4%; cluster + egress cost &le; $6,600/month</td></tr>
+  </table></div>
+  <div class="tbl"><table>
+    <tr><th>Wave</th><th>Time</th><th>Type</th><th>What it stresses</th></tr>
+    <tr><td>1 · Destination availability searches</td><td>0&ndash;20 s</td><td>baseline</td><td>FR-1 at ~26K read RPS with ~4.5K bookings/s</td></tr>
+    <tr><td>2 · New Year deal flash reservations (82K RPS)</td><td>20&ndash;40 s</td><td>burst + skew</td><td>60K reads + 22K bookings/s, concentrated on resort hotels and the New Year nights</td></tr>
+    <tr><td>3 · Primary inventory DB crash</td><td>40&ndash;60 s</td><td>chaos</td><td>FR-4: RPO = 0 and zero overbooking through a failover, while staying within SLO</td></tr>
+  </table></div>
+  <p><b>Hidden cases 4&ndash;7 (inferred, not confirmed):</b> most likely the three waves as separate cases plus one combined 60-second run, judged on p99 &le; 140 ms, availability &ge; 99.4% and the budget.</p>
+  <p><b>How HLD Arena grades this.</b> Its <a href="https://www.hldarena.com/rules">rules page</a> splits the 1,500 points into 60% for the write-up (900) and 40% for the simulation (600). The write-up part covers A1 coverage of every FR (22.5%), A2 plain-English explanation (10.5%), A3 data model, keys and partitioning (10.5%), A4 consistency and failure handling (9%) and A5 diagram&ndash;write-up alignment with sizing for every box (7.5%). The simulation part covers B1 p99 latency (11%), B2 throughput and burst capacity (11%), B3 resilience and availability (9%), B4 monthly cost efficiency (6%) and B5 topology clarity (3%). An accepted (AC) run must pass all 7 waves; going over the budget cap returns MLE_OVER_BUDGET, and each opt-in hint you reveal costs 5% of the marks.</p>
+
+  <h3>c) Our solution: components and data</h3>
+  <figure class="figure">
+    <svg viewBox="0 0 680 400" role="img" aria-label="HLD-302 solution topology using HLD Arena component names">
+      <defs><marker id="hta9" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="30" width="90" height="44" rx="10" class="d-box"/><text x="65" y="57" text-anchor="middle" class="d-tb">Client</text>
+      <rect x="135" y="30" width="105" height="44" rx="10" class="d-box"/><text x="187" y="57" text-anchor="middle" class="d-tb">Edge CDN</text>
+      <rect x="265" y="30" width="125" height="44" rx="10" class="d-box"/><text x="327" y="57" text-anchor="middle" class="d-tb">Load Balancer</text>
+      <rect x="415" y="30" width="125" height="44" rx="10" class="d-box"/><text x="477" y="57" text-anchor="middle" class="d-tb">API Gateway</text>
+      <rect x="20" y="110" width="90" height="40" rx="10" class="d-box"/><text x="65" y="135" text-anchor="middle" class="d-tb">DNS</text>
+      <line x1="65" y1="74" x2="65" y2="108" class="d-line d-dash" marker-end="url(#hta9)"/>
+      <line x1="110" y1="52" x2="133" y2="52" class="d-line" marker-end="url(#hta9)"/>
+      <line x1="240" y1="52" x2="263" y2="52" class="d-line" marker-end="url(#hta9)"/>
+      <line x1="390" y1="52" x2="413" y2="52" class="d-line" marker-end="url(#hta9)"/>
+      <rect x="300" y="118" width="230" height="60" rx="12" class="d-soft"/>
+      <text x="415" y="142" text-anchor="middle" class="d-tb">Service: Booking API</text>
+      <text x="415" y="162" text-anchor="middle" class="d-ts">21 pods, 59 pre-scaled for promos</text>
+      <line x1="477" y1="74" x2="440" y2="116" class="d-line" marker-end="url(#hta9)"/>
+      <rect x="110" y="230" width="170" height="56" rx="10" class="d-box"/><text x="195" y="253" text-anchor="middle" class="d-tb">Cache (Redis)</text><text x="195" y="272" text-anchor="middle" class="d-ts">3 shards: avail + gate</text>
+      <rect x="330" y="230" width="170" height="56" rx="10" class="d-soft"/><text x="415" y="253" text-anchor="middle" class="d-tb">SQL DB (Postgres)</text><text x="415" y="272" text-anchor="middle" class="d-ts">6 shards &times; (1 + 2 sync)</text>
+      <rect x="540" y="230" width="120" height="56" rx="10" class="d-box"/><text x="600" y="253" text-anchor="middle" class="d-tb">Queue / Stream</text><text x="600" y="272" text-anchor="middle" class="d-ts">outbox events</text>
+      <line x1="340" y1="178" x2="250" y2="228" class="d-line" marker-end="url(#hta9)"/>
+      <line x1="415" y1="178" x2="415" y2="228" class="d-hue" marker-end="url(#hta9)"/>
+      <line x1="500" y1="258" x2="538" y2="258" class="d-line" marker-end="url(#hta9)"/>
+      <rect x="110" y="330" width="170" height="50" rx="10" class="d-box"/><text x="195" y="351" text-anchor="middle" class="d-tb">Object Store</text><text x="195" y="369" text-anchor="middle" class="d-ts">WAL archive, backups</text>
+      <rect x="330" y="330" width="170" height="50" rx="10" class="d-box"/><text x="415" y="351" text-anchor="middle" class="d-tb">Lock / Consensus</text><text x="415" y="369" text-anchor="middle" class="d-ts">etcd: leader + fencing</text>
+      <rect x="540" y="330" width="120" height="50" rx="10" class="d-box"/><text x="600" y="351" text-anchor="middle" class="d-tb">Service</text><text x="600" y="369" text-anchor="middle" class="d-ts">sweeper + reconcile</text>
+      <line x1="415" y1="286" x2="415" y2="328" class="d-line" marker-end="url(#hta9)" marker-start="url(#hta9)"/>
+      <line x1="340" y1="286" x2="262" y2="330" class="d-line d-dash" marker-end="url(#hta9)"/>
+      <line x1="600" y1="286" x2="600" y2="328" class="d-line" marker-end="url(#hta9)"/>
+      <line x1="548" y1="330" x2="496" y2="288" class="d-line d-dash" marker-end="url(#hta9)"/>
+      <text x="422" y="208" class="d-ts">sync commit</text>
+      <text x="282" y="196" text-anchor="end" class="d-ts">write-through</text>
+    </svg>
+    <figcaption>HLD-302 topology. The SQL DB holds per-night allotments with a CHECK-constraint overbooking guard and commits synchronously to a standby. The cache is updated right after each commit and is never consulted to decide a booking.</figcaption>
+  </figure>
+  <ol class="steps">
+    <li><b>Edge:</b> DNS, Edge CDN (static content), Load Balancer, API Gateway (auth, per-user and per-IP rate limits, <code>Idempotency-Key</code> required on writes, pooled connections).</li>
+    <li><b>Service (Booking API):</b> stateless pods over 3 AZs, with a connection pool and a <b>circuit breaker</b> per database shard.</li>
+    <li><b>Cache (Redis, 3 shards &times; primary + replica):</b> (1) the availability hash per hotel and room type for FR-1; (2) an <b>inventory gate</b>: per-night counters that a Lua script decrements for all nights at once, so requests for sold-out nights get a 409 in ~1 ms without touching SQL. The gate is an efficiency device only; SQL&rsquo;s CHECK guard decides.</li>
+    <li><b>SQL DB (PostgreSQL, 6 shards by <code>hotel_id</code>):</b> each shard one primary + 2 synchronous standbys in other AZs (<code>ANY 1</code>, <code>synchronous_commit = on</code>). Smaller shards mean a crash pauses only a sixth of the writes.</li>
+    <li><b>Lock / Consensus (etcd):</b> elects one primary per shard and fences the old one. <b>Queue / Stream:</b> outbox events. <b>Service (sweeper + reconcile):</b> expires leases, repairs cache and gate counters from SQL. <b>Object Store:</b> WAL archive and backups.</li>
+  </ol>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Stores per-night allotments with the overbooking guard built into the table.</p>
+    <div class="code"><pre><code>CREATE TABLE room_inventory (
+  hotel_id       BIGINT   NOT NULL,
+  room_type      TEXT     NOT NULL,
+  night          DATE     NOT NULL,
+  bucket         SMALLINT NOT NULL DEFAULT 0,   -- hot-row splitting, see below
+  total          INT      NOT NULL,             -- physical rooms in this bucket
+  overbook_limit INT      NOT NULL DEFAULT 0,   -- 0 = zero overbooking
+  held           INT      NOT NULL DEFAULT 0,
+  booked         INT      NOT NULL DEFAULT 0,
+  version        BIGINT   NOT NULL DEFAULT 0,
+  PRIMARY KEY (hotel_id, room_type, night, bucket),
+  CHECK (held &gt;= 0 AND booked &gt;= 0
+         AND held + booked &lt;= total + overbook_limit)   -- the overbooking guard
+);
+
+CREATE TABLE booking (
+  booking_id   UUID PRIMARY KEY,
+  idem_key     TEXT UNIQUE NOT NULL,
+  hotel_id     BIGINT NOT NULL,
+  room_type    TEXT NOT NULL,
+  stay         DATERANGE NOT NULL,
+  state        TEXT NOT NULL,            -- held | confirmed | cancelled | expired
+  hold_expires TIMESTAMPTZ,
+  created_at   TIMESTAMPTZ DEFAULT now()
+);</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>PRIMARY KEY (hotel_id, room_type, night, bucket)</dt><dd>one counter row per hotel, room type and night (and bucket)</dd>
+      <dt>CHECK (...)</dt><dd>the <b>overbooking guard</b>: no transaction, from any code path, can push a night past its limit. The database aborts it</dd>
+      <dt>idem_key UNIQUE</dt><dd>the idempotency guard for FR-2</dd>
+      <dt>state / hold_expires</dt><dd>a booking starts as a <b>held lease</b> (e.g. 10 minutes) and becomes <code>confirmed</code> after payment</dd>
+    </dl>
+    <p class="result"><b>So:</b> both &ldquo;never overbook&rdquo; and &ldquo;never book twice&rdquo; are rules the database enforces, not hopes the code respects.</p>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>FR-2: decrements the allotment on every night of the stay in one transaction, or on none.</p>
+    <div class="code"><pre><code>BEGIN;
+INSERT INTO booking (booking_id, idem_key, hotel_id, room_type, stay, state, hold_expires)
+VALUES ($id, $key, $h, $t, daterange($in, $out), 'held', now() + interval '10 minutes')
+ON CONFLICT (idem_key) DO NOTHING
+RETURNING booking_id;
+-- no row returned: this is a retry -&gt; COMMIT and return the stored booking
+
+UPDATE room_inventory
+SET held = held + 1, version = version + 1
+WHERE hotel_id = $h AND room_type = $t AND bucket = 0
+  AND night &gt;= $in AND night &lt; $out
+  AND held + booked &lt; total + overbook_limit
+RETURNING night, total + overbook_limit - held - booked AS remaining, version;
+-- rows returned &lt; number of nights -&gt; ROLLBACK, 409 "sold out on some night"
+
+INSERT INTO outbox (topic, key, payload) VALUES ('inventory', $h, ...);
+COMMIT;   -- synchronous_commit = on: acknowledged only after a standby has it</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>ON CONFLICT (idem_key) DO NOTHING</dt><dd>a duplicate request inserts nothing; a concurrent duplicate waits for the first to commit and then also does nothing</dd>
+      <dt>night &gt;= $in AND night &lt; $out</dt><dd>the half-open stay: check-out night is not consumed</dd>
+      <dt>held + booked &lt; total + overbook_limit</dt><dd>only take a room if one is left. In PostgreSQL&rsquo;s default READ COMMITTED mode, a row that another transaction just changed is re-checked against this condition after the lock is released, so two bookers cannot both take the last room</dd>
+      <dt>rows returned &lt; nights</dt><dd>at least one night was full: undo everything, so a guest never gets a partial stay</dd>
+      <dt>RETURNING remaining, version</dt><dd>fed straight into the cache update below</dd>
+    </dl>
+    <p class="result"><b>So:</b> a 3-night stay touches 3 rows in one short transaction (a few milliseconds), always in ascending night order (the primary-key index order), which avoids deadlocks between overlapping stays.</p>
+  </div>
+  <p><b>FR-3 release.</b> In one transaction: lock the booking row (<code>SELECT ... FOR UPDATE</code> on that single row), check it is <code>held</code> or <code>confirmed</code>, set it to <code>cancelled</code> (or <code>expired</code>), and decrement <code>held</code> (or <code>booked</code>) on each night with an outbox row. A sweeper does the same every second for leases past <code>hold_expires</code>. Confirming after payment moves 1 from <code>held</code> to <code>booked</code> on each night.</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Refreshes cached availability immediately after commit, safely under concurrency (Redis Lua, set-if-newer per night).</p>
+    <div class="code"><pre><code>-- KEYS[1] = avail:{hotel_id}:{room_type}
+-- ARGV = night1, remaining1, version1, night2, remaining2, version2, ...
+for i = 1, #ARGV, 3 do
+  local vkey = 'v:' .. ARGV[i]
+  local cur = redis.call('HGET', KEYS[1], vkey)
+  if (not cur) or tonumber(cur) &lt; tonumber(ARGV[i + 2]) then
+    redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1], vkey, ARGV[i + 2])
+  end
+end
+return 1</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>avail:{hotel}:{type}</dt><dd>one Redis hash per hotel and room type; field = night, value = rooms remaining</dd>
+      <dt>v:night</dt><dd>the database <code>version</code> for that night, stored beside it</dd>
+      <dt>cur &lt; new version</dt><dd>two bookings finishing at nearly the same time may update the cache out of order; the older one is ignored</dd>
+    </dl>
+    <p class="result"><b>So:</b> FR-1 reads <code>HMGET</code> the stay&rsquo;s nights and returns the minimum per room type. FR-3&rsquo;s &ldquo;immediately refresh&rdquo; is this script, run before the API responds; the reconcile service replays outbox events if a cache write was lost.</p>
+  </div>
+
+  <h3>Hot rows: splitting a night into buckets</h3>
+  <p>Synchronous commit keeps row locks until the standby confirms. <i>Assume</i> 3 ms per booking transaction (1 ms work + 2 ms cross-AZ ack). Then one counter row serialises at most 1 &divide; 0.003 &asymp; <b>330 bookings/s</b>. A holiday flash promo on one hotel-night could exceed that. The fix is <b>counter splitting</b>:</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 230" role="img" aria-label="Splitting one hot allotment row of 40 rooms into four buckets of 10 to raise throughput">
+      <defs><marker id="hta10" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="70" width="200" height="80" rx="12" class="d-bad d-dash"/>
+      <text x="120" y="96" text-anchor="middle" class="d-tb">One hot row</text>
+      <text x="120" y="118" text-anchor="middle" class="d-tm">24 Dec · double · 40</text>
+      <text x="120" y="138" text-anchor="middle" class="d-ts">max ~330 bookings/s</text>
+      <line x1="220" y1="110" x2="288" y2="110" class="d-line" marker-end="url(#hta10)"/>
+      <text x="254" y="100" text-anchor="middle" class="d-ts">split</text>
+      <rect x="295" y="30" width="170" height="36" rx="8" class="d-soft"/><text x="380" y="53" text-anchor="middle" class="d-tm">bucket 0 · 10 rooms</text>
+      <rect x="295" y="74" width="170" height="36" rx="8" class="d-soft"/><text x="380" y="97" text-anchor="middle" class="d-tm">bucket 1 · 10 rooms</text>
+      <rect x="295" y="118" width="170" height="36" rx="8" class="d-soft"/><text x="380" y="141" text-anchor="middle" class="d-tm">bucket 2 · 10 rooms</text>
+      <rect x="295" y="162" width="170" height="36" rx="8" class="d-soft"/><text x="380" y="185" text-anchor="middle" class="d-tm">bucket 3 · 10 rooms</text>
+      <text x="490" y="80" class="d-tb">4 rows lock independently</text>
+      <text x="490" y="104" class="d-ts">bucket = hash(idem_key) mod 4</text>
+      <text x="490" y="124" class="d-ts">if empty, try the next bucket</text>
+      <text x="490" y="144" class="d-ts">max ~4 &times; 330 = ~1,300/s</text>
+      <text x="490" y="164" class="d-ts">sum of buckets = 40, never more</text>
+      <text x="340" y="222" text-anchor="middle" class="d-ts">Merge buckets back into one row once the promotion ends.</text>
+    </svg>
+    <figcaption>Counter splitting. The guard holds per bucket, and the buckets sum to the real allotment, so overbooking stays impossible while throughput grows with the number of buckets.</figcaption>
+  </figure>
+
+  <h3>The inventory gate: keeping 22,000 bookings/s off the database</h3>
+  <p>In the New Year wave, most of the 22,000 booking requests per second chase the same resort nights, which sell out in seconds. Sending all of them to SQL would queue them on a few hot rows. A Redis gate answers &ldquo;is there obviously nothing left?&rdquo; first.</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Takes one room off every night of a stay in Redis, or none (Lua runs atomically). Only requests that pass go on to the SQL transaction.</p>
+    <div class="code"><pre><code>-- KEYS = gate:{h42:double}:2026-12-30, gate:{h42:double}:2026-12-31, ...
+for _, k in ipairs(KEYS) do
+  local left = redis.call('GET', k)
+  if not left then return -1 end            -- unknown: go to SQL, then repopulate
+  if tonumber(left) &lt; 1 then return 0 end   -- a night is sold out: 409, no SQL
+end
+for _, k in ipairs(KEYS) do redis.call('DECR', k) end
+return 1                                    -- passed: run the SQL transaction</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>{h42:double}</dt><dd>hash tag: all nights of one hotel and room type live in one Redis Cluster slot, so the script may touch them together</dd>
+      <dt>return 0</dt><dd>the fast &ldquo;sold out&rdquo; path; most surge requests end here in ~1 ms</dd>
+      <dt>return 1</dt><dd>the request may <i>try</i> SQL. If the SQL transaction then fails, the service adds the rooms back (<code>INCR</code>)</dd>
+      <dt>drift</dt><dd>if a service crashes between the gate and SQL, Redis shows slightly <i>fewer</i> rooms than SQL. That is the safe direction (never oversell); the reconcile service resets counters from SQL every few seconds</dd>
+    </dl>
+    <p class="result"><b>So:</b> the database sees roughly as many transactions as there are rooms to sell, not as many as there are clicks. The CHECK guard in SQL remains the only thing that decides.</p>
+  </div>
+
+  <h3>d) Sizing for every case and the peak</h3>
+  <p>Assumptions (<b>assumed</b>, not measured): a 2-vCPU Service pod serves ~3,000 cache-backed reads/s or ~1,500 booking calls/s, planned at 60% = <b>1,800 reads</b> or <b>900 bookings</b> per pod; a Redis node does ~100K simple ops/s, planned at 60K; a small Postgres primary (2 vCPU, 16 GB) commits ~2,000 short write transactions/s with synchronous replication; average stay 3 nights. In Wave 2 we <i>assume</i> about three quarters of booking attempts hit nights already sold out and stop at the gate, so SQL sees at most ~5,000 transactions/s.</p>
+  <div class="tbl"><table>
+    <tr><th>Resource</th><th>Sample 1 (2,000 R / 400 W)</th><th>Samples 2 + 3, Wave 1 (26,000 R / 4,500 W)</th><th>Wave 2 peak (60,000 R / 22,000 W, resort skew)</th></tr>
+    <tr><td>Service pods</td><td>2,000 &divide; 1,800 + 400 &divide; 900 = 1.6 &rarr; floor of 6 (2 per AZ)</td><td>26,000 &divide; 1,800 = 14.4 &rarr; 15; 4,500 &divide; 900 = 5; total 20 &rarr; <b>21</b> (7 per AZ)</td><td>60,000 &divide; 1,800 = 33.3 &rarr; 34; 22,000 &divide; 900 = 24.4 &rarr; 25; <b>59</b>, pre-scaled before the promotion starts</td></tr>
+    <tr><td>Cache ops/s</td><td>~3,000</td><td>26,000 HMGET + 4,500 gate + 4,500 write-through = 35,000 &rarr; 11,700 per shard (19% of plan)</td><td>60,000 + 22,000 + 5,000 = 87,000 &rarr; 29,000 per shard (48%); the resort&rsquo;s shard may reach ~52,000, so its FR-1 reads go to the replica</td></tr>
+    <tr><td>Cache memory</td><td colspan="3">16 GB working set &divide; 3 shards = 5.3 GB per 13 GB node, replicas double it. FR-1 hit rate ~100% (write-through); misses rebuild from SQL</td></tr>
+    <tr><td>SQL tx/s</td><td>~400</td><td>4,500 &divide; 6 shards = 750 per shard (38% of a 2,000 tx/s node)</td><td>&le; 5,000 &divide; 6 = 833 per shard (42%); the resort&rsquo;s shard sees at most one transaction per room sold, spread over buckets</td></tr>
+    <tr><td>Data per shard</td><td colspan="3">16 GB &divide; 6 = 2.7 GB: fits in RAM on a 16 GB node. Replication factor 3 (18 SQL nodes)</td></tr>
+    <tr><td>Stream</td><td>~600 events/s</td><td>~7,000 events/s, 12 partitions keyed by <code>hotel_id</code></td><td>~8,000 events/s</td></tr>
+  </table></div>
+
+  <h3>e) Latency budget and availability</h3>
+  <div class="tbl"><table>
+    <tr><th>Hop (FR-2 book, p99)</th><th>Budget</th></tr>
+    <tr><td>Client &harr; Edge CDN network (assumed)</td><td>40 ms</td></tr>
+    <tr><td>Edge CDN &rarr; Load Balancer &rarr; API Gateway</td><td>10 ms</td></tr>
+    <tr><td>Service logic</td><td>5 ms</td></tr>
+    <tr><td>Redis gate script</td><td>2 ms</td></tr>
+    <tr><td>SQL transaction: insert + 3-row update + outbox + synchronous commit</td><td>20 ms</td></tr>
+    <tr><td>Cache write-through script</td><td>2 ms</td></tr>
+    <tr><td>Queueing headroom at peak</td><td>15 ms</td></tr>
+    <tr><td><b>Total</b></td><td><b>94 ms</b> (target 140 ms; 280 ms in Sample 1)</td></tr>
+  </table></div>
+  <p>FR-1 reads: 40 + 10 + 3 + 2 (HMGET) = <b>55 ms</b>. Sold-out answers from the gate: ~57 ms.</p>
+  <p><b>Availability.</b> Serial chain (assumed): LB 99.99% &times; Gateway 99.95% &times; Service pool 99.99% &times; SQL with failover 99.95% = <b>99.88%</b> vs the 99.4% target.</p>
+  <p><b>Wave 3 maths (assumed: crash at baseline load, 30,500 req/s; failover ~6 s).</b> One shard of six loses its primary: 4,500 &divide; 6 = 750 writes/s &times; 6 s = 4,500 affected requests. The wave has 30,500 &times; 20 = 610,000 requests.</p>
+  <ul>
+    <li><b>If they failed:</b> 4,500 &divide; 610,000 = 0.74% &rarr; 99.26%, which <b>fails</b> the 99.4% target. So simply failing fast is not good enough here.</li>
+    <li><b>With retries</b> (exponential backoff 0.1&rarr;1.6 s, 8 s deadline, same idempotency key) they succeed late. They are 0.74% of the wave, under 1%, so p99 is still set by healthy requests. Availability stays ~99.88%.</li>
+    <li>With 3 big shards instead of 6 small ones, the delayed share would be 1.48%, enough to push the wave&rsquo;s p99 to seconds. Same money, smaller blast radius: choose more, smaller shards.</li>
+  </ul>
+
+  <h3>f) Surviving each fault, and FR coverage</h3>
+  <ol class="steps">
+    <li><b>Primary SQL node crash (Wave 3).</b> etcd&rsquo;s lease expires; the failover manager promotes the synchronous standby that holds every acknowledged commit and fences the old primary. The pods&rsquo; circuit breaker for that shard opens, requests wait with backoff, the pool reconnects, and retries reuse the idempotency key: a booking that committed just before the crash is found by <code>ON CONFLICT</code> and returned, not repeated. The CHECK constraint is part of the schema, so the promoted node enforces the guard too.</li>
+    <li><b>Flash surge on resort nights (Wave 2).</b> Pre-scaled pods; the Redis gate stops sold-out requests; buckets split the hottest nights; gateway rate limits shed true overload with 429 rather than timeouts.</li>
+    <li><b>Cache node crash.</b> Bookings never read the availability cache, so no stale-cache double-sell is possible. The gate returns &ldquo;unknown&rdquo; and requests fall through to SQL while the replica takes over; reconcile rebuilds hashes and counters from SQL.</li>
+    <li><b>Pod or AZ loss.</b> Health checks remove dead targets; standbys live in other AZs; <code>ANY 1</code> keeps committing if one standby is lost.</li>
+  </ol>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>How it is satisfied</th></tr>
+    <tr><td>FR-1 availability query</td><td>Redis hash per hotel + type; HMGET the stay&rsquo;s nights, take the minimum; hot hotels read from the replica; misses rebuild from SQL</td></tr>
+    <tr><td>FR-2 atomic multi-night decrement with idempotency</td><td>Redis gate (efficiency), then one SQL transaction: idempotent booking insert + conditional multi-row UPDATE with row-count check + CHECK guard + outbox; synchronous commit</td></tr>
+    <tr><td>FR-3 atomic release + immediate cache refresh</td><td>Single-row lock on the booking, decrement each night, outbox; gate counters incremented and version-guarded Lua write-through before responding; sweeper for expired leases</td></tr>
+    <tr><td>FR-4 RPO = 0, zero overbooking on primary crash</td><td>Synchronous quorum replication (<code>ANY 1</code> of 2) per shard, etcd-fenced failover in ~6 s, retries with backoff and idempotency keys, schema-level CHECK guard on every node, WAL archive</td></tr>
+  </table></div>
+
+  <h3>g) Cost table (Sample 3 budget gate)</h3>
+  <p>HLD Arena prices a design with its own published formula (<a href="https://www.hldarena.com/rules">rules page</a>): <b>total = sum of component costs + network egress</b>. Each box has a Small / Medium / Large monthly unit price. A database costs unit &times; shards &times; (1 + replicas); a queue costs unit &times; max(instances, &lceil;partitions &divide; 8&rceil;) &times; (1 + min(2, replicas)); a cache costs (unit &times; nodes + $3 per GB above 8 GB per node) &times; (1 + replicas); autoscaling adds a 25% burst pool; multi-AZ boxes with redundancy cost 1.05&times; and a single-instance multi-AZ box 1.30&times; (DNS and Edge CDN are flat); egress is $32 per 10K average RPS behind an Edge CDN ($55 without). There is no charge for cross-AZ traffic. Two inputs are <b>assumptions</b>: the tier of each box (Small &asymp; 2 vCPU, Medium &asymp; 4 vCPU / 16&ndash;32 GB, Large &asymp; 8 vCPU / 64 GB, so the 2-vCPU pods and the 2-vCPU / 16 GB Postgres nodes are Small), and the average RPS for egress: the 60-second test average, (30,500 + 82,000 + 30,500) &divide; 3 &asymp; 47,700 RPS, which is safer than the baseline alone.</p>
+  <div class="tbl"><table>
+    <tr><th>Box (tier, assumed)</th><th>Arena formula</th><th>Monthly</th></tr>
+    <tr><td>DNS (small)</td><td>$25 flat</td><td>$25</td></tr>
+    <tr><td>Edge CDN (small, static content)</td><td>$75 &times; 1 (global edge, no AZ multiplier)</td><td>$75</td></tr>
+    <tr><td>Load Balancer (small &times; 2)</td><td>$35 &times; 2</td><td>$70</td></tr>
+    <tr><td>API Gateway (small &times; 3)</td><td>$50 &times; 3</td><td>$150</td></tr>
+    <tr><td>Service: Booking API (small &times; 21, autoscaling to 59 for promos)</td><td>$45 &times; 21 &times; 1.25 burst pool</td><td>$1,181</td></tr>
+    <tr><td>Service: sweeper + reconcile (small &times; 2)</td><td>$45 &times; 2</td><td>$90</td></tr>
+    <tr><td>Cache (small, 3 nodes of 13 GB, 1 replica each)</td><td>($65 &times; 3 + 15 GB extra &times; $3) &times; (1 + 1)</td><td>$480</td></tr>
+    <tr><td>SQL DB (small, 6 shards, 2 sync standbys each)</td><td>$115 &times; 6 &times; (1 + 2)</td><td>$2,070</td></tr>
+    <tr><td>Lock / Consensus (small &times; 3)</td><td>$55 &times; 3</td><td>$165</td></tr>
+    <tr><td>Queue / Stream (small, 12 partitions, RF 3)</td><td>$60 &times; max(1, &lceil;12 &divide; 8&rceil; = 2) &times; (1 + 2)</td><td>$360</td></tr>
+    <tr><td><b>Redundant boxes</b> (LB to Queue)</td><td>$4,566.25 &times; 1.05 multi-AZ</td><td><b>$4,795</b></td></tr>
+    <tr><td>Object Store (small, 1 instance)</td><td>$35 &times; 1.30 (standalone, multi-AZ)</td><td>$46</td></tr>
+    <tr><td>Egress (with Edge CDN)</td><td>47,700 &divide; 10,000 &times; $32</td><td>$153</td></tr>
+    <tr><td><b>Total</b></td><td>$25 + $75 + $4,795 + $46 + $153</td><td><b>$5,094</b> &le; $6,600 ✓ ($1,506 spare)</td></tr>
+  </table></div>
+  <ul>
+    <li>No Search Index: FR-1 is a per-hotel lookup the cache answers. Add one only if free-text or geo search becomes a requirement (a small 2-node index with 1 replica would add $110 &times; 2 &times; 2 &times; 1.05 = $462).</li>
+    <li>Arena does not charge for cross-AZ traffic, but a real cloud does: the WAL sent to two standbys is about 4,500 tx/s &times; 1 KB &times; 2 &asymp; 24 TB a month. Turning on <code>wal_compression</code> shrinks it.</li>
+    <li>Keep two synchronous standbys per shard; one would block that shard&rsquo;s writes whenever it fails.</li>
+    <li>Keep the Booking API on autoscaling. Arena prices it as a 25% burst pool (21 &times; $45 &times; 1.25 = $1,181). Declaring 59 static pods would cost 59 &times; $45 &times; 1.05 = $2,788, which pushes the total to ~$6,640, just <b>over</b> the $6,600 cap.</li>
+  </ul>
+
+  <h3>h) Ready-to-paste write-up</h3>
+<pre><code>### Architecture
+Client -&gt; DNS -&gt; Edge CDN -&gt; Load Balancer -&gt; API Gateway (auth, rate limits, Idempotency-Key on
+writes, pooled connections) -&gt; Service "Booking API" (21 stateless pods over 3 AZs, pre-scaled to 59
+for promotions; per-shard connection pools and circuit breakers).
+SQL DB (PostgreSQL), 6 shards by hotel_id, is the source of truth:
+room_inventory(hotel_id, room_type, night, bucket, total, overbook_limit, held, booked, version)
+PK(hotel_id, room_type, night, bucket), CHECK (held + booked &lt;= total + overbook_limit) = the
+overbooking guard (overbook_limit = 0 by default). booking(idem_key UNIQUE, stay daterange, state,
+hold_expires). Each shard: primary + 2 synchronous standbys in other AZs, 'ANY 1 (s1,s2)',
+synchronous_commit=on (RPO = 0). Lock / Consensus (etcd) elects and fences one primary per shard.
+Cache (Redis, 3 shards x primary+replica): avail:{hotel}:{type} hash (night -&gt; remaining + version)
+and gate:{hotel:type}:{night} counters. Queue / Stream: outbox events; sweeper/reconcile Service
+expires leases and resets cache/gate from SQL. Object Store: WAL archive and backups.
+
+### FR-1 GET /hotels/{hotel_id}/rooms
+HMGET the stay's nights per room type, return the minimum. Hot hotels read from the replica.
+Miss -&gt; rebuild from SQL. The cache never decides a booking (zero stale-cache double-sells).
+
+### FR-2 POST /hotels/{hotel_id}/book
+Redis Lua gate decrements every night or none; sold out -&gt; 409 in ~1 ms. Then one SQL transaction:
+INSERT booking ... ON CONFLICT (idem_key) DO NOTHING; UPDATE room_inventory SET held = held + 1
+WHERE night in [in, out) AND held + booked &lt; total + overbook_limit RETURNING ...; rows &lt; nights
+-&gt; ROLLBACK, give gate rooms back, 409. Outbox; synchronous commit; version-guarded cache update.
+Hot nights split into buckets.
+
+### FR-3 DELETE /hotels/{hotel_id}/rooms
+Lock the booking row, mark cancelled/expired, decrement held/booked per night, outbox, increment gate
+counters and refresh the cache before responding. Sweeper expires leases every second.
+
+### FR-4 RPO = 0 and zero overbooking on primary crash
+Acknowledged commits are on a synchronous standby; promotion loses nothing; CHECK guard on every
+node; ~6 s etcd failover; services retry with backoff (0.1-1.6 s, 8 s deadline) and the same key.
+
+### Sizing
+Sample 1: floor of 6 pods. Samples 2-3 (26K R / 4.5K W): 21 pods; Redis 35K ops/s over 3 shards;
+SQL 750 tx/s per shard (38%). Wave 2 (60K R / 22K W): 59 pre-scaled pods; Redis 87K ops/s (48% per
+shard, resort reads on replica); gate keeps SQL &lt;= ~5K tx/s = 833 per shard. 16 GB working set =
+5.3 GB per Redis shard, 2.7 GB per SQL shard. RF 3.
+
+### Latency and availability
+Book p99 ~94 ms vs 140 ms; reads ~55 ms. Availability ~99.88% vs 99.4%. Wave 3: 1/6 of writes
+delayed ~6 s = 0.74% of requests; retried, not failed (failing them would give 99.26%).
+
+### Cost (Sample 3)
+HLD Arena formula, tiers assumed: DNS 25 + Edge CDN (small) 75 + [LB 2x35 + gateway 3x50
++ pods 21x45x1.25 burst pool + sweeper 2x45 + Redis (3x65 + 15 GB x $3) x 2 + SQL (small) 115x6x3
++ etcd 3x55 + stream 60 x max(1, 12/8 -&gt; 2) x 3] = 4,566.25 x 1.05 multi-AZ = 4,795 + object store
+35 x 1.30 = 46 + egress 47.7K avg RPS / 10K x $32 = 153. Total ~$5,094/month &lt;= $6,600.</code></pre>
+</section>
+
+
+<section class="chapter" id="hotel-reservation--ch17" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">17</div><div class="ch-label">HLD Arena</div><h2>Solve it on HLD Arena: HLD-312 Geo-Indexed Vacation Rental Search &amp; Date-Range Lock Engine</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The spec and its test cases</li><li>Per-night rows for strict locking, plus a per-cell availability cache that search can read in one call</li><li>Sizing, latency, availability, chaos survival, FR mapping, cost and a paste-ready write-up</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://www.hldarena.com/problems/airbnb-vacation-booking">Practice · HLD-312</a></div>
+
+  <div class="arena"><span class="k">HLD Arena · HLD-312 · Hard · Transactions &amp; Locking · 1,500 points</span>
+    <p><b>Geo-Indexed Vacation Rental Search &amp; Date-Range Lock Engine.</b> Airbnb&rsquo;s flagship architecture: S2/geohash, date-filtered property search combined with strict non-overlapping night-range reservation locking.</p>
+    <p><b>Consistency model:</b> strict serializable <code>(listing_id, date)</code> locking with synchronous or quorum replication; zero double-booking.</p>
+    <p><b>Scale:</b> baseline 38,000 search read RPS / 3,200 booking write RPS; summer holiday drop 95,000 search RPS / 18,000 concurrent book RPS (113,000 total); active working set 28 GB of 365-day listing availability calendars; consistency gate: strict serializable night reservation and RPO = 0 failover. <b>SLO:</b> p99 &le; 120 ms, availability &ge; 99.4%. <b>Budget:</b> &le; $8,000/month. <b>Test cases:</b> 7 (3 sample + 4 hidden).</p>
+    <p><b>Relevant practice for:</b> Airbnb, Amazon. <b>Related:</b> HLD-301 (<a href="#ticketing-system--ch15">solved here</a>), HLD-401, HLD-302 (<a href="#hotel-reservation--ch16">Chapter 16</a>).</p>
+    <p><b>Our solution &mdash; written for these notes, not HLD Arena&rsquo;s official editorial.</b></p>
+  </div>
+
+  <h3>a) The spec, plainly</h3>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>Endpoint</th><th>Plain meaning</th></tr>
+    <tr><td>FR-1</td><td><code>GET /listings/search?cell={s2_cell}&amp;checkin=...</code></td><td>Which listings in this map cell are free for every night of these dates?</td></tr>
+    <tr><td>FR-2</td><td><code>POST /listings/{listing_id}/book</code></td><td>Lock every <code>(listing_id, night)</code> of the stay atomically; never double-book</td></tr>
+    <tr><td>FR-3</td><td><code>DELETE /listings/search/{listing_id}</code></td><td>Release a cancelled or expired hold atomically and refresh cached availability immediately</td></tr>
+    <tr><td>FR-4</td><td>(durability)</td><td>No overlapping stays and no lost confirmed bookings, even if the primary database crashes</td></tr>
+  </table></div>
+  <p>The tension: FR-1 must filter hundreds of listings by dates quickly, while FR-3 says cached availability must be correct <i>immediately</i> after a change. So the cache must be shaped so that one booking updates exactly one cache entry.</p>
+
+  <h3>b) Test cases and waves</h3>
+  <div class="tbl"><table>
+    <tr><th>Case</th><th>Read RPS</th><th>Write RPS</th><th>Key skew</th><th>Chaos fault</th><th>Pass criteria</th></tr>
+    <tr><td>Sample 1 · Smoke &amp; API contract (20 s)</td><td>2,000</td><td>320</td><td>Uniform (low skew)</td><td>None (healthy)</td><td>p99 &le; 240 ms; availability &ge; 99.4%; valid Client &rarr; Compute &rarr; Storage topology</td></tr>
+    <tr><td>Sample 2 · Baseline steady state (20 s)</td><td>38,000</td><td>3,200</td><td>Normal production skew</td><td>None (healthy)</td><td>p99 &le; 120 ms; availability &ge; 99.4%</td></tr>
+    <tr><td>Sample 3 · Monthly budget gate (20 s)</td><td>38,000</td><td>3,200</td><td>Baseline provisioned cost</td><td>None (cost audit)</td><td>p99 &le; 120 ms; availability &ge; 99.4%; cluster + egress cost &le; $8,000/month</td></tr>
+  </table></div>
+  <div class="tbl"><table>
+    <tr><th>Wave</th><th>Time</th><th>Type</th><th>What it stresses</th></tr>
+    <tr><td>1 · Global stay searches and bookings</td><td>0&ndash;20 s</td><td>baseline</td><td>~38K searches + ~3.2K bookings per second, spread worldwide</td></tr>
+    <tr><td>2 · Major festival city booking rush (113K RPS)</td><td>20&ndash;40 s</td><td>burst + skew</td><td>95K searches + 18K bookings/s, concentrated on one city&rsquo;s cells and listings</td></tr>
+    <tr><td>3 · Primary reservation shard crash</td><td>40&ndash;60 s</td><td>chaos</td><td>FR-4: no double-booking and no lost bookings through a failover, within SLO</td></tr>
+  </table></div>
+  <p><b>Hidden cases 4&ndash;7 (inferred, not confirmed):</b> most likely the three waves as separate cases plus one combined 60-second run, judged on p99 &le; 120 ms, availability &ge; 99.4% and the budget. 120 ms is the tightest SLO in this topic, so the search path must avoid even one extra network hop where it can.</p>
+  <p><b>How HLD Arena grades this.</b> Its <a href="https://www.hldarena.com/rules">rules page</a> splits the 1,500 points into 60% for the write-up (900) and 40% for the simulation (600). The write-up part covers A1 coverage of every FR (22.5%), A2 plain-English explanation (10.5%), A3 data model, keys and partitioning (10.5%), A4 consistency and failure handling (9%) and A5 diagram&ndash;write-up alignment with sizing for every box (7.5%). The simulation part covers B1 p99 latency (11%), B2 throughput and burst capacity (11%), B3 resilience and availability (9%), B4 monthly cost efficiency (6%) and B5 topology clarity (3%). An accepted (AC) run must pass all 7 waves; going over the budget cap returns MLE_OVER_BUDGET, and each opt-in hint you reveal costs 5% of the marks.</p>
+
+  <h3>c) Our solution: components and data</h3>
+  <figure class="figure">
+    <svg viewBox="0 0 680 410" role="img" aria-label="HLD-312 solution topology: search and booking services, cell availability cache, search index, sharded SQL with sync standbys, consensus, CDC stream, object store">
+      <defs><marker id="hta11" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="20" width="70" height="44" rx="10" class="d-box"/><text x="55" y="47" text-anchor="middle" class="d-tb">DNS</text>
+      <rect x="110" y="20" width="80" height="44" rx="10" class="d-box"/><text x="150" y="47" text-anchor="middle" class="d-tb">Client</text>
+      <rect x="215" y="20" width="100" height="44" rx="10" class="d-box"/><text x="265" y="47" text-anchor="middle" class="d-tb">Edge CDN</text>
+      <rect x="340" y="20" width="125" height="44" rx="10" class="d-box"/><text x="402" y="47" text-anchor="middle" class="d-tb">Load Balancer</text>
+      <rect x="490" y="20" width="125" height="44" rx="10" class="d-box"/><text x="552" y="47" text-anchor="middle" class="d-tb">API Gateway</text>
+      <line x1="110" y1="42" x2="92" y2="42" class="d-line d-dash" marker-end="url(#hta11)"/>
+      <line x1="190" y1="42" x2="213" y2="42" class="d-line" marker-end="url(#hta11)"/>
+      <line x1="315" y1="42" x2="338" y2="42" class="d-line" marker-end="url(#hta11)"/>
+      <line x1="465" y1="42" x2="488" y2="42" class="d-line" marker-end="url(#hta11)"/>
+      <rect x="20" y="110" width="160" height="52" rx="10" class="d-box"/><text x="100" y="132" text-anchor="middle" class="d-tb">Object Store</text><text x="100" y="150" text-anchor="middle" class="d-ts">photos, backups</text>
+      <line x1="245" y1="64" x2="160" y2="108" class="d-line" marker-end="url(#hta11)"/>
+      <rect x="210" y="110" width="180" height="52" rx="12" class="d-soft"/><text x="300" y="132" text-anchor="middle" class="d-tb">Service: Search API</text><text x="300" y="150" text-anchor="middle" class="d-ts">24 pods, in-memory cells</text>
+      <rect x="430" y="110" width="200" height="52" rx="12" class="d-soft"/><text x="530" y="132" text-anchor="middle" class="d-tb">Service: Booking API</text><text x="530" y="150" text-anchor="middle" class="d-ts">6 pods, night-row locks</text>
+      <line x1="530" y1="64" x2="330" y2="108" class="d-line" marker-end="url(#hta11)"/>
+      <line x1="560" y1="64" x2="545" y2="108" class="d-line" marker-end="url(#hta11)"/>
+      <rect x="20" y="230" width="170" height="56" rx="10" class="d-box"/><text x="105" y="253" text-anchor="middle" class="d-tb">Cache (Redis)</text><text x="105" y="272" text-anchor="middle" class="d-ts">3 shards: bitmaps + gate</text>
+      <rect x="210" y="230" width="150" height="56" rx="10" class="d-box"/><text x="285" y="253" text-anchor="middle" class="d-tb">Search Index</text><text x="285" y="272" text-anchor="middle" class="d-ts">listings by cell, filters</text>
+      <rect x="420" y="230" width="220" height="56" rx="10" class="d-soft"/><text x="530" y="253" text-anchor="middle" class="d-tb">SQL DB (Postgres)</text><text x="530" y="272" text-anchor="middle" class="d-ts">6 shards &times; (1 + 2 sync)</text>
+      <line x1="240" y1="162" x2="140" y2="228" class="d-line" marker-end="url(#hta11)"/>
+      <line x1="300" y1="162" x2="290" y2="228" class="d-line" marker-end="url(#hta11)"/>
+      <line x1="530" y1="162" x2="530" y2="228" class="d-hue" marker-end="url(#hta11)"/>
+      <path d="M460,162 L460,200 L80,200 L80,228" class="d-line d-dash" marker-end="url(#hta11)"/>
+      <text x="400" y="194" class="d-ts">write-through</text>
+      <rect x="420" y="340" width="110" height="50" rx="10" class="d-box"/><text x="475" y="361" text-anchor="middle" class="d-tb">Queue /</text><text x="475" y="379" text-anchor="middle" class="d-tb">Stream</text>
+      <rect x="550" y="340" width="110" height="50" rx="10" class="d-box"/><text x="605" y="361" text-anchor="middle" class="d-tb">Lock /</text><text x="605" y="379" text-anchor="middle" class="d-tb">Consensus</text>
+      <line x1="475" y1="286" x2="475" y2="338" class="d-line" marker-end="url(#hta11)"/>
+      <text x="482" y="318" class="d-ts">CDC</text>
+      <line x1="605" y1="286" x2="605" y2="338" class="d-line" marker-end="url(#hta11)" marker-start="url(#hta11)"/>
+      <line x1="420" y1="360" x2="300" y2="288" class="d-line d-dash" marker-end="url(#hta11)"/>
+      <text x="330" y="346" class="d-ts">reindex</text>
+    </svg>
+    <figcaption>HLD-312 topology. Bookings lock night rows in a synchronously replicated SQL DB. The Booking API writes the listing&rsquo;s new availability bitmap into its cell&rsquo;s cache hash before replying and publishes a small delta that Search pods apply in memory; CDC keeps the search index in step.</figcaption>
+  </figure>
+  <ol class="steps">
+    <li><b>Edge.</b> DNS, Edge CDN (also serving listing photos from the Object Store), Load Balancer, API Gateway with auth, rate limits and pooled connections.</li>
+    <li><b>Service: Booking API.</b> Runs FR-2 and FR-3. Before SQL it runs a Redis <b>gate</b> script that sets the stay&rsquo;s bits in the listing&rsquo;s bitmap only if they are all free, so requests for already-taken nights get a 409 in ~1 ms. A connection pool and a <b>circuit breaker</b> per SQL shard.</li>
+    <li><b>SQL DB.</b> PostgreSQL in 6 small shards by <code>listing_id</code> (all nights of a listing on one shard, so a booking is a single-shard transaction). Each shard: primary + 2 synchronous standbys, <code>ANY 1</code>. <b>Lock / Consensus</b> (etcd) for leader election and fencing.</li>
+    <li><b>Service: Search API.</b> Runs FR-1 from <b>memory</b>. Each pod holds a copy of the cells it owns (the gateway routes a search to a pod group by <a href="#blocks-data">consistent hashing</a> of the cell id; 3 pods per cell, and hot cells are promoted to every pod). Pods keep their copies fresh by consuming small change events (<code>listing_id, version, bitmap</code>) from the stream, typically within ~10 ms, so a hit costs no network hop at all. The <b>Search Index</b> (OpenSearch/Elasticsearch) answers &ldquo;which listings are in this cell&rdquo; and richer filters.</li>
+    <li><b>Cache (Redis, 3 shards &times; primary + replica).</b> One hash per S2 cell: field = <code>listing_id</code>, value = <code>version|bitmap</code> of the next 365 nights (the search index), plus each listing&rsquo;s full calendar with nightly prices (the 28 GB working set) for detail pages.</li>
+    <li><b>Queue / Stream.</b> Two topics: availability deltas from the Booking API (feeding the Search pods) and CDC from the SQL DB (re-indexing listings and repairing cache entries if a write-through was lost).</li>
+  </ol>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>FR-2: locks every night of the stay by inserting one row per night; any taken night aborts the whole booking.</p>
+    <div class="code"><pre><code>CREATE TABLE listing_night (
+  listing_id   BIGINT NOT NULL,
+  night        DATE   NOT NULL,
+  booking_id   UUID   NOT NULL,
+  state        TEXT   NOT NULL,          -- held | confirmed
+  hold_expires TIMESTAMPTZ,
+  PRIMARY KEY (listing_id, night)        -- one owner per night, ever
+);
+
+BEGIN;
+INSERT INTO booking (booking_id, idem_key, listing_id, stay, state)
+VALUES ($b, $key, $l, daterange($in, $out), 'held')
+ON CONFLICT (idem_key) DO NOTHING RETURNING booking_id;   -- retry -&gt; return stored
+
+DELETE FROM listing_night                                 -- clear expired holds first
+WHERE listing_id = $l AND night &gt;= $in AND night &lt; $out
+  AND state = 'held' AND hold_expires &lt; now();
+
+INSERT INTO listing_night (listing_id, night, booking_id, state, hold_expires)
+SELECT $l, d::date, $b, 'held', now() + interval '10 minutes'
+FROM generate_series($in::date, $out::date - 1, interval '1 day') AS d;
+-- 23505 unique_violation on any night -&gt; ROLLBACK -&gt; 409
+
+UPDATE listing SET avail_version = avail_version + 1
+WHERE listing_id = $l RETURNING avail_version;            -- for the cache guard
+INSERT INTO outbox (...) VALUES (...);
+COMMIT;                                                   -- synchronous commit</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>PRIMARY KEY (listing_id, night)</dt><dd>a plain B-tree unique key: two bookings can never both own a night</dd>
+      <dt>DELETE expired holds</dt><dd>lazily frees nights whose 10-minute hold has passed, inside the same transaction</dd>
+      <dt>generate_series(...)</dt><dd>makes one row per night of the half-open stay: 1, 2 and 3 June for <code>[1 Jun, 4 Jun)</code></dd>
+      <dt>23505</dt><dd>PostgreSQL&rsquo;s unique-violation code. Two concurrent bookings of overlapping nights: the second waits on the index entry, then fails and rolls back entirely</dd>
+      <dt>avail_version</dt><dd>a per-listing counter so cache updates can be ordered</dd>
+    </dl>
+    <p class="result"><b>So:</b> exactly the <code>(listing_id, night_date)</code> row locking FR-2 asks for, with zero double-booking enforced by a unique key. (The exclusion-constraint model from Ch 8 would also work; the FR names night rows, and B-tree checks are cheaper than GiST.)</p>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Updates one listing&rsquo;s availability in its cell hash, ignoring older versions (Redis Lua), and shows the bit test that filters a cell (the Search pods run the same test on their in-memory copy, below).</p>
+    <div class="code"><pre><code>-- KEYS[1] = cellavail:{s2_cell}   ARGV = listing_id, version, bitmap
+local cur = redis.call('HGET', KEYS[1], ARGV[1])
+if cur then
+  local v = tonumber(string.match(cur, '^(%d+)|'))
+  if v &gt;= tonumber(ARGV[2]) then return 0 end      -- stale update, skip
+end
+redis.call('HSET', KEYS[1], ARGV[1], ARGV[2] .. '|' .. ARGV[3])
+return 1
+
+# Search API (Python): one HGETALL, then bit tests
+def search(cell, start_idx, nights):
+    mask = ((1 &lt;&lt; nights) - 1) &lt;&lt; start_idx         # bits for the stay's nights
+    out = []
+    for listing_id, val in redis.hgetall(f"cellavail:{cell}").items():
+        version, bitmap = val.split(b"|", 1)
+        if int.from_bytes(bitmap, "little") &amp; mask == 0:
+            out.append(listing_id)                     # every night is free
+    return out</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>cellavail:{s2_cell}</dt><dd>all listings of one cell in one hash, so FR-1 is one round trip</dd>
+      <dt>version check</dt><dd>bookings and releases for the same listing may finish out of order; the higher <code>avail_version</code> wins</dd>
+      <dt>start_idx</dt><dd>days from today to check-in; bit <i>i</i> is night today + <i>i</i></dd>
+      <dt>&amp; mask == 0</dt><dd>none of the stay&rsquo;s nights is taken</dd>
+    </dl>
+    <p class="result"><b>So:</b> a booking or release updates exactly one cache field (its listing in its cell) before the API replies, which is what &ldquo;immediately refreshes cached availability&rdquo; requires.</p>
+  </div>
+  <p><b>FR-3 release.</b> Delete the booking&rsquo;s <code>listing_night</code> rows (only those with its <code>booking_id</code>), mark the booking cancelled or expired, bump <code>avail_version</code>, write the outbox row, commit, then run the cache script with the new bitmap. A sweeper does the same for expired holds every second.</p>
+
+  <h3>Keeping 95,000 searches/s off the network</h3>
+  <p>With a 120 ms p99, every hop counts, and 95,000 cell reads per second of ~14 KB each would move about 1.3 GB/s out of Redis. So the Search pods keep cells in memory and apply tiny changes instead of re-reading whole cells.</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Loads a cell into a Search pod, then keeps it fresh from the delta stream (Python sketch).</p>
+    <div class="code"><pre><code>cells = {}   # cell_id -&gt; {listing_id: (version, bitmap_int)}
+
+def load_cell(cell):
+    snap = redis.hgetall(f"cellavail:{cell}")              # snapshot, once
+    cells[cell] = {lid: parse(v) for lid, v in snap.items()}
+
+def on_delta(cell, listing_id, version, bitmap):           # from the stream
+    c = cells.get(cell)
+    if c is None: return                                   # not a cell we own
+    old = c.get(listing_id)
+    if old is None or old[0] &lt; version:                    # ignore stale/out-of-order
+        c[listing_id] = (version, bitmap)
+
+def search(cell, start_idx, nights):
+    if cell not in cells: load_cell(cell)
+    mask = ((1 &lt;&lt; nights) - 1) &lt;&lt; start_idx
+    return [lid for lid, (_, bm) in cells[cell].items() if bm &amp; mask == 0]</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>load_cell</dt><dd>read the Redis snapshot once when a pod starts owning a cell; deltas newer than the snapshot&rsquo;s versions are applied on top</dd>
+      <dt>on_delta</dt><dd>~70-byte events published by the Booking API right after its Redis write; the version check makes duplicates and reordering harmless</dd>
+      <dt>search</dt><dd>pure memory work: one bitmask test per listing, no network call</dd>
+    </dl>
+    <p class="result"><b>So:</b> Redis is refreshed synchronously (FR-3&rsquo;s &ldquo;immediately&rdquo;), pod copies follow within ~10 ms, and the booking path never trusts either: the gate and SQL decide. Redis&rsquo;s own <b>client-side caching</b> (<code>CLIENT TRACKING</code>, which pushes an invalidation when a key a client read changes) is an alternative for keys that change less often than festival cells do.</p>
+  </div>
+
+  <h3>d) Sizing for every case and the peak</h3>
+  <p>Assumptions (<b>assumed</b>): a Search pod answers ~3,000 in-memory cell searches/s (bit tests over ~200 listings), planned at 60% = <b>1,800</b>; a Booking pod handles ~1,500 bookings/s, planned at <b>900</b>; ~200 listings per level-12 cell; average stay 4 nights; a small Postgres primary (2 vCPU, 16 GB) commits ~2,000 write transactions/s with synchronous replication. <b>Winner bound:</b> the gate stops requests for nights already taken. <i>Assume</i> the festival city has 40,000 listings, each booked at most once during the 20-second rush: at most 2,000 new bookings/s there, plus ~3,200/s elsewhere, so SQL plans for ~5,000 transactions/s.</p>
+  <div class="tbl"><table>
+    <tr><th>Resource</th><th>Sample 1 (2,000 R / 320 W)</th><th>Samples 2 + 3, Wave 1 (38,000 R / 3,200 W)</th><th>Wave 2 peak (95,000 R / 18,000 W, one city)</th></tr>
+    <tr><td>Search pods</td><td>2,000 &divide; 1,800 = 1.1 &rarr; floor of 6 (2 per AZ)</td><td>38,000 &divide; 1,800 = 21.1 &rarr; 22 &rarr; <b>24</b> (8 per AZ)</td><td>95,000 &divide; 1,800 = 52.8 &rarr; <b>54</b>, pre-scaled; festival cells promoted to every pod</td></tr>
+    <tr><td>Booking pods</td><td>320 &divide; 900 &rarr; floor of 3</td><td>3,200 &divide; 900 = 3.6 &rarr; 4 &rarr; <b>6</b></td><td>18,000 &divide; 900 = <b>20</b></td></tr>
+    <tr><td>Pod memory</td><td colspan="3">Search bitmaps: <i>assume</i> 10M listings &times; 70 B = 700 MB in total; with 3 owners per cell over 24 pods each pod holds ~90 MB</td></tr>
+    <tr><td>Cache (Redis)</td><td>~1,000 ops/s</td><td>3,200 gate + 3,200 write-through + snapshot loads &asymp; 7,000 ops/s. 28 GB calendars &divide; 3 shards = 9.3 GB per 13 GB node</td><td>18,000 gate + 5,000 write-through = 23,000 ops/s; the festival shard ~15,000 (25% of plan)</td></tr>
+    <tr><td>Delta stream</td><td>~300 msgs/s</td><td>3,200 msgs/s produced &times; 3 owners = 9,600 consumed</td><td>5,000 produced &times; 54 pods = 270,000 consumed/s &asymp; 19 MB/s (easy for a log-based stream)</td></tr>
+    <tr><td>Search Index</td><td>~100 q/s</td><td>5% of searches use extra filters &rarr; 1,900 q/s on 3 nodes</td><td>4,750 q/s; cell-sharded</td></tr>
+    <tr><td>SQL tx/s</td><td>~320</td><td>3,200 &divide; 6 shards = 533 per shard (27%)</td><td>&le; 5,000 &divide; 6 = 833 per shard (42%)</td></tr>
+    <tr><td>Replication</td><td colspan="3">RF 3 per SQL shard (18 nodes), <code>ANY 1</code> of 2 sync standbys; Redis primary + replica; 3 owners per cell in the search tier</td></tr>
+  </table></div>
+
+  <h3>e) Latency budget and availability</h3>
+  <div class="tbl"><table>
+    <tr><th>Hop (p99)</th><th>FR-1 search</th><th>FR-2 book</th></tr>
+    <tr><td>Client &harr; Edge network (assumed)</td><td>40 ms</td><td>40 ms</td></tr>
+    <tr><td>Edge &rarr; LB &rarr; Gateway (cell routing)</td><td>10 ms</td><td>10 ms</td></tr>
+    <tr><td>Service logic</td><td>8 ms (in-memory bit tests)</td><td>5 ms</td></tr>
+    <tr><td>Redis gate script</td><td>&ndash;</td><td>2 ms</td></tr>
+    <tr><td>SQL transaction + synchronous commit</td><td>&ndash;</td><td>20 ms</td></tr>
+    <tr><td>Redis write-through + delta publish</td><td>&ndash;</td><td>4 ms</td></tr>
+    <tr><td>Queueing headroom at peak</td><td>10 ms</td><td>15 ms</td></tr>
+    <tr><td><b>Total</b> (target 120 ms; 240 ms in Sample 1)</td><td><b>68 ms</b></td><td><b>96 ms</b></td></tr>
+  </table></div>
+  <p>A cold cell adds one ~4 ms Redis snapshot read, once per pod.</p>
+  <p><b>Availability:</b> same serial chain as HLD-302, about <b>99.88%</b> vs 99.4%. <b>Wave 3 maths (assumed: crash at baseline load, 41,200 req/s, ~6 s failover):</b> one of six shards: 533 writes/s &times; 6 s = 3,200 affected requests out of 41,200 &times; 20 = 824,000 in the wave = <b>0.39%</b>. Even if they failed, the wave would score 99.61%; with retries (backoff 0.1&rarr;1.6 s, 8 s deadline, same idempotency key) they succeed and p99 is untouched. Search does not touch SQL, so it does not notice.</p>
+
+  <h3>f) Surviving each fault, and FR coverage</h3>
+  <ol class="steps">
+    <li><b>Primary reservation shard crash (Wave 3).</b> etcd promotes the synchronous standby (every acknowledged booking present) and fences the old primary. That shard&rsquo;s circuit breaker opens in the Booking pods; requests wait with backoff and retry with the same idempotency key once the pool reconnects. The primary key exists on every replica, so overlap stays impossible.</li>
+    <li><b>Festival rush (Wave 2).</b> Pre-scaled pods; hot cells promoted to every Search pod; the gate turns away requests for taken nights in ~1 ms; SQL sees at most one transaction per listing-stay sold.</li>
+    <li><b>Cache node crash.</b> Replica promoted. Search pods keep serving from memory. The gate returns &ldquo;unknown&rdquo; for missing bitmaps and bookings fall through to SQL; reconcile rebuilds from SQL and CDC.</li>
+    <li><b>Search pod loss.</b> Each cell has 3 owners; the gateway&rsquo;s consistent-hash ring routes around the dead pod while a new owner loads the snapshot.</li>
+    <li><b>AZ loss.</b> Pods and standbys spread over 3 AZs; <code>ANY 1</code> keeps commits flowing.</li>
+  </ol>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>How it is satisfied</th></tr>
+    <tr><td>FR-1 cell + date search</td><td>Cell-routed Search pods filter in-memory bitmaps (bitmask per stay); snapshots from Redis, deltas from the stream; Search Index for membership and extra filters</td></tr>
+    <tr><td>FR-2 atomic night-row locks</td><td>Redis gate (efficiency), then one SQL transaction inserting a row per <code>(listing_id, night)</code> under a primary key; expired holds cleared first; idempotent booking insert; synchronous commit</td></tr>
+    <tr><td>FR-3 release + immediate cache refresh</td><td>Delete the booking&rsquo;s night rows, bump version, outbox; version-guarded Redis update and delta publish before replying; sweeper for expiries</td></tr>
+    <tr><td>FR-4 no double-book, no loss on crash</td><td>Unique key on every node, synchronous quorum replication per shard, etcd-fenced failover, retries with idempotency keys, WAL archive in Object Store</td></tr>
+  </table></div>
+
+  <h3>g) Cost table (Sample 3 budget gate)</h3>
+  <p>Priced with HLD Arena&rsquo;s published formula, exactly as for HLD-302 in <a href="#hotel-reservation--ch16">Chapter 16 g</a> (<a href="https://www.hldarena.com/rules">rules page</a>). <b>Assumed:</b> the tiers (all boxes Small &asymp; 2 vCPU, including the 2-vCPU / 16 GB Postgres nodes), 16 partitions across the two stream topics with RF 3 (the chapter does not fix a partition count), and the average RPS for egress: the 60-second test average, (41,200 + 113,000 + 41,200) &divide; 3 &asymp; 65,100 RPS.</p>
+  <div class="tbl"><table>
+    <tr><th>Box (tier, assumed)</th><th>Arena formula</th><th>Monthly</th></tr>
+    <tr><td>DNS (small)</td><td>$25 flat</td><td>$25</td></tr>
+    <tr><td>Edge CDN (small, also serves photos)</td><td>$75 &times; 1 (global edge, no AZ multiplier)</td><td>$75</td></tr>
+    <tr><td>Load Balancer (small &times; 2)</td><td>$35 &times; 2</td><td>$70</td></tr>
+    <tr><td>API Gateway (small &times; 3)</td><td>$50 &times; 3</td><td>$150</td></tr>
+    <tr><td>Service: Search API (small &times; 24, autoscaling to 54)</td><td>$45 &times; 24 &times; 1.25 burst pool</td><td>$1,350</td></tr>
+    <tr><td>Service: Booking API (small &times; 6, autoscaling to 20)</td><td>$45 &times; 6 &times; 1.25 burst pool</td><td>$338</td></tr>
+    <tr><td>Cache (small, 3 nodes of 13 GB, 1 replica each)</td><td>($65 &times; 3 + 15 GB extra &times; $3) &times; (1 + 1)</td><td>$480</td></tr>
+    <tr><td>Search Index (small, 3 nodes)</td><td>$110 &times; 3 shards &times; (1 + 0)</td><td>$330</td></tr>
+    <tr><td>SQL DB (small, 6 shards, 2 sync standbys each)</td><td>$115 &times; 6 &times; (1 + 2)</td><td>$2,070</td></tr>
+    <tr><td>Lock / Consensus (small &times; 3)</td><td>$55 &times; 3</td><td>$165</td></tr>
+    <tr><td>Queue / Stream (small, 16 partitions, RF 3)</td><td>$60 &times; max(1, &lceil;16 &divide; 8&rceil; = 2) &times; (1 + 2)</td><td>$360</td></tr>
+    <tr><td><b>Redundant boxes</b> (LB to Queue)</td><td>$5,312.50 &times; 1.05 multi-AZ</td><td><b>$5,578</b></td></tr>
+    <tr><td>Object Store (small, 1 instance)</td><td>$35 &times; 1.30 (standalone, multi-AZ)</td><td>$46</td></tr>
+    <tr><td>Egress (with Edge CDN)</td><td>65,100 &divide; 10,000 &times; $32</td><td>$208</td></tr>
+    <tr><td><b>Total</b></td><td>$25 + $75 + $5,578 + $46 + $208</td><td><b>$5,932</b> &le; $8,000 ✓ ($2,068 spare)</td></tr>
+  </table></div>
+  <ul>
+    <li>SQL is the biggest line ($2,174 after the multiplier). Arena charges egress per average RPS, so response size and photos do not move its number; in a real cloud they do, so keep search responses small (ids, price, a thumbnail URL).</li>
+    <li>Autoscaling is priced as a 25% burst pool. Declaring the rush counts statically (54 Search + 20 Booking pods) would cost 74 &times; $45 &times; 1.05 = $3,497, about $1,725 more, for a total near $7,660: still under the cap, so it is a safe fallback.</li>
+    <li>If the budget tightened: drop the Search Index to 2 nodes ($110 &times; 1.05 = $116 saved) and rebuild cell membership from SQL on a miss, or use 2 search owners per cell instead of 3.</li>
+    <li>Never drop the second synchronous standby; it is what lets a shard survive a standby failure without blocking.</li>
+  </ul>
+
+  <h3>h) Ready-to-paste write-up</h3>
+<pre><code>### Architecture
+Client -&gt; DNS -&gt; Edge CDN (photos from Object Store) -&gt; Load Balancer -&gt; API Gateway (auth, rate
+limits, Idempotency-Key on writes, routes searches by consistent hash of the S2 cell) -&gt;
+Service "Search API" (24 pods, in-memory cell bitmaps, 3 owners per cell, hot cells on every pod;
+pre-scaled to 54) and Service "Booking API" (6 pods, 20 for the rush), over 3 AZs.
+SQL DB (PostgreSQL), 6 shards by listing_id: listing_night(listing_id, night, booking_id, state,
+hold_expires) PRIMARY KEY (listing_id, night); booking(idem_key UNIQUE, stay daterange, state);
+listing(avail_version). Each shard: primary + 2 synchronous standbys, 'ANY 1 (s1,s2)',
+synchronous_commit=on (RPO = 0). Lock / Consensus (etcd) elects and fences each primary.
+Cache (Redis, 3 shards x primary+replica): cellavail:{s2_cell} hash (listing_id -&gt; version|365-bit
+bitmap) used as snapshot + booking gate, plus full calendars (28 GB working set).
+Queue / Stream: availability deltas (Booking -&gt; Search pods) and CDC (re-index, cache repair).
+Search Index: listings by cell + filters. Object Store: photos, WAL archive, backups.
+
+### FR-1 GET /listings/search?cell=&amp;checkin=&amp;checkout=
+Routed to an owning Search pod; bitmask test over the cell's ~200 in-memory bitmaps (no network hop).
+Cold cell: load Redis snapshot, then apply newer deltas. Never decides a booking.
+
+### FR-2 POST /listings/{listing_id}/book
+Redis Lua gate sets the stay's bits only if all are free (taken -&gt; 409 in ~1 ms). Then one SQL
+transaction: idempotent booking insert (ON CONFLICT idem_key); delete expired holds in range; insert
+one listing_night row per night; unique violation -&gt; ROLLBACK, clear gate bits, 409; bump
+avail_version; outbox; synchronous commit. Then version-guarded Redis HSET + delta publish.
+
+### FR-3 DELETE /listings/search/{listing_id}
+Delete the booking's night rows, mark cancelled/expired, bump version, outbox, commit; version-guarded
+Redis update + delta before replying (Redis refreshed immediately, pods within ~10 ms). Sweeper
+expires holds every second.
+
+### FR-4 No double-booking or lost bookings on primary crash
+Synchronous standby holds every acknowledged commit; etcd failover (~6 s) promotes it and fences the
+old primary; unique key on every node; retries with backoff (0.1-1.6 s, 8 s deadline), same key.
+
+### Sizing
+Sample 1: floor of 6 search + 3 booking pods. Samples 2-3 (38K R / 3.2K W): 24 search + 6 booking
+pods; Redis ~7K ops/s, 9.3 GB per shard; SQL 533 tx/s per shard (27%). Wave 2 (95K R / 18K W):
+54 + 20 pods pre-scaled; gate keeps SQL &lt;= ~5K tx/s (833 per shard); deltas 270K msgs/s consumed.
+
+### Latency and availability
+Search p99 ~68 ms, book p99 ~96 ms vs 120 ms. Availability ~99.88% vs 99.4%. Wave 3: 1/6 of writes
+delayed ~6 s = 0.39% of the wave's requests, retried not failed.
+
+### Cost (Sample 3)
+HLD Arena formula, tiers assumed: DNS 25 + Edge CDN (small) 75 + [LB 2x35 + gateway 3x50
++ search pods 24x45x1.25 + booking pods 6x45x1.25 (burst pool) + Redis (3x65 + 15 GB x $3) x 2
++ Search Index 110x3 + SQL (small) 115x6x3 + etcd 3x55 + stream 60 x max(1, 16/8 -&gt; 2) x 3]
+= 5,312.50 x 1.05 multi-AZ = 5,578 + object store 35 x 1.30 = 46 + egress 65.1K avg RPS / 10K
+x $32 = 208. Total ~$5,932/month &lt;= $8,000.</code></pre>
+</section>
+
+
+<section class="chapter" id="hotel-reservation--ch18" style="--hue:var(--c7)">
+  <div class="ch-head"><div class="ch-num">18</div><div class="ch-label">Interview</div><h2>Interview playbook</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>A 45-minute plan and what to draw first</li><li>Twelve likely follow-ups with model answers</li><li>Key takeaways</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/hotel-reservation/#follow-up-questions">Read · HLD 8.28 Follow-ups</a><a class="watch" href="#how-to-approach">Foundations · the 45-minute framework</a></div>
+
+  <div class="tbl"><table>
+    <tr><th>Minutes</th><th>Do this</th><th>Say this</th></tr>
+    <tr><td>0&ndash;5</td><td>Clarify: aggregator? instant confirm? cancellation? payment timing? overbooking? residency?</td><td>&ldquo;Search and booking have opposite needs; I&rsquo;ll split them.&rdquo;</td></tr>
+    <tr><td>5&ndash;10</td><td>Estimates: ~35 bookings/s average, 85K search QPS target, 730 GB availability index</td><td>&ldquo;98% of traffic is reads; bookings are few but contended.&rdquo;</td></tr>
+    <tr><td>10&ndash;15</td><td>API and schema with <code>DATERANGE</code> and the exclusion constraint</td><td>&ldquo;The database makes overlap impossible.&rdquo;</td></tr>
+    <tr><td>15&ndash;25</td><td>Draw search side, booking side, CDC between them; walk both paths</td><td>&ldquo;Search can be seconds stale; booking always re-checks.&rdquo;</td></tr>
+    <tr><td>25&ndash;40</td><td>Deep dives: date-range locking, holds + overbooking, saga + authorise/capture, CDC freshness, geo cells</td><td>&ldquo;Authorisations die after 7 days; plan capture.&rdquo;</td></tr>
+    <tr><td>40&ndash;45</td><td>Failures (CDC lag, failover, PSP outage, region cut-off), scaling, trade-offs</td><td>&ldquo;Strong consistency only where money and uniqueness meet.&rdquo;</td></tr>
+  </table></div>
+  <p><b>What to draw first:</b> two boxes side by side labelled &ldquo;Search (eventual)&rdquo; and &ldquo;Booking (strong)&rdquo;, with PostgreSQL under Booking and an arrow from PostgreSQL through &ldquo;CDC&rdquo; into Search. Everything else hangs off that picture.</p>
+
+  <h3>Follow-up questions and model answers</h3>
+  <details class="q"><summary>1. How do you support &ldquo;pay at the hotel&rdquo; without charging up front?</summary><div><p>Authorise the first night (or a no-show fee) with <code>capture_method=manual</code>. If the guest no-shows, capture the fee. If they arrive, void the authorisation and charge the full stay at check-out. Extended authorisation covers longer lead times.</p></div></details>
+  <details class="q"><summary>2. A hotel reports one room sold to two guests. What is your debugging playbook?</summary><div><p>Query the audit log for every state change on that room and date. Check whether the constraint could have been bypassed (it cannot without a schema change), whether overbooking was enabled for that room type, or whether the double-booking came from a channel-manager or iCal sync gap (2&ndash;4 hour window).</p></div></details>
+  <details class="q"><summary>3. How do you sell the same room on your platform and three other OTAs without double-booking?</summary><div><p>Integrate with a channel manager that owns one inventory pool and pushes updates to all channels within seconds. Expose an inbound availability webhook, and publish outbound changes from the CDC pipeline.</p></div></details>
+  <details class="q"><summary>4. How do you roll out a new pricing algorithm without corrupting the availability cache?</summary><div><p>Put it behind a feature flag writing to a shadow Kafka topic, compare shadow and production prices for 24 hours, then switch the indexer to the new topic. Old cache entries expire within their 60-second TTL. See <a href="#feature-flags">feature flags</a>.</p></div></details>
+  <details class="q"><summary>5. A region loses its link to its home region for an hour. Can users search? Book?</summary><div><p>Search keeps working from local Elasticsearch and Redis replicas, stale but usable. Booking fails for properties homed in the unreachable region with a clear &ldquo;temporarily unavailable&rdquo; message. No cross-region writes, to avoid split-brain inventory.</p></div></details>
+  <details class="q"><summary>6. How do you integrate a loyalty programme (e.g. 200M+ members)?</summary><div><p>A separate loyalty service queried at checkout applies tier benefits, computes points earned, and handles points-paid stays as a non-cash rate code. Marriott Bonvoy passed 200 million members in 2024; it stays its own bounded context.</p></div></details>
+  <details class="q"><summary>7. Why a daterange row instead of one row per night?</summary><div><p>One row and one constraint check make multi-night atomicity trivial. Per-night rows mean locking N rows per booking, with deadlock risk if orders differ. (Per-night rows are still fine with unique keys and ordered access, as in HLD-312.)</p></div></details>
+  <details class="q"><summary>8. Why not let search results decide availability?</summary><div><p>The index lags by seconds (more during bulk updates). Booking must re-check PostgreSQL; otherwise CDC lag turns into double-bookings exactly when traffic peaks.</p></div></details>
+  <details class="q"><summary>9. Guest books 14 days ahead on a non-refundable rate. What breaks?</summary><div><p>The 7-day authorisation expires before check-in capture. Capture immediately (refund per policy) or use extended authorisation.</p></div></details>
+  <details class="q"><summary>10. One hotel-night gets 2,000 booking attempts per second in a flash sale. What happens?</summary><div><p>With ~3 ms row locks under synchronous commit, one row tops out near 330/s. Split the night&rsquo;s allotment into buckets (8 buckets &asymp; 2,600/s), keep the CHECK guard per bucket, add a waiting room or rate limits, and merge buckets after the sale.</p></div></details>
+  <details class="q"><summary>11. How do you keep CDC lag from hurting availability during a 1M-row rate update?</summary><div><p>Separate price and availability topics with independent consumers, apply back-pressure to the bulk job, alert on consumer lag, and show a &ldquo;price verified&rdquo; step before payment.</p></div></details>
+  <details class="q"><summary>12. How do hotel and ticket inventory differ?</summary><div><p>Tickets: discrete seats, one key, one lock, zero tolerance. Hotels: date ranges (multi-night atomicity), intentional overbooking on the room-type pool, and authorise-now/capture-later payments with 7-day windows.</p></div></details>
+  <div class="note key"><span class="k">Key takeaways</span><ul><li>Split search from booking; they cannot share a hot path.</li><li><code>EXCLUDE USING GIST (room_id WITH =, stay WITH &amp;&amp;)</code> makes double-booking structurally impossible.</li><li>Sagas beat 2PC for reservation plus payment.</li><li>Re-check-on-book trades a small &ldquo;sorry&rdquo; rate for massive read throughput.</li><li>Overbooking is a feature; budget walk costs.</li><li>A 3-night stay is one atomic range, not 3 separate locks.</li></ul></div>
+</section>
+
+
+<section class="chapter" id="hotel-reservation--timeline" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">A</div><div class="ch-label">Appendix</div><h2>Sources, part by part</h2></div>
+  <p>Every source used for this lesson, section by section, with where each part is covered here.</p>
+  <div class="vtools"><span>1 case study · 2 practice problems · official docs</span></div>
+  <div class="vids">
+
+  <details class="vdet" style="--hue:var(--c6)">
+    <summary><span class="vnum">1</span><span class="vtitle"><b>8.28 Design a Hotel Reservation System (Booking.com / Airbnb)</b><small>HLD Handbook · case study · advanced · CC BY-SA 4.0</small></span></summary>
+    <div class="vbody">
+      <p>A staff-level design that splits an eventually consistent search subsystem (Elasticsearch + Redis) from a strongly consistent booking subsystem (PostgreSQL with daterange exclusion constraints), joined by CDC, with a Temporal saga using authorise-now/capture-later payments and intentional overbooking.</p>
+      <p class="vk">Key takeaways</p>
+      <ul><li>Split search from booking; strong consistency only at the inventory commit</li><li><code>EXCLUDE USING GIST (room_id WITH =, stay WITH &amp;&amp;)</code> makes overlaps impossible</li><li>Re-check-on-book; never trust the search index</li><li>Overbooking is intentional; authorisations expire after ~7 days</li><li>Separate CDC topics for price and availability</li></ul>
+      <div class="tbl"><table><tr><th>Section</th><th>What it covers</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/hotel-reservation/">TL;DR, objectives</a></td><td>Search/booking split, scale, three differences from ticketing</td><td><a href="#hotel-reservation--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/hotel-reservation/#intuition">Intuition</a></td><td>Read/write asymmetry, 100 searches per booking</td><td><a href="#hotel-reservation--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/hotel-reservation/#requirements">Requirements</a></td><td>Seven clarifying questions, FRs, NFRs</td><td><a href="#hotel-reservation--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/hotel-reservation/#capacity-estimation">Capacity estimation</a></td><td>Room nights, QPS, index and cache size, storage, ratios</td><td><a href="#hotel-reservation--ch4">Ch 4</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/hotel-reservation/#api-and-data-model">API and data model</a></td><td>Search, availability, bookings, cancel, webhooks; schema; ER diagram; half-open ranges</td><td><a href="#hotel-reservation--ch5">Ch 5</a>, <a href="#hotel-reservation--ch6">Ch 6</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/hotel-reservation/#high-level-architecture">High-level architecture</a></td><td>Diagram; write, read and async paths</td><td><a href="#hotel-reservation--ch7">Ch 7</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/hotel-reservation/#deep-dives">Deep dive: date-range locking</a></td><td>Exclusion constraint, why not app checks, Redis holds, overbooking</td><td><a href="#hotel-reservation--ch8">Ch 8</a>, <a href="#hotel-reservation--ch9">Ch 9</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/hotel-reservation/#deep-dives">Deep dive: booking saga</a></td><td>State machine, four activities, auth windows, expiry pitfall</td><td><a href="#hotel-reservation--ch10">Ch 10</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/hotel-reservation/#deep-dives">Deep dive: search and CDC</a></td><td>CDC sequence, re-check-on-book, bulk-update lag, ES schema</td><td><a href="#hotel-reservation--ch11">Ch 11</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/hotel-reservation/#real-world-example">Real-world example</a></td><td>Booking.com feature platform; channel managers and iCal</td><td><a href="#hotel-reservation--ch13">Ch 13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/hotel-reservation/#trade-offs">Trade-offs</a></td><td>Nine approaches; why no 2PC row; meta-decision</td><td><a href="#hotel-reservation--ch15">Ch 15</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/hotel-reservation/#scaling-and-failure-modes">Scaling and failure modes</a></td><td>10&times;/100&times;/1000&times;; CDC lag, failover, PSP outage</td><td><a href="#hotel-reservation--ch14">Ch 14</a>, <a href="#hotel-reservation--ch12">Ch 12</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/hotel-reservation/#common-pitfalls">Common pitfalls</a></td><td>Six warnings incl. rate parity</td><td><a href="#hotel-reservation--ch15">Ch 15</a>, <a href="#hotel-reservation--ch13">Ch 13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/hotel-reservation/#follow-up-questions">Follow-up questions</a></td><td>Pay at hotel, debugging, channels, pricing rollout, region loss, loyalty</td><td><a href="#hotel-reservation--ch18">Ch 18</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/hotel-reservation/#exercise">Exercise</a></td><td>Multi-night atomicity</td><td><a href="#hotel-reservation--ch8">Ch 8</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/hotel-reservation/#key-takeaways">Key takeaways, flashcards</a></td><td>Six takeaways, ten flashcards</td><td><a href="#hotel-reservation--ch18">Ch 18</a>, <a href="#hotel-reservation--quiz">Appendix C</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+
+  <details class="vdet" style="--hue:var(--c4)">
+    <summary><span class="vnum">2</span><span class="vtitle"><b>HLD-302 Global Hotel Room Inventory &amp; Overbooking Guard</b><small>HLD Arena · Hard · Transactions &amp; Locking · 1,500 points</small></span></summary>
+    <div class="vbody">
+      <p>A reservation engine for date-range room allotments during holiday flash promotions. We used only the public spec; the paid editorial was not used. The solution in <a href="#hotel-reservation--ch16">Chapter 16</a> is our own.</p>
+      <div class="tbl"><table><tr><th>Spec item</th><th>Value</th><th>Where on this page</th></tr>
+        <tr><td>Consistency</td><td>Strict serializable room-night locking; RPO = 0; zero stale-cache double-sells</td><td><a href="#hotel-reservation--ch16">Ch 16</a></td></tr>
+        <tr><td>FR-1 &hellip; FR-4</td><td>Rooms query; atomic multi-night decrement with idempotency; atomic release + immediate cache refresh; RPO = 0 and zero overbooking on crash</td><td><a href="#hotel-reservation--ch16">Ch 16 a, f</a></td></tr>
+        <tr><td>Samples 1&ndash;3</td><td>2,000 R / 400 W (p99 &le; 280 ms); 26,000 R / 4,500 W (p99 &le; 140 ms); same load with cost &le; $6,600/month</td><td><a href="#hotel-reservation--ch16">Ch 16 b, d, g</a></td></tr>
+        <tr><td>Scale specs</td><td>Baseline 26K R / 4.5K W; promo surge 60K R / 22K W; 16 GB allotment matrix; resort skew</td><td><a href="#hotel-reservation--ch16">Ch 16 d</a></td></tr>
+        <tr><td>SLO, cases</td><td>p99 &le; 140 ms, availability &ge; 99.4%; 7 test cases</td><td><a href="#hotel-reservation--ch16">Ch 16 e</a></td></tr>
+        <tr><td>Waves</td><td>0&ndash;20 s searches; 20&ndash;40 s New Year flash (82K RPS); 40&ndash;60 s primary inventory DB crash</td><td><a href="#hotel-reservation--ch16">Ch 16 b, e, f</a></td></tr>
+        <tr><td>Companies, hints</td><td>Airbnb, Amazon; isolate hot hotel_id contention with CAS/locks and quorum replicas; circuit breakers, backoff, pooling</td><td><a href="#hotel-reservation--ch16">Ch 16 c, f</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+
+  <details class="vdet" style="--hue:var(--c5)">
+    <summary><span class="vnum">3</span><span class="vtitle"><b>HLD-312 Geo-Indexed Vacation Rental Search &amp; Date-Range Lock Engine</b><small>HLD Arena · Hard · Transactions &amp; Locking · 1,500 points</small></span></summary>
+    <div class="vbody">
+      <p>Airbnb-style S2-cell, date-filtered search combined with strict night-range locking. Public spec only; the solution in <a href="#hotel-reservation--ch17">Chapter 17</a> is our own.</p>
+      <div class="tbl"><table><tr><th>Spec item</th><th>Value</th><th>Where on this page</th></tr>
+        <tr><td>Consistency</td><td>Strict serializable <code>(listing_id, date)</code> locking; synchronous/quorum replication; zero double-booking</td><td><a href="#hotel-reservation--ch17">Ch 17</a></td></tr>
+        <tr><td>FR-1 &hellip; FR-4</td><td>Cell + date search; atomic night-row locks; atomic release + immediate cache refresh; no double-book or loss on crash</td><td><a href="#hotel-reservation--ch17">Ch 17 a, f</a></td></tr>
+        <tr><td>Samples 1&ndash;3</td><td>2,000 R / 320 W (p99 &le; 240 ms); 38,000 R / 3,200 W (p99 &le; 120 ms); same load with cost &le; $8,000/month</td><td><a href="#hotel-reservation--ch17">Ch 17 b, d, g</a></td></tr>
+        <tr><td>Scale specs</td><td>Baseline 38K search / 3.2K book; holiday drop 95K / 18K; 28 GB calendars; RPO = 0 failover gate</td><td><a href="#hotel-reservation--ch17">Ch 17 d</a></td></tr>
+        <tr><td>SLO, cases</td><td>p99 &le; 120 ms, availability &ge; 99.4%; 7 test cases</td><td><a href="#hotel-reservation--ch17">Ch 17 e</a></td></tr>
+        <tr><td>Waves</td><td>0&ndash;20 s global searches and bookings; 20&ndash;40 s festival city rush (113K RPS); 40&ndash;60 s primary reservation shard crash</td><td><a href="#hotel-reservation--ch17">Ch 17 b, e, f</a></td></tr>
+        <tr><td>Companies, hints</td><td>Airbnb, Amazon; isolate hot listing_id contention; circuit breakers, backoff, pooling for chaos</td><td><a href="#hotel-reservation--ch17">Ch 17 c, f</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+
+  <details class="vdet" style="--hue:var(--c9)">
+    <summary><span class="vnum">4</span><span class="vtitle"><b>Official docs consulted</b><small>PostgreSQL, Stripe, Redis, S2 Geometry</small></span></summary>
+    <div class="vbody">
+      <p>Used to check facts beyond the handbook.</p>
+      <div class="tbl"><table><tr><th>Doc</th><th>What we took</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://www.postgresql.org/docs/current/rangetypes.html">PostgreSQL range types</a></td><td>Exclusion constraints, btree_gist, <code>[)</code> canonical form</td><td><a href="#hotel-reservation--ch6">Ch 6</a>, <a href="#hotel-reservation--ch8">Ch 8</a></td></tr>
+        <tr><td><a href="https://www.postgresql.org/docs/current/warm-standby.html">PostgreSQL synchronous replication</a></td><td>ANY/FIRST quorum, locks held until standby ack</td><td><a href="#hotel-reservation--ch14">Ch 14</a>, <a href="#hotel-reservation--ch16">Ch 16</a></td></tr>
+        <tr><td><a href="https://docs.stripe.com/payments/place-a-hold-on-a-payment-method">Stripe: place a hold</a></td><td>Authorisation windows, manual capture</td><td><a href="#hotel-reservation--ch10">Ch 10</a></td></tr>
+        <tr><td><a href="https://redis.io/docs/latest/develop/reference/client-side-caching/">Redis client-side caching</a></td><td>CLIENT TRACKING invalidation model</td><td><a href="#hotel-reservation--ch17">Ch 17</a></td></tr>
+        <tr><td><a href="https://s2geometry.io/resources/s2cell_statistics">S2 cell statistics</a></td><td>Average cell areas per level</td><td><a href="#hotel-reservation--ch12">Ch 12</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+  </div>
+</section>
+
+
+<section class="chapter" id="hotel-reservation--words" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">B</div><div class="ch-label">Appendix</div><h2>Word list</h2></div>
+  <dl class="glossary">
+    <dt>Allotment</dt><dd>Rooms of one type offered for one night.</dd>
+    <dt>Authorise / capture</dt><dd>Reserve money on a card / actually take it.</dd>
+    <dt>Bucket (counter splitting)</dt><dd>Splitting one hot counter row into several so they lock independently.</dd>
+    <dt>CDC</dt><dd>Change data capture: turning database log entries into events.</dd>
+    <dt>Channel manager</dt><dd>Software keeping one hotel&rsquo;s availability in sync across booking sites.</dd>
+    <dt>Circuit breaker</dt><dd>Stops calling a failing dependency for a short time, then tests it again.</dd>
+    <dt>Cursor pagination</dt><dd>Paging with an opaque &ldquo;next&rdquo; token instead of page numbers.</dd>
+    <dt>DATERANGE</dt><dd>PostgreSQL type holding a start and end date as one value.</dd>
+    <dt>Denormalised</dt><dd>Data copied and pre-joined in the shape readers need.</dd>
+    <dt>Exclusion constraint</dt><dd>A rule rejecting rows that conflict with existing rows by given operators (e.g. same room and overlapping dates).</dd>
+    <dt>Extended authorisation</dt><dd>A card hold valid for longer than the usual 7 days, where eligible.</dd>
+    <dt>Gate (inventory gate)</dt><dd>A fast Redis check that turns away requests for sold-out nights before the database.</dd>
+    <dt>Geohash</dt><dd>A base-32 string for a map cell; shared prefix means nearby.</dd>
+    <dt>GiST</dt><dd>A PostgreSQL index type that supports overlap queries on ranges.</dd>
+    <dt>H3</dt><dd>Uber&rsquo;s hexagonal grid for geo indexing.</dd>
+    <dt>Half-open range [ )</dt><dd>Includes the start, excludes the end; check-out day is free.</dd>
+    <dt>Merchant- / customer-initiated (MIT / CIT)</dt><dd>Card payment started by the business / by the cardholder.</dd>
+    <dt>Overbooking</dt><dd>Selling slightly more rooms than exist to offset no-shows.</dd>
+    <dt>Rate parity</dt><dd>A promise to show the same price on every channel; restricted in the EU.</dd>
+    <dt>Re-check-on-book</dt><dd>Always confirming availability in the real database at booking time.</dd>
+    <dt>Room night</dt><dd>One room for one night.</dd>
+    <dt>RPO</dt><dd>How much acknowledged data a failure may lose; RPO = 0 means none.</dd>
+    <dt>S2 cell</dt><dd>A numbered cell in Google&rsquo;s hierarchical grid of the globe.</dd>
+    <dt>Saga</dt><dd>Multi-step process with compensations instead of one big transaction.</dd>
+    <dt>Synchronous standby</dt><dd>A replica that must confirm each commit before it is acknowledged.</dd>
+    <dt>Walk</dt><dd>Relocating an overbooked guest to another hotel at the hotel&rsquo;s cost.</dd>
+    <dt>WAL</dt><dd>Write-ahead log: the journal every database change is written to first.</dd>
+    <dt>Webhook</dt><dd>An HTTP callback a provider sends you when something happens.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="hotel-reservation--quiz" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">C</div><div class="ch-label">Appendix</div><h2>Check yourself</h2></div>
+  <details class="q"><summary>What PostgreSQL feature prevents double-booking of date ranges at the database level?</summary><div><p>An exclusion constraint with <code>btree_gist</code>: <code>EXCLUDE USING GIST (room_id WITH =, stay WITH &amp;&amp;)</code>. Any insert overlapping an existing stay of the same room is rejected with error 23P01.</p></div></details>
+  <details class="q"><summary>Does <code>[2026-06-01, 2026-06-06)</code> overlap <code>[2026-06-06, 2026-06-08)</code>? Why?</summary><div><p>No. Half-open ranges exclude the upper bound, so the first stay&rsquo;s last night is 5 June; the second starts on 6 June.</p></div></details>
+  <details class="q"><summary>Why use one daterange row instead of one row per night for a specific room?</summary><div><p>One row and one constraint check make multi-night atomicity trivial. Per-night rows need N rows locked in one transaction, with deadlock risk if transactions lock in different orders.</p></div></details>
+  <details class="q"><summary>What is re-check-on-book, and what does it cost?</summary><div><p>The booking saga always checks PostgreSQL, never the search index. Cost: some guests see &ldquo;sorry, just sold&rdquo;, e.g. ~1.7% on a hot property selling a room every 10 minutes with 10 s staleness.</p></div></details>
+  <details class="q"><summary>Why do hotels overbook, and what is a walk?</summary><div><p>1&ndash;5% of guests no-show, so hotels oversell 2&ndash;10% to avoid empty rooms. A walk moves an excess guest to another hotel, costing $150&ndash;300+.</p></div></details>
+  <details class="q"><summary>How long does an online customer-initiated card authorisation last, and what goes wrong for a booking 14 days ahead?</summary><div><p>About 7 days (Visa merchant-initiated: 5). Capture at check-in on day 14 fails. Use extended authorisation or capture immediately for non-refundable rates.</p></div></details>
+  <details class="q"><summary>Why can&rsquo;t booking plus payment use 2PC?</summary><div><p>Stripe and Adyen cannot act as 2PC participants; you cannot PREPARE a card authorisation. Use a saga with compensations.</p></div></details>
+  <details class="q"><summary>How does CDC update the search index, and how fast?</summary><div><p>Debezium reads PostgreSQL&rsquo;s WAL and produces row changes to Kafka; an indexer upserts Elasticsearch documents and invalidates Redis. Typically 1&ndash;10 seconds.</p></div></details>
+  <details class="q"><summary>Why separate Kafka topics for price and availability?</summary><div><p>So a million-row rate update cannot delay availability changes queued behind it.</p></div></details>
+  <details class="q"><summary>Why do hosts on several OTAs get double-booked with iCal?</summary><div><p>iCal refreshes every 2&ndash;4 hours, so a booking on one site is not seen by another for hours. Channel managers push updates in seconds.</p></div></details>
+  <details class="q"><summary>S2 level 10 cells average 81.07 km&sup2;. What is the average at level 13?</summary><div><p>Each level divides area by 4: 81.07 &rarr; 20.27 &rarr; 5.07 &rarr; 1.27 km&sup2;.</p></div></details>
+  <details class="q"><summary>In HLD-302, why must Wave 3 failures be retried rather than failed fast?</summary><div><p>One of six shards paused for ~6 s affects 750 writes/s &times; 6 = 4,500 requests, 0.74% of the wave. Failing them gives 99.26%, below 99.4%. Retrying with backoff and the same idempotency key turns them into slow successes.</p></div></details>
+  <details class="q"><summary>In HLD-302&rsquo;s surge, why does SQL see far fewer than 22,000 transactions per second?</summary><div><p>The Redis gate rejects requests for nights already sold out. There cannot be more successful bookings than rooms, so SQL handles roughly one transaction per room sold (~5,000/s planned).</p></div></details>
+  <details class="q"><summary>A synchronous commit holds row locks for ~3 ms. What is the maximum booking rate on one counter row, and the fix?</summary><div><p>1 &divide; 0.003 &asymp; 330/s. Split the row into buckets (e.g. 8 buckets &asymp; 2,600/s) whose totals sum to the real allotment.</p></div></details>
+</section>
+
+
+<section class="chapter" id="hotel-reservation--refs" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">D</div><div class="ch-label">Appendix</div><h2>References</h2></div>
+  <ol class="refs">
+    <li><a href="https://hld.handbook.academy/curriculum/case-studies/hotel-reservation/">8.28 Design a Hotel Reservation System (Booking.com / Airbnb)</a><small>HLD Handbook · case study · CC BY-SA 4.0 · main source of chapters 1&ndash;15 and 18</small></li>
+    <li><a href="https://github.com/handbook-academy/engineering-handbook">handbook-academy/engineering-handbook</a><small>GitHub · full source text of the case study (CC BY-SA 4.0)</small></li>
+    <li><a href="https://www.hldarena.com/problems/hotel-room-booking">HLD-302 Global Hotel Room Inventory &amp; Overbooking Guard</a><small>HLD Arena · practice problem spec · chapter 16 (solution is ours)</small></li>
+    <li><a href="https://www.hldarena.com/problems/airbnb-vacation-booking">HLD-312 Geo-Indexed Vacation Rental Search &amp; Date-Range Lock Engine</a><small>HLD Arena · practice problem spec · chapter 17 (solution is ours)</small></li>
+    <li><a href="https://www.postgresql.org/docs/current/rangetypes.html">Range Types</a><small>PostgreSQL · official docs</small></li>
+    <li><a href="https://www.postgresql.org/docs/current/warm-standby.html">Log-Shipping Standby Servers (synchronous replication)</a><small>PostgreSQL · official docs</small></li>
+    <li><a href="https://docs.stripe.com/payments/place-a-hold-on-a-payment-method">Place a hold on a payment method</a><small>Stripe · official docs</small></li>
+    <li><a href="https://redis.io/docs/latest/develop/reference/client-side-caching/">Client-side caching reference</a><small>Redis · official docs</small></li>
+    <li><a href="https://s2geometry.io/resources/s2cell_statistics">S2 Cell Statistics</a><small>S2 Geometry · official docs</small></li>
+    <li><a href="https://aws.amazon.com/blogs/database/inside-booking-coms-ultra-low-latency-feature-platform-with-amazon-elasticache/">Inside Booking.com&rsquo;s ultra-low latency feature platform with Amazon ElastiCache</a><small>AWS Database Blog · cited by 8.28</small></li>
+    <li><a href="https://hashrocket.com/blog/posts/postgresql-daterange-and-efficient-time-management">PostgreSQL DateRange and Efficient Time Management</a><small>Hashrocket · cited by 8.28</small></li>
+    <li><a href="https://learn.temporal.io/tutorials/python/trip-booking-app/">Build a trip booking application in Python</a><small>Temporal · cited by 8.28</small></li>
+    <li><a href="https://temporal.io/blog/saga-pattern-made-easy">Saga Design Pattern Explained</a><small>Temporal blog · cited by 8.28</small></li>
+    <li><a href="https://stripe.com/blog/idempotency">Designing robust and predictable APIs with idempotency</a><small>Stripe blog · cited by 8.28</small></li>
+    <li><a href="https://debezium.io/documentation/reference/stable/connectors/postgresql.html">Debezium connector for PostgreSQL</a><small>Debezium docs · cited by 8.28</small></li>
+    <li><a href="https://risingwave.com/blog/cdc-search-indexing-debezium-elasticsearch-risingwave/">Real-Time Search Indexing with CDC</a><small>RisingWave · cited by 8.28</small></li>
+    <li><a href="https://www.siteminder.com/r/ota-channel-manager/">OTA Channel Manager: The Ultimate Guide</a><small>SiteMinder · cited by 8.28</small></li>
+    <li><a href="https://www.guesty.com/blog/reducing-double-bookings-on-airbnb-and-other-channels/">Reducing double bookings on Airbnb and other channels</a><small>Guesty · cited by 8.28</small></li>
+    <li><a href="https://www.hospitalitynet.org/news/4124422/how-to-prevent-hotel-no-show-and-last-minute-cancellations">How to prevent hotel no-show and last-minute cancellations</a><small>Hospitality Net · cited by 8.28</small></li>
+    <li><a href="https://vynta.ai/blog/overbooking-in-hotels/">Overbooking in Hotels</a><small>Vynta.ai · cited by 8.28</small></li>
+    <li><a href="https://legalblogs.wolterskluwer.com/competition-blog/case-c-26423-bookingcom-ancillary-restraints-and-market-definition-in-the-platform-economy/">Case C-264/23 Booking.com</a><small>Wolters Kluwer Competition Blog · cited by 8.28</small></li>
+    <li><a href="https://skift.com/2024/02/26/marriott-bonvoy-adds-200-millionth-member-as-hotel-loyalty-race-heats-up/">Marriott Bonvoy Adds 200 Millionth Member</a><small>Skift, 2024 · cited by 8.28</small></li>
+  </ol>
+</section>
+<p class="origin">Notes made from the sources listed under References (mainly HLD Handbook case study 8.28, CC BY-SA 4.0, and the public HLD Arena HLD-302 and HLD-312 specs), written for complete beginners. The HLD Arena solutions are our own, not HLD Arena&rsquo;s official editorial. All credit for the original material goes to its authors. Related lessons: <a href="#ticketing-system">ticketing</a>, <a href="#proximity-service">proximity service</a>, <a href="#message-queue">message queue (CDC, outbox)</a>, <a href="#payment-system">payment system</a>.</p>
+</main>
+</html>

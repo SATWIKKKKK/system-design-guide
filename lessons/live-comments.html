@@ -1,0 +1,1494 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Design live comments and reactions</title>
+<!-- Loaded into ../index.html. Adapted from https://coderraj07.github.io/system-design-notes/social/live-comments.html by coderraj07, CC BY-SA 4.0 -->
+<main>
+
+
+<section class="chapter" id="live-comments--ch1" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">01</div><div class="ch-label">The problem</div><h2>One room, ten million listeners</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What live comments are and who uses them</li><li>Why the naive design needs 500 billion pushes per second</li><li>The human-reading insight that makes batching safe</li><li>How this differs from a normal chat app</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/live-comments/#intuition">Read · HLD 8.45 Intuition</a></div>
+
+  <p><b>Live comments</b> are the messages that scroll beside a live video: Facebook Live, YouTube Live, Twitch chat, Instagram Live, a cricket stream on a sports app. <b>Reactions</b> are the floating hearts, emojis and &ldquo;+1&rdquo; counters. Two kinds of people use it: a few <b>commenters</b> who type, and many <b>viewers</b> who read. On a big stream nearly everyone watches and a small share types.</p>
+  <p>It looks like a chat room. Accept messages, show them to everyone. With 100 viewers that is fine. With 10 million viewers on one stream, it collapses. The reason is <b>fan-out arithmetic</b>:</p>
+  <ul>
+    <li>50,000 commenters each post about once per second: <b>50,000 messages per second</b> into one room.</li>
+    <li>Sending each message to each viewer separately: 50,000 &times; 10,000,000 = <b>500,000,000,000 pushes per second</b> (500 billion).</li>
+  </ul>
+  <p>That is not &ldquo;a bit slow&rdquo;. It is physically impossible. And these crowds are real: Facebook Live&rsquo;s exploding-watermelon video peaked at <b>800,000</b> concurrent viewers and <b>300,000</b> comments on one 45-minute clip; TheGrefg&rsquo;s Fortnite skin reveal hit <b>2,468,668</b> concurrent viewers on a single Twitch channel.</p>
+
+  <div class="story"><p>Imagine a stadium where 50,000 fans each shout a message to the announcer every second, and the announcer must repeat every message to all 10 million people listening on the radio. Impossible. But no listener could follow 50,000 messages a second anyway. So twice a second, the announcer reads out a short summary of the loudest, most interesting shouts, once, on the radio. Every listener hears the same summary. That summary is a <b>batch</b>.</p></div>
+
+  <h3>The insight: people cannot read that fast</h3>
+  <p>A person can comfortably read about <b>60 chat messages per minute</b>. Anyone watching a fast chat is already skipping most messages. So the system may <b>batch</b>: collect every message in a 500-millisecond window, compress them into one frame, and push that single frame to each group of connections. Now a viewer gets 2 frames per second instead of 50,000 messages per second.</p>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 300" role="img" aria-label="Left: naive fan-out, every message to every viewer, 500 billion pushes per second. Right: messages collected in a 500 millisecond window into one frame sent to each shard, then to its viewers">
+      <defs><marker id="lc-a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="165" y="22" text-anchor="middle" class="d-th">NAIVE: PER-MESSAGE PUSH</text>
+      <text x="510" y="22" text-anchor="middle" class="d-th">BATCHED: ONE FRAME PER WINDOW</text>
+      <line x1="340" y1="10" x2="340" y2="290" class="d-line d-dash"/>
+      <rect x="20" y="50" width="90" height="34" rx="7" class="d-soft"/><text x="65" y="72" text-anchor="middle" class="d-tm">msg</text>
+      <rect x="20" y="96" width="90" height="34" rx="7" class="d-soft"/><text x="65" y="118" text-anchor="middle" class="d-tm">msg</text>
+      <rect x="20" y="142" width="90" height="34" rx="7" class="d-soft"/><text x="65" y="164" text-anchor="middle" class="d-tm">msg</text>
+      <line x1="110" y1="67" x2="218" y2="60" class="d-bad"/><line x1="110" y1="67" x2="218" y2="110" class="d-bad"/><line x1="110" y1="67" x2="218" y2="160" class="d-bad"/>
+      <line x1="110" y1="113" x2="218" y2="60" class="d-bad"/><line x1="110" y1="113" x2="218" y2="110" class="d-bad"/><line x1="110" y1="113" x2="218" y2="160" class="d-bad"/>
+      <line x1="110" y1="159" x2="218" y2="60" class="d-bad"/><line x1="110" y1="159" x2="218" y2="110" class="d-bad"/><line x1="110" y1="159" x2="218" y2="160" class="d-bad"/>
+      <rect x="220" y="44" width="100" height="32" rx="7" class="d-box"/><text x="270" y="65" text-anchor="middle" class="d-t">viewer</text>
+      <rect x="220" y="94" width="100" height="32" rx="7" class="d-box"/><text x="270" y="115" text-anchor="middle" class="d-t">viewer</text>
+      <rect x="220" y="144" width="100" height="32" rx="7" class="d-box"/><text x="270" y="165" text-anchor="middle" class="d-t">viewer</text>
+      <text x="20" y="214" class="d-ts">50,000 msgs/s &times; 10,000,000 viewers</text>
+      <text x="20" y="234" class="d-tb">= 500 billion pushes/s</text>
+      <text x="20" y="256" class="d-ts">Every line is a separate network write.</text>
+      <rect x="360" y="50" width="70" height="26" rx="6" class="d-soft"/><text x="395" y="68" text-anchor="middle" class="d-tm">msg</text>
+      <rect x="360" y="82" width="70" height="26" rx="6" class="d-soft"/><text x="395" y="100" text-anchor="middle" class="d-tm">msg</text>
+      <rect x="360" y="114" width="70" height="26" rx="6" class="d-soft"/><text x="395" y="132" text-anchor="middle" class="d-tm">msg</text>
+      <rect x="360" y="146" width="70" height="26" rx="6" class="d-soft"/><text x="395" y="164" text-anchor="middle" class="d-tm">msg</text>
+      <line x1="430" y1="111" x2="466" y2="111" class="d-line" marker-end="url(#lc-a1)"/>
+      <rect x="468" y="84" width="92" height="56" rx="10" class="d-fill"/><text x="514" y="108" text-anchor="middle" class="d-tw">1 frame</text><text x="514" y="126" text-anchor="middle" class="d-tw">/500 ms</text>
+      <line x1="560" y1="100" x2="598" y2="66" class="d-good" marker-end="url(#lc-a1)"/>
+      <line x1="560" y1="112" x2="598" y2="112" class="d-good" marker-end="url(#lc-a1)"/>
+      <line x1="560" y1="124" x2="598" y2="158" class="d-good" marker-end="url(#lc-a1)"/>
+      <rect x="600" y="50" width="70" height="32" rx="7" class="d-box"/><text x="635" y="71" text-anchor="middle" class="d-t">shard</text>
+      <rect x="600" y="96" width="70" height="32" rx="7" class="d-box"/><text x="635" y="117" text-anchor="middle" class="d-t">shard</text>
+      <rect x="600" y="142" width="70" height="32" rx="7" class="d-box"/><text x="635" y="163" text-anchor="middle" class="d-t">shard</text>
+      <text x="360" y="214" class="d-ts">Each shard holds 100K connections and</text>
+      <text x="360" y="234" class="d-tb">sends 2 frames/s to each</text>
+      <text x="360" y="256" class="d-ts">The client shows only the ~30 best per frame.</text>
+    </svg>
+    <figcaption>Figure 1. Per-message push versus delta batching. Batching turns an impossible number into a busy but ordinary one.</figcaption>
+  </figure>
+
+  <h3>Not the same as chat</h3>
+  <p>The <a href="#chat-system">chat system lesson</a> covers <b>many rooms with a few people each</b>. Live comments are <b>one room with millions</b>. That flips the priorities:</p>
+  <div class="compare">
+    <div><h4>Chat (WhatsApp, Slack)</h4><ul><li>Many small rooms</li><li>Every message must arrive, in order, once</li><li>Optimise for correctness</li></ul></div>
+    <div><h4>Live comments</h4><ul><li>One giant room</li><li><b>At-most-once</b> is fine; loose ordering is fine; drop under overload</li><li>Optimise for throughput</li></ul></div>
+  </div>
+  <div class="note key"><span class="k">Remember this</span><p>Live comments are <b>broadcast, not chat</b>. The pivotal idea is <b>delta-batched aggregation</b>: collapse a 500 ms window into one compressed frame per subscriber shard. Moderation runs as a cheap-first cascade, and the celebrity stream is contained with shard affinity and automatic slow mode.</p></div>
+  <div class="note interview"><span class="k">Interview angle</span><p>Say the 500-billion number out loud in the first five minutes. It shows you understand why the obvious design fails, and it earns you the right to propose batching.</p></div>
+</section>
+
+
+<section class="chapter" id="live-comments--ch2" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">02</div><div class="ch-label">Vocabulary</div><h2>Words you need first</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Every building block used here, in one sentence each</li><li>Where to learn each properly</li></ul></div>
+  <div class="tbl"><table>
+    <tr><th>Word</th><th>Plain meaning</th><th>Learn more</th></tr>
+    <tr><td><b>WebSocket</b></td><td>A connection that stays open so the server can push data to the browser any time, without the browser asking.</td><td><a href="#blocks-async">Building blocks 3</a></td></tr>
+    <tr><td><b>Polling / SSE / gRPC streaming</b></td><td>Other ways to get updates: ask every few seconds / a one-way server push over HTTP / a streaming call over HTTP/2.</td><td><a href="#blocks-async">Building blocks 3</a></td></tr>
+    <tr><td><b>Fan-out</b></td><td>Copying one message to many receivers.</td><td><a href="#news-feed">News feed lesson</a></td></tr>
+    <tr><td><b>Pub/sub</b></td><td>Publishers send to a topic; every subscriber of that topic gets a copy.</td><td><a href="#blocks-async">Building blocks 3</a></td></tr>
+    <tr><td><b>Kafka topic / partition</b></td><td>A durable, ordered log of messages, split into partitions so many consumers share the work. One key always maps to one partition.</td><td><a href="#message-queue">Message queue lesson</a></td></tr>
+    <tr><td><b>Shard</b></td><td>One slice of a big job. Here, one fan-out server holding ~100K viewer connections.</td><td><a href="#blocks-data">Building blocks 2</a></td></tr>
+    <tr><td><b>Batch window</b></td><td>A short time slot (500 ms) whose messages are sent together as one frame.</td><td><a href="#live-comments--ch8">Chapter 8</a></td></tr>
+    <tr><td><b>At-most-once</b></td><td>A message is delivered zero or one times; never twice, but it may be lost.</td><td><a href="#blocks-async">Building blocks 3</a></td></tr>
+    <tr><td><b>Token bucket</b></td><td>A rate limiter: each user has a bucket of tokens that refills over time; each post spends one.</td><td><a href="#rate-limiter">Rate limiter lesson</a></td></tr>
+    <tr><td><b>Slow mode / subscriber-only / emote-only</b></td><td>Streamer-controlled modes: one message per N seconds / only subscribers may post / only emojis allowed.</td><td><a href="#live-comments--ch10">Chapter 10</a></td></tr>
+    <tr><td><b>Ring buffer</b></td><td>A fixed-size list that drops the oldest item when a new one arrives. Here: the last 10,000 comments in a Redis sorted set.</td><td><a href="#live-comments--ch6">Chapter 6</a></td></tr>
+    <tr><td><b>Cache</b></td><td>Fast in-memory copy of data (Redis) in front of slower storage.</td><td><a href="#blocks-traffic">Building blocks 1</a></td></tr>
+    <tr><td><b>Edge / CDN / PoP</b></td><td>Servers close to users around the world (Points of Presence) that cache and serve content.</td><td><a href="#blocks-traffic">Building blocks 1</a></td></tr>
+    <tr><td><b>L4 load balancer</b></td><td>Spreads TCP connections across servers without reading the HTTP inside; good for long-lived WebSockets.</td><td><a href="#blocks-traffic">Building blocks 1</a></td></tr>
+    <tr><td><b>Hot key / hot shard / Zipf skew</b></td><td>One key (one stream) gets a huge share of traffic. Popularity follows a power law, called a Zipf distribution.</td><td><a href="#distributed-cache">Distributed cache lesson</a></td></tr>
+    <tr><td><b>Salting / bucketing</b></td><td>Adding a small suffix (<code>stream#0..31</code>) to a hot key so its traffic spreads over many partitions.</td><td><a href="#live-comments--ch14">Chapter 14</a></td></tr>
+    <tr><td><b>Moderation cascade</b></td><td>Cheap checks first (word list, regex), expensive ML only for what is left.</td><td><a href="#live-comments--ch9">Chapter 9</a></td></tr>
+    <tr><td><b>Snowflake ID</b></td><td>A 64-bit unique ID that starts with a timestamp, so IDs sort by time.</td><td><a href="#unique-id-generator">ID generator lesson</a></td></tr>
+    <tr><td><b>Backoff with jitter</b></td><td>Waiting longer after each failure, plus a random bit, so clients do not all retry at once.</td><td><a href="#live-comments--ch12">Chapter 12</a></td></tr>
+    <tr><td><b>Read-after-write</b></td><td>After you post, your next read shows your post.</td><td><a href="#blocks-data">Building blocks 2</a></td></tr>
+    <tr><td><b>Circuit breaker / brownout</b></td><td>A switch that stops calling a struggling dependency / a dependency that is slow rather than down.</td><td><a href="#api-gateway">API gateway lesson</a></td></tr>
+    <tr><td><b>p99</b></td><td>The latency 99% of requests beat.</td><td><a href="#numbers-and-estimation">Numbers and estimation</a></td></tr>
+  </table></div>
+</section>
+
+
+<section class="chapter" id="live-comments--ch3" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">03</div><div class="ch-label">Scope</div><h2>Requirements</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Six clarifying questions and sensible answers</li><li>Functional requirements from the handbook and both Arena problems</li><li>Non-functional targets, and what is out of scope</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/live-comments/#requirements">Read · HLD 8.45 Requirements</a></div>
+
+  <h3>Ask first</h3>
+  <div class="tbl"><table>
+    <tr><th>Question</th><th>Assume</th><th>Why it matters</th></tr>
+    <tr><td>Ephemeral or durable comments?</td><td>Both modes: Twitch-style ephemeral (30-min TTL) and FB Live-style durable (permanent archive for replay and legal discovery)</td><td>Storage cost differs about 10&times;</td></tr>
+    <tr><td>Pre-publish or post-publish moderation?</td><td>Pre-publish for brand-safety platforms (YouTube, FB Live); post-publish with hide for community platforms (Twitch)</td><td>Pre-publish adds latency to every comment</td></tr>
+    <tr><td>Strict global order across commenters?</td><td>No. Per-commenter FIFO; loose order inside a batch window</td><td>Global order would need one serial point</td></tr>
+    <tr><td>Super Chats (paid, highlighted messages)?</td><td>Yes. They bypass normal rate limits and get prominence</td><td>A priority message type</td></tr>
+    <tr><td>Replay for people who join mid-stream?</td><td>Yes. Last N (default 200) from cache on join</td><td>A replay endpoint and buffer</td></tr>
+    <tr><td>Slow mode, subscriber-only, emote-only?</td><td>Yes. These are load-shedding levers the streamer controls</td><td>Mode flags checked on every post</td></tr>
+  </table></div>
+
+  <h3>Functional requirements</h3>
+  <ol>
+    <li>Post a comment to a live stream; get an acknowledgement with its moderation status.</li>
+    <li>Subscribe to a stream&rsquo;s feed over WebSocket and receive delta-batched frames.</li>
+    <li>Moderate: auto-filter (banned words, ML toxicity) plus manual actions (ban, timeout, delete).</li>
+    <li>Rate-limit per user, with configurable slow mode, subscriber-only and emote-only modes.</li>
+    <li>Support paid/highlighted messages (Super Chat, Bits) with tier-based pin duration.</li>
+    <li>Replay the last N comments for mid-stream joiners.</li>
+  </ol>
+  <p>The two Arena problems add:</p>
+  <div class="tbl"><table>
+    <tr><th>Source</th><th>Requirement</th><th>What it adds</th></tr>
+    <tr><td>HLD-403 FR-1</td><td><code>POST /<wbr>streams/<wbr>{stream_id}/<wbr>chat</code> ingests chat messages and reaction bursts</td><td>Reactions as first-class, very high volume</td></tr>
+    <tr><td>HLD-403 FR-2</td><td><code>GET /<wbr>streams/<wbr>{stream_id}/<wbr>feed</code> serves windowed messages and aggregated reaction counts to edge gateways</td><td>A pull model that edges can cache</td></tr>
+    <tr><td>HLD-403 FR-3</td><td><code>PATCH</code>/<code>DELETE /<wbr>streams/<wbr>{stream_id}/<wbr>chat</code> with bounded TTL or explicit invalidation</td><td>Revocation that propagates through caches</td></tr>
+    <tr><td>HLD-403 FR-4</td><td>Survive extreme single-room Zipf skew and an 8&times; storage latency brownout</td><td>Hot-key handling; storage off the hot path</td></tr>
+    <tr><td>HLD-204 FR-1</td><td><code>GET /articles/{id}/comments</code>: paginated top/recent tree</td><td>Nested threads, sorting, pagination</td></tr>
+    <tr><td>HLD-204 FR-2</td><td><code>POST /articles/{id}/comments</code> with immediate author visibility</td><td>Read-after-write for the author</td></tr>
+    <tr><td>HLD-204 FR-3</td><td><code>PATCH</code>/<code>DELETE</code> a comment and immediately invalidate cached threads</td><td>Cache invalidation on edits</td></tr>
+    <tr><td>HLD-204 FR-4</td><td>Stay fast and available during a 6&times; storage latency brownout</td><td>Serve-stale and write fallbacks</td></tr>
+  </table></div>
+
+  <h3>Non-functional requirements</h3>
+  <ul>
+    <li><b>Viewers:</b> 10M concurrent on one hot stream; 100M globally across all streams.</li>
+    <li><b>Commenters:</b> 100K concurrent writers on the hot stream.</li>
+    <li><b>Write rate:</b> 50K comments/s peak on one stream; 1B events/day globally.</li>
+    <li><b>Visibility latency:</b> p99 &lt; 2 s from post to a viewer&rsquo;s screen.</li>
+    <li><b>Moderation latency:</b> p99 &lt; 500 ms for the automated pipeline.</li>
+    <li><b>Availability:</b> 99.9% during live events (about 43 minutes of downtime a month, or 1.4 minutes in a 24-hour event).</li>
+    <li><b>Delivery:</b> at-most-once is acceptable; drop rate under 5% when overloaded.</li>
+  </ul>
+  <h3>Out of scope</h3>
+  <ul><li>The video stream itself (see the <a href="#video-streaming">video platform lesson</a>), payments for Super Chats (see <a href="#payment-system">payment system</a>), user accounts and follower graphs, search over comments while live (covered as a follow-up).</li></ul>
+</section>
+
+
+<section class="chapter" id="live-comments--ch4" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">04</div><div class="ch-label">Estimates</div><h2>Back-of-the-envelope numbers, worked</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Write QPS, the impossible naive fan-out and the batched one</li><li>Bandwidth, storage, replay buffer, shard count, GPUs</li><li>Two places where the handbook&rsquo;s numbers need care</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/live-comments/#capacity-estimation">Read · HLD 8.45 Capacity estimation</a></div>
+  <div class="tbl"><table>
+    <tr><th>Metric</th><th>Value</th><th>How we got it</th></tr>
+    <tr><td>Peak write QPS (hot stream)</td><td>50K</td><td>100K commenters &times; 0.5 msg/s burst</td></tr>
+    <tr><td>Naive fan-out</td><td>500G pushes/s</td><td>50K &times; 10M viewers (impossible)</td></tr>
+    <tr><td>Delta-batched fan-out</td><td>200 frames/s</td><td>2 frames/s &times; 100 shards</td></tr>
+    <tr><td>Message size</td><td>500 B</td><td>Username + text + metadata + emotes</td></tr>
+    <tr><td>Hot-stream ingest bandwidth</td><td>25 MB/s</td><td>50K &times; 500 B</td></tr>
+    <tr><td>Global daily storage (durable)</td><td>500 GB</td><td>1B events &times; 500 B</td></tr>
+    <tr><td>Redis replay buffer (global)</td><td>500 GB</td><td>100K streams &times; 10K msgs &times; 500 B</td></tr>
+    <tr><td>Subscriber shards per hot stream</td><td>100</td><td>10M &divide; 100K connections per shard</td></tr>
+    <tr><td>Moderation GPU instances</td><td>~300</td><td>50K/s &times; 200 ms &divide; 30 RPS per instance</td></tr>
+  </table></div>
+
+  <h3>Step by step</h3>
+  <ol class="steps">
+    <li><b>Writes.</b> 100,000 active commenters &times; 0.5 messages per second each in a burst = <b>50,000 per second</b>.</li>
+    <li><b>Ingest bandwidth.</b> 50,000 &times; 500 bytes = 25,000,000 B/s = <b>25 MB/s</b>. One Kafka partition handles a few MB/s comfortably, so even the write side of one stream needs several partitions (a theme for <a href="#live-comments--ch14">chapter 14</a>).</li>
+    <li><b>Shards.</b> One fan-out server holds about 100,000 WebSocket connections. 10,000,000 &divide; 100,000 = <b>100 shards</b> for the hot stream.</li>
+    <li><b>Batched fan-out.</b> 2 frames per second (a 500 ms window) &times; 100 shards = <b>200 frame-sends per second</b> across the fleet. Inside each shard, the frame is still written to every connection: 2 &times; 100,000 = <b>200,000 socket writes per second per shard</b>. That is the real work, and it is achievable (an open-source Go server benchmarks at 35.9M deliveries per second, <a href="#live-comments--ch11">chapter 11</a>).</li>
+    <li><b>Read:write amplification.</b> The handbook quotes <b>200:1</b>, tying it to each message travelling to all 100 shards inside batch frames. Per viewer the amplification is far larger (one message can reach 10M screens), which is exactly why messages must ride inside shared frames rather than individual pushes.</li>
+    <li><b>Storage.</b> 1,000,000,000 events &times; 500 B = <b>500 GB per day</b> for the durable archive (with full metadata the handbook later says ~5 TB/day).</li>
+    <li><b>Replay buffer.</b> 100,000 live streams &times; 10,000 recent messages &times; 500 B = <b>500 GB</b> of Redis. In practice most streams are tiny and use far fewer than 10,000 slots, so this is an upper bound.</li>
+    <li><b>Moderation volume.</b> About 98% of messages clear automatically; about 2% reach human review queues, and about 1% of total (500 messages per second on the hot stream) needs a human decision.</li>
+  </ol>
+
+  <h3>Two numbers to read carefully</h3>
+  <div class="note careful"><span class="k">GPU count: two different calculations</span><p>The table&rsquo;s ~300 comes from &ldquo;50K/s &times; 0.2 s = 10,000 messages in flight, &divide; 30 per instance &asymp; 333&rdquo;. The deep dive computes differently: 92% of 50K = 46K messages per second reach the ML stage; at 30 requests per second per instance that is 46,000 &divide; 30 &asymp; <b>1,533</b> instances; batching 8 messages per forward pass divides by 8 to <b>~190</b>. Without the cheap stages 1&ndash;2, 50,000 &divide; 30 &asymp; <b>1,667</b>. In an interview, show one method and say which.</p></div>
+  <div class="note careful"><span class="k">Egress per shard: check the frame size</span><p>A 100 KB frame sent twice a second to 100,000 connections is 100 KB &times; 2 &times; 100,000 = <b>20 GB/s per shard</b>, far beyond a server&rsquo;s network card. The handbook&rsquo;s own exercise (chapter 8) reaches the same conclusion. What makes it work is aggressive trimming: if each frame carries only the ~30 messages a client will show, at ~100 bytes each compressed, a frame is ~3 KB: 3 KB &times; 2 &times; 100,000 = <b>600 MB/s &asymp; 4.8 Gbps per shard</b>, which a 10&ndash;25 Gbps network card can do. Skipping passive viewers (chapter 10) cuts it further. Per viewer this is only 3 KB &times; 2 = 6 KB/s (48 kbps).</p></div>
+  <div class="note interview"><span class="k">Interview angle</span><p>Interviewers love it when you sanity-check your own numbers. &ldquo;The frame has to be small, because frame size times connections times frames per second is the shard&rsquo;s egress&rdquo; is exactly the kind of line that marks a senior answer.</p></div>
+</section>
+
+
+<section class="chapter" id="live-comments--ch5" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">05</div><div class="ch-label">API</div><h2>API design</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Posting a comment, with a per-user token bucket</li><li>Subscribing over WebSocket: frames, resume, slow clients</li><li>Delete, stream modes and replay</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/live-comments/#api-design">Read · HLD 8.45 API design</a></div>
+  <p>Writes use plain HTTP (one request per comment). Reads use one long-lived <b>WebSocket</b> per viewer, because the server must push new frames twice a second without being asked.</p>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Posts a comment. The reply says whether it is already visible or waiting for a human moderator.</p>
+    <div class="code"><pre><code>POST /v1/streams/{stream_id}/comments
+{ "content": "GOOOAL!!", "emojis": ["fire"], "reply_to": null }
+
+201 Created
+{ "comment_id": "1864212094573600768", "status": "published" }   <span class="c"># or "pending"</span>
+
+429 Too Many Requests   <span class="c"># token bucket empty (default 20 per 30 s) or slow mode</span></code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>comment_id</dt><dd>A Snowflake ID: unique, and sortable by time</dd>
+      <dt>status</dt><dd><code>published</code> = cleared moderation; <code>pending</code> = in the human review queue</dd>
+      <dt>rate limit</dt><dd>Per-user token bucket, default 20 messages per 30 seconds (Twitch&rsquo;s regular-user limit). Paid messages bypass it but are still moderated</dd>
+    </dl>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Opens the live feed. The server pushes one batch frame every 500 ms.</p>
+    <div class="code"><pre><code>WS /v1/streams/{stream_id}/subscribe
+
+<span class="c"># client -&gt; server on (re)connect</span>
+{ "last_frame_id": "f_88213" }
+
+<span class="c"># server -&gt; client every 500 ms</span>
+{ "frame_id": "f_88214", "comments": [ ... up to ~200, priority-sorted ... ],
+  "reactions": { "fire": 18234, "heart": 9120 }, "pinned": [ ... ] }
+
+<span class="c"># server -&gt; client when a client falls behind</span>
+{ "type": "RECONNECT", "retry_after_ms": [1000, 5000] }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>last_frame_id</dt><dd>A cursor so a reconnecting client can resume without a full replay</dd>
+      <dt>frames every 500 ms</dt><dd>The delta batch: everything new since the last frame</dd>
+      <dt>backpressure</dt><dd>A client that misses 3 frames in a row is dropped with a <code>RECONNECT</code> hint; the server never buffers without limit</dd>
+      <dt>retry_after_ms</dt><dd>A window for a random reconnect delay, so millions of clients do not reconnect at once</dd>
+    </dl>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Deletes a comment, changes the stream&rsquo;s mode, and fetches recent history for a new joiner.</p>
+    <div class="code"><pre><code>DELETE /v1/streams/{stream_id}/comments/{comment_id}
+204 No Content                      <span class="c"># moderator action or self-delete</span>
+
+POST /v1/streams/{stream_id}/mode
+{ "slow_seconds": 3, "subs_only": true, "emote_only": false }
+200 OK                              <span class="c"># broadcasts ROOMSTATE to all subscribers</span>
+
+GET /v1/streams/{stream_id}/replay?limit=200
+200 OK { "comments": [ ... ], "next_cursor": "..." }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>DELETE</dt><dd>Publishes a tombstone into the feed so clients remove the comment from screen</dd>
+      <dt>ROOMSTATE</dt><dd>Twitch&rsquo;s name for the &ldquo;room settings changed&rdquo; message; clients update their UI (for example a slow-mode countdown)</dd>
+      <dt>replay</dt><dd>Served from the Redis ring buffer; edge-cached for 2 s on hot streams</dd>
+    </dl>
+  </div>
+</section>
+
+
+<section class="chapter" id="live-comments--ch6" style="--hue:var(--c6)">
+  <div class="ch-head"><div class="ch-num">06</div><div class="ch-label">Data</div><h2>Data model</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Redis for the live ring buffer, rate limits, modes and banned words</li><li>Kafka for the durable log; S3 for the archive</li><li>Entities and how a hot stream is laid out on shards</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/live-comments/#data-model">Read · HLD 8.45 Data model</a></div>
+  <p>There is no big relational database on the hot path. Live data lives in memory (Redis) and in a log (Kafka). Durable mode adds an archive.</p>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>The Redis and Kafka layout from the handbook, written as the real commands that maintain it.</p>
+    <div class="code"><pre><code><span class="c"># Live ring buffer (ephemeral mode): sorted set, score = timestamp</span>
+ZADD stream:42:comments 1764925200123 "{json comment 1864212094573600768}"
+ZREMRANGEBYRANK stream:42:comments 0 -10001      <span class="c"># keep only the newest 10,000</span>
+EXPIRE stream:42:comments 1800                     <span class="c"># 30 min after the stream ends</span>
+ZREVRANGE stream:42:comments 0 199                 <span class="c"># replay: newest 200</span>
+
+<span class="c"># Rate limits and modes</span>
+rate:{stream_id}:{user_id}     -&gt; token bucket counter
+mode:{stream_id}               -&gt; HASH slow_seconds, subs_only, emote_only
+
+<span class="c"># Moderation</span>
+banned:{stream_id}             -&gt; SET of strings (synced to moderation workers)
+
+<span class="c"># Durable mode</span>
+Kafka topic "comments", key = stream_id, retention 7 days hot -&gt; archived to S3</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>ZADD</dt><dd>Adds a member to a sorted set with a score; the score (time) keeps it ordered</dd>
+      <dt>ZREMRANGEBYRANK 0 -10001</dt><dd>Removes everything except the last 10,000 by rank, turning the set into a ring buffer</dd>
+      <dt>EXPIRE 1800</dt><dd>Ephemeral mode: forget the stream&rsquo;s chat 30 minutes after it ends</dd>
+      <dt>key = stream_id</dt><dd>All of one stream&rsquo;s comments go to one partition, preserving order (the hot-stream exception is in chapters 10 and 14)</dd>
+      <dt>7 days hot &rarr; S3</dt><dd>Kafka keeps a week for re-processing; an archive worker writes permanent files to object storage</dd>
+    </dl>
+  </div>
+
+  <h3>Entities</h3>
+  <p>A stream receives many comments; a user posts many comments. A comment carries <code>comment_id</code> (Snowflake), <code>stream_id</code>, <code>user_id</code>, <code>content</code>, <code>mod_status</code>, <code>tier</code> (paid level) and <code>timestamp</code>. A stream carries its <code>mode_flags</code> and current <code>viewer_count</code> (used for shard scaling). A user carries <code>display_name</code> and <code>badges</code>.</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>The durable archive table for durable mode (our CQL, one way to store the handbook&rsquo;s COMMENT entity long-term).</p>
+    <div class="code"><pre><code>CREATE TABLE comments_by_stream (
+  stream_id   bigint,
+  bucket      int,          <span class="c">-- hour since stream start: keeps partitions bounded</span>
+  comment_id  bigint,       <span class="c">-- Snowflake, time-sortable</span>
+  user_id     bigint,
+  content     text,
+  mod_status  text,         <span class="c">-- published | hidden | deleted</span>
+  tier        int,          <span class="c">-- 0 = normal, &gt;0 = paid highlight level</span>
+  PRIMARY KEY ((stream_id, bucket), comment_id)
+) WITH CLUSTERING ORDER BY (comment_id ASC);</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>(stream_id, bucket)</dt><dd>A composite partition key. A 3-hour hot stream at 50K/s would be 540M rows in one partition; bucketing by hour caps each partition</dd>
+      <dt>comment_id ASC</dt><dd>Replay after the event reads a bucket in time order</dd>
+    </dl>
+  </div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 300" role="img" aria-label="Layout of one hot stream: Kafka partition for the stream feeds 100 fan-out shards, each with 100 thousand viewer connections; Redis ring buffer holds last 10 thousand comments for replay">
+      <defs><marker id="lc-a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="40" width="170" height="54" rx="10" class="d-soft"/><text x="105" y="62" text-anchor="middle" class="d-tb">Kafka partition</text><text x="105" y="82" text-anchor="middle" class="d-tm">key = stream 42</text>
+      <rect x="20" y="200" width="170" height="54" rx="10" class="d-box"/><text x="105" y="222" text-anchor="middle" class="d-tb">Redis ring buffer</text><text x="105" y="242" text-anchor="middle" class="d-tm">last 10,000</text>
+      <text x="30" y="140" class="d-ts">accepted comments</text>
+      <text x="30" y="156" class="d-ts">are written to both</text>
+      <line x1="190" y1="67" x2="276" y2="50" class="d-line" marker-end="url(#lc-a2)"/>
+      <line x1="190" y1="67" x2="276" y2="104" class="d-line" marker-end="url(#lc-a2)"/>
+      <line x1="190" y1="67" x2="276" y2="158" class="d-line" marker-end="url(#lc-a2)"/>
+      <line x1="190" y1="67" x2="276" y2="246" class="d-line" marker-end="url(#lc-a2)"/>
+      <rect x="278" y="32" width="150" height="36" rx="8" class="d-box"/><text x="353" y="55" text-anchor="middle" class="d-t">fan-out shard 1</text>
+      <rect x="278" y="86" width="150" height="36" rx="8" class="d-box"/><text x="353" y="109" text-anchor="middle" class="d-t">fan-out shard 2</text>
+      <rect x="278" y="140" width="150" height="36" rx="8" class="d-box"/><text x="353" y="163" text-anchor="middle" class="d-t">fan-out shard 3</text>
+      <text x="353" y="204" text-anchor="middle" class="d-tm">&hellip;</text>
+      <rect x="278" y="228" width="150" height="36" rx="8" class="d-box"/><text x="353" y="251" text-anchor="middle" class="d-t">fan-out shard 100</text>
+      <line x1="428" y1="50" x2="490" y2="50" class="d-good" marker-end="url(#lc-a2)"/>
+      <line x1="428" y1="104" x2="490" y2="104" class="d-good" marker-end="url(#lc-a2)"/>
+      <line x1="428" y1="158" x2="490" y2="158" class="d-good" marker-end="url(#lc-a2)"/>
+      <line x1="428" y1="246" x2="490" y2="246" class="d-good" marker-end="url(#lc-a2)"/>
+      <text x="498" y="54" class="d-ts">100K viewers</text>
+      <text x="498" y="108" class="d-ts">100K viewers</text>
+      <text x="498" y="162" class="d-ts">100K viewers</text>
+      <text x="498" y="250" class="d-ts">100K viewers</text>
+      <text x="498" y="196" class="d-ts">= 10M total</text>
+      <text x="20" y="290" class="d-ts">Every shard reads the same partition and builds the same frame; each serves only its own connections.</text>
+    </svg>
+    <figcaption>Figure 2. One hot stream on the data plane: one ordered log feeds 100 identical fan-out shards. The ring buffer serves late joiners.</figcaption>
+  </figure>
+</section>
+
+
+<section class="chapter" id="live-comments--ch7" style="--hue:var(--c7)">
+  <div class="ch-head"><div class="ch-num">07</div><div class="ch-label">Architecture</div><h2>The big picture and the life of a comment</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Every box: ingress, moderation, Kafka, fan-out shards, archive, dashboards</li><li>Write path, read path and replay path, step by step</li><li>A sequence diagram of one 500 ms window</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/live-comments/#high-level-architecture">Read · HLD 8.45 High-level architecture</a></div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 400" role="img" aria-label="Architecture: commenter posts to comment ingress with rate limit and slow mode, then pre-moderation cascade; rejected messages notify the commenter; accepted go to Kafka partitioned by stream id; Kafka feeds fan-out shards, a mod dashboard and an archive worker to S3; viewers connect to shards through an L4 load balancer">
+      <defs><marker id="lc-a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="40" width="100" height="44" rx="10" class="d-box"/><text x="60" y="67" text-anchor="middle" class="d-tb">Commenter</text>
+      <line x1="110" y1="62" x2="146" y2="62" class="d-line" marker-end="url(#lc-a3)"/>
+      <rect x="148" y="30" width="140" height="64" rx="10" class="d-soft"/><text x="218" y="54" text-anchor="middle" class="d-tb">Comment ingress</text><text x="218" y="72" text-anchor="middle" class="d-ts">rate limit, slow mode</text>
+      <line x1="288" y1="62" x2="324" y2="62" class="d-line" marker-end="url(#lc-a3)"/>
+      <rect x="326" y="30" width="140" height="64" rx="10" class="d-soft"/><text x="396" y="54" text-anchor="middle" class="d-tb">Pre-mod cascade</text><text x="396" y="72" text-anchor="middle" class="d-ts">hash, regex, ML</text>
+      <line x1="466" y1="50" x2="532" y2="38" class="d-bad" marker-end="url(#lc-a3)"/><text x="476" y="30" class="d-ts">rejected</text>
+      <rect x="534" y="18" width="150" height="38" rx="8" class="d-box"/><text x="609" y="42" text-anchor="middle" class="d-t">reject notice</text>
+      <line x1="396" y1="94" x2="396" y2="136" class="d-good" marker-end="url(#lc-a3)"/><text x="404" y="120" class="d-ts">accepted</text>
+      <rect x="296" y="138" width="200" height="50" rx="10" class="d-box"/><text x="396" y="160" text-anchor="middle" class="d-tb">Kafka</text><text x="396" y="178" text-anchor="middle" class="d-ts">partitioned by stream_id</text>
+      <line x1="496" y1="150" x2="532" y2="110" class="d-line" marker-end="url(#lc-a3)"/>
+      <rect x="534" y="88" width="150" height="38" rx="8" class="d-box"/><text x="609" y="112" text-anchor="middle" class="d-t">Redis ring buffer</text>
+      <line x1="496" y1="170" x2="532" y2="170" class="d-line" marker-end="url(#lc-a3)"/>
+      <rect x="534" y="150" width="150" height="38" rx="8" class="d-box"/><text x="609" y="174" text-anchor="middle" class="d-t">Mod dashboard</text>
+      <line x1="496" y1="182" x2="532" y2="226" class="d-line" marker-end="url(#lc-a3)"/>
+      <rect x="534" y="210" width="150" height="38" rx="8" class="d-box"/><text x="609" y="234" text-anchor="middle" class="d-t">Archive &rarr; S3</text>
+      <line x1="340" y1="188" x2="110" y2="246" class="d-line" marker-end="url(#lc-a3)"/>
+      <line x1="370" y1="188" x2="270" y2="246" class="d-line" marker-end="url(#lc-a3)"/>
+      <line x1="410" y1="188" x2="430" y2="246" class="d-line" marker-end="url(#lc-a3)"/>
+      <rect x="40" y="248" width="140" height="44" rx="10" class="d-soft"/><text x="110" y="268" text-anchor="middle" class="d-tb">Fan-out shard 1</text><text x="110" y="284" text-anchor="middle" class="d-ts">100K WS conns</text>
+      <rect x="200" y="248" width="140" height="44" rx="10" class="d-soft"/><text x="270" y="275" text-anchor="middle" class="d-tb">Fan-out shard 2</text>
+      <rect x="360" y="248" width="140" height="44" rx="10" class="d-soft"/><text x="430" y="275" text-anchor="middle" class="d-tb">Fan-out shard N</text>
+      <line x1="110" y1="292" x2="110" y2="330" class="d-good" marker-end="url(#lc-a3)"/>
+      <line x1="270" y1="292" x2="270" y2="330" class="d-good" marker-end="url(#lc-a3)"/>
+      <line x1="430" y1="292" x2="430" y2="330" class="d-good" marker-end="url(#lc-a3)"/>
+      <rect x="40" y="332" width="460" height="36" rx="8" class="d-box"/><text x="270" y="355" text-anchor="middle" class="d-t">10M viewers</text>
+      <rect x="534" y="300" width="150" height="44" rx="8" class="d-box"/><text x="609" y="327" text-anchor="middle" class="d-t">L4 load balancer</text>
+      <path d="M500 352 L560 352 L560 346" class="d-line d-dash" marker-end="url(#lc-a3)"/>
+      <text x="690" y="384" text-anchor="end" class="d-ts">reconnects go through the L4 LB</text>
+    </svg>
+    <figcaption>Figure 3. High-level architecture (redrawn from the handbook). Commenters write through an ingress and a moderation cascade; accepted messages flow through Kafka to a sharded fan-out fleet that delta-batches frames to viewers.</figcaption>
+  </figure>
+
+  <h3>Write path</h3>
+  <ol class="steps">
+    <li>A commenter posts over HTTP.</li>
+    <li>The ingress checks the user&rsquo;s token bucket and the stream&rsquo;s mode flags (slow mode, subscriber-only). Over the limit: <code>429</code>.</li>
+    <li>Admitted messages enter the moderation cascade (chapter 9). Rejected ones get a notice back to the commenter only.</li>
+    <li>Accepted messages are appended to the Kafka partition for that <code>stream_id</code> <b>and</b> written to the Redis ring buffer for replay.</li>
+  </ol>
+  <h3>Read path</h3>
+  <ol class="steps">
+    <li>Each fan-out shard consumes its stream&rsquo;s Kafka partition.</li>
+    <li>It accumulates messages for 500 ms, sorts by priority, trims, compresses into one WebSocket frame.</li>
+    <li>It pushes that frame to every connection it owns.</li>
+    <li>Slow clients that miss 3 consecutive frames are disconnected with a <code>RECONNECT</code> hint.</li>
+  </ol>
+  <h3>Replay path</h3>
+  <ol class="steps">
+    <li>A mid-stream joiner calls the replay endpoint.</li>
+    <li>It returns the newest 200 messages from the Redis sorted set.</li>
+    <li>For hot streams the response is edge-cached for 2 seconds, so 100,000 people joining in the same second cause one Redis read per edge location, not 100,000.</li>
+  </ol>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 330" role="img" aria-label="Sequence of one batch window: commenters send 25 thousand messages in 500 ms to ingress; ingress appends to Kafka after moderation; the shard consumes, accumulates, compresses and sorts top 200; sends one compressed frame of about 100 KB to its viewers; clients render top 30">
+      <defs><marker id="lc-a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="10" width="120" height="36" rx="7" class="d-box"/><text x="70" y="33" text-anchor="middle" class="d-ts">50K commenters</text>
+      <rect x="160" y="10" width="100" height="36" rx="7" class="d-soft"/><text x="210" y="33" text-anchor="middle" class="d-ts">Ingress</text>
+      <rect x="290" y="10" width="100" height="36" rx="7" class="d-box"/><text x="340" y="33" text-anchor="middle" class="d-ts">Kafka</text>
+      <rect x="420" y="10" width="110" height="36" rx="7" class="d-soft"/><text x="475" y="33" text-anchor="middle" class="d-ts">Fan-out shard</text>
+      <rect x="560" y="10" width="110" height="36" rx="7" class="d-box"/><text x="615" y="33" text-anchor="middle" class="d-ts">100K viewers</text>
+      <line x1="70" y1="46" x2="70" y2="320" class="d-line d-dash"/>
+      <line x1="210" y1="46" x2="210" y2="320" class="d-line d-dash"/>
+      <line x1="340" y1="46" x2="340" y2="320" class="d-line d-dash"/>
+      <line x1="475" y1="46" x2="475" y2="320" class="d-line d-dash"/>
+      <line x1="615" y1="46" x2="615" y2="320" class="d-line d-dash"/>
+      <line x1="70" y1="78" x2="208" y2="78" class="d-hue" marker-end="url(#lc-a4)"/><text x="78" y="72" class="d-tm">25K msgs/500ms</text>
+      <line x1="210" y1="110" x2="338" y2="110" class="d-hue" marker-end="url(#lc-a4)"/><text x="216" y="104" class="d-tm">append</text>
+      <line x1="340" y1="142" x2="473" y2="142" class="d-hue" marker-end="url(#lc-a4)"/><text x="350" y="136" class="d-tm">consume</text>
+      <rect x="400" y="156" width="150" height="62" rx="6" class="d-box"/>
+      <text x="475" y="176" text-anchor="middle" class="d-ts">accumulate 500 ms</text>
+      <text x="475" y="192" text-anchor="middle" class="d-ts">compress, sort by</text>
+      <text x="475" y="208" text-anchor="middle" class="d-ts">priority, keep top 200</text>
+      <line x1="475" y1="246" x2="613" y2="246" class="d-good" marker-end="url(#lc-a4)"/><text x="482" y="240" class="d-tm">1 frame</text>
+      <rect x="560" y="262" width="110" height="46" rx="6" class="d-box"/>
+      <text x="615" y="281" text-anchor="middle" class="d-ts">render top 30</text>
+      <text x="615" y="297" text-anchor="middle" class="d-ts">(sub-sample)</text>
+      <text x="80" y="200" class="d-ts">moderation happens</text>
+      <text x="80" y="216" class="d-ts">inside the ingress</text>
+      <text x="80" y="232" class="d-ts">before the append</text>
+    </svg>
+    <figcaption>Figure 4. One 500 ms window (redrawn from the handbook&rsquo;s sequence diagram). 25K messages collapse into one compressed frame; clients show only what a human can read.</figcaption>
+  </figure>
+</section>
+
+
+<section class="chapter" id="live-comments--ch8" style="--hue:var(--c8)">
+  <div class="ch-head"><div class="ch-num">08</div><div class="ch-label">Deep dive 1</div><h2>Delta-batched fan-out</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The four steps a shard runs every 500 ms</li><li>Why frame size decides everything, and how sub-sampling shrinks it</li><li>The same idea at Twitch (client side) and YouTube (polling interval)</li><li>The batch-window exercise, fully worked</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/live-comments/#deep-dive-1-delta-batched-fan-out">Read · HLD 8.45 Deep dive 1</a></div>
+  <p>This is the single most important lever in the system. &ldquo;Delta&rdquo; means &ldquo;only what changed since the last frame&rdquo;.</p>
+  <div class="story"><p>A newspaper does not phone every reader each time something happens. It collects the day&rsquo;s news and prints one edition, and the same edition goes to every doorstep. A batch frame is a tiny edition printed twice a second.</p></div>
+
+  <h3>What a shard does every 500 ms</h3>
+  <ol class="steps">
+    <li><b>Drain</b> the per-stream accumulator (up to 25K messages in a hot window: 50K/s &times; 0.5 s).</li>
+    <li><b>Serialise</b> the batch as one compressed Protocol Buffer frame.</li>
+    <li><b>Write once</b> into memory as a single shared buffer.</li>
+    <li>The kernel <b>copies</b> that buffer to each of the shard&rsquo;s 100K TCP connections.</li>
+  </ol>
+  <p>The catch: 25K messages &times; 500 B = 12.5 MB per frame uncompressed, about 2 MB gzipped. 2 MB &times; 2 frames/s &times; 100K connections = 400 GB/s. Still impossible. The fix is <b>sub-sampling</b>.</p>
+
+  <h3>Sub-sampling: send only what can be read</h3>
+  <p>A client renders only about the 30 most recent or important messages per frame, matching the ~60 per minute human ceiling. It picks by recency, <b>paid-message priority</b>, and a boost for users the viewer follows. Since the client throws the rest away, the server can trim first: keep only the top 200 per batch, sorted by priority. That brings the frame to about <b>100 KB compressed</b>, per the handbook. As chapter 4 showed, 100 KB is still too big for 100K connections at 2 frames/s, so production systems push this further (fewer messages, smaller shards, or both), as the exercise below works out.</p>
+  <p><b>Prior art.</b> Twitch&rsquo;s 2016 engineering blog describes the client-side version: buffer incoming chat for 100 ms and render once per window. Render time halved and dropped video frames disappeared. YouTube does it server-side with <code>pollingIntervalMillis</code>: the server tells clients how often they may poll, returning batches of 200 to 2,000 messages.</p>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>The fan-out shard&rsquo;s loop (pseudocode, ours). One accumulator per stream, one frame per tick, and slow clients are cut off instead of buffered.</p>
+    <div class="code"><pre><code>WINDOW_MS = 500
+TOP_N     = 200          <span class="c"># server-side trim; client shows ~30</span>
+
+acc = defaultdict(list)                       <span class="c"># stream_id -&gt; messages this window</span>
+
+def on_kafka_message(m):                      <span class="c"># consumer thread</span>
+    acc[m.stream_id].append(m)
+
+def every_window():                           <span class="c"># timer, every 500 ms</span>
+    for stream_id, msgs in swap_out(acc).items():
+        msgs.sort(key=lambda m: (-m.tier, -m.followed_boost, -m.ts))
+        frame = compress(protobuf_encode(
+                    frame_id=next_id(stream_id),
+                    comments=msgs[:TOP_N],
+                    reactions=reaction_counts(stream_id),
+                    tombstones=deleted_since_last(stream_id)))
+        for conn in connections[stream_id]:   <span class="c"># shared bytes, no per-conn copy</span>
+            if not conn.active:               <span class="c"># passive viewer: skip (chapter 10)</span>
+                continue
+            if conn.send_queue_len() &gt;= 3:    <span class="c"># 3 missed frames</span>
+                conn.send({"type": "RECONNECT", "retry_after_ms": [1000, 5000]})
+                conn.close(); continue
+            conn.send_nonblocking(frame)</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>swap_out(acc)</dt><dd>Atomically take this window&rsquo;s lists and start fresh ones, so consuming never pauses</dd>
+      <dt>sort by tier first</dt><dd>Paid messages always survive the trim</dd>
+      <dt>tombstones</dt><dd>Deleted comment IDs, so clients remove them from screen</dd>
+      <dt>send_queue_len() &gt;= 3</dt><dd>The connection has 3 frames queued and unsent: the client is too slow. Drop it rather than hold memory forever</dd>
+      <dt>send_nonblocking</dt><dd>Never wait on one slow socket while 99,999 others are waiting</dd>
+    </dl>
+    <p class="result"><b>So:</b> work per window is one encode plus one cheap send per active connection, no matter how many messages arrived.</p>
+  </div>
+
+  <h3>Exercise: how big can the batch window be?</h3>
+  <p><b>Question</b> (from the handbook): 2M concurrent viewers, 10K comments/s, 50K connections per shard, each shard can sustain 500 MB/s egress, each compressed frame is 50 KB. What is the smallest window before egress is the bottleneck?</p>
+  <ol class="steps">
+    <li><b>Shards:</b> 2,000,000 &divide; 50,000 = <b>40 shards</b>.</li>
+    <li><b>Bytes per shard per window:</b> 50 KB &times; 50,000 connections = 2,500,000 KB = <b>2.5 GB</b>.</li>
+    <li><b>Time to push one window:</b> 2.5 GB &divide; 500 MB/s = <b>5 seconds</b>.</li>
+    <li>So the window cannot be shorter than 5 s. A 500 ms window would need 10&times; the egress (5 GB/s per shard), which is unrealistic.</li>
+  </ol>
+  <p><b>Fixes:</b> (1) sub-sample harder: top 50 messages instead of 200 cuts the frame to ~12 KB; (2) more, smaller shards: 200 shards of 10K connections; (3) kernel-level multicast inside the shard so the frame is written once and the network card copies it. In practice a mix of (1) and (2) brings the window back to 500 ms. Check: 12 KB &times; 10,000 connections = 120 MB per window; at 500 MB/s that takes 0.24 s, inside 500 ms. <b>Trade-off accepted:</b> more shards means more Kafka consumers and more coordination, but the &lt; 2 s target demands it.</p>
+  <div class="note key"><span class="k">Remember this</span><p>Shard egress = frame size &times; connections per shard &times; frames per second. Every lever in this design (trimming, compression, smaller shards, skipping passive viewers) shrinks one of those three numbers.</p></div>
+</section>
+
+
+<section class="chapter" id="live-comments--ch9" style="--hue:var(--c9)">
+  <div class="ch-head"><div class="ch-num">09</div><div class="ch-label">Deep dive 2</div><h2>The three-stage moderation cascade</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why you cannot run every message through a GPU model</li><li>Stage 1 hash lookup, stage 2 regex, stage 3 ML: what each catches and costs</li><li>GPU sizing with and without the cheap stages</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/live-comments/#deep-dive-2-three-stage-moderation-cascade">Read · HLD 8.45 Deep dive 2</a></div>
+  <p>At 50K messages per second, sending every message to a toxicity model would need well over a thousand GPU instances. The cascade exploits a simple fact: most messages are either clearly fine or hit well-known bad patterns. Cheap checks handle those; the expensive model sees only the rest.</p>
+  <div class="story"><p>Airport security: a quick look at your boarding pass clears most people; the bag scanner catches the obvious; only a few bags get opened by hand. Nobody opens every bag.</p></div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 360" role="img" aria-label="Moderation cascade: 50 thousand messages per second; stage 1 banned-word hash about 1 ms rejects 5 percent; stage 2 regex about 5 ms flags 3 percent; stage 3 ML about 50 ms auto-hides above 0.7, sends 0.3 to 0.7 to human review (about 2 percent), publishes below 0.3">
+      <defs><marker id="lc-a5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="20" width="300" height="44" rx="10" class="d-soft"/><text x="170" y="47" text-anchor="middle" class="d-tb">Incoming: 50,000 msgs/s</text>
+      <line x1="170" y1="64" x2="170" y2="88" class="d-line" marker-end="url(#lc-a5)"/>
+      <rect x="45" y="90" width="250" height="48" rx="10" class="d-box"/><text x="170" y="110" text-anchor="middle" class="d-tb">Stage 1: banned-word hash</text><text x="170" y="128" text-anchor="middle" class="d-ts">~1 ms · 100% of traffic</text>
+      <line x1="295" y1="114" x2="406" y2="114" class="d-bad" marker-end="url(#lc-a5)"/><text x="310" y="106" class="d-ts">5% hit</text>
+      <rect x="408" y="94" width="250" height="40" rx="8" class="d-box"/><text x="533" y="119" text-anchor="middle" class="d-t">reject immediately</text>
+      <line x1="170" y1="138" x2="170" y2="162" class="d-line" marker-end="url(#lc-a5)"/><text x="178" y="155" class="d-ts">95% pass</text>
+      <rect x="70" y="164" width="200" height="48" rx="10" class="d-box"/><text x="170" y="184" text-anchor="middle" class="d-tb">Stage 2: regex</text><text x="170" y="202" text-anchor="middle" class="d-ts">~5 ms · evasion patterns</text>
+      <line x1="270" y1="188" x2="406" y2="188" class="d-bad" marker-end="url(#lc-a5)"/><text x="290" y="180" class="d-ts">3% hit</text>
+      <rect x="408" y="168" width="250" height="40" rx="8" class="d-box"/><text x="533" y="193" text-anchor="middle" class="d-t">flag + hide</text>
+      <line x1="170" y1="212" x2="170" y2="236" class="d-line" marker-end="url(#lc-a5)"/><text x="178" y="229" class="d-ts">92% pass</text>
+      <rect x="95" y="238" width="150" height="48" rx="10" class="d-soft"/><text x="170" y="258" text-anchor="middle" class="d-tb">Stage 3: ML</text><text x="170" y="276" text-anchor="middle" class="d-ts">~50 ms</text>
+      <line x1="245" y1="250" x2="406" y2="238" class="d-bad" marker-end="url(#lc-a5)"/><text x="300" y="236" class="d-ts">score &gt; 0.7</text>
+      <rect x="408" y="222" width="250" height="34" rx="8" class="d-box"/><text x="533" y="244" text-anchor="middle" class="d-t">auto-hide</text>
+      <line x1="245" y1="270" x2="406" y2="284" class="d-line" marker-end="url(#lc-a5)"/><text x="290" y="296" class="d-ts">0.3&ndash;0.7 (~2%)</text>
+      <rect x="408" y="268" width="250" height="34" rx="8" class="d-box"/><text x="533" y="290" text-anchor="middle" class="d-t">human review queue</text>
+      <line x1="170" y1="286" x2="170" y2="318" class="d-good" marker-end="url(#lc-a5)"/><text x="178" y="308" class="d-ts">score &lt; 0.3</text>
+      <rect x="70" y="320" width="200" height="34" rx="8" class="d-soft"/><text x="170" y="342" text-anchor="middle" class="d-tb">publish to Kafka</text>
+      <text x="408" y="330" class="d-ts">Human approve &rarr; publish;</text>
+      <text x="408" y="348" class="d-ts">reject &rarr; hide + notify user.</text>
+    </svg>
+    <figcaption>Figure 5. The cascade (redrawn from the handbook). Cheap filters reject 8% in under 5 ms; only ~2% of ambiguous content reaches people, keeping p99 automated moderation under 500 ms.</figcaption>
+  </figure>
+
+  <div class="tbl"><table>
+    <tr><th>Stage</th><th>How</th><th>Cost</th><th>Catches</th></tr>
+    <tr><td>1. Banned-word hash lookup</td><td>A hash set of channel-specific banned words plus a global profanity list (the handbook&rsquo;s TL;DR calls this a Bloom-filter stage)</td><td>~1 ms</td><td>~5%. Twitch&rsquo;s <code>msg_rejected_mandatory</code> notice fires at this stage. Near-zero false positives because the list is curated</td></tr>
+    <tr><td>2. Regex and patterns</td><td>Evasion tricks: l33tspeak, Unicode look-alike letters (homoglyphs), zero-width characters</td><td>~5 ms</td><td>Another ~3%. Stages 1+2 block ~8% before any ML</td></tr>
+    <tr><td>3. ML toxicity classifier</td><td>A lightweight transformer scores the remaining 92%</td><td>~50 ms</td><td>&gt; 0.7 auto-hidden; 0.3&ndash;0.7 (~2% of total) to humans; &lt; 0.3 published</td></tr>
+  </table></div>
+  <p>These percentages are illustrative design targets; no platform publishes exact production figures.</p>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>The cascade as code (pseudocode, ours). Each stage returns early, so most messages never reach the GPU.</p>
+    <div class="code"><pre><code>def moderate(msg, stream):
+    text = normalise(msg.content)          <span class="c"># lowercase, strip zero-width, map homoglyphs</span>
+    words = set(tokenize(text))
+    if words &amp; BANNED_GLOBAL or words &amp; banned[stream]:   <span class="c"># stage 1, ~1 ms</span>
+        return REJECT
+    if EVASION_REGEX.search(text):                          <span class="c"># stage 2, ~5 ms</span>
+        return HIDE
+    score = toxicity_batcher.score(text, timeout_ms=150)    <span class="c"># stage 3, batched</span>
+    if score is None:                      <span class="c"># model overloaded or slow</span>
+        return HIDE if stream.brand_safe else PUBLISH_AND_RECHECK
+    if score &gt; 0.7:  return HIDE
+    if score &gt;= 0.3: return HUMAN_REVIEW
+    return PUBLISH</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>normalise</dt><dd>Defeats simple evasion before the word check</dd>
+      <dt>toxicity_batcher</dt><dd>Groups up to 8 messages per forward pass; this is what cuts the GPU count 8&times;</dd>
+      <dt>timeout fallback</dt><dd>Our addition: when the model is overloaded, brand-safe streams fail closed (hide), community streams publish and re-check later</dd>
+    </dl>
+  </div>
+
+  <h3>GPU sizing</h3>
+  <ol class="steps">
+    <li>92% of 50,000 = <b>46,000 messages per second</b> reach stage 3.</li>
+    <li>At 30 requests per second per GPU instance: 46,000 &divide; 30 &asymp; <b>1,533</b> instance slots (&ldquo;~1,500&rdquo;).</li>
+    <li>Batching 8 messages per forward pass: 1,533 &divide; 8 &asymp; <b>~190 GPU instances</b>.</li>
+    <li>Without stages 1&ndash;2, every message hits the model: 50,000 &divide; 30 &asymp; <b>1,667</b> (before batching).</li>
+  </ol>
+  <p>Latency check: 1 + 5 + 50 ms plus batching wait (say up to 20 ms) &asymp; 76 ms for most messages, far inside the 500 ms p99 moderation budget. Pre-publish moderation still adds 200&ndash;500 ms to visibility in the worst case, which is why community platforms choose post-publish.</p>
+</section>
+
+
+<section class="chapter" id="live-comments--ch10" style="--hue:var(--c10)">
+  <div class="ch-head"><div class="ch-num">10</div><div class="ch-label">Deep dive 3</div><h2>The celebrity hot-shard problem</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why hashing by stream_id is not enough</li><li>Detection, isolation, automatic slow mode</li><li>Skipping passive connections: Discord&rsquo;s 10&times; win</li><li>Facebook Live&rsquo;s Cartographer and nonlinear load prediction</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/live-comments/#deep-dive-3-celebrity-hot-shard-problem">Read · HLD 8.45 Deep dive 3</a></div>
+  <p>Stream popularity follows a <b>power law</b>: a few streams get almost all viewers. Hashing <code>stream_id</code> spreads streams evenly <i>in count</i>, but one celebrity stream can put <b>50&ndash;95% of global traffic</b> on one Kafka partition and the brokers and shards around it.</p>
+  <div class="story"><p>A food court with 20 stalls usually spreads the crowd. Then a famous chef opens one stall and the whole crowd queues there, blocking the walkway for every other stall. You need a separate queue area for that one stall, and a rule like &ldquo;one order per person per minute&rdquo;.</p></div>
+
+  <ul>
+    <li><b>Detection.</b> A heat-detection service watches per-partition lag and per-stream viewer counts. Crossing a threshold (for example 500K viewers or 10K writes/s) flags the stream as <b>hot</b>.</li>
+    <li><b>Isolation.</b> Hot streams get <b>dedicated fan-out worker pools</b>; cold streams share pools. A celebrity cannot starve neighbours on the same broker.</li>
+    <li><b>Automatic slow mode.</b> Above a write threshold (for example 20K msg/s), the system turns on slow mode (3 s cooldown per user). That cuts the effective write rate by 60&ndash;80%. Twitch&rsquo;s <code>ROOMSTATE</code> tells every client at once.</li>
+    <li><b>Skip passive connections.</b> Discord found about <b>90%</b> of user-guild connections in large servers were passive (members not actually looking). Skipping fan-out to them gave a <b>10&times;</b> cut in fan-out work (and 3&times; headroom in maximum server size). Here: viewers with chat minimised or in a background tab report inactive via heartbeats, and shards skip them.</li>
+  </ul>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 260" role="img" aria-label="Heat detector reads Kafka partition stats; cold streams under 500 thousand viewers go to shared worker pool; hot streams go to dedicated pool; critical above 20 thousand messages per second turns on automatic slow mode; dedicated pool skips passive connections">
+      <defs><marker id="lc-a6" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="100" width="130" height="54" rx="10" class="d-box"/><text x="75" y="122" text-anchor="middle" class="d-tb">Kafka partition</text><text x="75" y="140" text-anchor="middle" class="d-ts">per stream</text>
+      <line x1="140" y1="127" x2="176" y2="127" class="d-line" marker-end="url(#lc-a6)"/>
+      <rect x="178" y="96" width="140" height="62" rx="10" class="d-soft"/><text x="248" y="120" text-anchor="middle" class="d-tb">Heat detector</text><text x="248" y="140" text-anchor="middle" class="d-ts">viewers + write rate</text>
+      <line x1="318" y1="110" x2="396" y2="50" class="d-line" marker-end="url(#lc-a6)"/><text x="250" y="74" class="d-ts">cold &lt; 500K</text>
+      <line x1="318" y1="127" x2="396" y2="127" class="d-line" marker-end="url(#lc-a6)"/><text x="326" y="120" class="d-ts">hot</text>
+      <line x1="318" y1="146" x2="396" y2="206" class="d-bad" marker-end="url(#lc-a6)"/><text x="296" y="200" class="d-ts">&gt; 20K msg/s</text>
+      <rect x="398" y="30" width="150" height="40" rx="8" class="d-box"/><text x="473" y="55" text-anchor="middle" class="d-t">Shared pool</text>
+      <rect x="398" y="104" width="150" height="46" rx="8" class="d-soft"/><text x="473" y="124" text-anchor="middle" class="d-tb">Dedicated pool</text><text x="473" y="141" text-anchor="middle" class="d-ts">per celebrity stream</text>
+      <rect x="398" y="186" width="150" height="46" rx="8" class="d-box"/><text x="473" y="206" text-anchor="middle" class="d-tb">Auto slow mode</text><text x="473" y="223" text-anchor="middle" class="d-ts">3 s cooldown</text>
+      <line x1="473" y1="186" x2="473" y2="152" class="d-line" marker-end="url(#lc-a6)"/>
+      <line x1="548" y1="127" x2="576" y2="127" class="d-good" marker-end="url(#lc-a6)"/>
+      <rect x="578" y="100" width="94" height="54" rx="8" class="d-box"/><text x="625" y="122" text-anchor="middle" class="d-ts">skip passive</text><text x="625" y="140" text-anchor="middle" class="d-ts">~90% saved</text>
+    </svg>
+    <figcaption>Figure 6. Hot-stream handling (redrawn from the handbook). Celebrity partitions get dedicated workers, slow mode turns on automatically, and passive viewers are skipped.</figcaption>
+  </figure>
+
+  <h3>The geographic dimension: Cartographer</h3>
+  <p>Facebook Live&rsquo;s <b>Cartographer</b> maps internet subnets to Points of Presence and predicts each PoP&rsquo;s load with <b>cubic-spline</b> extrapolation rather than a straight line, because viral load curves accelerate. It moves viewers to a nearby PoP with spare capacity <i>before</i> one saturates. The measurement-to-decision window was tightened from <b>90 seconds to 3 seconds</b>.</p>
+  <div class="note tip"><span class="k">Tip</span><p>Why not a straight line? If load went 100K &rarr; 200K &rarr; 400K over three intervals, a linear guess says 500K next; the real curve is heading for 800K. Predicting low means reacting after the PoP is already full.</p></div>
+  <div class="note careful"><span class="k">Careful</span><p>Hashing by <code>stream_id</code> gives an even spread <i>in expectation</i>. Real traffic is Zipf-shaped. Explicit hot-shard routing is required; it does not happen by itself.</p></div>
+</section>
+
+
+<section class="chapter" id="live-comments--ch11" style="--hue:var(--c11)">
+  <div class="ch-head"><div class="ch-num">11</div><div class="ch-label">Real world</div><h2>How Twitch, Bilibili and others built it</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Twitch TMI: chat over IRC at 2.4 million viewers</li><li>The viewer-record timeline</li><li>Per-server ceilings from goim, and the IPL&rsquo;s 32M viewers</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/live-comments/#real-world-example">Read · HLD 8.45 Real-world example</a></div>
+
+  <h3>Twitch TMI: IRC at 2.4 million concurrent viewers</h3>
+  <ul>
+    <li>Twitch&rsquo;s chat backend, <b>TMI</b> (Twitch Messaging Interface), speaks a modified version of <b>IRC</b> (RFC 1459, a 1990s chat protocol) with IRCv3 message tags.</li>
+    <li>Clients connect to <code>wss://<wbr>irc-ws.chat.twitch.tv:443</code>, authenticate with OAuth and send <code>JOIN #channel</code>.</li>
+    <li>Each <code>PRIVMSG</code> carries tags: badges, emote positions, bit counts, and <code>tmi-sent-ts</code>, a server-side Unix timestamp used as the per-stream ordering key.</li>
+    <li><b>The channel is the shard unit</b>; <code>room-id</code> in each tag is the partition key.</li>
+    <li>Above 1,000 users in a room, Twitch stops sending <code>JOIN</code>/<code>PART</code> presence events entirely: the bookkeeping is unworkable at that scale.</li>
+    <li><b>Rate limits per 30 seconds:</b> regular users 20; broadcaster, moderators and VIPs 100; verified bots 7,500.</li>
+  </ul>
+  <div class="tbl"><table>
+    <tr><th>When</th><th>Single-channel concurrent viewers</th></tr>
+    <tr><td>March 2018</td><td>Ninja and Drake&rsquo;s Fortnite stream: 628,000</td></tr>
+    <tr><td>December 2020</td><td>TheGrefg first passes that record</td></tr>
+    <tr><td>January 2021</td><td>TheGrefg&rsquo;s skin reveal: 2,468,668 (TMI stayed up; chat rate limits and client rendering were stressed)</td></tr>
+    <tr><td>June 2022 / 2023 / 2024</td><td>Ibai Llanos: 3.3M / 3.4M / 3.8M</td></tr>
+    <tr><td>July 2025</td><td>Ibai&rsquo;s La Velada del A&ntilde;o 5: 9.3M</td></tr>
+  </table></div>
+  <p>Twitch&rsquo;s 2016 rendering fix: buffer TMI messages for 100 ms and flush once per window. Ember render time per frame fell from ~200 ms to ~100 ms, which eliminated the dropped video frames chat had been causing.</p>
+  <p><b>The insight:</b> Twitch chose a well-understood text protocol rather than inventing a binary one; every language already has an IRC library. The cost is verbose text headers per message, which batching at the render layer offsets. Twitch now offers <b>EventSub</b> (a webhook/WebSocket subscription API) and recommends it over IRC for all new chatbots; IRC still works but is considered legacy.</p>
+
+  <h3>Per-server ceilings</h3>
+  <ul>
+    <li><b>goim</b>, an open-source Go IM server from the same lineage as Bilibili&rsquo;s <b>danmaku</b> (on-screen floating comments) pipeline, benchmarks at <b>35.9M message deliveries per second</b> (fan-out to 1M online connections at 40 broadcasts per second) on a single Xeon server, with 4.39 Gbps egress. Divide: 4.39 Gbps &asymp; 549 MB/s &divide; 35.9M &asymp; 15 bytes per delivery, so these are tiny messages; it shows the connection-and-syscall ceiling, not a bandwidth one.</li>
+    <li>The 2023 IPL cricket stream reportedly peaked at <b>32M concurrent viewers</b>, the same broadcast shape at an even larger scale.</li>
+  </ul>
+  <div class="note key"><span class="k">Remember this</span><p>Real systems agree on three things: shard by room, batch before rendering, and stop doing per-user bookkeeping (presence, receipts) once a room is big.</p></div>
+</section>
+
+
+<section class="chapter" id="live-comments--ch12" style="--hue:var(--c12)">
+  <div class="ch-head"><div class="ch-num">12</div><div class="ch-label">Operations</div><h2>Scaling, failure modes, pitfalls and security</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What breaks at 10&times;, 100&times;, 1000&times;</li><li>Shard crash, Kafka leader failure, reconnect storms</li><li>Six pitfalls, and abuse: spam, brigading, bots</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/live-comments/#scaling-and-failure-modes">Read · HLD 8.45 Scaling and failure modes</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/live-comments/#common-pitfalls">Read · Common pitfalls</a></div>
+
+  <div class="tbl"><table>
+    <tr><th>Load</th><th>What breaks</th><th>What we do</th></tr>
+    <tr><td>10&times; (100M viewers on one stream)</td><td>Shards scale linearly (1,000 shards at 100K each); the hot stream&rsquo;s single Kafka partition becomes the bottleneck</td><td>Split it into N sub-partitions behind a routing layer; each shard consumes one sub-partition</td></tr>
+    <tr><td>100&times; (1B concurrent globally)</td><td>10,000+ WebSocket servers; cross-region hops for fan-out</td><td>CDN-edge model: edge PoPs hold connections and consume a replicated message stream</td></tr>
+    <tr><td>1000&times;</td><td>Even edge fan-out</td><td>IP multicast inside PoPs with application-level dedup at the edge</td></tr>
+  </table></div>
+
+  <h3>Failure stories</h3>
+  <h4>A fan-out shard crashes</h4>
+  <p>Its viewers miss frames until they reconnect (2&ndash;5 s with jitter). Under at-most-once, missed frames are not replayed. Users see a short gap, then chat resumes. Acceptable.</p>
+  <h4>A Kafka partition leader fails</h4>
+  <p>The in-sync replicas elect a new leader in seconds; shards resume from their committed offset. Comments posted during the election are held at the ingress, which pushes back on commenters with <code>503</code> and <code>Retry-After</code>.</p>
+  <h4>A reconnect storm</h4>
+  <p>A backend blip disconnects 10M clients at once. Without jitter they all reconnect within one second and flatten the auth service. Fixes: exponential backoff with random jitter on the client (Twitch&rsquo;s <code>RECONNECT</code> command assumes clients do this), a server-suggested delay window, and per-region <b>admission control</b> capping new connections at 100K per second.</p>
+  <p>With that cap, how long until everyone is back? 10,000,000 &divide; 100,000 per second = <b>100 seconds</b> if spread perfectly, which is why the jitter window should be about that wide for the biggest streams, and why clients show cached chat in the meantime.</p>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 260" role="img" aria-label="Two reconnect curves: without jitter, 10 million reconnect within about one second, far above the 100 thousand per second admission cap; with jitter spread over 100 seconds, reconnects stay at the cap">
+      <defs><marker id="lc-a7" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <line x1="60" y1="210" x2="660" y2="210" class="d-line" marker-end="url(#lc-a7)"/>
+      <line x1="60" y1="210" x2="60" y2="20" class="d-line" marker-end="url(#lc-a7)"/>
+      <text x="14" y="30" class="d-ts">conn/s</text>
+      <text x="630" y="230" class="d-ts">time</text>
+      <path d="M70 208 L90 30 L110 208" class="d-bad"/>
+      <text x="118" y="44" class="d-ts">no jitter: ~10M in ~1 s</text>
+      <line x1="60" y1="150" x2="650" y2="150" class="d-line d-dash"/>
+      <text x="420" y="142" class="d-ts">admission cap: 100K/s</text>
+      <path d="M120 208 L140 152 L600 152 L620 208" class="d-good"/>
+      <text x="200" y="182" class="d-ts">with jitter: spread over ~100 s, never above the cap</text>
+      <text x="66" y="232" class="d-tm">0 s</text><text x="560" y="232" class="d-tm">~100 s</text>
+    </svg>
+    <figcaption>Figure 7. Reconnect storms. Jitter turns a one-second spike that would flatten the auth service into a plateau the system can admit.</figcaption>
+  </figure>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Client-side reconnect with exponential backoff and full jitter (pseudocode, ours), honouring the server&rsquo;s suggested window.</p>
+    <div class="code"><pre><code>def reconnect(hint=None, attempt=0):
+    if hint:                                  <span class="c"># server said RECONNECT [lo, hi]</span>
+        lo, hi = hint
+    else:
+        lo, hi = 0, min(60_000, 1000 * 2 ** attempt)   <span class="c"># 1 s, 2 s, 4 s ... cap 60 s</span>
+    sleep_ms(random.uniform(lo, hi))          <span class="c"># full jitter</span>
+    ok = open_ws(last_frame_id=state.last_frame_id)
+    if not ok:
+        reconnect(None, attempt + 1)</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>random.uniform(lo, hi)</dt><dd>Each client picks a different moment; the herd spreads out</dd>
+      <dt>last_frame_id</dt><dd>Resume from where you were; if too old, the server sends a replay instead</dd>
+    </dl>
+  </div>
+
+  <h3>Six pitfalls</h3>
+  <div class="tbl"><table>
+    <tr><th>Pitfall</th><th>Why it hurts</th><th>Fix</th></tr>
+    <tr><td>Per-recipient fan-out at broadcast scale</td><td>500G pushes/s at 10M viewers</td><td>Delta batching is not optional</td></tr>
+    <tr><td>Treating live comments like 1:1 chat</td><td>Ordering and exactly-once rigor waste resources and add latency</td><td>At-most-once, loose ordering, graceful degradation</td></tr>
+    <tr><td>Every message through the ML model</td><td>1,500+ GPU instances</td><td>Hash and regex first; the cascade cuts GPU load by 92%</td></tr>
+    <tr><td>Ignoring the celebrity hotspot</td><td>One stream can put 95% of traffic on one partition</td><td>Explicit hot-shard routing</td></tr>
+    <tr><td>Buffering indefinitely for slow clients</td><td>Unbounded server memory</td><td>Drop after 3 missed frames; the client reconnects with a replay request</td></tr>
+    <tr><td>No backoff on reconnect</td><td>The storm is worse than the original failure</td><td>Always send a <code>RECONNECT</code> hint with a delay window; clients jitter</td></tr>
+  </table></div>
+
+  <h3>Security and abuse</h3>
+  <ul>
+    <li><b>Spam bots and floods:</b> per-user token buckets, per-IP and per-account-age limits, verified-bot tiers (Twitch&rsquo;s 7,500 per 30 s exists so legitimate bots do not need to evade limits).</li>
+    <li><b>Brigading</b> (coordinated harassment): a post-moderation consumer runs sliding-window anomaly detection on the Kafka stream (sudden spikes of the same target username or hashtag, or many accounts created in the last hour), then auto-enables subscriber-only mode and flags the accounts.</li>
+    <li><b>Paid messages</b> skip rate limits but never skip moderation; their payment confirmation comes from the payment system, not from the client.</li>
+    <li><b>WebSocket auth:</b> authenticate on connect with a short-lived token; anonymous viewers can read but not write.</li>
+    <li><b>Legal holds:</b> durable mode keeps an archive for legal discovery; deletions are tombstones with an audit trail.</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="live-comments--ch13" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">13</div><div class="ch-label">Trade-offs</div><h2>Trade-offs and common mistakes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Seven choices with what they buy and what they cost</li><li>The biggest meta-decision: ephemeral or durable</li><li>Mistakes to avoid in the interview</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/live-comments/#trade-offs">Read · HLD 8.45 Trade-offs</a></div>
+  <div class="tbl"><table>
+    <tr><th>Choice</th><th>Why</th><th>What we give up</th><th>Use when / alternative</th></tr>
+    <tr><td>Ephemeral (Redis buffer, 30-min TTL)</td><td>Cheap, fast, no archive cost</td><td>No replay after TTL; cannot revisit moderation</td><td>Twitch-style chat / durable</td></tr>
+    <tr><td>Durable (Kafka + S3 archive)</td><td>Full replay, ML retraining corpus, legal hold</td><td>~10&times; storage cost; schema-on-write overhead</td><td>FB Live, YouTube Live, news / ephemeral</td></tr>
+    <tr><td>Per-comment WebSocket push</td><td>Lowest latency, simplest</td><td>500G pushes/s at 10M viewers</td><td>Small streams under 10K viewers</td></tr>
+    <tr><td>Delta-batched aggregation (500 ms)</td><td>100&times; fan-out reduction; compressible frames</td><td>A 500 ms visible latency floor</td><td>Default above 10K viewers</td></tr>
+    <tr><td>Pre-publish moderation</td><td>Users never see toxic content</td><td>Adds 200&ndash;500 ms to visibility</td><td>Brand-safety critical (FB, YouTube) / post-publish</td></tr>
+    <tr><td>Post-publish + retroactive hide</td><td>Immediate visibility; simpler ingest</td><td>Toxic content flashes before hide</td><td>Twitch, community platforms</td></tr>
+    <tr><td>Server streaming (gRPC)</td><td>Low latency, no polling waste</td><td>Needs HTTP/2; harder to debug</td><td>YouTube streamList / WebSocket or polling</td></tr>
+  </table></div>
+  <p><b>The meta-decision:</b> ephemeral versus durable. Twitch treats comments like speech in a room: immediate and transient. Facebook and YouTube treat them as content: searchable, replayable, legally discoverable. The handbook puts the price at ~500 GB/day ephemeral versus ~5 TB/day with full metadata, about 10&times;.</p>
+  <h3>Common mistakes</h3>
+  <ul>
+    <li>Drawing a chat system (per-user inboxes, read receipts, exactly-once) for a broadcast problem.</li>
+    <li>Forgetting that the shard&rsquo;s egress, not its CPU, is usually the limit; not sizing the frame.</li>
+    <li>Putting a database write on the path between &ldquo;post&rdquo; and &ldquo;viewers see it&rdquo;.</li>
+    <li>One Kafka partition for a celebrity stream with no plan to split it.</li>
+    <li>No replay endpoint, so every reconnect or late joiner sees an empty chat.</li>
+    <li>No load-shedding levers (slow mode, sub-only, emote-only, sampling) for the overload case.</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="live-comments--ch14" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">14</div><div class="ch-label">HLD Arena</div><h2>Solve it on HLD Arena: HLD-403 10M-Viewer Live Sports Broadcast Chat &amp; Reactions</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The spec in plain words and all three sample test cases</li><li>Salted partitions, pre-aggregated reactions and an in-memory feed</li><li>Sizing for every sample case and the 302K-RPS goal peak, a p99 budget, availability maths, a cost table under $9,350</li><li>Surviving Zipf skew and an 8&times; storage brownout; a ready-to-paste write-up</li></ul></div>
+  <div class="arena">
+    <span class="k">HLD-403 · Expert · Messaging &amp; Fan-out</span>
+    <p><b>10M-Viewer Live Sports Broadcast Chat &amp; Reactions.</b> Design a stadium-scale live video chat and emoji reaction pipeline surviving 300K+ RPS goal-moment spikes on a single championship broadcast. <a href="https://www.hldarena.com/problems/live-stream-chat-fanout">Open the problem on HLD Arena</a>.</p>
+    <p><b>Our solution &mdash; written for these notes, not HLD Arena&rsquo;s official editorial.</b></p>
+  </div>
+  <div class="note key"><span class="k">How HLD Arena grades this</span><p>Its <a href="https://www.hldarena.com/rules">rules page</a> splits every problem 60/40. <b>60% is the write-up</b>: A1 functional-requirement coverage (22.5%), A2 plain-English explanation (10.5%), A3 data model, keys and partitioning (10.5%), A4 consistency and failure handling (9%), A5 one-to-one diagram/write-up alignment with sizing (7.5%). <b>40% is the simulation</b>: B1 p99 latency (11%), B2 throughput and burst (11%), B3 resilience and availability (9%), B4 monthly cost (6%), B5 topology clarity (3%). For this Expert problem that is 1,200 + 800 of 2000 points. AC needs all seven waves to pass; otherwise the first failing verdict is reported (<code>INVALID_TOPOLOGY</code>, <code>WA_FUNCTIONAL</code>, <code>WA_CONSISTENCY</code>, <code>TLE_LATENCY_SLO</code>, <code>AVAILABILITY_BREACH</code>, <code>MLE_OVER_BUDGET</code>). Each opt-in hint you reveal costs 5% of the maximum marks.</p></div>
+
+  <h3>a) The spec, restated plainly</h3>
+  <ul>
+    <li><b>Goal:</b> chat and emoji reactions for one giant sports broadcast. When a goal is scored, writes spike past 300,000 requests per second, almost all for <i>one</i> stream.</li>
+    <li><b>Consistency model:</b> <b>bounded eventual fan-out</b>: everyone sees a message within a 2-second window. The spec itself hints at the tools: <b>salted/bucketed partitioning</b> and <b>brownout circuit breaking</b>.</li>
+    <li><b>Relevant practice for:</b> Meta, Discord. <b>Difficulty:</b> Expert. <b>Max points:</b> 2,000.</li>
+    <li><b>SLO:</b> p99 &le; 80 ms and availability &ge; 99.5% at production load. <b>Budget cap:</b> $9,350 per month.</li>
+    <li><b>FR-1</b> <code>POST /<wbr>streams/<wbr>{stream_id}/<wbr>chat</code>: ingest chat messages and reaction bursts.</li>
+    <li><b>FR-2</b> <code>GET /<wbr>streams/<wbr>{stream_id}/<wbr>feed</code>: serve windowed room messages and aggregated reaction counts to edge gateways.</li>
+    <li><b>FR-3</b> <code>PATCH</code> and <code>DELETE /<wbr>streams/<wbr>{stream_id}/<wbr>chat</code>: update, revoke or delete entries with a bounded TTL or explicit cache/index invalidation.</li>
+    <li><b>FR-4</b> Survive extreme single-room <b>Zipfian skew</b> and an <b>8&times; downstream storage latency brownout</b>.</li>
+  </ul>
+
+  <h3>b) Test cases, scale and waves</h3>
+  <p><b>7 test cases</b>: 3 samples (20 s each) and 4 hidden.</p>
+  <div class="tbl"><table>
+    <tr><th>Case</th><th>Read RPS</th><th>Write RPS</th><th>Key skew</th><th>Chaos fault</th><th>Pass criteria</th></tr>
+    <tr><td>Sample 1 &middot; Smoke &amp; API contract</td><td>2,000</td><td>400</td><td>Uniform (low)</td><td>None (healthy)</td><td>p99 &le; 160 ms; availability &ge; 99.5%; valid Client &rarr; Compute &rarr; Storage topology</td></tr>
+    <tr><td>Sample 2 &middot; Baseline steady state</td><td>95,000</td><td>14,000</td><td>Normal production skew</td><td>None</td><td>p99 &le; 80 ms; availability &ge; 99.5%</td></tr>
+    <tr><td>Sample 3 &middot; Monthly budget gate</td><td>95,000</td><td>14,000</td><td>Baseline provisioned cost</td><td>None (cost audit)</td><td>p99 &le; 80 ms; &ge; 99.5%; estimated cluster + egress cost &le; <b>$9,350/month</b></td></tr>
+  </table></div>
+  <div class="tbl"><table>
+    <tr><th>Scale spec</th><th>Value</th></tr>
+    <tr><td>Pre-match load</td><td>95,000 read RPS / 14,000 chat write RPS</td></tr>
+    <tr><td>Overtime goal peak</td><td>260,000 read RPS / 42,000 write RPS (302K total)</td></tr>
+    <tr><td>Active working set</td><td>48 GB of live room ring buffers and reaction buckets</td></tr>
+    <tr><td>Contention profile</td><td>Extreme Zipf skew, &alpha; = 1.35, on the championship <code>stream_id</code></td></tr>
+    <tr><td>SLO</td><td>p99 &le; 80 ms, availability &ge; 99.5%</td></tr>
+  </table></div>
+  <p><b>What &alpha; = 1.35 means in numbers.</b> Under a Zipf law the k-th most popular key gets a share proportional to 1/k<sup>&alpha;</sup>. The normalising sum &zeta;(1.35) &asymp; 1/(1.35 &minus; 1) + 0.577 &asymp; 3.4, so the top stream alone takes about 1 &divide; 3.4 &asymp; <b>29%</b> of all traffic, and the top 10 about 64%. At the 302K peak, the championship stream alone is ~88K RPS, including ~12K writes per second on one key. One partition at ~5 MB/s and one Redis key are not enough for that; salting is required.</p>
+  <p><b>The waves (our plan for the hidden cases).</b> <b>Wave 1</b> (0&ndash;20 s): pre-match chat and reactions. <b>Wave 2</b> (20&ndash;40 s): the overtime-goal reaction explosion at 302K RPS with the skew above. <b>Wave 3</b> (40&ndash;60 s): the downstream chat store suffers an <b>8&times; latency brownout</b>. The hidden cases most likely replay these at full scale (our inference). The hints say the same: buffer write spikes in a partitioned queue, shard storage on salted <code>stream_id</code>, and survive Wave 3 with Multi-AZ quorum replicas, circuit breakers, exponential backoff and connection pooling, all under the $9,350 cap.</p>
+<h3>c) Our components and how they connect</h3>
+  <p>Three ideas carry the design. <b>One:</b> reactions are counted, not stored one by one; each ingest node adds them up in memory and flushes totals every 250 ms. <b>Two:</b> chat messages for the hot stream are spread over 32 <b>salted</b> partitions (<code>stream_id#0</code> &hellip; <code>#31</code>) so no single partition or broker carries the whole room. <b>Three:</b> the feed is a <b>pull</b> of one shared, windowed snapshot per stream. FR-2&rsquo;s readers are <b>edge gateways</b> (our own servers that hold viewers&rsquo; WebSockets); every feed node keeps the current snapshot <b>in memory</b>, refreshed from Redis every 250 ms, so each of the 95K&ndash;260K reads per second is a memory lookup and Redis sees only a few reads per node per second. Storage is only on an asynchronous archive path, so a storage brownout cannot touch latency.</p>
+  <div class="tbl"><table>
+    <tr><th>Arena piece</th><th>Concretely</th><th>Job</th></tr>
+    <tr><td>Client</td><td>Edge gateways (the FR-2 readers, holding viewer WebSockets) and viewer apps posting chat</td><td>GET feed once per window and push it down to viewers; POST chat/reactions</td></tr>
+    <tr><td>DNS</td><td>Geo DNS</td><td>Nearest region</td></tr>
+    <tr><td>Edge CDN</td><td>Not used for the feed</td><td>On a real cloud bill a per-request-priced CDN at 95K&ndash;260K RPS would blow the budget (section g); in-memory snapshots do the job</td></tr>
+    <tr><td>Load Balancer</td><td>Regional, multi-AZ</td><td>Spreads origin traffic</td></tr>
+    <tr><td>API Gateway (role)</td><td>Middleware in ingest/feed: auth, per-user token bucket, stream mode</td><td>Slow mode / emote-only flags; sheds load first under brownout</td></tr>
+    <tr><td>Service: Ingest</td><td>Stateless</td><td>Fast moderation (hash + regex inline, ML async post-publish for this product), reaction pre-aggregation, salted produce</td></tr>
+    <tr><td>Queue / Stream</td><td>Kafka: <code>chat</code> (key <code>stream_id#salt</code>, 32 salts for hot streams), <code>reactions</code> (count deltas), <code>chat-control</code> (edits, revokes)</td><td>Durable, ordered per salt; replay</td></tr>
+    <tr><td>Service: Window aggregator</td><td>One consumer per salt group, plus a merger</td><td>Builds the 500 ms window: top messages by priority, reaction totals, tombstones</td></tr>
+    <tr><td>Cache</td><td>Redis cluster, 3 &times; 26 GB shards + replicas (48 GB working set)</td><td><code>feed:{stream}:{window}</code> snapshots (TTL 30 s), <code>rx:{stream}:{bucket}</code> sharded counters, <code>revoked:{stream}</code> set, ring buffer for replay</td></tr>
+    <tr><td>Service: Feed</td><td>Stateless reader with an in-memory snapshot per stream</td><td>Refreshes from Redis every 250 ms (or on a pub/sub nudge), serves with ETag/304, filters revoked IDs</td></tr>
+    <tr><td>NoSQL / KV</td><td>Cassandra, RF 3, LOCAL_QUORUM, partitioned by salted <code>stream_id</code> + hour</td><td>Durable archive, written by an archive consumer behind a circuit breaker</td></tr>
+    <tr><td>Object Store</td><td>S3-style</td><td>Long-term archive files after the match</td></tr>
+  </table></div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 470" role="img" aria-label="HLD-403 topology: edge gateways via DNS and the load balancer; POSTs go through the gateway role to ingest service, which produces salted chat partitions and reaction deltas to Kafka; window aggregators build 500 ms snapshots into Redis; feed service reads Redis and the CDN caches the feed for one second; archive consumer writes Cassandra and S3 behind a circuit breaker">
+      <defs><marker id="lc-a8" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="20" width="110" height="44" rx="8" class="d-box"/><text x="65" y="40" text-anchor="middle" class="d-tb">Client</text><text x="65" y="56" text-anchor="middle" class="d-ts">edge gateways</text>
+      <line x1="120" y1="42" x2="156" y2="42" class="d-line" marker-end="url(#lc-a8)"/>
+      <rect x="158" y="22" width="60" height="40" rx="8" class="d-box"/><text x="188" y="47" text-anchor="middle" class="d-t">DNS</text>
+      <line x1="218" y1="42" x2="254" y2="42" class="d-line" marker-end="url(#lc-a8)"/>
+      <rect x="256" y="16" width="170" height="52" rx="8" class="d-soft"/><text x="341" y="38" text-anchor="middle" class="d-tb">Load Balancer</text><text x="341" y="56" text-anchor="middle" class="d-ts">L7, 3 AZs</text>
+      <line x1="300" y1="68" x2="300" y2="104" class="d-line" marker-end="url(#lc-a8)"/><text x="232" y="92" class="d-ts">POST</text>
+      <line x1="400" y1="68" x2="560" y2="334" class="d-good" marker-end="url(#lc-a8)" />
+      <text x="470" y="112" class="d-ts">GET feed</text>
+      <rect x="230" y="106" width="140" height="38" rx="8" class="d-box"/><text x="300" y="130" text-anchor="middle" class="d-t">API Gateway role</text>
+      <line x1="300" y1="144" x2="300" y2="170" class="d-line" marker-end="url(#lc-a8)"/>
+      <rect x="220" y="172" width="160" height="42" rx="8" class="d-box"/><text x="300" y="191" text-anchor="middle" class="d-tb">Mode check</text><text x="300" y="207" text-anchor="middle" class="d-ts">token bucket · slow mode</text>
+      <line x1="300" y1="214" x2="300" y2="240" class="d-line" marker-end="url(#lc-a8)"/>
+      <rect x="210" y="242" width="180" height="48" rx="8" class="d-soft"/><text x="300" y="262" text-anchor="middle" class="d-tb">Ingest svc</text><text x="300" y="280" text-anchor="middle" class="d-ts">moderate · sum reactions</text>
+      <line x1="210" y1="266" x2="166" y2="266" class="d-hue" marker-end="url(#lc-a8)"/>
+      <rect x="10" y="236" width="154" height="62" rx="8" class="d-box"/><text x="87" y="258" text-anchor="middle" class="d-tb">Stream (Kafka)</text><text x="87" y="276" text-anchor="middle" class="d-tm">chat#0..31</text><text x="87" y="292" text-anchor="middle" class="d-ts">reaction deltas</text>
+      <line x1="87" y1="298" x2="87" y2="334" class="d-hue" marker-end="url(#lc-a8)"/>
+      <rect x="10" y="336" width="170" height="48" rx="8" class="d-soft"/><text x="95" y="356" text-anchor="middle" class="d-tb">Window aggregator</text><text x="95" y="374" text-anchor="middle" class="d-ts">500 ms snapshot</text>
+      <line x1="180" y1="360" x2="246" y2="360" class="d-hue" marker-end="url(#lc-a8)"/>
+      <rect x="248" y="336" width="170" height="48" rx="8" class="d-box"/><text x="333" y="356" text-anchor="middle" class="d-tb">Cache (Redis)</text><text x="333" y="374" text-anchor="middle" class="d-ts">snapshots · counters</text>
+      <line x1="418" y1="360" x2="482" y2="360" class="d-line" marker-end="url(#lc-a8)"/>
+      <rect x="484" y="336" width="140" height="48" rx="8" class="d-soft"/><text x="554" y="364" text-anchor="middle" class="d-tb">Feed svc</text>
+      <line x1="87" y1="384" x2="87" y2="414" class="d-line d-dash" marker-end="url(#lc-a8)"/>
+      <rect x="10" y="416" width="250" height="44" rx="8" class="d-box d-dash"/><text x="135" y="436" text-anchor="middle" class="d-tb">Archive consumer &rarr; NoSQL</text><text x="135" y="452" text-anchor="middle" class="d-ts">circuit breaker · then Object Store</text>
+      <text x="290" y="436" class="d-ts">Storage is off the hot path: an 8&times; brownout</text>
+      <text x="290" y="454" class="d-ts">only slows the archive, which Kafka buffers.</text>
+    </svg>
+    <figcaption>Figure 8. Our HLD-403 topology. Writes flow left (salted stream &rarr; window aggregator &rarr; Redis snapshot); reads come from the right (feed nodes serving an in-memory snapshot). Storage hangs off a dashed, breakable side path.</figcaption>
+  </figure>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Ingest-side reaction pre-aggregation and salted chat keys (pseudocode, ours). A 240K-per-second reaction storm becomes a few thousand small count messages.</p>
+    <div class="code"><pre><code>SALTS = 32                                   <span class="c"># for streams flagged hot; 1 otherwise</span>
+counts = Counter()                           <span class="c"># (stream_id, emoji) -&gt; n, in memory</span>
+
+def post_chat(stream_id, user, body):
+    if body.kind == "reaction":
+        counts[(stream_id, body.emoji)] += 1  <span class="c"># no network call at all</span>
+        return 202
+    if moderate_fast(body.text) != PUBLISH:   <span class="c"># hash + regex inline</span>
+        return 422
+    salt = hash(user.id) % salts_for(stream_id)
+    kafka.produce("chat", key=f"{stream_id}#{salt}",
+                  value=msg(stream_id, user, body), acks=1)
+    return 202
+
+def every_250ms():
+    for (stream_id, emoji), n in swap_out(counts).items():
+        kafka.produce("reactions", key=f"{stream_id}#{node_id % SALTS}",
+                      value={"emoji": emoji, "delta": n})</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>counts in memory</dt><dd>If a node crashes, up to 250 ms of its reaction taps are lost. Bounded eventual and at-most-once allow that; it is invisible in a counter of millions</dd>
+      <dt>salt by user</dt><dd>Keeps each user&rsquo;s own messages in order (per-commenter FIFO) while spreading the room over 32 partitions</dd>
+      <dt>acks=1</dt><dd>Leader-only acknowledgement: lower latency; a rare loss on broker failure is acceptable for chat here</dd>
+      <dt>reaction key by node</dt><dd>Delta messages spread evenly; the aggregator sums them</dd>
+    </dl>
+  </div>
+
+  <h4>FR-3: edits and revocations through caches</h4>
+  <ol class="steps">
+    <li><code>DELETE</code>/<code>PATCH</code> writes to the small <code>chat-control</code> topic (priority consumer) and adds the ID to <code>revoked:{stream}</code> in Redis (TTL = stream lifetime).</li>
+    <li>The Feed service filters revoked IDs from every snapshot it serves, and the aggregator puts a tombstone in the next window so clients remove it from screen.</li>
+    <li>A pub/sub nudge makes every feed node drop the ID from its in-memory snapshot at once; even without it, snapshots refresh every 250 ms and edge gateways poll every window, so a revoked message is gone everywhere within ~1 s (bounded TTL).</li>
+    <li>The archive consumer applies the same tombstone to NoSQL when storage is healthy.</li>
+  </ol>
+
+  <h3>d) Sizing per test case and for the peak</h3>
+  <p>Planning <b>assumptions</b> (round numbers we chose, not measurements). The price column is HLD Arena&rsquo;s unit price (from its <a href="https://www.hldarena.com/rules">rules page</a>) for the tier we map each node to; that mapping is also our assumption (section g):</p>
+  <div class="tbl"><table>
+    <tr><th>Assumption</th><th>Capacity</th><th>HLD Arena tier and unit price</th></tr>
+    <tr><td>Ingest node, 4 vCPU (reaction = in-memory increment; chat = moderation stages 1&ndash;2 + produce)</td><td>5,000 RPS blended</td><td>Medium, $95</td></tr>
+    <tr><td>Feed node, 4 vCPU, serving an in-memory snapshot (~3 KB, with ETag/304)</td><td>20,000 RPS</td><td>Medium, $95</td></tr>
+    <tr><td>Aggregator / moderation worker, 4 vCPU</td><td>&mdash;</td><td>Medium, $95</td></tr>
+    <tr><td>Redis node, 26 GB</td><td>80,000 ops/s per shard</td><td>Medium, $145 + 18 GB &times; $3 RAM surcharge</td></tr>
+    <tr><td>Kafka broker (with disk)</td><td>~50 MB/s incl. replication; 5 MB/s per partition</td><td>Small, $60 per queue unit</td></tr>
+    <tr><td>NoSQL node (Cassandra, 4 vCPU, 32 GB)</td><td>15,000 replica-writes/s</td><td>Medium, $210 per copy</td></tr>
+    <tr><td>L7 load balancer</td><td>Scales automatically</td><td>Large, $170 (one instance)</td></tr>
+    <tr><td>Network egress</td><td>&mdash;</td><td>$55 per 10K average RPS (Arena does not price cross-AZ bytes separately)</td></tr>
+    <tr><td>Write mix</td><td colspan="2">Baseline 14K = 8K reactions + 6K chat; peak 42K = 30K reactions + 12K chat; chat message 500 B</td></tr>
+  </table></div>
+  <div class="tbl"><table>
+    <tr><th>Piece</th><th>Sample 1 (2K R / 400 W)</th><th>Samples 2&ndash;3 (95K R / 14K W)</th><th>Wave 2 peak (260K R / 42K W)</th></tr>
+    <tr><td>Ingest</td><td>3 (N+2)</td><td>14K &divide; 5K = 2.8 &rarr; <b>6</b> (2 per AZ)</td><td>42K &divide; 5K = 8.4 &rarr; <b>9</b></td></tr>
+    <tr><td>Feed</td><td>3</td><td>95K &divide; 20K = 4.75 &rarr; <b>9</b> (3 per AZ, so losing an AZ still leaves 6 &times; 20K = 120K)</td><td>260K &divide; 20K = 13 &rarr; <b>15</b></td></tr>
+    <tr><td>Aggregators</td><td>2</td><td><b>4</b> (8 salts each for the hot stream) + merger</td><td>4 (aggregation cost depends on messages per window, not viewers)</td></tr>
+    <tr><td>Moderation workers (ML, async, sampled)</td><td>1</td><td><b>2</b></td><td>2 (sample harder at peak)</td></tr>
+    <tr><td>Kafka</td><td>3 brokers</td><td>6K &times; 500 B = 3 MB/s chat; <b>3 brokers</b>; 32 salts for the hot stream</td><td>12K &times; 500 B = 6 MB/s; reaction deltas ~9 nodes &times; 4/s &times; 10 emoji = 360 msgs/s</td></tr>
+    <tr><td>Redis</td><td>1 shard + replica</td><td>48 GB working set &divide; 26 GB = 1.8 &rarr; <b>3 shards + 3 replicas</b> (78 GB). Load is small: snapshots 2/s, counters, and 9 feed nodes refreshing 4&times;/s</td><td>Same</td></tr>
+    <tr><td>NoSQL archive</td><td>3 nodes</td><td>6K &times; RF 3 = 18K &divide; 15K &rarr; <b>3 nodes</b></td><td>3; the archive lags behind Kafka (7-day retention) during the peak</td></tr>
+  </table></div>
+  <p><b>Matches are scheduled.</b> The peak fleet (+3 ingest, +6 feed) is started before kick-off and released after the final whistle; we assume ~60 match hours a month. Feed reads never reach Redis per request: each feed node holds the current snapshot in memory and refreshes it on a 250 ms tick (or a pub/sub nudge), so Redis sees 15 nodes &times; 4 = 60 reads/s even at 260K feed RPS. That is the &ldquo;cache hit rate&rdquo; of this design: ~99.98% in-process.</p>
+
+  <h3>e) p99 latency budget and availability</h3>
+  <div class="tbl"><table>
+    <tr><th>Hop</th><th>POST chat / reaction</th><th>GET feed</th></tr>
+    <tr><td>Load balancer</td><td>1 ms</td><td>1 ms</td></tr>
+    <tr><td>Auth + token bucket (middleware)</td><td>3 ms</td><td>1 ms (edge gateways use a service token)</td></tr>
+    <tr><td>Network between hops</td><td>2 ms</td><td>1 ms</td></tr>
+    <tr><td>Service logic (moderation stages 1&ndash;2 / snapshot lookup)</td><td>6 ms</td><td>1 ms</td></tr>
+    <tr><td>Kafka produce, <code>acks=1</code> (chat only; reactions skip it)</td><td>8 ms</td><td>&mdash;</td></tr>
+    <tr><td><b>Total p99</b></td><td><b>20 ms</b> (reactions ~10 ms)</td><td><b>4 ms</b></td></tr>
+  </table></div>
+  <p>Far under the 80 ms SLO, including during Wave 3, because neither path waits on storage. <b>Freshness</b> (the 2 s bound): 500 ms window + ~20 ms Kafka/aggregation + up to 250 ms snapshot refresh + up to 500 ms edge-gateway poll interval &asymp; <b>1.3 s</b> worst case.</p>
+  <p><b>Availability</b> (assumed per-component figures for redundant multi-AZ tiers): LB 99.99% &times; ingest 99.99% &times; Kafka 99.95% = 0.9999&sup2; &times; 0.9995 &asymp; <b>99.93%</b> for writes. Reads: LB &times; feed pool &asymp; 99.98%, and feed nodes keep serving their last snapshot even if Redis or Kafka hiccups.</p>
+
+  <h3>f) Surviving the waves, and FR coverage</h3>
+  <h4>Wave 2: overtime-goal explosion with &alpha; = 1.35 skew</h4>
+  <ol class="steps">
+    <li>The championship stream was flagged hot before kick-off, so it already has 32 salts and dedicated aggregators.</li>
+    <li>The ~30K reactions per second become a counter increment on 9 ingest nodes and a few hundred delta messages per second; no hot key forms.</li>
+    <li>The ~12K chat writes per second on one stream spread over 32 partitions (~190 KB/s each).</li>
+    <li>Feed reads are served from memory on 15 nodes; no single Redis key is read at viewer rate.</li>
+    <li>If chat passes 20K msg/s, auto slow mode (3 s) cuts writes by 60&ndash;80%, enforced in middleware with a fast 429.</li>
+  </ol>
+  <h4>Wave 3: 8&times; downstream chat-store brownout</h4>
+  <ol class="steps">
+    <li>Store p99 jumps from, say, 10 ms to 80 ms. Nothing on the POST or GET path waits for it.</li>
+    <li>The archive consumer uses a bounded connection pool and exponential backoff; its <b>circuit breaker</b> opens when write latency passes its threshold. It pauses, and Kafka (7-day retention) holds the backlog.</li>
+    <li>A brownout ladder sheds optional work if anything else slows: first archive writes, then sampling low-priority chat inside windows (paid and moderator messages always kept), then reactions-only mode.</li>
+    <li>The store itself runs RF 3 with <code>LOCAL_QUORUM</code> across AZs, so it stays correct while slow. On recovery the breaker half-opens and the archive catches up at a capped rate.</li>
+  </ol>
+  <h4>Node, broker or AZ loss</h4>
+  <p>Pools are spread over 3 AZs with N+1 per AZ; Kafka elects new leaders in seconds and ingest returns <code>503 Retry-After</code> in the gap; a dead aggregator is replaced by its consumer group, and feed nodes keep serving the last snapshot meanwhile.</p>
+
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>How our design satisfies it</th></tr>
+    <tr><td>FR-1 POST chat and reactions</td><td>Token bucket and modes in middleware &rarr; ingest: reactions summed in memory and flushed every 250 ms; chat moderated (stages 1&ndash;2) and produced to salted partitions</td></tr>
+    <tr><td>FR-2 GET windowed feed + counts to edges</td><td>Aggregators write 500 ms snapshots (top messages, reaction totals, tombstones) to Redis; feed nodes hold the current one in memory and serve it with ETag/304 to edge gateways</td></tr>
+    <tr><td>FR-3 PATCH/DELETE with bounded TTL or invalidation</td><td><code>chat-control</code> topic + <code>revoked:{stream}</code> set + pub/sub nudge to feed nodes + tombstone in the next window; staleness bounded at ~1 s</td></tr>
+    <tr><td>FR-4 Zipf skew + 8&times; storage brownout</td><td>Salting, in-memory reaction aggregation, in-memory snapshots, auto slow mode; storage only behind a breaker on an async path buffered by Kafka</td></tr>
+  </table></div>
+
+  <h3>g) Cost: fitting $9,350 a month</h3>
+  <p>HLD Arena does not use cloud list prices. It computes the bill deterministically from the boxes on the whiteboard, with the schedule on its <a href="https://www.hldarena.com/rules">rules page</a>: <b>total = &Sigma; component cost + network egress</b>, and a total over the cap fails the run with <code>MLE_OVER_BUDGET</code>. Every box has a Small / Medium / Large unit price. <b>Queue / Stream</b> = unit &times; max(instances, &lceil;partitions &divide; 8&rceil;) &times; (1 + min(2, replicas)); <b>Cache</b> = (unit &times; nodes + $3 per GB above 8 GB per node) &times; (1 + replicas); <b>SQL</b> and <b>NoSQL</b> = unit &times; shards &times; (1 + replicas) &times; instances; every other box = unit &times; instances. Multi-AZ multiplies a box by 1.05 when it has redundancy (instances &gt; 1 or replicas &ge; 1) and by 1.30 when it stands alone; auto-scaling adds a 25% burst pool. Egress is $55 per 10K average RPS ($32 with an Edge CDN). <b>Only two inputs are our assumptions:</b> the tier each box maps to (about 2 vCPU, or a cache node up to ~16 GB, = Small; 4 vCPU = Medium; 8 vCPU = Large; a load balancer or gateway by its load per instance) and the average RPS used for egress (the budget case&rsquo;s read + write load).</p>
+  <div class="tbl"><table>
+    <tr><th>Box</th><th>Size &rarr; tier (assumed)</th><th>Arena formula</th><th>$/month</th></tr>
+    <tr><td>DNS</td><td>1 node &rarr; Small</td><td>$25 &times; 1 = $25</td><td>$25</td></tr>
+    <tr><td>Load Balancer</td><td>1 instance (as stated); 302K RPS peak &rarr; Large</td><td>$170 &times; 1 = $170</td><td>$170</td></tr>
+    <tr><td>API Gateway role (middleware, but drawn as its own box)</td><td>3 instances, one per AZ &rarr; Small</td><td>$50 &times; 3 = $150</td><td>$150</td></tr>
+    <tr><td>Service: ingest</td><td>6 &times; 4 vCPU &rarr; Medium</td><td>$95 &times; 6 = $570</td><td>$570</td></tr>
+    <tr><td>Service: feed</td><td>9 &times; 4 vCPU &rarr; Medium</td><td>$95 &times; 9 = $855</td><td>$855</td></tr>
+    <tr><td>Service: aggregators + moderation workers (archive consumer runs here)</td><td>6 &times; 4 vCPU &rarr; Medium</td><td>$95 &times; 6 = $570</td><td>$570</td></tr>
+    <tr><td>Cache (Redis)</td><td>3 shards &times; 26 GB (4 vCPU class) &rarr; Medium; 1 replica each</td><td>($145 &times; 3 + 18 GB &times; 3 &times; $3) &times; (1 + 1) = $1,194</td><td>$1,194</td></tr>
+    <tr><td>Queue / Stream (Kafka)</td><td>3 brokers (size not stated) &rarr; Small; chat 32 + reactions 8 + chat-control 8 = 48 partitions (the last two assumed); RF 3 = 2 replicas</td><td>$60 &times; max(3, &lceil;48 &divide; 8&rceil;) &times; (1 + 2) = $60 &times; 6 &times; 3 = $1,080</td><td>$1,080</td></tr>
+    <tr><td>NoSQL / KV (archive)</td><td>3 nodes &times; 4 vCPU / 32 GB &rarr; Medium; RF 3 = 1 shard &times; (1 + 2)</td><td>$210 &times; 1 &times; (1 + 2) &times; 1 = $630</td><td>$630</td></tr>
+    <tr><td>Object Store (post-match archive)</td><td>1 instance &rarr; Small</td><td>$35 &times; 1 = $35</td><td>$35</td></tr>
+    <tr><td>Auto-scaling burst pool</td><td>+25% on the autoscaled pools (Ingest, Feed)</td><td>$1,425 &times; 0.25</td><td>$356.25</td></tr>
+    <tr><td>Multi-AZ multiplier</td><td>1.05&times; on redundant boxes; 1.30&times; on single-instance boxes (Load Balancer, Object Store); none on DNS or Edge CDN</td><td>$5,405.25 &times; 0.05 + $205 &times; 0.30</td><td>$331.76</td></tr>
+    <tr><td>Network egress</td><td>average 109,000 RPS (assumed = budget case read + write); no Edge CDN</td><td>10.9 &times; $55 per 10K RPS</td><td>$599.50</td></tr>
+    <tr><td><b>Total</b></td><td colspan="2">components $5,635.25 + multiplier $331.76 + egress $599.50</td><td><b>$6,566.51</b> vs cap $9,350 ($2,783.49 under)</td></tr>
+  </table></div>
+  <p>Total <b>$6,567</b> a month against the $9,350 cap: about $2,783 of headroom, with no design change. The match-time pre-scaling (+3 ingest, +6 feed) is priced the Arena way, as the 25% auto-scaling burst pool on those two pools. The write-up states 32 chat partitions; the counts for the small <code>reactions</code> and <code>chat-control</code> topics are our assumption, and any total up to 48 partitions costs the same 6 queue units. (An earlier version of this table used assumed cloud prices and cross-AZ transfer, assumed no egress, and came to about $6,085.)</p>
+  <ul>
+    <li><b>Egress is charged by request rate.</b> Our earlier note argued that the feed adds no internet egress because its readers are our own edge gateways. Arena&rsquo;s formula does not make that distinction: it charges $55 per 10K average goodput RPS, so 109K RPS costs about $600. We now count it.</li>
+    <li>On a real cloud bill we would not put a per-request-priced CDN in front of the feed: at 95K&ndash;260K RPS, request fees alone would exceed the cap. Arena prices an Edge CDN as a flat box ($75 Small) and lowers egress to $32 per 10K RPS, which here would <i>save</i> about $250 &minus; $75 &asymp; $175; it is an option, not a need, since we are well under the cap.</li>
+    <li>The headroom (~$2,800) can buy a dedicated Kafka cluster for the championship stream or a 4th Redis shard; ephemeral mode (no NoSQL archive) would save another $630 &times; 1.05 &asymp; $662.</li>
+  </ul>
+
+  <h3>h) Ready-to-paste write-up</h3>
+<pre><code>### Architecture
+Client (edge gateways holding viewer WebSockets; viewer apps for POST) -&gt; DNS -&gt; Load Balancer
+-&gt; API Gateway role as middleware (auth, per-user token bucket, slow/emote-only modes) -&gt; Ingest Service
+Ingest -&gt; Queue/Stream (Kafka, 3 brokers): chat keyed stream_id#salt (32 salts for hot streams),
+reaction count deltas, chat-control (edits/revokes)
+Stream -&gt; Window aggregator Services -&gt; Cache (Redis, 3 x 26 GB shards + replicas, 48 GB working set):
+feed:{stream}:{window} snapshots, rx counters, revoked:{stream}, replay ring buffers
+Feed Service: in-memory current snapshot per stream (250 ms refresh + pub/sub nudge), ETag/304
+Archive consumer (bounded pool, backoff, circuit breaker) -&gt; NoSQL/KV (Cassandra RF3 LOCAL_QUORUM,
+partitioned by salted stream_id + hour) -&gt; Object Store after the match
+
+### FR-1 POST /streams/{stream_id}/chat
+Reactions: in-memory counter per ingest node, flushed every 250 ms. Chat: hash + regex moderation inline,
+ML async and sampled; produce acks=1 to partition hash(user)%32 (keeps per-commenter order).
+
+### FR-2 GET /streams/{stream_id}/feed
+Aggregators merge salts every 500 ms into one snapshot (top ~200 by priority, reaction totals, tombstones).
+Feed nodes serve it from memory: ~4 ms p99, Redis load ~60 reads/s at 260k RPS. Freshness ~1.3 s &lt; 2 s.
+
+### FR-3 PATCH/DELETE /streams/{stream_id}/chat
+chat-control topic + revoked:{stream} set + pub/sub nudge (feed nodes drop it at once) + tombstone in the next
+window; staleness bounded at ~1 s; archive applies tombstones asynchronously.
+
+### FR-4 Zipf alpha=1.35 skew and 8x storage brownout
+Top stream ~29% of traffic (~88k RPS at peak): pre-flagged hot, 32 salts, dedicated aggregators, in-memory
+reaction sums, auto slow mode above 20k chat/s. Storage never on the request path: breaker opens on latency,
+Kafka buffers 7 days, brownout ladder drops archive, then samples chat.
+
+### Sizing (assumed: 5k RPS/ingest node, 20k RPS/feed node, 26 GB Redis nodes, 5 MB/s per partition)
+Sample 1: 3 ingest, 3 feed, 2 aggregators, 1 Redis shard + replica, 3 brokers, 3 Cassandra.
+Samples 2-3 (95k R / 14k W): 6 ingest, 9 feed, 4 aggregators + 2 moderation, 3 Redis shards + 3 replicas,
+3 brokers, 3 Cassandra. Wave 2 (260k R / 42k W): pre-scaled to 9 ingest and 15 feed for the match.
+
+### Latency, availability, cost
+p99: POST 20 ms, GET 4 ms (SLO 80 ms). Availability ~99.93% writes, ~99.98% reads (SLO 99.5%).
+Cost (HLD Arena formula, Multi-AZ) $6,566.51/month (cap $9,350): DNS $25, LB 1 x large $170,
+API Gateway role 3 x small $150, ingest 6 + feed 9 + aggregators/moderation 6 = 21 x medium $1,995,
+burst pool 25% of ingest + feed $356.25, Redis 3 x medium 26 GB + replicas $1,194, Kafka 3 x small,
+48 partitions, RF 3 $1,080, Cassandra medium x (1+2) $630, Object Store $35, Multi-AZ $331.76,
+egress 109K RPS x $55/10K $599.50.</code></pre>
+</section>
+
+
+<section class="chapter" id="live-comments--ch15" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">15</div><div class="ch-label">HLD Arena</div><h2>Solve it on HLD Arena: HLD-204 Viral News Article Comment Thread Backend</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The durable cousin of live comments: nested threads under a news story, with all three sample cases, the waves and a $5,600 cost table</li><li>Storing a comment tree in SQL and paging it fast</li><li>Read-after-write for authors without reading the primary on every request</li><li>Staying fast through a 6&times; storage brownout; a ready-to-paste write-up</li></ul></div>
+  <div class="arena">
+    <span class="k">HLD-204 · Medium · Caching &amp; Consistency</span>
+    <p><b>Viral News Article Comment Thread Backend.</b> Design a nested comment thread service for a global news publisher handling extreme read skew on breaking front-page stories. <a href="https://www.hldarena.com/problems/news-article-comments">Open the problem on HLD Arena</a>.</p>
+    <p><b>Our solution &mdash; written for these notes, not HLD Arena&rsquo;s official editorial.</b></p>
+  </div>
+  <div class="note key"><span class="k">How HLD Arena grades this</span><p>The same way as HLD-403 (<a href="#live-comments--ch14">chapter 14</a>): 60% for the write-up (A1&ndash;A5: FR coverage, plain-English explanation, data model and partitioning, consistency and failure handling, diagram-to-write-up alignment with sizing) and 40% for the simulation (B1&ndash;B5: p99 latency, throughput, availability, monthly cost, topology clarity). For this Medium problem that is 600 + 400 of 1000 points.</p></div>
+  <p>News comments are the &ldquo;durable mode&rdquo; from <a href="#live-comments--ch13">chapter 13</a>: permanent, threaded (replies to replies), sorted by &ldquo;top&rdquo; or &ldquo;recent&rdquo;, and read far more than written. One breaking story can take most of the site&rsquo;s traffic.</p>
+  <div class="story"><p>A newspaper&rsquo;s letters page. Thousands read it, a few write. When you send a letter, you expect to see it printed when you open the page, even if the printer has not updated everyone else&rsquo;s copy yet. And if the editor pulls a letter, it must vanish from every copy at once.</p></div>
+
+  <h3>a) The spec, restated plainly</h3>
+  <ul>
+    <li><b>Goal:</b> nested comment threads for a global news site with extreme read skew on breaking stories.</li>
+    <li><b>Consistency model:</b> <b>read-after-write</b>: commenters immediately see their own replies (cache invalidation or write-through).</li>
+    <li><b>Relevant practice for:</b> Meta. <b>Difficulty:</b> Medium. <b>Max points:</b> 1,000.</li>
+    <li><b>SLO:</b> p99 &le; 48 ms and availability &ge; 99.5% at production load. <b>Budget cap:</b> $5,600 per month.</li>
+    <li><b>FR-1</b> <code>GET /<wbr>articles/<wbr>{article_id}/<wbr>comments</code>: paginated top/recent comment tree.</li>
+    <li><b>FR-2</b> <code>POST /<wbr>articles/<wbr>{article_id}/<wbr>comments</code>: create and publish with immediate author visibility.</li>
+    <li><b>FR-3</b> <code>PATCH</code> and <code>DELETE /<wbr>articles/<wbr>{article_id}/<wbr>comments/<wbr>{comment_id}</code>: edit, moderate or delete, and immediately invalidate cached threads.</li>
+    <li><b>FR-4</b> Remain fast and available when backing storage suffers a <b>6&times; latency brownout</b>.</li>
+  </ul>
+
+  <h3>b) Test cases, scale and waves</h3>
+  <p><b>7 test cases</b>: 3 samples (20 s each) and 4 hidden.</p>
+  <div class="tbl"><table>
+    <tr><th>Case</th><th>Read RPS</th><th>Write RPS</th><th>Key skew</th><th>Chaos fault</th><th>Pass criteria</th></tr>
+    <tr><td>Sample 1 &middot; Smoke &amp; API contract</td><td>2,000</td><td>280</td><td>Uniform (low)</td><td>None (healthy)</td><td>p99 &le; 96 ms; availability &ge; 99.5%; valid Client &rarr; Compute &rarr; Storage topology</td></tr>
+    <tr><td>Sample 2 &middot; Baseline steady state</td><td>42,000</td><td>2,800</td><td>Normal production skew</td><td>None</td><td>p99 &le; 48 ms; availability &ge; 99.5%</td></tr>
+    <tr><td>Sample 3 &middot; Monthly budget gate</td><td>42,000</td><td>2,800</td><td>Baseline provisioned cost</td><td>None (cost audit)</td><td>p99 &le; 48 ms; &ge; 99.5%; estimated cluster + egress cost &le; <b>$5,600/month</b></td></tr>
+  </table></div>
+  <div class="tbl"><table>
+    <tr><th>Scale spec</th><th>Value</th></tr>
+    <tr><td>Baseline traffic</td><td>42,000 read RPS / 2,800 comment write RPS</td></tr>
+    <tr><td>Breaking story peak</td><td>130,000 read RPS / 8,000 write RPS (138K total, ~3.1&times;)</td></tr>
+    <tr><td>Active working set</td><td>28 GB of active front-page comment threads</td></tr>
+    <tr><td>Traffic distribution</td><td>Heavy Zipf skew on the top 0.1% of <code>article_id</code> threads</td></tr>
+    <tr><td>SLO</td><td>p99 &le; 48 ms, availability &ge; 99.5%</td></tr>
+  </table></div>
+  <p><b>The waves (our plan for the hidden cases).</b> <b>Wave 1</b> (0&ndash;20 s): editorial article thread reads. <b>Wave 2</b> (20&ndash;40 s): a breaking-headline debate surge to 138K RPS with heavy skew. <b>Wave 3</b> (40&ndash;60 s): a storage tail-latency brownout (FR-4&rsquo;s 6&times;). We infer the hidden cases replay these at full scale. The hints agree with the design below: offload read skew with caching (or autoscaling) instead of provisioning peak compute, write through or invalidate on every update, and hash-partition the durable store on <code>article_id</code> (salted if one article gets too hot) with Multi-AZ failover replicas.</p>
+<h3>c) Our components and how they connect</h3>
+  <p>The trick that makes every FR easy: <b>cache pages as lists of IDs, and cache comment bodies separately by ID</b>. A page is &ldquo;comments 91, 87, 45 &hellip;&rdquo;; the text of each comment comes from <code>c:{id}</code>. An edit or delete then only rewrites one small object, and every cached page shows the change at once.</p>
+  <div class="tbl"><table>
+    <tr><th>Arena piece</th><th>Concretely</th><th>Job</th></tr>
+    <tr><td>Client</td><td>Web and app readers, commenters</td><td>Read threads, post</td></tr>
+    <tr><td>DNS &rarr; Edge CDN</td><td>Global PoPs</td><td>Egress layer on a per-GB contract; caches anonymous <code>GET</code> pages 2&ndash;5 s with <code>stale-while-revalidate</code> and <code>stale-if-error</code>; purge by surrogate key <code>article-{id}</code>; bypassed for a commenter for 30 s after they post</td></tr>
+    <tr><td>Load Balancer &rarr; API Gateway</td><td>Multi-AZ</td><td>Auth, per-user post limits</td></tr>
+    <tr><td>Service: Comments</td><td>Stateless, with an in-process micro-cache of pre-rendered hot pages</td><td>Builds pages (single-flight), hydrates bodies, merges the author&rsquo;s overlay, writes; evicts in-process copies on pub/sub version bumps</td></tr>
+    <tr><td>Cache</td><td>Redis cluster, 3 &times; 13 GB shards + replicas (28 GB working set)</td><td><code>tv:{article}</code> thread version; <code>page:{article}:{sort}:{cursor}:v{n}</code> ID lists; <code>c:{id}</code> bodies; <code>mine:{user}:{article}</code> overlay</td></tr>
+    <tr><td>SQL DB</td><td>Postgres, 2 hash shards on <code>article_id</code>, each Multi-AZ primary + sync standby; 1 shared read replica</td><td>Source of truth for the tree</td></tr>
+    <tr><td>Queue / Stream</td><td>Kafka</td><td>Async work (score/vote updates, moderation, notifications), and the write-behind log in brownout mode</td></tr>
+  </table></div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 400" role="img" aria-label="HLD-204 topology: clients through DNS to edge CDN, then load balancer and gateway to comments service; service uses Redis for thread version, page ID lists, comment bodies and author overlay; Postgres primary with standby and replicas; Kafka for async work and write-behind">
+      <defs><marker id="lc-a9" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="20" width="90" height="40" rx="8" class="d-box"/><text x="55" y="45" text-anchor="middle" class="d-tb">Client</text>
+      <line x1="100" y1="40" x2="126" y2="40" class="d-line" marker-end="url(#lc-a9)"/>
+      <rect x="128" y="20" width="60" height="40" rx="8" class="d-box"/><text x="158" y="45" text-anchor="middle" class="d-t">DNS</text>
+      <line x1="188" y1="40" x2="214" y2="40" class="d-line" marker-end="url(#lc-a9)"/>
+      <rect x="216" y="14" width="190" height="52" rx="8" class="d-soft"/><text x="311" y="36" text-anchor="middle" class="d-tb">Edge CDN</text><text x="311" y="54" text-anchor="middle" class="d-ts">2-5 s TTL · SWR · purge by key</text>
+      <line x1="406" y1="40" x2="432" y2="40" class="d-line" marker-end="url(#lc-a9)"/>
+      <rect x="434" y="20" width="120" height="40" rx="8" class="d-box"/><text x="494" y="45" text-anchor="middle" class="d-t">Load Balancer</text>
+      <line x1="554" y1="40" x2="580" y2="40" class="d-line" marker-end="url(#lc-a9)"/>
+      <rect x="582" y="20" width="110" height="40" rx="8" class="d-box"/><text x="637" y="45" text-anchor="middle" class="d-t">API Gateway</text>
+      <line x1="637" y1="60" x2="637" y2="104" class="d-line" marker-end="url(#lc-a9)"/>
+      <rect x="497" y="106" width="190" height="52" rx="10" class="d-soft"/><text x="592" y="128" text-anchor="middle" class="d-tb">Comments svc</text><text x="592" y="146" text-anchor="middle" class="d-ts">single-flight · hydrate · overlay</text>
+      <line x1="497" y1="132" x2="346" y2="132" class="d-hue" marker-end="url(#lc-a9)"/><text x="400" y="124" class="d-th">1st</text>
+      <rect x="20" y="96" width="324" height="104" rx="10" class="d-box"/>
+      <text x="182" y="118" text-anchor="middle" class="d-tb">Cache (Redis)</text>
+      <text x="34" y="142" class="d-tm">tv:{article}         version</text>
+      <text x="34" y="160" class="d-tm">page:{a}:{sort}:v{n} id list</text>
+      <text x="34" y="178" class="d-tm">c:{id}               body</text>
+      <text x="34" y="196" class="d-tm">mine:{user}:{a}      overlay</text>
+      <line x1="560" y1="158" x2="430" y2="246" class="d-line" marker-end="url(#lc-a9)"/><text x="505" y="186" text-anchor="end" class="d-ts">miss / write</text>
+      <rect x="230" y="248" width="250" height="56" rx="10" class="d-box"/><text x="355" y="270" text-anchor="middle" class="d-tb">SQL DB (Postgres)</text><text x="355" y="290" text-anchor="middle" class="d-ts">2 shards · sync standbys · replica</text>
+      <line x1="640" y1="158" x2="640" y2="246" class="d-line" marker-end="url(#lc-a9)"/>
+      <rect x="540" y="248" width="150" height="56" rx="10" class="d-box"/><text x="615" y="270" text-anchor="middle" class="d-tb">Stream (Kafka)</text><text x="615" y="290" text-anchor="middle" class="d-ts">votes · mod · write-behind</text>
+      <line x1="540" y1="290" x2="482" y2="290" class="d-line d-dash" marker-end="url(#lc-a9)"/>
+      <text x="20" y="336" class="d-ts">Read: version &rarr; page ids &rarr; MGET bodies &rarr; merge the author&rsquo;s overlay.</text>
+      <text x="20" y="356" class="d-ts">Write: primary insert &rarr; body + overlay + recent list in Redis &rarr; bump version.</text>
+      <text x="20" y="376" class="d-ts">Edit/delete: update body object &rarr; visible in every cached page at once; purge CDN key.</text>
+    </svg>
+    <figcaption>Figure 9. Our HLD-204 topology. Pages cache IDs, bodies cache separately, and a per-author overlay delivers read-after-write without hammering the primary.</figcaption>
+  </figure>
+
+  <h4>Storing the tree</h4>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>A comments table that can return &ldquo;top-level comments, sorted, plus the first few replies of each&rdquo; with two indexed queries (our schema).</p>
+    <div class="code"><pre><code>CREATE TABLE comments (
+  article_id  bigint      NOT NULL,
+  comment_id  bigint      NOT NULL,          <span class="c">-- Snowflake: unique, time-sortable</span>
+  parent_id   bigint,                        <span class="c">-- NULL for top-level</span>
+  root_id     bigint      NOT NULL,          <span class="c">-- top-level ancestor (itself if top-level)</span>
+  path        text        NOT NULL,          <span class="c">-- e.g. '91/104/233': sorts a subtree in reading order</span>
+  depth       smallint    NOT NULL,
+  author_id   bigint      NOT NULL,
+  body        text        NOT NULL,
+  score       int         NOT NULL DEFAULT 0,
+  status      text        NOT NULL DEFAULT 'visible',   <span class="c">-- visible | edited | removed</span>
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (article_id, comment_id)
+) PARTITION BY HASH (article_id);
+
+CREATE INDEX roots_top    ON comments (article_id, score DESC, comment_id DESC) WHERE parent_id IS NULL;
+CREATE INDEX roots_recent ON comments (article_id, comment_id DESC)             WHERE parent_id IS NULL;
+CREATE INDEX by_root_path ON comments (article_id, root_id, path);
+
+<span class="c">-- page of top-level comments (keyset pagination: cursor = last (score, comment_id))</span>
+SELECT comment_id FROM comments
+ WHERE article_id = $1 AND parent_id IS NULL
+   AND (score, comment_id) &lt; ($2, $3)
+ ORDER BY score DESC, comment_id DESC LIMIT 20;
+
+<span class="c">-- first 3 replies under each of those roots, in thread order</span>
+SELECT comment_id FROM (
+  SELECT comment_id, root_id,
+         row_number() OVER (PARTITION BY root_id ORDER BY path) AS rn
+    FROM comments
+   WHERE article_id = $1 AND root_id = ANY($4) AND depth &gt; 0
+) t WHERE rn &lt;= 3;</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>root_id + path</dt><dd>A <b>materialised path</b>: each comment stores its ancestors&rsquo; IDs. Sorting by path lists a subtree in reading order without recursive queries</dd>
+      <dt>partial indexes WHERE parent_id IS NULL</dt><dd>Small indexes that hold only top-level comments, one per sort order</dd>
+      <dt>keyset cursor</dt><dd>&ldquo;Give me rows after (score, id)&rdquo; stays fast on page 50, unlike <code>OFFSET 1000</code></dd>
+      <dt>PARTITION BY HASH (article_id)</dt><dd>One article&rsquo;s thread stays in one partition; partitions spread the table (see <a href="#blocks-data">sharding</a>)</dd>
+    </dl>
+  </div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 250" role="img" aria-label="A comment tree with materialized paths: root 91 with replies 104 and 120; 104 has reply 233. Paths 91, 91/104, 91/104/233, 91/120 sorted give reading order">
+      <rect x="20" y="20" width="160" height="38" rx="8" class="d-soft"/><text x="100" y="44" text-anchor="middle" class="d-tb">#91 (root)</text>
+      <rect x="60" y="80" width="160" height="38" rx="8" class="d-box"/><text x="140" y="104" text-anchor="middle" class="d-t">#104 reply</text>
+      <rect x="100" y="140" width="160" height="38" rx="8" class="d-box"/><text x="180" y="164" text-anchor="middle" class="d-t">#233 reply</text>
+      <rect x="60" y="200" width="160" height="38" rx="8" class="d-box"/><text x="140" y="224" text-anchor="middle" class="d-t">#120 reply</text>
+      <path d="M40 58 L40 99 L58 99" class="d-line"/>
+      <path d="M80 118 L80 159 L98 159" class="d-line"/>
+      <path d="M40 99 L40 219 L58 219" class="d-line"/>
+      <text x="330" y="30" class="d-th">ROWS SORTED BY path</text>
+      <text x="330" y="60" class="d-tm">91           depth 0</text>
+      <text x="330" y="90" class="d-tm">91/104       depth 1</text>
+      <text x="330" y="120" class="d-tm">91/104/233   depth 2</text>
+      <text x="330" y="150" class="d-tm">91/120       depth 1</text>
+      <text x="330" y="190" class="d-ts">One indexed range scan on (article_id, root_id, path)</text>
+      <text x="330" y="208" class="d-ts">returns the subtree in exactly the order it is shown;</text>
+      <text x="330" y="226" class="d-ts">depth tells the UI how far to indent.</text>
+    </svg>
+    <figcaption>Figure 10. Materialised paths turn a tree into a sortable list.</figcaption>
+  </figure>
+
+  <h4>Read-after-write for the author (FR-2)</h4>
+  <ol class="steps">
+    <li><code>POST</code> inserts into the Postgres primary (synchronous commit to the standby).</li>
+    <li>In the same request: write the body to <code>c:{id}</code>, push the ID onto <code>mine:{user}:{article}</code> (TTL 120 s) and onto the capped recent list, and <code>INCR tv:{article}</code>. Reply <code>201</code> with the comment, and set a short cookie that makes the CDN bypass its cache for this user for 30 s.</li>
+    <li>The author&rsquo;s next <code>GET</code> reaches the service. Even if the page was built from a replica a moment before the write, the service <b>merges the overlay</b>: the author&rsquo;s own fresh comments are inserted where they belong.</li>
+    <li>Everyone else sees the new comment when the version bump rebuilds the page (immediately at origin, within the 2&ndash;5 s CDN TTL at the edge). Only the author needed read-after-write.</li>
+  </ol>
+  <h4>Edits and moderation (FR-3)</h4>
+  <ol class="steps">
+    <li>Update the row in Postgres; overwrite <code>c:{id}</code> (new text, or <code>status=removed</code>).</li>
+    <li>Because pages store IDs and hydrate bodies from <code>c:{id}</code>, every cached page shows the change on its next read.</li>
+    <li><code>INCR tv:{article}</code> so page lists rebuild (counts, ordering), and purge the CDN surrogate key <code>article-{id}</code> so edge copies go too.</li>
+  </ol>
+
+  <h3>d) Sizing per test case and for the peak</h3>
+  <p>Assumptions (ours, not measured or quoted): a 4-vCPU service node serves <b>15,000 RPS</b> of anonymous reads from its in-process micro-cache (pre-rendered page JSON, invalidated by pub/sub) and ~4,000 RPS of Redis-backed reads; HLD Arena tier Medium, $95. 80% of reads hit the micro-cache (hot threads are few: the top 0.1% of articles). Redis node 13 GB, 80K ops/s, Small $65 + RAM surcharge. Postgres shard (Multi-AZ primary + sync standby) 3,000 writes/s, Small $115 per copy; read replica one more $115. Kafka broker (small) $60 per queue unit. A compressed page of 10 comments is ~1 KB. Egress $32 per 10K average RPS, since an Edge CDN is on the diagram.</p>
+  <div class="tbl"><table>
+    <tr><th>Piece</th><th>Sample 1 (2K R / 280 W)</th><th>Samples 2&ndash;3 (42K R / 2.8K W)</th><th>Wave 2 peak (130K R / 8K W)</th></tr>
+    <tr><td>Comments service</td><td>3 (N+2)</td><td>Micro-cache 33.6K &divide; 15K + Redis path 8.4K &divide; 4K &asymp; 4.3 &rarr; <b>6</b> (2 per AZ)</td><td>Origin needs ~10 if every read arrived; the CDN&rsquo;s 2&ndash;5 s copies of the hot threads absorb most of the surge, and the pool autoscales to 10 for a long story</td></tr>
+    <tr><td>Redis</td><td>1 shard + replica</td><td>28 GB working set &divide; 13 GB &rarr; <b>3 shards + 3 replicas</b> (39 GB). Ops: 8.4K reads &times; 3 + 2.8K writes &times; 5 = 39K/s</td><td>26K &times; 3 + 8K &times; 5 = 118K/s vs 240K: fits. Hot thread keys replicated 4 ways</td></tr>
+    <tr><td>Postgres</td><td>1 shard + standby</td><td>2,800 writes/s &divide; 3,000 &rarr; <b>2 hash shards</b> by <code>article_id</code> (1.4K/s each) + <b>1 shared read replica</b> for rebuilds</td><td>8K writes/s exceed 2 &times; 3K: write-behind through Kafka smooths the 20 s burst; the ~40K-row excess drains in seconds afterwards. The hottest article&rsquo;s writes (say 20% = 1.6K/s) fit one shard; salt <code>article_id</code> only beyond that</td></tr>
+    <tr><td>Kafka</td><td>3 small brokers</td><td>Votes, moderation, write-behind: <b>3 small brokers</b></td><td>Same</td></tr>
+  </table></div>
+
+  <h3>e) p99 latency budget and availability</h3>
+  <div class="tbl"><table>
+    <tr><th>Hop</th><th>GET (micro-cache)</th><th>GET (Redis path)</th><th>GET (DB rebuild)</th><th>POST (sync)</th><th>POST (write-behind)</th></tr>
+    <tr><td>LB + auth middleware</td><td>2 ms</td><td>4 ms</td><td>4 ms</td><td>4 ms</td><td>4 ms</td></tr>
+    <tr><td>Network hops</td><td>1 ms</td><td>2 ms</td><td>2 ms</td><td>2 ms</td><td>2 ms</td></tr>
+    <tr><td>Service logic</td><td>1 ms</td><td>3 ms</td><td>3 ms</td><td>3 ms</td><td>3 ms</td></tr>
+    <tr><td>Redis (2 round trips)</td><td>&mdash;</td><td>4 ms</td><td>4 ms</td><td>3 ms</td><td>3 ms</td></tr>
+    <tr><td>Postgres / Kafka</td><td>&mdash;</td><td>&mdash;</td><td>15 ms (2 replica queries)</td><td>10 ms (primary)</td><td>15 ms (Kafka acks=all)</td></tr>
+    <tr><td><b>Total p99</b></td><td><b>4 ms</b></td><td><b>13 ms</b></td><td><b>28 ms</b></td><td><b>22 ms</b></td><td><b>27 ms</b></td></tr>
+  </table></div>
+  <p>All under the 48 ms SLO. Now apply Wave 3&rsquo;s 6&times;: a rebuild becomes 15 &times; 6 = 90 ms and a sync POST 10 &times; 6 = 60 ms of database time alone, both over 48 ms. So in the brownout <b>nothing waits on the database</b>: reads serve the previous version (13 ms) and POST switches to write-behind (27 ms). That switch is what FR-4 is testing.</p>
+  <p><b>Availability</b> (assumed figures): LB 99.99% &times; service 99.99% &times; Redis 99.95% &times; Kafka or Postgres-with-standby 99.95% = 0.9999&sup2; &times; 0.9995&sup2; &asymp; <b>99.88%</b> for writes; reads add the CDN&rsquo;s <code>stale-if-error</code> copies.</p>
+
+  <h3>f) Surviving the waves, and FR coverage</h3>
+  <h4>Wave 2: breaking-headline surge with heavy skew</h4>
+  <ol class="steps">
+    <li>The top 0.1% of threads are a few hundred pages: every service node keeps them pre-rendered in memory (a few MB), invalidated by a pub/sub message on each version bump.</li>
+    <li>The CDN serves anonymous copies for 2&ndash;5 s with <code>stale-while-revalidate</code>, so the surge mostly never reaches origin; when it does, single-flight means one rebuild per page per version.</li>
+    <li>Hot Redis keys are replicated 4 ways (<code>&hellip;#0..3</code>); the service pool autoscales if the story stays hot for minutes.</li>
+    <li>8K writes/s: Postgres takes what it can synchronously; the rest goes write-behind via Kafka, while Redis and the author overlay keep read-after-write intact.</li>
+  </ol>
+  <h4>Wave 3: storage tail-latency brownout (FR-4)</h4>
+  <ol class="steps">
+    <li><b>Reads:</b> the micro-cache and Redis pages never touch Postgres.</li>
+    <li>On a version bump the old page is <b>kept</b>. A miss for the new version serves the previous version plus the author overlay and triggers <b>one</b> background rebuild (single-flight).</li>
+    <li>A circuit breaker on replica latency (open when p99 &gt; 25 ms) stops rebuilds while the brownout lasts. Readers get threads a few seconds stale, fast.</li>
+    <li><b>Writes:</b> a breaker on primary latency switches POST to <b>write-behind</b>: append to Kafka (RF 3), write <code>c:{id}</code>, the overlay and the recent list to Redis, return 201; a persister inserts into Postgres later, idempotent on <code>comment_id</code>. The author sees the comment at once.</li>
+  </ol>
+  <h4>Node, replica or AZ loss</h4>
+  <p>Service pools are spread over 3 AZs (2 per AZ). A lost replica shifts rebuilds to the primary briefly; a lost primary fails over to its synchronous standby with no lost comments, and write-behind keeps POST available during the failover seconds.</p>
+
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>How our design satisfies it</th></tr>
+    <tr><td>FR-1 GET paginated top/recent tree</td><td>Partial indexes per sort, keyset cursors, materialised paths; pages cached as versioned ID lists (Redis) and pre-rendered hot pages (in-process); CDN for anonymous readers</td></tr>
+    <tr><td>FR-2 POST with immediate author visibility</td><td>Primary insert (or write-behind), body + author overlay + recent list written through to Redis, version bump, CDN bypass cookie for 30 s</td></tr>
+    <tr><td>FR-3 PATCH/DELETE with immediate invalidation</td><td>Rewrite <code>c:{id}</code>, version bump, pub/sub eviction of in-process copies, CDN surrogate-key purge</td></tr>
+    <tr><td>FR-4 fast during 6&times; brownout</td><td>Serve previous-version pages, single-flight rebuilds behind a breaker; POST switches to write-behind when the primary slows</td></tr>
+  </table></div>
+
+  <h3>g) Cost: fitting $5,600 a month</h3>
+  <p>Same formula and tier mapping as <a href="#live-comments--ch14">chapter 14</a> g, from HLD Arena&rsquo;s <a href="https://www.hldarena.com/rules">rules page</a>. The API Gateway box is drawn, so it is sized at 3 Small instances; the Kafka partition count was never stated, so we state it here (up to 24, which keeps the queue at 3 units).</p>
+  <div class="tbl"><table>
+    <tr><th>Box</th><th>Size &rarr; tier (assumed)</th><th>Arena formula</th><th>$/month</th></tr>
+    <tr><td>DNS</td><td>1 node &rarr; Small</td><td>$25 &times; 1 = $25</td><td>$25</td></tr>
+    <tr><td>Edge CDN</td><td>1 instance &rarr; Small</td><td>$75 &times; 1 = $75</td><td>$75</td></tr>
+    <tr><td>Load Balancer</td><td>1 instance (as stated); origin load well under 80K RPS behind the CDN &rarr; Medium</td><td>$80 &times; 1 = $80</td><td>$80</td></tr>
+    <tr><td>API Gateway</td><td>3 instances, one per AZ &rarr; Small</td><td>$50 &times; 3 = $150</td><td>$150</td></tr>
+    <tr><td>Service: comments</td><td>6 &times; 4 vCPU &rarr; Medium (autoscale to 10)</td><td>$95 &times; 6 = $570</td><td>$570</td></tr>
+    <tr><td>Cache (Redis)</td><td>3 shards &times; 13 GB (2 vCPU class) &rarr; Small; 1 replica each</td><td>($65 &times; 3 + 5 GB &times; 3 &times; $3) &times; (1 + 1) = $480</td><td>$480</td></tr>
+    <tr><td>SQL DB (Postgres)</td><td>2 hash shards, 2 vCPU class &rarr; Small; 1 sync standby each</td><td>$115 &times; 2 &times; (1 + 1) &times; 1 = $460</td><td>$460</td></tr>
+    <tr><td>SQL DB: shared read replica</td><td>counted as one more replica unit &rarr; Small</td><td>$115 &times; 1 &times; (1 + 0) &times; 1 = $115</td><td>$115</td></tr>
+    <tr><td>Queue / Stream (Kafka)</td><td>3 small brokers &rarr; Small; up to 24 partitions (assumed); RF 3 = 2 replicas</td><td>$60 &times; max(3, &lceil;24 &divide; 8&rceil;) &times; (1 + 2) = $60 &times; 3 &times; 3 = $540</td><td>$540</td></tr>
+    <tr><td>Auto-scaling burst pool</td><td>+25% on the autoscaled pools (Comments)</td><td>$570 &times; 0.25</td><td>$142.50</td></tr>
+    <tr><td>Multi-AZ multiplier</td><td>1.05&times; on redundant boxes; 1.30&times; on single-instance boxes (Load Balancer); none on DNS or Edge CDN</td><td>$2,457.50 &times; 0.05 + $80 &times; 0.30</td><td>$146.88</td></tr>
+    <tr><td>Network egress</td><td>average 44,800 RPS (assumed = budget case read + write); Edge CDN on the diagram</td><td>4.48 &times; $32 per 10K RPS</td><td>$143.36</td></tr>
+    <tr><td><b>Total</b></td><td colspan="2">components $2,637.50 + multiplier $146.88 + egress $143.36</td><td><b>$2,927.74</b> vs cap $5,600 ($2,672.26 under)</td></tr>
+  </table></div>
+  <p>Total <b>$2,928</b> a month against the $5,600 cap: about $2,672 of headroom, with no design change. The autoscaling to 10 service nodes on big news days is priced as the 25% burst pool. (An earlier version of this table used assumed cloud prices with per-GB CDN egress, and came to $5,155, 42% of it egress.)</p>
+  <ul>
+    <li>On a real cloud bill egress is the biggest line (42K/s &times; 1 KB &asymp; 109 TB a month). Smaller pages (10 comments, gzip), <code>ETag</code>/<code>304</code> for readers re-polling a thread, and loading replies on demand are the main levers there. On Arena&rsquo;s formula egress is $143, and the Edge CDN pays for itself: without it egress would be 4.48 &times; $55 = $246.</li>
+    <li>The headroom is large, so a second shared read replica or a 4th Redis shard would be affordable if Wave 2 needed it.</li>
+    <li>Archive threads older than ~90 days to cheaper storage and close them for replies; they leave the 28 GB working set.</li>
+  </ul>
+
+  <h3>h) Ready-to-paste write-up</h3>
+<pre><code>### Architecture
+Client -&gt; DNS -&gt; Edge CDN (anonymous GETs: 2-5 s TTL, stale-while-revalidate, stale-if-error, purge by
+surrogate key article-{id}) -&gt; Load Balancer -&gt; API Gateway role (auth middleware) -&gt; Comments Service
+Comments Service: in-process pre-rendered hot pages (top 0.1% threads), evicted by pub/sub on version bump
+-&gt; Cache (Redis 3 x 13 GB shards + replicas, 28 GB working set): tv:{article}, page:{article}:{sort}:{cursor}:v{n},
+c:{id} bodies, mine:{user}:{article} author overlay
+-&gt; SQL DB (Postgres, 2 hash shards on article_id, Multi-AZ primary + sync standby, 1 read replica)
+Queue/Stream (Kafka) for votes, moderation, notifications and write-behind
+
+### FR-1 GET /articles/{article_id}/comments
+Partial indexes for top and recent roots, keyset cursor, replies via materialised path (root_id, path),
+row_number() &lt;= 3 per root. Pages = versioned ID lists hydrated with MGET; single-flight rebuilds.
+
+### FR-2 POST /articles/{article_id}/comments  (read-after-write)
+Insert on primary (write-behind via Kafka when the primary is slow or overloaded) -&gt; c:{id}, author overlay
+(TTL 120 s), recent list, INCR tv:{article} -&gt; 201 + 30 s CDN-bypass cookie. Every GET merges the overlay.
+
+### FR-3 PATCH/DELETE /articles/{article_id}/comments/{comment_id}
+Update primary, overwrite c:{id} -&gt; visible in every cached page; INCR tv:{article}; pub/sub evicts in-process
+copies; CDN surrogate-key purge.
+
+### FR-4 6x storage brownout (Wave 3)
+Reads never wait on the DB: previous-version page + overlay, breaker stops rebuilds when replica p99 &gt; 25 ms.
+POST switches to write-behind (Kafka RF3 + Redis), async idempotent insert keyed by comment_id.
+
+### Sizing (assumed: 15k RPS/node from micro-cache, 4k via Redis, 80% micro-cache hits, 80k ops/s per shard)
+Sample 1: 3 nodes, 1 Redis shard + replica, 1 Postgres shard + standby, 3 brokers.
+Samples 2-3 (42k R / 2.8k W): 6 nodes, 3 Redis shards + 3 replicas, 2 Postgres shards + 1 replica, 3 brokers.
+Wave 2 (130k R / 8k W): CDN + micro-cache absorb the hot threads; pool autoscales to 10; write-behind smooths 8k W/s.
+
+### Latency, availability, cost
+p99: GET 4-13 ms (28 ms on rebuild), POST 22 ms sync / 27 ms write-behind (SLO 48 ms).
+Availability ~99.88% (SLO 99.5%).
+Cost (HLD Arena formula, Multi-AZ) $2,927.74/month (cap $5,600): DNS $25, Edge CDN $75, LB 1 x medium $80,
+API Gateway 3 x small $150, 6 service nodes x medium $570 (+$142.50 burst pool), Redis 3 x small 13 GB +
+replicas $480, Postgres 2 small shards x (1+1) $460 + shared replica $115, Kafka 3 x small, &lt;= 24
+partitions, RF 3 $540, Multi-AZ $146.88, egress 44.8K RPS x $32/10K (Edge CDN) $143.36.</code></pre>
+</section>
+
+
+<section class="chapter" id="live-comments--ch16" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">16</div><div class="ch-label">Interview</div><h2>Interview playbook</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>A 45-minute plan</li><li>What to draw first</li><li>Eleven follow-up questions with model answers</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/live-comments/#follow-up-questions">Read · HLD 8.45 Follow-up questions</a><a class="watch" href="#how-to-approach">Lesson 0.1 · How to approach</a></div>
+  <div class="tbl"><table>
+    <tr><th>Minutes</th><th>Do</th><th>Say</th></tr>
+    <tr><td>0&ndash;5</td><td>Clarify: ephemeral vs durable, pre vs post moderation, ordering, paid messages, replay, modes</td><td>&ldquo;This is broadcast, not chat.&rdquo;</td></tr>
+    <tr><td>5&ndash;10</td><td>Estimates: 50K writes/s, 500G naive pushes, 100 shards, 25 MB/s ingest, frame-size egress check</td><td>&ldquo;Naive fan-out is impossible, so we batch.&rdquo;</td></tr>
+    <tr><td>10&ndash;15</td><td>API (POST, WS subscribe with resume, DELETE, mode, replay) and data (Redis ring buffer, Kafka by stream_id)</td><td>&ldquo;No database on the hot path.&rdquo;</td></tr>
+    <tr><td>15&ndash;25</td><td>Draw: ingress &rarr; moderation &rarr; Kafka &rarr; fan-out shards &rarr; viewers; ring buffer; archive</td><td>&ldquo;Each shard builds one frame per 500 ms window.&rdquo;</td></tr>
+    <tr><td>25&ndash;38</td><td>Deep dives: batching and frame size, moderation cascade and GPU maths, celebrity hot shard</td><td>&ldquo;Shard egress = frame &times; connections &times; frames/s.&rdquo;</td></tr>
+    <tr><td>38&ndash;45</td><td>Failures (shard crash, leader election, reconnect storm), scaling, trade-offs</td><td>&ldquo;At-most-once is fine here; humans sub-sample anyway.&rdquo;</td></tr>
+  </table></div>
+  <h3>What to draw first</h3>
+  <p>The spine, left to right: <b>commenter &rarr; ingress (rate limit) &rarr; moderation &rarr; Kafka (by stream_id) &rarr; N fan-out shards &rarr; viewers</b>. Then add the Redis ring buffer and replay arrow, the L4 load balancer for reconnects, and the archive branch.</p>
+  <h3>Follow-up questions and model answers</h3>
+  <details class="q"><summary>How do you design Super Chat (paid, pinned messages) without breaking fan-out ordering?</summary><div><p>Paid messages are a separate type with a tier field that controls highlight colour and pin duration. They bypass the normal rate limit but still pass moderation. The frame includes them with a priority flag; the client renders them in a pinned slot above the scrolling feed. Pin duration is enforced client-side with a server-provided expiry timestamp.</p></div></details>
+  <details class="q"><summary>What changes for a 24/7 stream versus a one-time event?</summary><div><p>History grows without bound, so move from a single Redis ring buffer to a rolling Kafka topic with time-based retention (7 days hot, archive cold); replay serves the most recent segment. Viewer count is lower but steady, so shards can be provisioned statically instead of auto-scaled.</p></div></details>
+  <details class="q"><summary>How do you detect and block brigading in real time?</summary><div><p>A post-moderation service consumes the Kafka stream with sliding-window anomaly detection: sudden spikes of the same target username or hashtag, or many accounts created within the last hour. On detection, auto-enable subscriber-only mode and flag the coordinating accounts for review.</p></div></details>
+  <details class="q"><summary>How does the moderation model adapt to each streamer&rsquo;s community?</summary><div><p>Each streamer&rsquo;s human approve/reject decisions feed a per-streamer dataset. A nightly job trains a small LoRA adapter on the base toxicity model, shifting thresholds to that community&rsquo;s norms; the adapter is hot-loaded into the classifier fleet keyed by stream_id.</p></div></details>
+  <details class="q"><summary>How does danmaku (Bilibili-style floating comments) differ?</summary><div><p>Comments float over the video, so each needs rendering hints (x-offset, speed, colour) in the frame. Collision avoidance runs on the client with a lane-allocation algorithm. The server side is identical; only the client renderer changes.</p></div></details>
+  <details class="q"><summary>Can comments be searched after the stream ends?</summary><div><p>In durable mode the archive worker indexes comments into Elasticsearch partitioned by stream_id and timestamp, with a stream-scoped full-text search API. In ephemeral mode there is nothing to search after the TTL.</p></div></details>
+  <details class="q"><summary>Why WebSockets and not long polling?</summary><div><p>At 2 frames per second, polling means 2 HTTP requests per viewer per second (20M requests/s for 10M viewers) with headers each time. A WebSocket is one connection with tiny frames. Polling does work if an edge CDN caches the snapshot (that is our HLD-403 pull design), and YouTube uses server-dictated polling intervals; pick based on whether you own a connection fleet.</p></div></details>
+  <details class="q"><summary>How do you keep the reaction counter accurate under 240K taps per second?</summary><div><p>Do not increment one key per tap. Each ingest node sums taps in memory and flushes a delta every 250 ms; an aggregator (or sharded Redis counters) adds deltas. A crashed node loses at most 250 ms of its taps, which is invisible in a count of millions.</p></div></details>
+  <details class="q"><summary>A viewer&rsquo;s phone loses signal for 20 seconds. What happens?</summary><div><p>The shard sees 3 unsent frames and drops the connection. The client reconnects with jittered backoff, sending last_frame_id. If the gap is short the server resumes; otherwise the client calls replay for the newest 200. No server memory is held for it in between.</p></div></details>
+  <details class="q"><summary>How would you guarantee a moderator&rsquo;s delete disappears everywhere quickly?</summary><div><p>Publish a tombstone on a priority control topic; shards include it in the very next frame (&le; 500 ms) and clients remove the comment; the replay buffer entry is removed; edge-cached snapshots expire within their 1 s TTL or are purged by surrogate key.</p></div></details>
+  <details class="q"><summary>Where is the single point of failure, and how do you remove it?</summary><div><p>Classically the hot stream&rsquo;s single Kafka partition. Salt the key over N sub-partitions, consume them in parallel and merge at the aggregator or shard; replication factor 3 covers broker loss; shards are stateless and rebuild from Kafka offsets.</p></div></details>
+</section>
+
+
+<section class="chapter" id="live-comments--sources" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">A</div><div class="ch-label">Appendix</div><h2>Sources, part by part</h2></div>
+  <p>Every source used for this page, section by section, with where each part is covered. This lesson has no videos.</p>
+  <div class="vtools"><span>1 case study · 2 HLD Arena problems</span></div>
+  <div class="vids">
+
+  <details class="vdet" style="--hue:var(--c5)">
+    <summary><span class="vnum">1</span><span class="vtitle"><b>8.45 Design Live Comments at Scale (FB Live / YouTube Live / Twitch Chat)</b><small>HLD Handbook · case study · advanced · CC BY-SA 4.0</small></span></summary>
+    <div class="vbody">
+      <p>A live-comment system for 10M concurrent viewers and 100K commenters on one stream: delta-batched fan-out over WebSockets, a three-stage pre-publish moderation cascade, ephemeral versus durable storage, the celebrity hot shard, Twitch TMI and goim as real examples.</p>
+      <p class="vk">Key takeaways</p>
+      <ul>
+        <li>Live comments are broadcast, not chat: one room &times; 10M subscribers needs topic-level fan-out, not per-recipient delivery.</li>
+        <li>Batch or die: 500 ms delta batches turn 500G impossible pushes per second into 200 frame-sends per second.</li>
+        <li>Moderation is a cascade: hash and regex first, GPUs only for the ambiguous remainder.</li>
+        <li>Celebrity streams are the interesting case: shard affinity, auto slow mode, skipping passive connections.</li>
+        <li>Ephemeral versus durable is a product decision with a ~10&times; cost difference.</li>
+        <li>At-most-once is acceptable: humans sub-sample fast chat anyway.</li>
+      </ul>
+      <div class="tbl"><table><tr><th>Section</th><th>What it covers</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/live-comments/">TL;DR</a></td><td>Inverted chat fan-out; 50K/s to millions in 2 s; delta batching; cascade; hot stream</td><td><a href="#live-comments--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/live-comments/#learning-objectives">Learning objectives</a></td><td>Broadcast fan-out, delta batching, cascade, ephemeral vs durable, hot streams, contrast with chat</td><td><a href="#live-comments--ch1">Ch 1</a>, <a href="#live-comments--ch8">8</a>&ndash;<a href="#live-comments--ch10">10</a>, <a href="#live-comments--ch13">13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/live-comments/#intuition">Intuition</a></td><td>500G pushes/s; watermelon and TheGrefg numbers; 60 msgs/min reading ceiling; chat vs broadcast</td><td><a href="#live-comments--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/live-comments/#clarifying-questions">Clarifying questions</a></td><td>Ephemeral/durable, pre/post moderation, ordering, Super Chat, replay, modes</td><td><a href="#live-comments--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/live-comments/#functional-requirements">Functional requirements</a></td><td>Six FRs</td><td><a href="#live-comments--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/live-comments/#non-functional-requirements">Non-functional requirements</a></td><td>Viewers, commenters, write rate, 2 s visibility, 500 ms moderation, 99.9%, at-most-once</td><td><a href="#live-comments--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/live-comments/#capacity-estimation">Capacity estimation</a></td><td>Write QPS, naive vs batched fan-out, bandwidth, storage, replay buffer, shards, GPUs, ratios</td><td><a href="#live-comments--ch4">Ch 4</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/live-comments/#api-design">API design</a></td><td>POST comment, WS subscribe, DELETE, mode, replay</td><td><a href="#live-comments--ch5">Ch 5</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/live-comments/#data-model">Data model</a></td><td>Redis ring buffer, Kafka log, rate limits, modes, banned words; ER diagram</td><td><a href="#live-comments--ch6">Ch 6</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/live-comments/#high-level-architecture">High-level architecture</a></td><td>Diagram; write, read and replay paths</td><td><a href="#live-comments--ch7">Ch 7</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/live-comments/#deep-dive-1-delta-batched-fan-out">Deep dive 1</a></td><td>Accumulate, compress, sub-sample; Twitch 100 ms buffering; YouTube polling interval; sequence diagram</td><td><a href="#live-comments--ch8">Ch 8</a>, <a href="#live-comments--ch7">Ch 7</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/live-comments/#deep-dive-2-three-stage-moderation-cascade">Deep dive 2</a></td><td>Hash, regex, ML stages; thresholds; GPU sizing</td><td><a href="#live-comments--ch9">Ch 9</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/live-comments/#deep-dive-3-celebrity-hot-shard-problem">Deep dive 3</a></td><td>Detection, isolation, auto slow mode, passive connections, Cartographer</td><td><a href="#live-comments--ch10">Ch 10</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/live-comments/#real-world-example">Real-world example</a></td><td>Twitch TMI, viewer records, render fix, EventSub, goim, IPL</td><td><a href="#live-comments--ch11">Ch 11</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/live-comments/#trade-offs">Trade-offs</a></td><td>Seven approaches; ephemeral vs durable meta-decision</td><td><a href="#live-comments--ch13">Ch 13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/live-comments/#scaling-and-failure-modes">Scaling and failure modes</a></td><td>10&times;/100&times;/1000&times;; shard crash, leader failure, reconnect storm</td><td><a href="#live-comments--ch12">Ch 12</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/live-comments/#common-pitfalls">Common pitfalls</a></td><td>Six warnings</td><td><a href="#live-comments--ch12">Ch 12</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/live-comments/#follow-up-questions">Follow-up questions</a></td><td>Super Chat, 24/7 streams, brigading, per-streamer models, danmaku, search</td><td><a href="#live-comments--ch16">Ch 16</a>, <a href="#live-comments--ch12">Ch 12</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/live-comments/#exercise">Exercise</a></td><td>Batch window sizing</td><td><a href="#live-comments--ch8">Ch 8</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/live-comments/#key-takeaways">Key takeaways</a></td><td>Six bullets</td><td>This card; <a href="#live-comments--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/live-comments/#flashcards">Flashcards</a></td><td>Ten Q&amp;As</td><td><a href="#live-comments--quiz">Appendix C</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/live-comments/#further-reading">Further reading, references</a></td><td>Facebook Live, Twitch, Discord, YouTube API, goim and more</td><td><a href="#live-comments--refs">Appendix D</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+
+  <details class="vdet" style="--hue:var(--c2)">
+    <summary><span class="vnum">2</span><span class="vtitle"><b>HLD-403 10M-Viewer Live Sports Broadcast Chat &amp; Reactions</b><small>HLD Arena · Expert · Messaging &amp; Fan-out · problem spec</small></span></summary>
+    <div class="vbody">
+      <p>Stadium-scale chat and emoji reactions surviving 302K-RPS goal spikes on one broadcast. Solved in <a href="#live-comments--ch14">chapter 14</a>.</p>
+      <p class="vk">Key takeaways</p>
+      <ul><li>Count reactions in memory; salt the hot stream&rsquo;s chat; serve one in-memory snapshot per window</li><li>Keep storage on a breakable async path so an 8&times; brownout cannot touch the 80 ms SLO</li></ul>
+      <div class="tbl"><table><tr><th>Spec item</th><th>Content</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/live-stream-chat-fanout">Summary, consistency</a></td><td>302K+ RPS spikes; bounded eventual fan-out &lt; 2 s; salted partitioning; brownout breaking</td><td><a href="#live-comments--ch14">Ch 14 a</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/live-stream-chat-fanout">Relevant practice for</a></td><td>Meta, Discord</td><td><a href="#live-comments--ch14">Ch 14 a</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/live-stream-chat-fanout">FR-1 &hellip; FR-4</a></td><td>POST chat/reactions; GET windowed feed to edge gateways; PATCH/DELETE with bounded TTL; Zipf skew + 8&times; brownout</td><td><a href="#live-comments--ch14">Ch 14 f</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/live-stream-chat-fanout">Sample cases</a></td><td>Smoke 2K R / 400 W (p99 &le; 160 ms); baseline 95K R / 14K W (p99 &le; 80 ms); budget gate &le; $9,350/month (ours $6,567 on Arena&rsquo;s formula)</td><td><a href="#live-comments--ch14">Ch 14 b, d, g</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/live-stream-chat-fanout">Scale, waves, hints, points</a></td><td>Peak 260K R / 42K W; 48 GB working set; &alpha; = 1.35; waves: pre-match, overtime goal, 8&times; brownout; 7 cases; max 2,000 points</td><td><a href="#live-comments--ch14">Ch 14 b, f</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+
+  <details class="vdet" style="--hue:var(--c3)">
+    <summary><span class="vnum">3</span><span class="vtitle"><b>HLD-204 Viral News Article Comment Thread Backend</b><small>HLD Arena · Medium · Caching &amp; Consistency · problem spec</small></span></summary>
+    <div class="vbody">
+      <p>Nested comment threads for a global news site with extreme read skew. Solved in <a href="#live-comments--ch15">chapter 15</a>.</p>
+      <p class="vk">Key takeaways</p>
+      <ul><li>Cache pages as ID lists and bodies by ID; edits then show up everywhere at once</li><li>An author overlay gives read-after-write without reading the primary</li></ul>
+      <div class="tbl"><table><tr><th>Spec item</th><th>Content</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/news-article-comments">Summary, consistency</a></td><td>Nested threads, read skew; read-after-write for commenters</td><td><a href="#live-comments--ch15">Ch 15 a</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/news-article-comments">Relevant practice for</a></td><td>Meta</td><td><a href="#live-comments--ch15">Ch 15 a</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/news-article-comments">FR-1 &hellip; FR-4</a></td><td>GET paginated tree; POST with author visibility; PATCH/DELETE with invalidation; 6&times; brownout</td><td><a href="#live-comments--ch15">Ch 15 f</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/news-article-comments">Sample cases</a></td><td>Smoke 2K R / 280 W (p99 &le; 96 ms); baseline 42K R / 2.8K W (p99 &le; 48 ms); budget gate &le; $5,600/month (ours $2,928 on Arena&rsquo;s formula)</td><td><a href="#live-comments--ch15">Ch 15 b, d, g</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/news-article-comments">Scale, waves, hints, points</a></td><td>Peak 130K R / 8K W; 28 GB working set; top-0.1% Zipf; waves: editorial reads, breaking surge, storage brownout; 7 cases; max 1,000 points</td><td><a href="#live-comments--ch15">Ch 15 b, f</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+  </div>
+</section>
+
+
+<section class="chapter" id="live-comments--words" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">B</div><div class="ch-label">Appendix</div><h2>Word list</h2></div>
+  <dl class="glossary">
+    <dt>Admission control</dt><dd>Capping how many new connections or requests are let in per second.</dd>
+    <dt>At-most-once</dt><dd>Delivered zero or one times; may be lost, never duplicated.</dd>
+    <dt>Batch window</dt><dd>A short time slot (500 ms) whose messages travel together as one frame.</dd>
+    <dt>Brigading</dt><dd>Coordinated harassment by many accounts at once.</dd>
+    <dt>Brownout</dt><dd>A dependency that is slow rather than down.</dd>
+    <dt>Circuit breaker</dt><dd>Stops calling a struggling dependency, then lets traffic back gradually.</dd>
+    <dt>Cubic spline</dt><dd>A smooth curve fitted through points; used to predict accelerating load.</dd>
+    <dt>Danmaku</dt><dd>Comments that float across the video itself (Bilibili style).</dd>
+    <dt>Delta batching</dt><dd>Sending only what changed since the last frame, as one frame per window.</dd>
+    <dt>Fan-out shard</dt><dd>A server holding many viewer connections and pushing frames to them.</dd>
+    <dt>Heat detector</dt><dd>A service that flags streams whose viewers or write rate cross a threshold.</dd>
+    <dt>Homoglyph</dt><dd>A character that looks like another (Cyrillic &ldquo;а&rdquo; vs Latin &ldquo;a&rdquo;), used to dodge filters.</dd>
+    <dt>Materialised path</dt><dd>Storing each comment&rsquo;s chain of ancestor IDs so a subtree sorts in reading order.</dd>
+    <dt>Moderation cascade</dt><dd>Cheap checks first, expensive ML only for what remains.</dd>
+    <dt>Passive connection</dt><dd>A connected viewer who is not looking at chat right now.</dd>
+    <dt>PoP</dt><dd>Point of Presence: a data centre near users.</dd>
+    <dt>Read-after-write</dt><dd>After you write, your next read shows it.</dd>
+    <dt>Reconnect storm</dt><dd>Millions of clients reconnecting at once after a blip.</dd>
+    <dt>Ring buffer</dt><dd>A fixed-size list that drops the oldest entry when full.</dd>
+    <dt>ROOMSTATE</dt><dd>Twitch&rsquo;s message telling clients the room&rsquo;s settings changed.</dd>
+    <dt>Salting</dt><dd>Adding a suffix to a hot key so its load spreads over many partitions.</dd>
+    <dt>Single-flight</dt><dd>When many requests miss the same cache key, only one rebuilds it; the rest wait for that result.</dd>
+    <dt>Slow mode</dt><dd>Each user may post only once every N seconds.</dd>
+    <dt>Sub-sampling</dt><dd>Showing only some messages because nobody can read them all.</dd>
+    <dt>Super Chat</dt><dd>A paid, highlighted, pinned message.</dd>
+    <dt>Surrogate key</dt><dd>A tag on cached CDN objects so all of them can be purged in one call.</dd>
+    <dt>Tombstone</dt><dd>A marker that says &ldquo;this item was deleted&rdquo;.</dd>
+    <dt>WebSocket</dt><dd>A long-lived two-way connection the server can push on.</dd>
+    <dt>Write-behind</dt><dd>Acknowledge after a durable log write; update the database later.</dd>
+    <dt>Zipf distribution</dt><dd>A power law: the k-th most popular item gets a share proportional to 1/k<sup>&alpha;</sup>.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="live-comments--quiz" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">C</div><div class="ch-label">Appendix</div><h2>Check yourself</h2></div>
+  <details class="q"><summary>Why does naive per-recipient fan-out fail at 10M viewers?</summary><div><p>50K messages/s &times; 10M viewers = 500 billion pushes per second. No infrastructure sustains that. Delta batching (one frame per shard per 500 ms) cuts it by 100&times; or more.</p></div></details>
+  <details class="q"><summary>What is the human reading ceiling for chat, and why does it matter?</summary><div><p>About 60 messages per minute. Viewers already sub-sample fast chat, so the system can batch and even drop messages without hurting the experience.</p></div></details>
+  <details class="q"><summary>Name the three moderation stages and the latency of each.</summary><div><p>Banned-word hash lookup (~1 ms, catches ~5%), regex/pattern matching (~5 ms, ~3%), ML toxicity classifier (~50 ms, on the remaining 92%). About 2% go to human review.</p></div></details>
+  <details class="q"><summary>How does delta-batched fan-out work?</summary><div><p>The shard accumulates all messages in a 500 ms window, compresses them into one Protocol Buffer frame and pushes that single frame to each of its ~100K WebSocket connections: one encode per window instead of one push per message per connection.</p></div></details>
+  <details class="q"><summary>What is the key architectural difference between live comments and 1:1 chat?</summary><div><p>Chat is many rooms with few recipients and needs ordering and exactly-once; live comments is one room with millions of recipients and accepts at-most-once and loose ordering.</p></div></details>
+  <details class="q"><summary>How did Discord cut fan-out work 10&times; for large servers?</summary><div><p>~90% of user-guild connections were passive (members not looking). Skipping fan-out to them cut the work 10&times; and gave 3&times; headroom in maximum server size.</p></div></details>
+  <details class="q"><summary>Twitch rate limits for regular users, moderators/VIPs and verified bots?</summary><div><p>20, 100 and 7,500 messages per 30 seconds.</p></div></details>
+  <details class="q"><summary>Why does Facebook Live&rsquo;s Cartographer use cubic splines instead of linear prediction?</summary><div><p>Viral load accelerates. A straight line underestimates growth, so PoPs saturate before the balancer reacts. Splines model the acceleration and allow diverting traffic early, with a 3-second decision window.</p></div></details>
+  <details class="q"><summary>Which delivery semantics are acceptable here, and why?</summary><div><p>At-most-once. On a 50K msg/s stream, dropped messages are invisible to viewers who read ~60 per minute; exactly-once machinery would cost far more than it gives.</p></div></details>
+  <details class="q"><summary>What happens in a reconnect storm, and how do you prevent it?</summary><div><p>Without jitter, 10M clients reconnect in about one second and flatten auth. Use exponential backoff with random jitter, server RECONNECT hints with a delay window, and per-region admission control (for example 100K new connections/s, so 10M take ~100 s).</p></div></details>
+  <details class="q"><summary>A shard holds 100K connections and sends 2 frames/s. What frame size keeps egress under 1 GB/s?</summary><div><p>Egress = frame &times; 100,000 &times; 2. For 1 GB/s: frame &le; 1,000,000,000 &divide; 200,000 = 5 KB. A 100 KB frame would need 20 GB/s.</p></div></details>
+  <details class="q"><summary>Batch-window exercise: 50 KB frames, 50K connections per shard, 500 MB/s egress. Minimum window?</summary><div><p>50 KB &times; 50,000 = 2.5 GB per window; 2.5 GB &divide; 500 MB/s = 5 s. Fix with smaller frames (top 50 &rarr; ~12 KB) and smaller shards.</p></div></details>
+  <details class="q"><summary>In HLD-403, why are reactions not written to Kafka one by one?</summary><div><p>~30K taps per second at the peak would be 30K messages per second for a counter. Each ingest node sums them in memory and flushes deltas every 250 ms: a few hundred messages per second, and no hot key. Losing 250 ms of taps on a crash is acceptable under bounded eventual consistency.</p></div></details>
+  <details class="q"><summary>In HLD-204, how does the author see their comment immediately if the page came from a lagging replica?</summary><div><p>The POST writes the comment body to <code>c:{id}</code> and its ID to a short-lived per-author overlay in Redis; every GET merges that overlay into the page, and a cookie bypasses the CDN for 30 seconds.</p></div></details>
+</section>
+
+
+<section class="chapter" id="live-comments--refs" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">D</div><div class="ch-label">Appendix</div><h2>References</h2></div>
+  <ol class="refs">
+    <li><a href="https://hld.handbook.academy/curriculum/case-studies/live-comments/">8.45 Design Live Comments at Scale (FB Live / YouTube Live / Twitch Chat)</a><small>HLD Handbook · case study (CC BY-SA 4.0) · source of chapters 1&ndash;13 and 16</small></li>
+    <li><a href="https://github.com/handbook-academy/engineering-handbook">handbook-academy/engineering-handbook</a><small>GitHub · full source text of the case study (CC BY-SA 4.0)</small></li>
+    <li><a href="https://www.hldarena.com/problems/live-stream-chat-fanout">HLD-403 10M-Viewer Live Sports Broadcast Chat &amp; Reactions</a><small>HLD Arena · problem spec · chapter 14 (our own solution)</small></li>
+    <li><a href="https://www.hldarena.com/problems/news-article-comments">HLD-204 Viral News Article Comment Thread Backend</a><small>HLD Arena · problem spec · chapter 15 (our own solution)</small></li>
+    <li><a href="http://highscalability.com/blog/2016/6/27/how-facebook-live-streams-to-800000-simultaneous-viewers.html">How Facebook Live Streams to 800,000 Simultaneous Viewers</a><small>HighScalability, 2016 · cited by HLD 8.45</small></li>
+    <li><a href="https://blog.twitch.tv/en/2016/08/08/improving-chat-rendering-performance-1c0945b82764/">Improving Chat Rendering Performance</a><small>Twitch Engineering, 2016 · cited by HLD 8.45</small></li>
+    <li><a href="https://discord.com/blog/maxjourney-pushing-discords-limits-with-a-million-plus-online-users-in-a-single-server">Maxjourney: Pushing Discord&rsquo;s Limits with a Million+ Online Users in a Single Server</a><small>Discord Engineering, 2023 · cited by HLD 8.45</small></li>
+    <li><a href="https://dev.twitch.tv/docs/irc/capabilities">Twitch IRC Concepts (TMI reference)</a><small>Twitch Developers · cited by HLD 8.45</small></li>
+    <li><a href="https://dev.twitch.tv/docs/chat/">Twitch Chat &amp; Chatbots (rate limits, AutoMod)</a><small>Twitch Developers · cited by HLD 8.45</small></li>
+    <li><a href="https://dev.twitch.tv/docs/chat/irc-migration/">Twitch: Migrating from IRC (EventSub)</a><small>Twitch Developers · cited by HLD 8.45</small></li>
+    <li><a href="https://developers.google.com/youtube/v3/live/docs/liveChatMessages">YouTube LiveChatMessages resource</a><small>Google · YouTube Live Streaming API · cited by HLD 8.45</small></li>
+    <li><a href="https://developers.google.com/youtube/v3/live/docs/liveChatMessages/list">YouTube LiveChatMessages: list (pollingIntervalMillis)</a><small>Google · cited by HLD 8.45</small></li>
+    <li><a href="https://developers.google.com/youtube/v3/live/docs/liveChatMessages/streamList">YouTube LiveChatMessages: streamList (gRPC)</a><small>Google · cited by HLD 8.45</small></li>
+    <li><a href="https://github.com/Terry-Mao/goim">Terry-Mao/goim</a><small>GitHub · Bilibili-lineage IM server and benchmark · cited by HLD 8.45</small></li>
+    <li><a href="https://newsletter.pragmaticengineer.com/p/live-streaming-at-world-record-scale">Live streaming at world-record scale with Ashutosh Agrawal</a><small>The Pragmatic Engineer, 2025 · cited by HLD 8.45</small></li>
+    <li><a href="https://en.wikipedia.org/wiki/TheGrefg">TheGrefg</a><small>Wikipedia · viewer record · cited by HLD 8.45</small></li>
+    <li><a href="https://in.ign.com/fortnite/153782/news/spanish-fortnite-streamer-thegrefg-breaks-all-time-twitch-viewership-record">TheGrefg Breaks All-Time Twitch Viewership Record</a><small>IGN, 2021 · cited by HLD 8.45</small></li>
+    <li><a href="https://www.dexerto.com/entertainment/thegrefg-breaks-ninjas-world-record-for-most-viewed-twitch-stream-1472877/">TheGrefg breaks Ninja&rsquo;s world record</a><small>Dexerto, 2021 · cited by HLD 8.45</small></li>
+    <li><a href="https://www.theverge.com/2018/3/15/17123424/ninja-drake-fortnite-twitch-stream-record-travis-scott-juju">Drake plays Fortnite on Twitch and breaks the record</a><small>The Verge, 2018 · cited by HLD 8.45</small></li>
+    <li><a href="https://www.researchgate.net/publication/342816981">Coherence in massive anonymous chats on Bilibili.com</a><small>ResearchGate, 2021 · cited by HLD 8.45</small></li>
+    <li><a href="https://en.wikipedia.org/wiki/Reading_(process)#Reading_rate">Reading (process): reading rate</a><small>Wikipedia · basis for the ~60 messages/minute ceiling · cited by HLD 8.45</small></li>
+  </ol>
+</section>
+<p class="origin">Notes made from the HLD Handbook case study 8.45 (CC BY-SA 4.0) and the HLD Arena problem specs HLD-403 and HLD-204, written for complete beginners. The Arena solutions are our own, not HLD Arena&rsquo;s editorial. All credit for the original material goes to its authors. Related lessons: <a href="#chat-system">chat system</a>, <a href="#notification-system">notification system</a>, <a href="#news-feed">news feed</a>, <a href="#distributed-cache">distributed cache</a>, <a href="#video-streaming">video platform</a>.</p>
+</main>
+</html>

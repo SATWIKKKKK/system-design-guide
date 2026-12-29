@@ -1,0 +1,1173 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Design a distributed cache (Redis/Memcached)</title>
+<!-- Loaded into ../index.html. Adapted from https://coderraj07.github.io/system-design-notes/core/distributed-cache.html by coderraj07, CC BY-SA 4.0 -->
+<main>
+
+
+<section class="chapter" id="distributed-cache--ch1" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">01</div><div class="ch-label">The problem</div><h2>A fast memory in front of a slow database</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What a cache is and why almost every product has one</li><li>Why one cache server is not enough</li><li>The three forces that break the simple version: memory, hot keys, expiry cliffs</li><li>The one insight that drives every decision: a cache is not a database</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/distributed-cache/#intuition">Read · HLD 8.16 Intuition</a></div>
+
+  <p>A database keeps data safely on disk. Reading from it means a network trip, a query plan, maybe a disk read: often several milliseconds. When a million people open the same product page, asking the database a million times for the same row is wasteful. A <b>cache</b> is a key-value store that keeps recently used answers in <b>RAM</b> (memory), where a lookup takes well under a millisecond. The basics are introduced in <a href="#blocks-traffic">Building blocks 1: traffic and caching</a>.</p>
+  <p>When the answer is in the cache we call it a <b>hit</b>; when it is not, a <b>miss</b>. The share of hits is the <b>hit rate</b>. Hit rate matters enormously: Facebook reported that a 99% hit rate cut MySQL read load by 100&times;, and that dropping to 98% would double the database load (from 1% of reads to 2%).</p>
+  <div class="story"><p>Think of a busy coffee shop. The barista keeps the most-ordered pastries on the counter (the cache) instead of walking to the storeroom (the database) for each order. The counter is small, so the barista must decide what to keep and what to put back. When the shop grows to ten counters, every customer needs to know which counter has the croissants. And if a famous person posts a photo of one cake, a thousand people ask for that same cake at once, and one counter is overwhelmed.</p></div>
+
+  <h3>Why one cache server is not enough</h3>
+  <p>A single-node cache is an afternoon&rsquo;s work: hash the key, store the value in RAM. At scale three forces break it:</p>
+  <ol class="steps">
+    <li><b>Memory.</b> A 100 TB working set does not fit on one machine. You need about 1,000 nodes, and every lookup now needs a routing decision. If routing is <code>hash(key) % N</code>, adding one node remaps nearly every key and the hit rate drops to almost zero during the change.</li>
+    <li><b>Hot keys.</b> A celebrity post or viral product page sends millions of reads to one key, which lives on one shard. That shard&rsquo;s network card saturates, its tail latency spikes, and every other key on that shard suffers too.</li>
+    <li><b>TTL cliffs.</b> Cached items usually expire after a <b>time-to-live</b> (TTL). When a popular key expires, thousands of clients miss at the same moment and all rush to the database. This is a <b>cache stampede</b> or <b>thundering herd</b>.</li>
+  </ol>
+
+  <h3>The insight that unlocks the design</h3>
+  <p><b>The cache is not a database.</b> It is a performance optimisation with a memory budget. That gives three rules for everything that follows:</p>
+  <ul>
+    <li>You <b>can lose data</b>: it can be regenerated from the database.</li>
+    <li>You <b>cannot lose availability</b>: the database cannot absorb the full load if the cache disappears.</li>
+    <li>You <b>cannot lose routing stability</b>: remapping all keys on every topology change is a self-inflicted outage.</li>
+  </ul>
+  <div class="note key"><span class="k">Remember</span><p>Three axes decide the design: how keys map to nodes (consistent hashing), what to evict when memory fills (LRU vs W-TinyLFU), and how to survive hot keys bigger than one shard (leases, singleflight, probabilistic early expiration). Netflix&rsquo;s EVCache runs 22,000 instances in 4 regions, 400M ops/s, 14.3 PB cached. And the client library is the part you will spend the most time maintaining.</p></div>
+</section>
+
+
+<section class="chapter" id="distributed-cache--ch2" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">02</div><div class="ch-label">Vocabulary</div><h2>Words you need first</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The terms used on every page of this lesson, in plain words</li><li>Links to the foundations lessons</li></ul></div>
+  <dl class="glossary">
+    <dt>Hit / miss / hit rate</dt><dd>Found in the cache / not found / share of requests found.</dd>
+    <dt>Origin</dt><dd>The real source of truth behind the cache, usually a database. Also called the <b>backing store</b> or system of record.</dd>
+    <dt>TTL</dt><dd>Time-to-live: how many seconds an item may stay before it expires.</dd>
+    <dt>Cache-aside (look-aside)</dt><dd>The application checks the cache, and on a miss reads the database itself and puts the answer in the cache. The cache knows nothing about the database.</dd>
+    <dt>Invalidation</dt><dd>Removing or replacing a cached item because the real data changed.</dd>
+    <dt>Eviction</dt><dd>Throwing items out because memory is full (not because they changed).</dd>
+    <dt>Shard / node</dt><dd>One cache server holding part of the keys. Splitting keys this way is <a href="#blocks-data">sharding</a>.</dd>
+    <dt>Consistent hashing</dt><dd>Mapping keys to nodes on a ring so adding a node moves only about 1/N of keys. See <a href="#blocks-data">consistent hashing</a> and the <a href="#key-value-store">key-value store lesson</a>.</dd>
+    <dt>Replica</dt><dd>An extra copy of a shard on another node, so a crash does not empty that part of the cache. See <a href="#blocks-data">replication</a>.</dd>
+    <dt>Hot key</dt><dd>One key whose traffic exceeds what a single shard can serve.</dd>
+    <dt>Stampede / thundering herd</dt><dd>Many clients missing the same key at once and all hitting the origin.</dd>
+    <dt>Proxy / router</dt><dd>A server in the middle (mcrouter, Twemproxy) that hashes keys and forwards to the right cache node, so applications do not need to know the topology.</dd>
+    <dt>p99</dt><dd>The 99th-percentile latency: 99 of 100 requests are faster. See <a href="#numbers-and-estimation">numbers and estimation</a>.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="distributed-cache--ch3" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">03</div><div class="ch-label">Requirements</div><h2>What we must build, and what we will not</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Six clarifying questions with assumed answers</li><li>Functional and non-functional requirements</li><li>The HLD Arena requirements, and what is out of scope</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/distributed-cache/#requirements">Read · HLD 8.16 Requirements</a></div>
+  <div class="tbl"><table>
+    <tr><th>Question</th><th>Assumed answer</th><th>Why it matters</th></tr>
+    <tr><td>Pure cache or primary store?</td><td>Pure cache. The database is the system of record; losing the cache means slower, not lost data.</td><td>Lets us skip disk persistence and often replication.</td></tr>
+    <tr><td>Read:write ratio?</td><td>100:1. Writes are invalidations from the origin or TTL expiry.</td><td>Optimise the read path above all.</td></tr>
+    <tr><td>Multi-region?</td><td>Yes: 3 regions, zone-local reads, cross-region replication for latency-sensitive data.</td><td>Brings in replication design (Netflix, chapter 11).</td></tr>
+    <tr><td>Consistency?</td><td>Eventual; stale reads are fine for seconds. Strong consistency is the origin&rsquo;s job.</td><td>Allows TTLs and async invalidation.</td></tr>
+    <tr><td>SLA?</td><td>p99 &lt; 5 ms for hits; 99.99% availability on the read path.</td><td>Read path must survive node loss.</td></tr>
+    <tr><td>Rich data structures?</td><td>Key-value blobs for the core design; sorted sets and lists are a Redis extension.</td><td>Memcached-style design is enough.</td></tr>
+  </table></div>
+  <h3>Functional requirements</h3>
+  <ul>
+    <li>Store key-value pairs in RAM with a configurable TTL per key.</li>
+    <li>Route keys to shards with consistent hashing and minimal remapping on topology changes.</li>
+    <li>Evict when memory fills, with a configurable policy (LRU by default).</li>
+    <li>Optionally replicate shards holding data that is expensive to regenerate.</li>
+    <li>Speak a memcached-compatible ASCII/binary protocol so any client works.</li>
+  </ul>
+  <h3>Non-functional requirements</h3>
+  <div class="tbl"><table>
+    <tr><th>Quality</th><th>Target</th></tr>
+    <tr><td>Load</td><td>10M ops/s cluster-wide; 10K ops/s per node at p99 &lt; 1 ms</td></tr>
+    <tr><td>Capacity</td><td>100 TB across 1,000 nodes, 100 GB RAM each</td></tr>
+    <tr><td>Availability</td><td>99.99% on the read path; a shard failure must not drop user-visible requests</td></tr>
+    <tr><td>Rebalance</td><td>Adding or removing a node moves at most 1/N of keys</td></tr>
+    <tr><td>Latency</td><td>p50 &lt; 0.5 ms, p99 &lt; 2 ms for hits within a region</td></tr>
+  </table></div>
+  <h3>The HLD Arena version (HLD-119)</h3>
+  <p>The practice problem asks for the <b>router</b> in front of the cache pools, Mcrouter/Twemproxy style:</p>
+  <ul>
+    <li><b>FR-1</b> <code>GET /cache/{cache_key}</code> routes to the consistent-hash ring shard and <b>coalesces concurrent misses</b>.</li>
+    <li><b>FR-2</b> <code>PUT /cache/{cache_key}</code> writes the value with a TTL to the backing store and updates the shard.</li>
+    <li><b>FR-3</b> <code>PATCH</code> and <code>DELETE /cache/{cache_key}</code> update, revoke or delete entries with bounded TTL or explicit invalidation.</li>
+    <li><b>FR-4</b> stay available and avoid origin thundering herds when a cache or storage node crashes.</li>
+  </ul>
+  <p>Its consistency model: <b>bounded eventual refresh</b>, with TTL or invalidation reaching every cache in under 3 seconds, and writes durably stored. Solved in chapters <a href="#distributed-cache--ch15">15</a> and <a href="#distributed-cache--ch16">16</a>.</p>
+  <h3>Out of scope</h3>
+  <ul><li>Using the cache as the system of record (chapter 13 explains why not).</li><li>Rich Redis structures beyond a mention.</li><li>Multi-key transactions (a follow-up in chapter 14).</li><li>Edge/CDN caching of whole pages (see <a href="#blocks-traffic">CDNs</a>).</li></ul>
+</section>
+
+
+<section class="chapter" id="distributed-cache--ch4" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">04</div><div class="ch-label">Estimates</div><h2>Back-of-the-envelope numbers, worked</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Capacity, item count, QPS per node, replication memory, bandwidth</li><li>Why memory, not CPU, decides the node count</li><li>Slab overhead and fragmentation headroom</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/distributed-cache/#capacity-estimation">Read · HLD 8.16 Capacity Estimation</a></div>
+  <div class="tbl"><table>
+    <tr><th>Metric</th><th>Value</th><th>How we got it</th></tr>
+    <tr><td>Total capacity</td><td>100 TB</td><td>1,000 nodes &times; 100 GB RAM</td></tr>
+    <tr><td>Average item</td><td>1 KB</td><td>key ~50 B + value ~900 B + metadata ~50 B</td></tr>
+    <tr><td>Total items</td><td>100 billion</td><td>100 TB &divide; 1 KB = 10<sup>14</sup> &divide; 10<sup>3</sup></td></tr>
+    <tr><td>Peak reads</td><td>10M/s</td><td>100:1 read:write with 100K writes/s</td></tr>
+    <tr><td>Per-node QPS</td><td>10K/s</td><td>10M &divide; 1,000 nodes</td></tr>
+    <tr><td>Memory with 2 replicas</td><td>200 TB</td><td>Replication doubles RAM cost</td></tr>
+    <tr><td>Network per node</td><td>~80 Mbit/s</td><td>10K/s &times; 1 KB &times; 8 bits</td></tr>
+  </table></div>
+  <ol class="steps">
+    <li><b>Nodes from QPS.</b> A single Redis node handles about 100K ops/s; a memcached instance about 1M simple GETs/s. For 10M ops/s that is 100 Redis nodes or 10 memcached nodes for throughput alone.</li>
+    <li><b>Nodes from memory.</b> 100 TB &divide; 100 GB = 1,000 nodes. Memory binds, not CPU: each node runs at only 10K ops/s, about 10% of what Redis can do.</li>
+    <li><b>Slab overhead (memcached).</b> About 50 bytes of metadata per item. 100B items &times; 50 B = 5 &times; 10<sup>12</sup> B = 5 TB, about 5% of 1 KB items.</li>
+    <li><b>Fragmentation headroom.</b> Budget 20% extra RAM for allocator fragmentation (jemalloc in Redis) or slab calcification (memcached). So 100 TB of data really needs about 120 TB of RAM.</li>
+    <li><b>Bandwidth.</b> 10K &times; 1 KB = 10 MB/s = 80 Mbit/s per node: trivial for a 10 Gbit/s card. At memcached&rsquo;s 1M ops/s it would be 8 Gbit/s, which is why the network becomes the bottleneck before CPU on fast nodes (chapter 12).</li>
+  </ol>
+  <div class="note tip"><span class="k">Interview tip</span><p>Always compute both node counts (from QPS and from memory) and say which one binds. For caches it is usually memory.</p></div>
+</section>
+
+
+<section class="chapter" id="distributed-cache--ch5" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">05</div><div class="ch-label">API</div><h2>API design: the memcached protocol</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>GET, SET, DELETE, multi-get and the meta commands</li><li>CAS tokens: preventing stale overwrites</li><li>How leases and early refresh appear in the protocol</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/distributed-cache/#api-design">Read · HLD 8.16 API Design</a></div>
+  <div class="term">
+    <p class="does"><span class="tag">Protocol</span>The core commands of a memcached-style cache. Adapted from HLD Handbook, CC BY-SA 4.0.</p>
+    <div class="code"><pre><code>GET &lt;key&gt;
+  -&gt; value (bytes) + flags + CAS token
+  -&gt; miss: NOT_FOUND (or a lease token if leases are on)
+
+SET &lt;key&gt; &lt;flags&gt; &lt;ttl&gt; &lt;bytes&gt;\r\n&lt;value&gt;
+  -&gt; STORED | NOT_STORED (CAS mismatch)
+
+DELETE &lt;key&gt;
+  -&gt; DELETED | NOT_FOUND
+
+GETS &lt;key1&gt; &lt;key2&gt; ... &lt;keyN&gt;
+  -&gt; many values + CAS tokens (batched multi-get)
+
+META GET &lt;key&gt; [flags: v N30 R10 t]
+  -&gt; value + metadata flags (W = you won the right to recache, Z = someone else is, wait)</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>flags</dt><dd>a number the application stores with the value, for example &ldquo;this blob is compressed&rdquo;.</dd>
+      <dt>ttl</dt><dd>seconds until expiry.</dd>
+      <dt>CAS token</dt><dd>a version number. <code>GETS</code> returns it; a later <code>CAS &lt;token&gt;</code> write fails if anyone wrote in between.</dd>
+      <dt>GETS k1 &hellip; kN</dt><dd>multi-get. Clients (or mcrouter, transparently) group keys by shard, send the groups in parallel, and reassemble the answers.</dd>
+      <dt>v N30 R10 t</dt><dd>meta flags: <code>v</code> return the value; <code>N30</code> on a miss, create a placeholder for 30 s and make me the one who fills it; <code>R10</code> if less than 10 s of TTL remain, give one caller the right to refresh early; <code>t</code> return the remaining TTL.</dd>
+    </dl>
+    <p class="result"><b>So:</b> the meta protocol gives server-side leases and early refresh without any extra coordination service in the application.</p>
+  </div>
+  <div class="term">
+    <p class="does"><span class="tag">Example</span>A lease in action with meta commands: the first client to miss wins the right to refill; the second is told to wait. Replies are described in words; see the memcached protocol reference for the exact wire format.</p>
+    <div class="code"><pre><code>mg post:123 v N30 t      &lt;- client A misses; N30 creates a 30 s placeholder
+  reply: miss + flag W   &lt;- A has "won": go read the database
+mg post:123 v N30 t      &lt;- client B, a moment later
+  reply: flag Z          &lt;- a winner already exists: wait a few ms and retry
+ms post:123 512 T60      &lt;- A stores the fresh 512-byte value with a 60 s TTL
+...512 bytes...
+HD                       &lt;- stored
+mg post:123 v t          &lt;- B retries
+  reply: value, t=60     &lt;- hit</code></pre><button class="copy" type="button">Copy</button></div>
+    <p class="result"><b>So:</b> exactly one client per key reads the database on a miss, however many clients missed at the same moment.</p>
+  </div>
+</section>
+
+
+<section class="chapter" id="distributed-cache--ch6" style="--hue:var(--c6)">
+  <div class="ch-head"><div class="ch-num">06</div><div class="ch-label">Data</div><h2>Data model and memory layout</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What one cached item looks like in memory</li><li>Memcached&rsquo;s slab allocator</li><li>Redis Cluster&rsquo;s 16,384 hash slots and hash tags</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/distributed-cache/#data-model">Read · HLD 8.16 Data Model</a></div>
+  <div class="term">
+    <p class="does"><span class="tag">Layout</span>One item in memcached&rsquo;s slab allocator, and Redis Cluster&rsquo;s slot rule. Adapted from HLD Handbook, CC BY-SA 4.0.</p>
+    <div class="code"><pre><code>struct item {
+    uint8_t   slab_class;   // which size class (1 of ~40)
+    uint32_t  flags;        // application-defined
+    uint32_t  exptime;      // absolute expiry (epoch seconds)
+    uint64_t  cas_token;    // compare-and-swap version
+    uint8_t   key_len;      // max 250 bytes
+    uint32_t  value_len;    // max 1 MB by default
+    char      key[];
+    char      value[];
+};                          // about 50 bytes of overhead per item
+
+// Redis Cluster
+HASH_SLOT = CRC16(key) mod 16384
+// hash tags: {user:1000}.name and {user:1000}.age -&gt; same slot</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>exptime</dt><dd>absolute time, so the server can check expiry with one comparison when the item is read (lazy expiry).</dd>
+      <dt>key_len max 250</dt><dd>memcached&rsquo;s key limit; values default to at most 1 MB.</dd>
+      <dt>CRC16(key) mod 16384</dt><dd>every key maps to one of 16,384 slots; each primary owns a set of slots.</dd>
+      <dt>{user:1000}</dt><dd>a <b>hash tag</b>: only the part in braces is hashed, so related keys share a slot and multi-key commands work on them.</dd>
+    </dl>
+  </div>
+  <h3>The slab allocator</h3>
+  <p>Allocating and freeing millions of small, odd-sized blocks fragments memory. Memcached instead splits memory into 1 MB <b>pages</b>. Each page is assigned to a <b>size class</b> and cut into equal chunks; chunk sizes grow by a factor of 1.25 from class to class. A 600-byte item goes into the 640-byte class, wasting 40 bytes (about 6%). Each class keeps its own LRU list.</p>
+  <div class="story"><p>It is like a parcel locker wall with small, medium and large doors. A parcel always goes in the smallest door that fits. Fast and tidy, but if suddenly everybody sends large parcels, the large doors run out while small doors stand empty. That is <b>slab calcification</b> (chapter 12).</p></div>
+  <h3>Redis Cluster slots</h3>
+  <p>Redis Cluster does not use a ring with vnodes. It uses a fixed set of 16,384 <b>hash slots</b>. Moving data means reassigning slots from one primary to another. A client that asks the wrong node gets a redirect: <code>-MOVED &lt;slot&gt; &lt;host:port&gt;</code> (update your map) or, during a live migration, <code>-ASK</code> (try there once). You can check a key&rsquo;s slot with <code>CLUSTER KEYSLOT user:1000</code>, which returns a number from 0 to 16,383.</p>
+  <p><b>Why no table schema?</b> The cache knows nothing about the database&rsquo;s schema. Keys are strings the application builds, such as <code>post:123</code> or <code>user:42:profile:v3</code>. Putting a version in the key is a common trick: bumping <code>v3</code> to <code>v4</code> invalidates everything at once without deleting anything.</p>
+</section>
+
+
+<section class="chapter" id="distributed-cache--ch7" style="--hue:var(--c7)">
+  <div class="ch-head"><div class="ch-num">07</div><div class="ch-label">Architecture</div><h2>The big picture and the life of a request</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The look-aside layout: apps, proxy, shards, replicas, origin, invalidation pipeline</li><li>The read path, the write path and the invalidation path, step by step</li><li>Why we DELETE on write instead of SET, shown as a race</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/distributed-cache/#high-level-architecture">Read · HLD 8.16 High-Level Architecture</a></div>
+  <figure class="figure">
+    <svg viewBox="0 0 680 370" role="img" aria-label="App servers send GET and SET to a proxy layer that hashes keys to three primary shards with async replicas; on a miss the app reads the origin database; the database binlog feeds an invalidation pipeline that sends deletes to the proxy">
+      <defs><marker id="dc-a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="140" width="120" height="64" rx="10" class="d-box"/><text x="80" y="168" text-anchor="middle" class="d-tb">App servers</text><text x="80" y="188" text-anchor="middle" class="d-ts">stateless</text>
+      <line x1="140" y1="172" x2="176" y2="172" class="d-line" marker-end="url(#dc-a1)"/>
+      <text x="158" y="162" text-anchor="middle" class="d-ts">GET</text>
+      <rect x="180" y="130" width="130" height="84" rx="12" class="d-soft"/><text x="245" y="160" text-anchor="middle" class="d-tb">Proxy layer</text><text x="245" y="180" text-anchor="middle" class="d-ts">mcrouter /</text><text x="245" y="198" text-anchor="middle" class="d-ts">Twemproxy</text>
+      <line x1="310" y1="150" x2="358" y2="72" class="d-line" marker-end="url(#dc-a1)"/>
+      <line x1="310" y1="172" x2="358" y2="172" class="d-line" marker-end="url(#dc-a1)"/>
+      <line x1="310" y1="194" x2="358" y2="272" class="d-line" marker-end="url(#dc-a1)"/>
+      <text x="360" y="128" class="d-ts">hash(key)</text>
+      <rect x="362" y="44" width="130" height="54" rx="10" class="d-box"/><text x="427" y="67" text-anchor="middle" class="d-tb">Shard 1</text><text x="427" y="86" text-anchor="middle" class="d-ts">primary</text>
+      <rect x="362" y="145" width="130" height="54" rx="10" class="d-box"/><text x="427" y="168" text-anchor="middle" class="d-tb">Shard 2</text><text x="427" y="187" text-anchor="middle" class="d-ts">primary</text>
+      <rect x="362" y="246" width="130" height="54" rx="10" class="d-box"/><text x="427" y="269" text-anchor="middle" class="d-tb">Shard 3</text><text x="427" y="288" text-anchor="middle" class="d-ts">primary</text>
+      <rect x="540" y="44" width="125" height="54" rx="10" class="d-box"/><text x="602" y="75" text-anchor="middle" class="d-t">Shard 1 replica</text>
+      <rect x="540" y="145" width="125" height="54" rx="10" class="d-box"/><text x="602" y="176" text-anchor="middle" class="d-t">Shard 2 replica</text>
+      <rect x="540" y="246" width="125" height="54" rx="10" class="d-box"/><text x="602" y="277" text-anchor="middle" class="d-t">Shard 3 replica</text>
+      <line x1="492" y1="71" x2="538" y2="71" class="d-line d-dash" marker-end="url(#dc-a1)"/>
+      <line x1="492" y1="172" x2="538" y2="172" class="d-line d-dash" marker-end="url(#dc-a1)"/>
+      <line x1="492" y1="273" x2="538" y2="273" class="d-line d-dash" marker-end="url(#dc-a1)"/>
+      <text x="515" y="122" text-anchor="middle" class="d-ts">async</text>
+      <rect x="20" y="296" width="120" height="56" rx="10" class="d-box"/><text x="80" y="320" text-anchor="middle" class="d-tb">Origin DB</text><text x="80" y="339" text-anchor="middle" class="d-ts">MySQL / DynamoDB</text>
+      <line x1="80" y1="204" x2="80" y2="294" class="d-line" marker-end="url(#dc-a1)"/>
+      <text x="88" y="254" class="d-ts">on miss</text>
+      <rect x="180" y="296" width="150" height="56" rx="10" class="d-soft"/><text x="255" y="320" text-anchor="middle" class="d-tb">Invalidation</text><text x="255" y="339" text-anchor="middle" class="d-ts">binlog → DELETE</text>
+      <line x1="140" y1="324" x2="178" y2="324" class="d-line d-dash" marker-end="url(#dc-a1)"/>
+      <line x1="245" y1="296" x2="245" y2="216" class="d-hue" marker-end="url(#dc-a1)"/>
+      <text x="252" y="262" class="d-ts">DELETE</text>
+    </svg>
+    <figcaption>Look-aside: the application talks to the cache and the database separately; the cache never sees the schema. A binlog-driven pipeline turns every committed database change into a cache DELETE, even if the app that wrote crashed before deleting.</figcaption>
+  </figure>
+  <h3>Read path</h3>
+  <ol class="steps">
+    <li>The app calls <code>GET key</code> on the proxy.</li>
+    <li>The proxy hashes the key to a shard and forwards it.</li>
+    <li>Hit: the shard answers in under 1 ms.</li>
+    <li>Miss: the app reads the database and issues <code>SET key</code> to fill the cache for next time.</li>
+  </ol>
+  <h3>Write path: cache-aside with delete-on-write</h3>
+  <ol class="steps">
+    <li>The app writes the new value to the database.</li>
+    <li>Then it <b>deletes</b> the cache key. It does not set the new value.</li>
+    <li>The next reader misses, reads the fresh row, and fills the cache.</li>
+  </ol>
+  <h3>Invalidation path</h3>
+  <p>The database&rsquo;s change log (MySQL&rsquo;s <b>binlog</b>) flows through a pipeline (Facebook calls theirs McSqueal) that emits <code>DELETE</code> commands to the proxies. Every cache cluster sees every invalidation, even when the writing application crashed between steps 1 and 2. This is <b>change data capture</b>; queues and streams are covered in <a href="#blocks-async">Building blocks 3</a>.</p>
+
+  <h3>Why DELETE and not SET?</h3>
+  <p>Two writers, A and B, update the same row. Their database writes happen in one order but their cache commands can arrive in the other order. With SET, the late arrival wins in the cache forever (until TTL). With DELETE, the order does not matter: two deletes in any order leave the key absent, and the next reader fetches the truth. In maths words, DELETE is <b>commutative</b>; SET is not.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 300" role="img" aria-label="Left: with set on write, writer A's late SET of the old value leaves the cache stale. Right: with delete on write, both deletes leave the key empty and the next read loads the latest value">
+      <rect x="10" y="10" width="320" height="280" rx="12" class="d-box"/>
+      <rect x="350" y="10" width="320" height="280" rx="12" class="d-box"/>
+      <text x="170" y="36" text-anchor="middle" class="d-tb">SET on write</text>
+      <text x="510" y="36" text-anchor="middle" class="d-tb">DELETE on write</text>
+      <text x="30" y="72" class="d-tm">1  A: DB x = 1</text>
+      <text x="30" y="98" class="d-tm">2  B: DB x = 2</text>
+      <text x="30" y="124" class="d-tm">3  B: cache SET x = 2</text>
+      <text x="30" y="150" class="d-tm">4  A: cache SET x = 1 (late)</text>
+      <text x="370" y="72" class="d-tm">1  A: DB x = 1</text>
+      <text x="370" y="98" class="d-tm">2  B: DB x = 2</text>
+      <text x="370" y="124" class="d-tm">3  B: cache DELETE</text>
+      <text x="370" y="150" class="d-tm">4  A: cache DELETE (late)</text>
+      <rect x="30" y="176" width="120" height="50" rx="8" class="d-soft"/><text x="90" y="198" text-anchor="middle" class="d-ts">DB</text><text x="90" y="216" text-anchor="middle" class="d-tb">x = 2</text>
+      <rect x="190" y="176" width="120" height="50" rx="8" class="d-bad"/><text x="250" y="198" text-anchor="middle" class="d-ts">cache</text><text x="250" y="216" text-anchor="middle" class="d-tb">x = 1 ✕</text>
+      <text x="170" y="256" text-anchor="middle" class="d-t">stale until the TTL runs out</text>
+      <rect x="370" y="176" width="120" height="50" rx="8" class="d-soft"/><text x="430" y="198" text-anchor="middle" class="d-ts">DB</text><text x="430" y="216" text-anchor="middle" class="d-tb">x = 2</text>
+      <rect x="530" y="176" width="120" height="50" rx="8" class="d-good"/><text x="590" y="198" text-anchor="middle" class="d-ts">cache</text><text x="590" y="216" text-anchor="middle" class="d-tb">(empty)</text>
+      <text x="510" y="256" text-anchor="middle" class="d-t">next read loads x = 2 ✓</text>
+    </svg>
+    <figcaption>The worst case for delete-on-write is one extra miss. The worst case for set-on-write is permanently wrong data.</figcaption>
+  </figure>
+  <div class="note careful"><span class="k">One race remains</span><p>A reader misses, reads the old row, and is slow. Meanwhile a writer updates the row and deletes the key. Then the slow reader SETs the old value. Facebook&rsquo;s <b>leases</b> close this hole: a DELETE invalidates any outstanding lease, so the slow reader&rsquo;s SET is rejected (chapter 9).</p></div>
+</section>
+
+
+<section class="chapter" id="distributed-cache--ch8" style="--hue:var(--c8)">
+  <div class="ch-head"><div class="ch-num">08</div><div class="ch-label">Deep dive 1</div><h2>Consistent hashing and key distribution</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why modulo hashing moves 99% of keys when you add one node to 100</li><li>The Ketama ring with 160 vnodes, jump hash, and rendezvous hashing</li><li>Redis Cluster&rsquo;s fixed slots and MOVED/ASK redirects</li><li>What mcrouter, Redis Cluster and Twemproxy actually use</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/distributed-cache/#consistent-hashing-and-key-distribution">Read · HLD 8.16 Consistent hashing</a></div>
+  <p>Given N cache nodes and a key, which node owns it? And when N becomes N + 1, how many keys move?</p>
+  <h3>Modulo hashing, worked</h3>
+  <p>With <code>node = hash(key) % N</code>, a key stays put after a resize only if <code>hash % 100</code> equals <code>hash % 101</code>. For random hashes that happens for about 1 key in 101. So adding one node to a 100-node cluster moves about 100 &divide; 101 &asymp; <b>99% of keys</b>. Every moved key is a miss, and a near-total miss storm can take down the origin.</p>
+  <h3>The ring (Karger et al., 1997)</h3>
+  <p>Nodes and keys go on the same circular hash space; a key walks clockwise to the next node. Adding a node only takes the arc between it and its predecessor, about 1/N of keys. To smooth uneven placement, each physical node appears as V <b>virtual nodes</b>. <b>Ketama</b> (last.fm, 2007) uses 160 vnodes per server with MD5 as the ring hash. The same ring is built step by step, with code, in the <a href="#key-value-store">key-value store lesson</a>.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 340" role="img" aria-label="Left: a hash ring with vnodes of A, B and C; adding node D takes only the arc between C and D, moving key user:42 from A to D. Right: Redis Cluster's 16384 slots split among three primaries, with slots migrating from A to B using ASK redirects">
+      <defs><marker id="dc-a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="170" y="24" text-anchor="middle" class="d-tb">Ring: add node D</text>
+      <circle cx="170" cy="170" r="120" class="d-line"/>
+      <path d="M261.9,247.1 A120,120 0 0 1 211,282.8" class="d-hue" stroke-width="6"/>
+      <circle cx="211" cy="57.2" r="8" class="d-fill"/><text x="220" y="44" class="d-tm">A#17</text>
+      <circle cx="285.9" cy="138.9" r="8" class="d-fill"/><text x="298" y="136" class="d-tm">B#42</text>
+      <circle cx="261.9" cy="247.1" r="8" class="d-fill"/><text x="274" y="252" class="d-tm">C#3</text>
+      <circle cx="149.2" cy="288.2" r="8" class="d-fill"/><text x="140" y="314" text-anchor="end" class="d-tm">A#88</text>
+      <circle cx="61.2" cy="220.7" r="8" class="d-fill"/><text x="48" y="232" text-anchor="end" class="d-tm">B#11</text>
+      <circle cx="66.1" cy="110" r="8" class="d-fill"/><text x="54" y="104" text-anchor="end" class="d-tm">C#55</text>
+      <circle cx="211" cy="282.8" r="9" class="d-box"/><text x="222" y="310" class="d-th">D (new)</text>
+      <circle cx="230" cy="273.9" r="5" class="d-ink"/>
+      <text x="170" y="160" text-anchor="middle" class="d-ts">user:42 sat between</text>
+      <text x="170" y="178" text-anchor="middle" class="d-ts">C#3 and A#88; now D</text>
+      <text x="170" y="196" text-anchor="middle" class="d-ts">owns it. Only this arc</text>
+      <text x="170" y="214" text-anchor="middle" class="d-ts">(≈ 1/N of keys) moves.</text>
+      <text x="520" y="24" text-anchor="middle" class="d-tb">Redis Cluster: 16,384 slots</text>
+      <text x="520" y="52" text-anchor="middle" class="d-tm">slot = CRC16(key) mod 16384</text>
+      <rect x="360" y="96" width="107" height="44" class="d-soft"/>
+      <rect x="467" y="96" width="106" height="44" class="d-box"/>
+      <rect x="573" y="96" width="107" height="44" class="d-soft"/>
+      <rect x="440" y="96" width="27" height="44" class="d-fill"/>
+      <text x="400" y="123" text-anchor="middle" class="d-tb">A</text>
+      <text x="520" y="123" text-anchor="middle" class="d-tb">B</text>
+      <text x="626" y="123" text-anchor="middle" class="d-tb">C</text>
+      <text x="360" y="88" class="d-tm">0</text>
+      <text x="467" y="88" text-anchor="middle" class="d-tm">5461</text>
+      <text x="573" y="88" text-anchor="middle" class="d-tm">10923</text>
+      <text x="680" y="88" text-anchor="end" class="d-tm">16383</text>
+      <path d="M453,140 C453,175 500,175 500,145" class="d-hue" marker-end="url(#dc-a2)"/>
+      <text x="476" y="190" text-anchor="middle" class="d-ts">slots migrating A → B</text>
+      <text x="370" y="226" class="d-t">Wrong node, settled slot:</text>
+      <text x="370" y="246" class="d-tm">-MOVED 5000 10.0.0.2:6379</text>
+      <text x="370" y="276" class="d-t">Slot mid-migration:</text>
+      <text x="370" y="296" class="d-tm">-ASK 5000 10.0.0.2:6379</text>
+      <text x="370" y="322" class="d-ts">MOVED: update your slot map. ASK: try there once.</text>
+    </svg>
+    <figcaption>Two ways to get &ldquo;only a small share of keys move&rdquo;: a ring with many vnodes (left) or a fixed number of slots that are reassigned between nodes (right).</figcaption>
+  </figure>
+  <h3>Two alternatives to the ring</h3>
+  <div class="compare">
+    <div style="--hue:var(--c2)"><h4>Jump consistent hash</h4><p>Lamping and Veach (Google, 2014). A 5-line closed-form function: zero memory, O(ln N) per lookup, better balance than a ring on random buckets. Downside: buckets must be numbered 0&hellip;N&minus;1, so removing an arbitrary server is awkward. Code in the <a href="#key-value-store">key-value store lesson</a>.</p></div>
+    <div style="--hue:var(--c4)"><h4>Rendezvous hashing (HRW)</h4><p>Thaler and Ravishankar, 1996. Score every node with <code>hash(key, node)</code> and pick the highest. Stateless and naturally weighted, but O(N) per lookup; above about 1,000 nodes the CPU cost is noticeable.</p></div>
+  </div>
+  <div class="term">
+    <p class="does"><span class="tag">Code</span>Rendezvous (highest-random-weight) hashing with weights, in Python. Written for these notes.</p>
+    <div class="code"><pre><code>import hashlib, math
+
+def score(key: str, node: str, weight: float = 1.0) -&gt; float:
+    h = int.from_bytes(hashlib.md5(f"{node}:{key}".encode()).digest()[:8], "big")
+    u = (h + 1) / 2**64                 # uniform in (0, 1]
+    return -weight / math.log(u)        # weighted HRW score
+
+def owner(key: str, nodes: dict) -&gt; str:          # nodes: {"c1": 1.0, "c2": 2.0}
+    return max(nodes, key=lambda n: score(key, n, nodes[n]))
+
+owner("user:42", {"c1": 1.0, "c2": 1.0, "c3": 2.0})   # c3 wins ~50% of keys</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>score()</dt><dd>every (key, node) pair gets a pseudo-random score; the formula with <code>log</code> makes a node with weight 2 win twice as often.</dd>
+      <dt>max(...)</dt><dd>checks every node: O(N). Remove a node and only the keys it owned move, each to its second-highest scorer.</dd>
+    </dl>
+    <p class="result"><b>So:</b> no ring, no vnodes, no shared state; perfect for a small proxy pool, too slow for thousands of nodes.</p>
+  </div>
+  <div class="tbl"><table>
+    <tr><th>System</th><th>Routing</th></tr>
+    <tr><td>mcrouter (Facebook)</td><td>Ketama consistent hashing</td></tr>
+    <tr><td>Redis Cluster</td><td>Fixed 16,384 slots via CRC16, MOVED/ASK redirects</td></tr>
+    <tr><td>Twemproxy (Twitter)</td><td>Ketama or modulo, with auto-eject of failed servers</td></tr>
+  </table></div>
+</section>
+
+
+<section class="chapter" id="distributed-cache--ch9" style="--hue:var(--c9)">
+  <div class="ch-head"><div class="ch-num">09</div><div class="ch-label">Deep dive 2</div><h2>Hot keys and cache stampedes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>A stampede, worked with real numbers</li><li>Defence 1: leases. Defence 2: singleflight. Defence 3: probabilistic early expiration (XFetch)</li><li>Shadow keys for keys hotter than one shard</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/distributed-cache/#hot-keys-and-cache-stampedes">Read · HLD 8.16 Hot keys and stampedes</a></div>
+  <p>A <b>hot key</b> is one key whose QPS exceeds a single shard&rsquo;s capacity. A <b>stampede</b> happens when a popular key expires and many callers miss at once.</p>
+  <div class="story"><p>A bakery sells out of its famous bread. Five hundred customers in the queue each run to the kitchen to ask the baker to make one loaf. The baker is buried. Sensible bakeries put one person in charge (&ldquo;I am already baking it, wait here&rdquo;) and start the next batch a little before the shelf is empty.</p></div>
+  <p><b>The numbers.</b> A key serves 500K reads/s and expires. All 500K requests in that second miss and go to the origin. A DynamoDB partition allows 3,000 read units per second; a MySQL server maybe ~100K QPS. The origin is overrun by 5&times; to 170&times;, slows down, more requests time out and retry, and the failure cascades.</p>
+
+  <h3>Defence 1: leases (Facebook, NSDI 2013)</h3>
+  <p>On a miss, memcached gives the first requester a 64-bit <b>lease token</b> and tells everyone else &ldquo;try again in a few milliseconds&rdquo;. Only the lease holder reads the database and refills the cache. A DELETE of the key cancels outstanding leases, so a slow reader holding an old value cannot overwrite a newer invalidation (the race from chapter 7). Leases protect the origin <b>fleet-wide</b>, because the decision is made on the one cache server that owns the key.</p>
+
+  <h3>Defence 2: singleflight (client-side coalescing)</h3>
+  <p>Inside one process, N threads asking for the same key share one in-flight call. Go&rsquo;s <code>groupcache/singleflight</code> does this in about 65 lines (the <code>Do</code> method is about 20); <code>golang.org/x/sync/singleflight</code> adds <code>DoChan</code> and <code>Forget</code>. <b>Limit:</b> it coalesces only within one process. A fleet of 10,000 processes still sends 10,000 requests to the origin on a cold miss.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 330" role="img" aria-label="Sequence: client 1 asks singleflight, which misses in memcached and gets a lease; client 2 joins and waits; singleflight reads the database once, sets the cache, and returns the same value to both clients">
+      <defs><marker id="dc-a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="15" y="16" width="90" height="34" rx="8" class="d-box"/><text x="60" y="38" text-anchor="middle" class="d-tb">Client 1</text>
+      <rect x="135" y="16" width="90" height="34" rx="8" class="d-box"/><text x="180" y="38" text-anchor="middle" class="d-tb">Client 2</text>
+      <rect x="255" y="16" width="120" height="34" rx="8" class="d-soft"/><text x="315" y="38" text-anchor="middle" class="d-tb">Singleflight</text>
+      <rect x="405" y="16" width="110" height="34" rx="8" class="d-box"/><text x="460" y="38" text-anchor="middle" class="d-tb">Memcached</text>
+      <rect x="545" y="16" width="120" height="34" rx="8" class="d-box"/><text x="605" y="38" text-anchor="middle" class="d-tb">Origin DB</text>
+      <line x1="60" y1="50" x2="60" y2="290" class="d-line d-dash"/>
+      <line x1="180" y1="50" x2="180" y2="290" class="d-line d-dash"/>
+      <line x1="315" y1="50" x2="315" y2="290" class="d-line d-dash"/>
+      <line x1="460" y1="50" x2="460" y2="290" class="d-line d-dash"/>
+      <line x1="605" y1="50" x2="605" y2="290" class="d-line d-dash"/>
+      <text x="120" y="74" text-anchor="middle" class="d-ts">Do("post:123")</text>
+      <line x1="60" y1="82" x2="313" y2="82" class="d-line" marker-end="url(#dc-a3)"/>
+      <text x="388" y="98" text-anchor="middle" class="d-ts">GET</text>
+      <line x1="315" y1="106" x2="458" y2="106" class="d-line" marker-end="url(#dc-a3)"/>
+      <text x="388" y="124" text-anchor="middle" class="d-ts">MISS + lease (W)</text>
+      <line x1="460" y1="132" x2="317" y2="132" class="d-bad" marker-end="url(#dc-a3)"/>
+      <text x="248" y="150" text-anchor="middle" class="d-ts">Do("post:123")</text>
+      <line x1="180" y1="158" x2="313" y2="158" class="d-line" marker-end="url(#dc-a3)"/>
+      <rect x="135" y="168" width="90" height="26" rx="6" class="d-soft"/><text x="180" y="186" text-anchor="middle" class="d-ts">waits</text>
+      <text x="460" y="178" text-anchor="middle" class="d-ts">SELECT … WHERE id=123</text>
+      <line x1="315" y1="186" x2="603" y2="186" class="d-line" marker-end="url(#dc-a3)"/>
+      <text x="460" y="204" text-anchor="middle" class="d-ts">row</text>
+      <line x1="605" y1="212" x2="317" y2="212" class="d-hue" marker-end="url(#dc-a3)"/>
+      <text x="388" y="230" text-anchor="middle" class="d-ts">SET TTL 60 s</text>
+      <line x1="315" y1="238" x2="458" y2="238" class="d-hue" marker-end="url(#dc-a3)"/>
+      <text x="200" y="256" text-anchor="middle" class="d-ts">value</text>
+      <line x1="315" y1="262" x2="62" y2="262" class="d-good" marker-end="url(#dc-a3)"/>
+      <line x1="315" y1="280" x2="182" y2="280" class="d-good" marker-end="url(#dc-a3)"/>
+      <text x="248" y="298" text-anchor="middle" class="d-ts">same value</text>
+      <text x="340" y="322" text-anchor="middle" class="d-t">Other processes that miss get Z (&ldquo;someone is refilling&rdquo;), wait, retry, and hit.</text>
+    </svg>
+    <figcaption>Singleflight merges duplicate misses inside one process; the lease merges them across the whole fleet. One database query serves everyone.</figcaption>
+  </figure>
+  <div class="term">
+    <p class="does"><span class="tag">Code</span>Singleflight in Python asyncio: concurrent callers for the same key share one load. Written for these notes.</p>
+    <div class="code"><pre><code>import asyncio
+
+class SingleFlight:
+    def __init__(self):
+        self.inflight: dict[str, asyncio.Future] = {}
+
+    async def do(self, key, load):
+        if key in self.inflight:                 # someone is already loading it
+            return await self.inflight[key]
+        fut = asyncio.get_running_loop().create_future()
+        self.inflight[key] = fut
+        try:
+            value = await load(key)              # the one real database call
+            fut.set_result(value)
+            return value
+        except Exception as e:
+            fut.set_exception(e)                 # waiters see the same error
+            raise
+        finally:
+            del self.inflight[key]               # next miss starts a new flight</code></pre><button class="copy" type="button">Copy</button></div>
+    <p class="result"><b>So:</b> 1,000 coroutines missing <code>post:123</code> together cause one database query in this process. Add server-side leases to get one query across all processes.</p>
+  </div>
+
+  <h3>Defence 3: probabilistic early expiration (XFetch)</h3>
+  <p>Instead of everybody discovering expiry at the same instant, each reader, on every hit, rolls a die. The chance of &ldquo;refresh it now&rdquo; is tiny while lots of TTL remains and grows as expiry approaches. Vattani, Chierichetti and Lowenstein (2015) showed this is optimal under certain assumptions. The rule: refresh early if</p>
+  <p><code>now &minus; delta &times; beta &times; ln(random()) &ge; expiry</code></p>
+  <p>where <code>delta</code> is how long a recompute takes, <code>beta</code> &asymp; 1 tunes eagerness, and <code>random()</code> is uniform in (0, 1]. Because ln(random()) is negative, the left side is &ldquo;now plus a random head start&rdquo;.</p>
+  <ul>
+    <li><b>Worked.</b> delta = 0.1 s, beta = 1. With 1 s of TTL left, a reader refreshes only if &minus;0.1 &times; ln(r) &ge; 1, that is r &le; e<sup>&minus;10</sup> &asymp; 0.0045%. At 500K reads/s that is about 23 readers per second: one of them refreshes long before expiry (and a lease makes sure only one actually hits the database).</li>
+    <li>With 0.1 s left: r &le; e<sup>&minus;1</sup> &asymp; 37% of readers would volunteer. In practice the key was refreshed long before.</li>
+    <li>Memcached&rsquo;s meta protocol does this server-side: <code>mg key v N30 R10</code> grants one recache win when less than 10 s of TTL remain.</li>
+  </ul>
+  <div class="term">
+    <p class="does"><span class="tag">Code</span>XFetch read, following the formula from the PVLDB 2015 paper. Written for these notes.</p>
+    <div class="code"><pre><code>import math, random, time
+
+def xfetch_get(key, recompute, ttl, beta=1.0):
+    entry = cache.get(key)                       # (value, delta, expiry) or None
+    now = time.time()
+    if entry is None or now - entry.delta * beta * math.log(1 - random.random()) &gt;= entry.expiry:
+        start = time.time()
+        value = recompute(key)
+        delta = time.time() - start              # how long recompute took
+        cache.set(key, (value, delta, now + ttl), ttl=ttl)
+        return value
+    return entry.value</code></pre><button class="copy" type="button">Copy</button></div>
+    <p class="result"><b>So:</b> expensive keys (large delta) start refreshing earlier; cheap ones barely refresh early at all.</p>
+  </div>
+
+  <h3>Beyond stampedes: shadow keys</h3>
+  <p>Even without expiry, one key at 500K reads/s overwhelms a shard rated for 100K. <b>Shadow</b> it across M shards: <code>post:123:0</code> &hellip; <code>post:123:M&minus;1</code>. Readers pick a random suffix; writers update all M copies. Netflix&rsquo;s EVCache gets this effect for free because its client writes to every zone&rsquo;s replica and reads from the local one. A second layer is an <b>L1 cache</b> inside each app server with a 1&ndash;2 second TTL. Chapter 14 works through a full hot-key promotion.</p>
+  <div class="note careful"><span class="k">Pitfall</span><p><b>Identical TTLs</b> on many keys make them expire in the same second. Add random jitter of 5&ndash;10% of the TTL: a 60 s TTL becomes 57&ndash;63 s.</p></div>
+</section>
+
+
+<section class="chapter" id="distributed-cache--ch10" style="--hue:var(--c10)">
+  <div class="ch-head"><div class="ch-num">10</div><div class="ch-label">Deep dive 3</div><h2>Eviction policies beyond LRU</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>LRU, LFU, W-TinyLFU and ARC in plain words, with when each wins</li><li>An O(1) LRU in a few lines</li><li>What memcached, Redis and Caffeine actually do</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/distributed-cache/#eviction-policies-beyond-lru">Read · HLD 8.16 Eviction policies</a></div>
+  <p>When memory is full, something must go. The choice sets the hit rate, and the hit rate sets the origin load: at a 99% hit rate the database sees 1% of reads; at 98% it sees twice as much.</p>
+  <div class="story"><p>A small bookshelf by your desk. LRU: put back the book you touched longest ago. LFU: put back the book you have opened the fewest times. LRU is fooled when you flip through a whole box of old magazines once (they push out your favourite books). LFU is fooled by last year&rsquo;s exam textbook that you opened a hundred times and will never open again.</p></div>
+  <ul>
+    <li><b>LRU (least recently used)</b> evicts the item untouched for longest. O(1) with a hash map plus a doubly linked list. A good default for recency-skewed traffic. Thrashes on scans: one full-table scan evicts the whole working set.</li>
+    <li><b>LFU (least frequently used)</b> tracks counts. Better for <b>Zipfian</b> traffic (a few keys get most hits). Problem: yesterday&rsquo;s star keeps a high count and never leaves.</li>
+    <li><b>W-TinyLFU</b> (Caffeine, 2015) puts a small LRU <b>admission window</b> in front of a main area. When something must be evicted, a frequency filter (TinyLFU) compares the newcomer with the main area&rsquo;s victim and keeps the more popular one. Frequencies live in a 4-bit <b>count-min sketch</b> (about 8 bytes per entry) whose counts are halved periodically so old popularity fades. It achieves near-optimal hit rates on database, search, OLTP and loop traces with much less memory than ARC.</li>
+    <li><b>ARC</b> (Adaptive Replacement Cache, IBM) keeps two LRU lists (seen once, seen often) plus two <b>ghost lists</b> of recently evicted keys, and tunes their sizes itself. Downsides: patented by IBM, and ghost lists roughly double the metadata.</li>
+  </ul>
+  <figure class="figure">
+    <svg viewBox="0 0 680 260" role="img" aria-label="W-TinyLFU: new items enter a small LRU window; when the window evicts a candidate, the TinyLFU filter compares its frequency in a count-min sketch with the main area's victim, and the more frequent one stays in the segmented LRU main area">
+      <defs><marker id="dc-a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="100" width="82" height="48" rx="10" class="d-box"/><text x="51" y="129" text-anchor="middle" class="d-tb">new item</text>
+      <line x1="92" y1="124" x2="118" y2="124" class="d-line" marker-end="url(#dc-a4)"/>
+      <rect x="120" y="90" width="110" height="68" rx="10" class="d-soft"/><text x="175" y="118" text-anchor="middle" class="d-tb">Window LRU</text><text x="175" y="138" text-anchor="middle" class="d-ts">~1% of space</text>
+      <line x1="230" y1="124" x2="284" y2="124" class="d-line" marker-end="url(#dc-a4)"/>
+      <text x="257" y="80" text-anchor="middle" class="d-ts">candidate</text>
+      <rect x="286" y="90" width="130" height="76" rx="10" class="d-box"/><text x="351" y="112" text-anchor="middle" class="d-tb">TinyLFU filter</text><text x="351" y="132" text-anchor="middle" class="d-ts">freq(candidate) &gt;</text><text x="351" y="150" text-anchor="middle" class="d-ts">freq(victim)?</text>
+      <rect x="286" y="196" width="130" height="48" rx="10" class="d-box"/><text x="351" y="216" text-anchor="middle" class="d-t">count-min sketch</text><text x="351" y="234" text-anchor="middle" class="d-ts">4-bit, halved often</text>
+      <line x1="351" y1="166" x2="351" y2="194" class="d-line d-dash"/>
+      <rect x="490" y="30" width="180" height="190" rx="12" class="d-box"/>
+      <text x="580" y="52" text-anchor="middle" class="d-tb">Main area (SLRU)</text>
+      <rect x="505" y="66" width="150" height="48" rx="8" class="d-soft"/><text x="580" y="95" text-anchor="middle" class="d-t">probation ~20%</text>
+      <rect x="505" y="130" width="150" height="74" rx="8" class="d-soft"/><text x="580" y="172" text-anchor="middle" class="d-t">protected ~80%</text>
+      <line x1="416" y1="112" x2="503" y2="92" class="d-good" marker-end="url(#dc-a4)"/>
+      <text x="452" y="88" text-anchor="middle" class="d-ts">admit</text>
+      <line x1="505" y1="106" x2="418" y2="140" class="d-bad" marker-end="url(#dc-a4)"/>
+      <text x="465" y="148" text-anchor="middle" class="d-ts">victim</text>
+      <text x="580" y="246" text-anchor="middle" class="d-ts">loser of the duel is evicted</text>
+    </svg>
+    <figcaption>A one-off scan only churns the tiny window; it can never push popular items out of the main area, because scanned keys have low frequency.</figcaption>
+  </figure>
+  <div class="tbl"><table>
+    <tr><th>Policy</th><th>Hit rate (Zipfian)</th><th>Memory overhead</th><th>Complexity</th><th>Best for</th></tr>
+    <tr><td>LRU</td><td>Good</td><td>Minimal</td><td>O(1)</td><td>General web caches</td></tr>
+    <tr><td>LFU</td><td>Better</td><td>Moderate (counters)</td><td>O(log n)</td><td>Stable hot sets</td></tr>
+    <tr><td>W-TinyLFU</td><td>Near-optimal</td><td>8 B/entry sketch</td><td>O(1) amortised</td><td>CDN edges, large working sets</td></tr>
+    <tr><td>ARC</td><td>Good, self-tuning</td><td>2&times; metadata (ghosts)</td><td>O(1)</td><td>ZFS, patented contexts</td></tr>
+  </table></div>
+  <div class="term">
+    <p class="does"><span class="tag">Code</span>An O(1) LRU cache using Python&rsquo;s ordered dictionary. Written for these notes.</p>
+    <div class="code"><pre><code>from collections import OrderedDict
+
+class LRU:
+    def __init__(self, capacity: int):
+        self.cap, self.d = capacity, OrderedDict()
+
+    def get(self, key):
+        if key not in self.d:
+            return None                     # miss
+        self.d.move_to_end(key)             # now the most recently used
+        return self.d[key]
+
+    def set(self, key, value):
+        self.d[key] = value
+        self.d.move_to_end(key)
+        if len(self.d) &gt; self.cap:
+            self.d.popitem(last=False)      # evict the least recently used</code></pre><button class="copy" type="button">Copy</button></div>
+    <p class="result"><b>So:</b> an ordered dict is a hash map plus a doubly linked list, exactly the structure the handbook describes.</p>
+  </div>
+  <h3>What real systems do</h3>
+  <ul>
+    <li><b>Memcached</b>: per-slab-class LRU split into HOT, WARM, COLD and TEMP sub-lists (a segmented LRU).</li>
+    <li><b>Redis</b>: about ten eviction policies, including <code>allkeys-lfu</code> and <code>volatile-lfu</code>. Example config: <code>maxmemory 100gb</code> and <code>maxmemory-policy allkeys-lfu</code>.</li>
+    <li><b>Caffeine</b> (JVM): W-TinyLFU; the default in-process cache for Spring, Micronaut and many JVM services.</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="distributed-cache--ch11" style="--hue:var(--c11)">
+  <div class="ch-head"><div class="ch-num">11</div><div class="ch-label">Real world</div><h2>Facebook memcache and Netflix EVCache</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Facebook&rsquo;s look-aside memcache: regional pools, the Gutter pool and mcrouter</li><li>Netflix&rsquo;s EVCache: topology-aware clients and metadata-only cross-region replication</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/distributed-cache/#real-world-example">Read · HLD 8.16 Real-World Example</a><a class="watch" href="https://www.usenix.org/conference/nsdi13/technical-sessions/presentation/nishtala">Read · Scaling Memcache at Facebook</a></div>
+  <h3>Facebook memcache (Nishtala et al., NSDI 2013)</h3>
+  <ul>
+    <li><b>Scale.</b> At publication the fleet handled billions of requests per second over trillions of items; each memcached instance served about 1M GETs/s. A 99% hit rate cut MySQL read load by 100&times;; a 1% drop doubled it.</li>
+    <li><b>Look-aside.</b> Memcached sits <i>beside</i> MySQL, not in front. Writes go to MySQL, then the app deletes the key.</li>
+    <li><b>Pools.</b> Each region has several front-end memcached clusters. A shared <b>regional pool</b> holds less-popular keys so they are not copied into every cluster. A <b>Gutter pool</b> absorbs traffic for failed nodes without overloading the survivors (chapter 12).</li>
+    <li><b>mcrouter</b>, the user-space proxy, ties it together: connection pooling, multi-get fan-out, prefix-based routing of namespaces to pools, shadow traffic to test clusters, and failover to Gutter. Per its README (circa 2019) it handled about 5 billion requests per second at peak across Facebook and Instagram.</li>
+  </ul>
+  <h3>Netflix EVCache</h3>
+  <p>EVCache runs 22,000 server instances in 4 regions and 200 clusters: 400M ops/s over 2 trillion items, 14.3 PB in total. The client library knows the topology. Writes go to every availability-zone replica in the local region; reads pick the same-zone replica, which avoids paying for cross-zone traffic.</p>
+  <p>Cross-region replication is clever: copying 14 PB of values through Kafka would be absurd, so the app publishes only <b>metadata</b> (key, TTL, timestamp; no value). A replication reader in the source region consumes the event, fetches the value from the <i>local</i> cache, and sends it in compressed batches to a writer in the destination region over REST. Failures go to SQS for retry. Netflix reports 30M replication events per second globally and 35% bandwidth savings from Zstandard batch compression.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 300" role="img" aria-label="EVCache cross-region replication: the app sets the value in us-east-1 EVCache and publishes a metadata event to Kafka; a replication reader fetches the value locally and sends compressed batches to a writer in eu-west-1, which sets it in EVCache there; failures are retried via SQS">
+      <defs><marker id="dc-a5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="20" width="440" height="270" rx="12" class="d-box"/>
+      <text x="24" y="42" class="d-th">US-EAST-1</text>
+      <rect x="470" y="20" width="220" height="270" rx="12" class="d-box"/>
+      <text x="484" y="42" class="d-th">EU-WEST-1</text>
+      <rect x="30" y="70" width="120" height="50" rx="10" class="d-soft"/><text x="90" y="100" text-anchor="middle" class="d-tb">App</text>
+      <rect x="270" y="70" width="160" height="50" rx="10" class="d-box"/><text x="350" y="100" text-anchor="middle" class="d-tb">EVCache east</text>
+      <line x1="150" y1="95" x2="268" y2="95" class="d-line" marker-end="url(#dc-a5)"/>
+      <text x="209" y="87" text-anchor="middle" class="d-ts">SET key</text>
+      <rect x="30" y="170" width="120" height="50" rx="10" class="d-box"/><text x="90" y="194" text-anchor="middle" class="d-tb">Kafka</text><text x="90" y="211" text-anchor="middle" class="d-ts">key + TTL only</text>
+      <line x1="90" y1="120" x2="90" y2="168" class="d-line" marker-end="url(#dc-a5)"/>
+      <text x="98" y="150" class="d-ts">metadata event</text>
+      <rect x="250" y="170" width="160" height="50" rx="10" class="d-soft"/><text x="330" y="200" text-anchor="middle" class="d-tb">Replication reader</text>
+      <line x1="150" y1="195" x2="248" y2="195" class="d-line" marker-end="url(#dc-a5)"/>
+      <line x1="340" y1="170" x2="340" y2="122" class="d-hue" marker-end="url(#dc-a5)"/>
+      <text x="348" y="150" class="d-ts">local GET value</text>
+      <rect x="250" y="240" width="160" height="38" rx="10" class="d-box"/><text x="330" y="264" text-anchor="middle" class="d-t">SQS retry</text>
+      <line x1="300" y1="220" x2="300" y2="238" class="d-line d-dash" marker-end="url(#dc-a5)"/>
+      <line x1="360" y1="238" x2="360" y2="222" class="d-line d-dash" marker-end="url(#dc-a5)"/>
+      <rect x="500" y="170" width="170" height="50" rx="10" class="d-soft"/><text x="585" y="200" text-anchor="middle" class="d-tb">Replication writer</text>
+      <line x1="410" y1="195" x2="498" y2="195" class="d-hue" marker-end="url(#dc-a5)"/>
+      <text x="455" y="160" text-anchor="middle" class="d-ts">REST + Zstd</text>
+      <rect x="500" y="70" width="170" height="50" rx="10" class="d-box"/><text x="585" y="100" text-anchor="middle" class="d-tb">EVCache west</text>
+      <line x1="585" y1="170" x2="585" y2="122" class="d-line" marker-end="url(#dc-a5)"/>
+      <text x="593" y="150" class="d-ts">SET</text>
+    </svg>
+    <figcaption>Metadata-only events keep the message bus small; the value travels once, compressed and batched, between regions.</figcaption>
+  </figure>
+  <p>The same caching ideas appear across these notes: hot timelines in the <a href="#news-feed">news feed</a>, edge caches in <a href="#netflix">Netflix</a>, redirects in the <a href="#url-shortener">URL shortener</a>, counters in the <a href="#rate-limiter">rate limiter</a>, and semantic caching of LLM answers in the <a href="#llm-gateway">LLM gateway</a>.</p>
+</section>
+
+
+<section class="chapter" id="distributed-cache--ch12" style="--hue:var(--c12)">
+  <div class="ch-head"><div class="ch-num">12</div><div class="ch-label">Scale and failure</div><h2>Scaling and failure modes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What breaks at 10&times;, 100&times; and 1000&times;</li><li>Node failure with and without replication, the Gutter pool, partitions, slab calcification</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/distributed-cache/#scaling-and-failure-modes">Read · HLD 8.16 Scaling and Failure Modes</a></div>
+  <div class="tbl"><table>
+    <tr><th>Scale</th><th>Ops/s</th><th>What breaks</th><th>Fix</th></tr>
+    <tr><td>10&times;</td><td>100M</td><td>Memory; hot keys saturate shards; network before CPU on memcached (1M ops/s &times; 1 KB = 8 Gbit/s per node)</td><td>Add nodes (only 1/N of keys move each time); shadow hot keys across M shards; client-side L1 with short TTL</td></tr>
+    <tr><td>100&times;</td><td>1B</td><td>Client connection counts explode; cross-region replication lag grows</td><td>A proxy layer (mcrouter) multiplexes thousands of app connections onto a few persistent server connections; read-local-write-all (EVCache)</td></tr>
+    <tr><td>1000&times;</td><td>10B</td><td>Facebook scale: mcrouter already handles ~5B req/s</td><td>Multiple regional clusters, shared pools for cold data, per-cluster pools for hot data</td></tr>
+  </table></div>
+  <p>Worked: at 10&times; with 1 KB items, a memcached node doing 1M ops/s pushes 1,000,000 &times; 1,000 B &times; 8 = 8 &times; 10<sup>9</sup> bit/s = 8 Gbit/s, most of a 10 Gbit/s card. CPU is still fine, so the network card is the first limit.</p>
+
+  <h3>Node failure without replication, and the Gutter pool</h3>
+  <p>The keys on a dead memcached node miss until the origin refills them. The naive reaction, &ldquo;rehash those keys onto the survivors&rdquo;, has two problems: the survivors suddenly take extra load (possibly a hot key that killed the first node), and a flapping node causes keys to bounce back and forth. Facebook instead sends the dead node&rsquo;s traffic to a small, otherwise idle <b>Gutter pool</b> with short TTLs. The origin sees one miss per key, not a storm, and the healthy shards are untouched.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 280" role="img" aria-label="Left: rehashing a dead shard's keys onto survivors overloads them. Right: sending the dead shard's keys to a small gutter pool with short TTL protects both survivors and the origin">
+      <defs><marker id="dc-a6" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="170" y="24" text-anchor="middle" class="d-tb">Rehash onto survivors</text>
+      <text x="510" y="24" text-anchor="middle" class="d-tb">Gutter pool</text>
+      <rect x="110" y="40" width="120" height="40" rx="10" class="d-soft"/><text x="170" y="65" text-anchor="middle" class="d-tb">Proxy</text>
+      <rect x="20" y="150" width="90" height="46" rx="10" class="d-bad"/><text x="65" y="172" text-anchor="middle" class="d-tb">Shard 1</text><text x="65" y="189" text-anchor="middle" class="d-ts">+50% load</text>
+      <rect x="125" y="150" width="90" height="46" rx="10" class="d-box"/><text x="170" y="178" text-anchor="middle" class="d-tb">Shard 2 ✕</text>
+      <rect x="230" y="150" width="90" height="46" rx="10" class="d-bad"/><text x="275" y="172" text-anchor="middle" class="d-tb">Shard 3</text><text x="275" y="189" text-anchor="middle" class="d-ts">+50% load</text>
+      <line x1="150" y1="80" x2="75" y2="148" class="d-line" marker-end="url(#dc-a6)"/>
+      <line x1="170" y1="80" x2="170" y2="148" class="d-bad d-dash"/>
+      <line x1="190" y1="80" x2="265" y2="148" class="d-line" marker-end="url(#dc-a6)"/>
+      <text x="170" y="232" text-anchor="middle" class="d-t">keys remap, survivors may cascade,</text>
+      <text x="170" y="252" text-anchor="middle" class="d-t">a flapping node bounces keys</text>
+      <rect x="420" y="40" width="120" height="40" rx="10" class="d-soft"/><text x="480" y="65" text-anchor="middle" class="d-tb">Proxy</text>
+      <rect x="360" y="150" width="90" height="46" rx="10" class="d-box"/><text x="405" y="178" text-anchor="middle" class="d-tb">Shard 1</text>
+      <rect x="465" y="150" width="90" height="46" rx="10" class="d-box"/><text x="510" y="178" text-anchor="middle" class="d-tb">Shard 2 ✕</text>
+      <rect x="570" y="150" width="90" height="46" rx="10" class="d-box"/><text x="615" y="178" text-anchor="middle" class="d-tb">Shard 3</text>
+      <rect x="580" y="30" width="90" height="48" rx="10" class="d-soft"/><text x="625" y="51" text-anchor="middle" class="d-tb">Gutter</text><text x="625" y="68" text-anchor="middle" class="d-ts">short TTL</text>
+      <line x1="450" y1="80" x2="410" y2="148" class="d-line" marker-end="url(#dc-a6)"/>
+      <line x1="515" y1="80" x2="605" y2="148" class="d-line" marker-end="url(#dc-a6)"/>
+      <line x1="540" y1="56" x2="578" y2="54" class="d-good" marker-end="url(#dc-a6)"/>
+      <line x1="480" y1="80" x2="505" y2="148" class="d-bad d-dash"/>
+      <text x="510" y="232" text-anchor="middle" class="d-t">only Shard 2&rsquo;s keys move, to an idle pool;</text>
+      <text x="510" y="252" text-anchor="middle" class="d-t">survivors and origin are protected</text>
+    </svg>
+    <figcaption>A Gutter pool is a few percent of the fleet that only serves keys whose owner is down.</figcaption>
+  </figure>
+  <h3>Other failures</h3>
+  <ul>
+    <li><b>Node failure with replication (Redis Cluster).</b> A replica is promoted through a gossip-based election, within about <code>NODE_TIMEOUT &times; 2</code>. Writes the failed primary acknowledged but had not yet replicated are lost.</li>
+    <li><b>Network partition.</b> Redis Cluster&rsquo;s &ldquo;last failover wins&rdquo; can lose writes: a primary on the minority side keeps accepting writes that are discarded when the partition heals.</li>
+    <li><b>Slab calcification (memcached).</b> The workload shifts from small to large items; the large-item class runs out while small classes hold memory they cannot give back. Enable <code>slabs automove 1</code> and watch <code>stats slabs</code>.</li>
+    <li><b>Rolling upgrades.</b> With consistent hashing, each restarted node loses its data but only 1/N of keys are affected. Stagger restarts so the origin never sees more than 1/N extra load at once.</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="distributed-cache--ch13" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">13</div><div class="ch-label">Trade-offs</div><h2>Trade-offs, Memcached vs Redis, and common mistakes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Each major choice with what it costs and the alternative</li><li>The Memcached vs Redis decision</li><li>Seven classic mistakes</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/distributed-cache/#trade-offs">Read · HLD 8.16 Trade-offs</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/distributed-cache/#common-pitfalls">Read · HLD 8.16 Common Pitfalls</a></div>
+  <div class="tbl"><table>
+    <tr><th>Choice</th><th>Why</th><th>What we give up</th><th>Alternative / when</th></tr>
+    <tr><td>Ring with vnodes</td><td>Well understood; balanced with 160 vnodes</td><td>Ring data structure, operational overhead</td><td>Large fleets, familiar tooling</td></tr>
+    <tr><td>Rendezvous (HRW)</td><td>Stateless, simple, weighted</td><td>O(N) per lookup; costly above ~1,000 nodes</td><td>Small and mid clusters, proxies</td></tr>
+    <tr><td>Jump hash</td><td>Zero memory, 5 lines</td><td>Needs contiguous bucket IDs</td><td>Sequentially numbered nodes</td></tr>
+    <tr><td>Client-side sharding (EVCache)</td><td>Lowest latency, simple servers</td><td>Client library must know topology</td><td>Homogeneous internal services</td></tr>
+    <tr><td>Server-side cluster (Redis Cluster)</td><td>Transparent MOVED/ASK redirects</td><td>Higher latency, gossip overhead</td><td>Mixed-language clients</td></tr>
+    <tr><td>LRU eviction</td><td>Simple, O(1), good default</td><td>Thrashes on scans</td><td>General web caches</td></tr>
+    <tr><td>W-TinyLFU eviction</td><td>Near-optimal hit rate</td><td>8 B/entry sketch</td><td>CDN edges, hot working sets</td></tr>
+    <tr><td>No replication (Memcached)</td><td>Cheap, simple</td><td>Keys lost on node failure</td><td>Pure cache, regenerable data</td></tr>
+    <tr><td>Replication (Redis Cluster, EVCache)</td><td>Survives node loss</td><td>2&times; memory cost</td><td>Expensive-to-regenerate data</td></tr>
+  </table></div>
+  <h3>Memcached or Redis?</h3>
+  <div class="compare">
+    <div style="--hue:var(--c2)"><h4>Memcached</h4><p>Pure caches of regenerable blobs; predictable tail latency; ~50 bytes overhead per item; multi-threaded and simple.</p></div>
+    <div style="--hue:var(--c5)"><h4>Redis</h4><p>Rich structures (sorted sets, streams, HyperLogLog), optional persistence, cluster-managed failover.</p></div>
+    <div style="--hue:var(--c4)"><h4>MemoryDB</h4><p>AWS&rsquo;s Redis-compatible store with durability: a multi-AZ transactional log, single-digit-ms writes, microsecond reads.</p></div>
+  </div>
+  <p><b>Do not use Redis Cluster as a system of record.</b> Replication is asynchronous and writes can be lost during a partition. The <code>WAIT</code> command can force synchronous behaviour at a latency cost.</p>
+  <h3>Common mistakes</h3>
+  <ol class="steps">
+    <li><b>Redis Cluster as the system of record.</b> A primary failure can lose acknowledged writes. Use MemoryDB or a durable store.</li>
+    <li><b>Modulo hashing.</b> One node added to 100 remaps ~99% of keys; the miss storm can kill the origin.</li>
+    <li><b>Ignoring slab calcification.</b> Monitor <code>stats slabs</code>; enable the slab automover.</li>
+    <li><b>Thinking singleflight solves stampedes fleet-wide.</b> It is per process. 10,000 processes still send 10,000 requests. Use leases or early expiration.</li>
+    <li><b>Identical TTLs.</b> Synchronised expiry storms. Add 5&ndash;10% jitter.</li>
+    <li><b>SET-on-write.</b> Out-of-order SETs cache stale data permanently. DELETE is commutative; SET is not.</li>
+    <li><b>Ignoring hot keys until production breaks.</b> One key at 500K reads/s saturates a 100K shard. Sample per key (<code>lru_crawler metadump</code> in memcached, <code>redis-cli --hotkeys</code> in Redis) and keep a shadow-key promotion path ready.</li>
+  </ol>
+</section>
+
+
+<section class="chapter" id="distributed-cache--ch14" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">14</div><div class="ch-label">Follow-ups</div><h2>Follow-up questions and the hot-key exercise</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Six follow-ups: celebrity keys, schema migration, multi-key transactions, warming a region, fleet upgrades, gossip at 1,000 nodes</li><li>The hot-key promotion exercise, solved</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/distributed-cache/#follow-up-questions">Read · HLD 8.16 Follow-ups</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/distributed-cache/#exercise">Read · HLD 8.16 Exercise</a></div>
+  <details class="q"><summary>One key becomes 100&times; hotter than any shard can serve. What do you do?</summary><div><p>Detect it with per-shard QPS monitoring. Promote it to an in-process L1 cache on every app server with a 1&ndash;2 s TTL. Shadow it across M shards (<code>key:0</code> &hellip; <code>key:M&minus;1</code>); readers pick a random suffix; writers update all M. Demote when QPS falls below the threshold.</p></div></details>
+  <details class="q"><summary>How do you keep cache and origin consistent during a schema migration?</summary><div><p>Dual-write. Old-schema writes invalidate old cache keys; new-schema writes populate new keys (a version in the key name helps). A background reconciler samples cache values against the origin and invalidates stale ones.</p></div></details>
+  <details class="q"><summary>What if the cache must support multi-key transactions?</summary><div><p>Redis Cluster runs multi-key operations only within one hash slot. Co-locate related keys with hash tags: <code>{account:A}.balance</code> and <code>{account:A}.history</code>. Across slots use application-level sagas or accept eventual consistency.</p></div></details>
+  <details class="q"><summary>How do you warm the cache in a new region?</summary><div><p>Facebook&rsquo;s cold-cluster warm-up: clients of the new cluster, on a miss, read from an existing warm cluster and SET into the cold one, avoiding a database spike. Shift traffic gradually as the hit rate rises.</p></div></details>
+  <details class="q"><summary>How do you upgrade a memcached fleet without losing the whole cache?</summary><div><p>Rolling restarts with consistent hashing: each restart loses 1/N of keys. Stagger so the origin never sees more than 1/N extra load at once. Pre-warm restarted nodes from a peer if data is expensive to regenerate.</p></div></details>
+  <details class="q"><summary>What does Redis Cluster gossip cost at 1,000 nodes?</summary><div><p>Every node heartbeats a random subset each second; cluster-bus traffic grows roughly quadratically in the worst case. Redis recommends at most about 1,000 nodes. Beyond that, shard behind a proxy layer instead of relying on cluster gossip.</p></div></details>
+  <h3>Exercise: hot-key mitigation</h3>
+  <p>A Redis Cluster has 100 shards rated at 100K ops/s each. A celebrity post sends 500K reads/s to <code>post:12345:likes</code>. Design detection, promotion, write handling during promotion, and demotion.</p>
+  <ol class="steps">
+    <li><b>Detection.</b> Alert when any key exceeds 80% of shard capacity (80K ops/s), found via <code>--hotkeys</code> or proxy-level sampling.</li>
+    <li><b>Promotion.</b> Create 5 shadows <code>post:12345:likes:0</code> &hellip; <code>:4</code>, which consistent hashing places on (ideally) 5 different shards. Copy the current value into each and mark the key &ldquo;shadowed&rdquo; in the client routing table.</li>
+    <li><b>Reads.</b> Clients pick a random suffix 0&ndash;4: 500K &divide; 5 = 100K per shard, within capacity. (In practice use 6&ndash;8 shadows for headroom; at 8, each takes 62.5K.)</li>
+    <li><b>Writes.</b> Like-count increments go to the primary key only. A background job copies the value to every shadow every 500 ms, so shadows are at most ~500 ms stale.</li>
+    <li><b>Demotion.</b> When QPS stays under 100K for 5 minutes, delete the shadows and remove the routing override.</li>
+  </ol>
+  <div class="note careful"><span class="k">Trade-off accepted</span><p>Up to 500 ms of staleness during promotion: invisible for a like counter, unacceptable for a balance or inventory count.</p></div>
+</section>
+
+
+<section class="chapter" id="distributed-cache--ch15" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">15</div><div class="ch-label">Solve it on HLD Arena</div><h2>HLD-119: the spec, in plain words</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What HLD Arena&rsquo;s problem HLD-119 asks for, including scale, SLO and monthly budget</li><li>All three sample test cases and the three load waves behind the hidden cases</li></ul></div>
+  <div class="arena">
+    <span class="k">HLD Arena · HLD-119 · Easy · 500 points · Caching &amp; Edge</span>
+    <p><b>Distributed Cache Proxy &amp; Consistent Hashing Router.</b> Design a Mcrouter/Twemproxy-style caching router that maps hot key lookups across sharded cache pools with consistent hashing while coalescing cold-key misses. Listed as relevant practice for <b>Cloudflare</b>. Problem page: <a href="https://www.hldarena.com/problems/key-value-cache-proxy">hldarena.com/problems/key-value-cache-proxy</a>.</p>
+    <p>HLD Arena also sells an official &ldquo;Architecture Editorial&rdquo;. We have not used it. The next chapter is our own design.</p>
+  </div>
+  <div class="tbl"><table>
+    <tr><th>Item</th><th>What the spec says</th><th>What it means for us</th></tr>
+    <tr><td>Consistency model</td><td>Bounded eventual cache refresh (&lt; 3 s TTL/invalidation propagation); writes durably stored</td><td>A reader may see an old value, but never more than 3 s after a write. The write itself must survive crashes, so it goes to a durable backing store, not only to RAM.</td></tr>
+    <tr><td>FR-1</td><td><code>GET /cache/{cache_key}</code> routes the read to the ring shard and coalesces concurrent misses</td><td>Consistent hashing in the router; one origin read per key on a miss, fleet-wide.</td></tr>
+    <tr><td>FR-2</td><td><code>PUT /cache/{cache_key}</code> writes the value with a TTL to the backing store and updates the shard</td><td>Durable write first, then make the cache reflect it without the SET race.</td></tr>
+    <tr><td>FR-3</td><td><code>PATCH</code> &amp; <code>DELETE /cache/{cache_key}</code> update, revoke or delete entries with bounded TTL or explicit invalidation</td><td>Partial updates, TTL changes and deletes, visible everywhere within 3 s.</td></tr>
+    <tr><td>FR-4</td><td>Stay available and avoid origin thundering herds when a cache or storage node crashes</td><td>Replicas, failover and coalescing that still work during a crash.</td></tr>
+    <tr><td>Scale</td><td>Baseline 24,000 read + 1,500 write RPS; hot-key ring burst 64,000 read + 4,000 write RPS (68k)</td><td>Size for the burst; run the baseline cheaply.</td></tr>
+    <tr><td>Working set &amp; skew</td><td>12 GB hot session and object cache; Zipfian skew on popular <code>cache_key</code> prefixes</td><td>The whole hot set fits in RAM; a few keys get most of the traffic.</td></tr>
+    <tr><td>SLO</td><td>p99 &le; 28 ms, availability &ge; 99.5%</td><td>28 ms is tight: the miss path, not just the hit path, must fit.</td></tr>
+    <tr><td>Budget</td><td>$3,200 per month (cluster + egress)</td><td>Sample Case 3 fails above it.</td></tr>
+    <tr><td>Related problems</td><td>HLD-201 URL shortener &amp; redirector (Medium); HLD-103 global feature flag &amp; config service (Easy); HLD-124 perceptual image hash &amp; blocklist moderation API (Easy)</td><td>See the <a href="#url-shortener">URL shortener</a> and <a href="#feature-flags">feature flags</a> lessons.</td></tr>
+  </table></div>
+  <h3>The test cases</h3>
+  <p>7 test cases: the 3 samples below and 4 hidden ones that run on submit.</p>
+  <div class="tbl"><table>
+    <tr><th>Case</th><th>Read RPS</th><th>Write RPS</th><th>Key skew</th><th>Chaos fault</th><th>Pass criteria</th></tr>
+    <tr><td>1 · Smoke &amp; API contract</td><td>2,000</td><td>150</td><td>Uniform (low)</td><td>None</td><td>p99 &le; 56 ms; &ge; 99.5%; valid Client &rarr; Compute &rarr; Storage topology</td></tr>
+    <tr><td>2 · Baseline steady state</td><td>24,000</td><td>1,500</td><td>Normal production skew</td><td>None</td><td>p99 &le; 28 ms; &ge; 99.5%</td></tr>
+    <tr><td>3 · Monthly budget gate</td><td>24,000</td><td>1,500</td><td>Baseline provisioned cost</td><td>None (cost audit)</td><td>p99 &le; 28 ms; &ge; 99.5%; estimated cluster + egress cost &le; $3,200/month</td></tr>
+  </table></div>
+  <p>The problem page describes a 60-second run in three waves; the hidden cases most likely replay them, alone or combined (our inference):</p>
+  <div class="tbl"><table>
+    <tr><th>Wave</th><th>Time</th><th>What happens</th><th>What it tests</th></tr>
+    <tr><td>1 · Steady ring lookups</td><td>0&ndash;20 s</td><td>Baseline 24k R + 1.5k W</td><td>Routing, hit rate, cost</td></tr>
+    <tr><td>2 · Viral key herd</td><td>20&ndash;40 s</td><td>68k RPS (64k R + 4k W), Zipf-heavy</td><td>Hot keys, miss coalescing, headroom</td></tr>
+    <tr><td>3 · Backing shard node crash</td><td>40&ndash;60 s</td><td>A storage node behind the cache dies</td><td>FR-4: no herd on the store, p99 held</td></tr>
+  </table></div>
+  <p>The public hints match this reading: place Client &rarr; Load Balancer &rarr; Service &rarr; Cache &rarr; SQL/NoSQL DB; give the Cache at least 12 GB of RAM; partition the database on <code>cache_key</code> with multi-AZ and at least one synchronous replica.</p>
+</section>
+
+
+<section class="chapter" id="distributed-cache--ch16" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">16</div><div class="ch-label">Solve it on HLD Arena</div><h2>HLD-119: our solution</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Components with HLD Arena&rsquo;s whiteboard names, and how they connect</li><li>GET, PUT, PATCH and DELETE paths, and the 3-second staleness bound</li><li>Sizing for every case and wave, a cost table under $3,200, a 28 ms p99 budget, availability maths, chaos playbook and FR mapping</li><li>A ready-to-paste write-up</li></ul></div>
+  <div class="note key"><span class="k">Label</span><p><b>Our solution &mdash; written for these notes, not HLD Arena&rsquo;s official editorial.</b></p></div>
+  <div class="tbl"><table>
+    <tr><th>Whiteboard block</th><th>Role in our design</th></tr>
+    <tr><td>Client</td><td>Calls the REST API.</td></tr>
+    <tr><td>DNS</td><td>Resolves to the regional load balancer.</td></tr>
+    <tr><td>Load Balancer</td><td>Spreads connections over 9 routers in 3 AZs, keeping clients AZ-local.</td></tr>
+    <tr><td>Service (&ldquo;cache router&rdquo;)</td><td>Stateless mcrouter-style router: Ketama ring (160 vnodes per cache node), per-key singleflight, small L1 for detected hot keys (1 s TTL), replica failover, TTL jitter, per-key origin concurrency cap. Also runs the invalidator that consumes the store&rsquo;s change feed.</td></tr>
+    <tr><td>Cache</td><td>Memcached: 2 shards &times; 3 replicas (one per AZ) on 16 GB nodes, so each full copy has 32 GB for the 12 GB working set. Write-all, read-local-AZ. Leases (meta <code>N</code>/<code>W</code>/<code>Z</code>) coalesce misses across all routers.</td></tr>
+    <tr><td>NoSQL / KV</td><td>The durable backing store, partitioned on <code>cache_key</code>: 3 nodes, one per AZ, each partition a 3-replica group with a leader (N = 3, W = 2, R = 2), as built in the <a href="#key-value-store">previous lesson</a>. Keeps value, TTL and a version per key. That is stronger than the hint&rsquo;s &ldquo;one sync replica&rdquo;: losing any one node pauses nothing.</td></tr>
+    <tr><td>Queue / Stream</td><td>The store&rsquo;s built-in change feed (key + version only). Router-side invalidators apply it to all cache replicas: the backstop that enforces &lt; 3 s.</td></tr>
+    <tr><td>Lock / Consensus</td><td>3 small nodes holding pool membership (the ring) and &ldquo;suspect&rdquo; marks for unreachable cache nodes; routers watch it.</td></tr>
+  </table></div>
+  <figure class="figure">
+    <svg viewBox="0 0 700 420" role="img" aria-label="HLD-119 solution topology: client, DNS, load balancer, cache router service with ring, singleflight and L1, memcached pool with three replicas per shard across three AZs, quorum NoSQL backing store partitioned on cache_key, change feed applied by invalidators, lock and consensus holding ring membership">
+      <defs><marker id="dc-a7" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="15" y="40" width="90" height="44" rx="10" class="d-box"/><text x="60" y="67" text-anchor="middle" class="d-tb">Client</text>
+      <rect x="15" y="120" width="90" height="40" rx="10" class="d-box"/><text x="60" y="145" text-anchor="middle" class="d-t">DNS</text>
+      <line x1="60" y1="84" x2="60" y2="118" class="d-line d-dash" marker-end="url(#dc-a7)"/>
+      <line x1="105" y1="62" x2="143" y2="62" class="d-line" marker-end="url(#dc-a7)"/>
+      <rect x="146" y="40" width="100" height="44" rx="10" class="d-box"/><text x="196" y="60" text-anchor="middle" class="d-tb">Load</text><text x="196" y="77" text-anchor="middle" class="d-tb">Balancer</text>
+      <line x1="246" y1="62" x2="284" y2="62" class="d-line" marker-end="url(#dc-a7)"/>
+      <rect x="287" y="26" width="190" height="78" rx="12" class="d-soft"/><text x="382" y="50" text-anchor="middle" class="d-tb">Service: router × 9</text><text x="382" y="70" text-anchor="middle" class="d-ts">Ketama ring · singleflight</text><text x="382" y="88" text-anchor="middle" class="d-ts">hot-key L1 · invalidator</text>
+      <rect x="560" y="34" width="125" height="62" rx="10" class="d-box"/><text x="622" y="60" text-anchor="middle" class="d-tb">Lock /</text><text x="622" y="78" text-anchor="middle" class="d-tb">Consensus</text>
+      <line x1="477" y1="65" x2="558" y2="65" class="d-line d-dash" marker-end="url(#dc-a7)"/>
+      <text x="518" y="57" text-anchor="middle" class="d-ts">ring</text>
+      <rect x="15" y="190" width="440" height="140" rx="14" class="d-box"/>
+      <text x="28" y="210" class="d-th">CACHE · memcached · 2 shards × 3 replicas · leases</text>
+      <rect x="30" y="222" width="130" height="94" rx="10" class="d-soft"/><text x="95" y="250" text-anchor="middle" class="d-tb">AZ a</text><text x="95" y="272" text-anchor="middle" class="d-ts">2 nodes × 16 GB</text><text x="95" y="290" text-anchor="middle" class="d-ts">full copy</text>
+      <rect x="170" y="222" width="130" height="94" rx="10" class="d-box"/><text x="235" y="250" text-anchor="middle" class="d-tb">AZ b</text><text x="235" y="272" text-anchor="middle" class="d-ts">2 nodes × 16 GB</text><text x="235" y="290" text-anchor="middle" class="d-ts">full copy</text>
+      <rect x="310" y="222" width="130" height="94" rx="10" class="d-box"/><text x="375" y="250" text-anchor="middle" class="d-tb">AZ c</text><text x="375" y="272" text-anchor="middle" class="d-ts">2 nodes × 16 GB</text><text x="375" y="290" text-anchor="middle" class="d-ts">full copy</text>
+      <line x1="330" y1="104" x2="120" y2="188" class="d-line" marker-end="url(#dc-a7)"/>
+      <text x="200" y="136" text-anchor="middle" class="d-ts">GET: local-AZ replica</text>
+      <rect x="500" y="190" width="185" height="70" rx="12" class="d-box"/><text x="592" y="214" text-anchor="middle" class="d-tb">NoSQL / KV</text><text x="592" y="234" text-anchor="middle" class="d-ts">3 nodes, by cache_key</text><text x="592" y="250" text-anchor="middle" class="d-ts">N=3, W=2, R=2 + version</text>
+      <line x1="440" y1="104" x2="560" y2="188" class="d-line" marker-end="url(#dc-a7)"/>
+      <text x="530" y="136" text-anchor="middle" class="d-ts">PUT / miss</text>
+      <rect x="500" y="300" width="185" height="56" rx="12" class="d-box"/><text x="592" y="324" text-anchor="middle" class="d-tb">Queue / Stream</text><text x="592" y="342" text-anchor="middle" class="d-ts">change feed: key + version</text>
+      <line x1="592" y1="260" x2="592" y2="298" class="d-line" marker-end="url(#dc-a7)"/>
+      <rect x="240" y="356" width="200" height="50" rx="10" class="d-soft"/><text x="340" y="378" text-anchor="middle" class="d-tb">Invalidators</text><text x="340" y="396" text-anchor="middle" class="d-ts">in routers · all 3 replicas</text>
+      <line x1="500" y1="340" x2="442" y2="372" class="d-line" marker-end="url(#dc-a7)"/>
+      <line x1="300" y1="356" x2="300" y2="332" class="d-hue" marker-end="url(#dc-a7)"/>
+      <text x="28" y="372" class="d-ts">backstop: every write</text>
+      <text x="28" y="390" class="d-ts">reflected in &lt; 3 s</text>
+    </svg>
+    <figcaption>The router owns routing and coalescing; memcached owns leases; the quorum store owns durability and versions; the change feed guarantees the 3-second bound even if a router dies between the store write and the cache update.</figcaption>
+  </figure>
+
+  <h3>GET (FR-1)</h3>
+  <ol class="steps">
+    <li>Router checks its L1 (only keys flagged hot by sampling). Hit: answer.</li>
+    <li>Router hashes the key on the Ketama ring and sends <code>mg key v N30 t</code> to that shard&rsquo;s replica in its own AZ (~0.5 ms round trip).</li>
+    <li>Hit: return. Miss with <code>W</code>: this router won the lease. Singleflight ensures one coroutine in the process does the work: a quorum read from the store, a SET with the lease into the local replica and the two others, then every waiter is answered.</li>
+    <li>Miss with <code>Z</code>: another router is refilling. Wait 2 ms, then 4, then 8, retrying the GET. If still missing, read the store directly, but only within a per-key cap of 4 in-flight store reads per router.</li>
+  </ol>
+  <h3>PUT and PATCH (FR-2, FR-3)</h3>
+  <ol class="steps">
+    <li>Router writes to the store (W = 2): value, TTL and a new version. PATCH is a read-modify-write with CAS on the version at the store.</li>
+    <li>The router then &ldquo;updates the shard&rdquo; with a <b>versioned upsert</b> on all 3 cache replicas in parallel: <code>gets</code> the key; if absent, <code>add</code> the new value; if present with a lower version, <code>cas</code> it in; if present with an equal or higher version, do nothing. Only then reply 200.</li>
+    <li>Why this is safe: two writers racing can never leave the older value in the cache, because a lower version never overwrites a higher one, and any concurrent change (including a lease placeholder) changes the CAS token and forces a re-check. This is the plain SET race from chapter 7, fixed with versions instead of deletes, and it saves a store re-read per write.</li>
+    <li>The cached item&rsquo;s TTL is the stored TTL with 5&ndash;10% jitter.</li>
+    <li>The store&rsquo;s change feed carries <code>(key, version)</code>; the invalidators delete any cached copy older than that version. Harmless if step 2 already happened; essential if the router crashed after step 1.</li>
+  </ol>
+  <h3>DELETE and revoke (FR-3)</h3>
+  <p>DELETE writes a versioned tombstone to the store, then deletes the key in all 3 cache replicas, with the change feed as backstop. A &ldquo;revoke with bounded TTL&rdquo; (a PATCH that shortens the TTL) updates the store and upserts the cached copy with the new, shorter TTL.</p>
+  <h3>Why staleness stays under 3 seconds</h3>
+  <ul>
+    <li>Happy path: the cache is updated before the client gets 200, within milliseconds.</li>
+    <li>Router crash mid-write: the change feed delivers the invalidation; we target feed-to-cache p99 &lt; 1 s (an assumed lag budget).</li>
+    <li>A cache node that is alive but unreachable could keep serving an old value to routers that can still reach it. If an invalidator cannot reach a replica within 1 s, it marks that node <b>suspect</b> in Lock / Consensus; routers watching the marker stop reading from it within ~1 s, and the node is flushed before it rejoins. Worst case about 1 s + 1 s, under 3 s.</li>
+  </ul>
+  <div class="term">
+    <p class="does"><span class="tag">Pseudocode</span>The router&rsquo;s GET handler. Written for these notes.</p>
+    <div class="code"><pre><code>async def get(key):
+    if key in hot_keys and (v := l1.get(key)) is not None:
+        return v                                         # in-process, 1 s TTL
+    return await singleflight.do(key, fetch)
+
+async def fetch(key):
+    for replica in ring.replicas(key, prefer_az=MY_AZ, skip=suspects):
+        try:
+            r = await replica.mg(key, flags="v N30 t", timeout_ms=10)
+        except Timeout:
+            continue                                     # next replica (other AZ)
+        if r.hit:
+            return r.value
+        if r.won:                                        # W flag: we refill
+            row = await origin_limiter.run(key, store.get_quorum, key, hedge_ms=5)
+            await set_all_replicas(key, row, lease=r.token)
+            return row.value
+        for wait_ms in (2, 4, 8):                        # Z flag: someone else is
+            await asyncio.sleep(wait_ms / 1000)
+            r = await replica.mg(key, flags="v t", timeout_ms=10)
+            if r.hit:
+                return r.value
+        break
+    row = await origin_limiter.run(key, store.get_quorum, key, hedge_ms=5)
+    return row.value                                     # capped per key per router</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>singleflight.do</dt><dd>collapses duplicate misses inside this router (chapter 9).</dd>
+      <dt>N30 / won</dt><dd>the memcached lease collapses misses across all routers.</dd>
+      <dt>prefer_az, skip=suspects</dt><dd>local replica first; skip nodes marked suspect; fall back to another AZ.</dd>
+      <dt>hedge_ms=5</dt><dd>if a store replica has not answered in 5 ms, ask the third one too: this keeps misses fast while a store node is dead (wave 3).</dd>
+      <dt>origin_limiter</dt><dd>at most 4 concurrent store reads per key per router, so even a total cache loss cannot stampede the store.</dd>
+    </dl>
+  </div>
+
+  <h3>Sizing, with every assumption labelled</h3>
+  <div class="tbl"><table>
+    <tr><th>#</th><th>Assumption</th><th>Basis</th></tr>
+    <tr><td>A1</td><td>Average item 1 KB</td><td>Handbook item size</td></tr>
+    <tr><td>A2</td><td>12 GB working set + 20% fragmentation = 14.4 GB per full copy</td><td>Spec working set; handbook headroom rule</td></tr>
+    <tr><td>A3</td><td>Router (2 vCPU): 10k req/s</td><td>Assumed, conservative for an mcrouter-style proxy</td></tr>
+    <tr><td>A4</td><td>Memcached node (2 vCPU, 16 GB): 100k ops/s</td><td>Assumed, a tenth of the handbook&rsquo;s ~1M GETs/s per instance</td></tr>
+    <tr><td>A5</td><td>Hit rate 95%</td><td>Assumed; the hot set fits in RAM, so misses come mostly from writes and expiry</td></tr>
+    <tr><td>A6</td><td>Store node (4 vCPU, NVMe): 12.5k replica-ops/s</td><td>Assumed; half of the 8-vCPU figure in the key-value store lesson</td></tr>
+    <tr><td>A7</td><td>Node availability 99.9%, independent</td><td>Assumed</td></tr>
+    <tr><td>A8</td><td>Client &rarr; LB &rarr; router: 5 ms at p99</td><td>Assumed in-region test client with warm connections</td></tr>
+  </table></div>
+  <ol class="steps">
+    <li><b>Cache operations.</b> A read is 1 op. A write is a versioned upsert on 3 replicas (a <code>gets</code> plus a <code>cas</code> each): 6 ops. A miss (5% of reads) adds 3 SETs. Baseline: 24k + 1.5k &times; 6 + 1.2k &times; 3 = 24k + 9k + 3.6k = 36.6k ops/s. Burst: 64k + 4k &times; 6 + 3.2k &times; 3 = 64k + 24k + 9.6k = 97.6k ops/s.</li>
+    <li><b>Cache nodes.</b> RAM: 14.4 GB per copy &divide; 2 shards = 7.2 GB per node, fine on 16 GB (32 GB per full copy, above the hint&rsquo;s 12 GB). Throughput: 6 nodes &times; 100k = 600k; burst 97.6k = 16%. The viral key: if it takes 30% of 64k = 19.2k reads/s, its 3 replicas see ~6.4k each, before L1 trims it to about one refresh per router per second.</li>
+    <li><b>Routers.</b> Burst 68k &divide; 10k = 6.8 at 100%. <b>9</b> routers (3 per AZ): 76% in the burst, 28% at baseline (25.5k &divide; 90k).</li>
+    <li><b>Store.</b> Misses read with R = 2 (2 replica reads); writes land on 3 replicas. Baseline: 1.2k &times; 2 + 1.5k &times; 3 = 6.9k replica-ops/s. Burst: 3.2k &times; 2 + 4k &times; 3 = 18.4k. Capacity 3 &times; 12.5k = 37.5k: 18% baseline, 49% burst.</li>
+    <li><b>Store node crash (wave 3).</b> Reads need both survivors, writes land on both: burst 6.4k + 8k = 14.4k over 25k = 58%.</li>
+  </ol>
+  <div class="tbl"><table>
+    <tr><th>Case / wave</th><th>Load</th><th>Routers</th><th>Cache nodes</th><th>Store nodes</th><th>Utilisation</th></tr>
+    <tr><td>Case 1</td><td>2,000 R + 150 W</td><td>9 (3 would do)</td><td>6 (3 would do)</td><td>3</td><td>all under 5%</td></tr>
+    <tr><td>Case 2 / wave 1</td><td>24k R + 1.5k W</td><td>9</td><td>6</td><td>3</td><td>routers 28%, cache 6%, store 18%</td></tr>
+    <tr><td>Case 3 (cost audit)</td><td>24k R + 1.5k W</td><td>9</td><td>6</td><td>3</td><td>~$2,350/month (table below)</td></tr>
+    <tr><td>Wave 2 viral herd</td><td>64k R + 4k W</td><td>9</td><td>6</td><td>3</td><td>routers 76%, cache 16%, store 49%</td></tr>
+    <tr><td>Wave 3 store crash</td><td>burst or baseline</td><td>9</td><td>6</td><td>2 alive</td><td>store 58% worst case</td></tr>
+  </table></div>
+  <p>We run the same fleet for every case: nothing can be provisioned inside a 20-second wave, and the budget gate audits the provisioned fleet.</p>
+
+  <h3>Cost under the $3,200 cap</h3>
+  <p><b>How HLD Arena grades this problem.</b> Every question splits its marks 60/40 (<a href="https://www.hldarena.com/rules">HLD Arena rules page</a>, section 1). <b>Part A, 60%, grades the write-up</b>: A1 coverage of every FR (22.5%), A2 plain-English explanation quality (10.5%), A3 data model, keys and partitioning (10.5%), A4 consistency and failure handling (9%), and A5 one-to-one alignment between diagram and write-up, with sizing stated for every box (7.5%). <b>Part B, 40%, is the simulation</b>: B1 p50/p99 latency against the SLO (11%), B2 throughput and burst goodput (11%), B3 resilience and availability (9%), B4 monthly cloud cost efficiency (6%) and B5 topology clarity (3%). For this Easy problem that is 300 + 200 of the 500 points. The verdict is <b>AC</b> only if all 7 waves pass; a monthly total above the cap returns <b>MLE_OVER_BUDGET</b>, and each opt-in hint you reveal costs 5% of the maximum marks.</p>
+  <p><b>The cost formula.</b> HLD Arena prices a design with one published formula: monthly total = the sum of every drawn box&rsquo;s cost + network egress (<a href="https://www.hldarena.com/rules">HLD Arena rules page</a>, section 2). Each box has a Small, Medium or Large unit price and its own scaling rule: compute, load balancers, locks and object stores cost unit &times; instances; a queue costs unit &times; max(instances, &lceil;partitions &divide; 8&rceil;) &times; (1 + min(2, replicas)); a cache costs (unit &times; nodes + $3 per GB above 8 GB per node) &times; (1 + replicas); a database costs unit &times; shards &times; (1 + replicas) &times; instances. Multi-AZ multiplies a box by 1.05 when it has redundancy (more than one instance, or a replica) and by 1.30 when it stands alone. Egress is $55 per 10,000 average RPS ($32 behind an Edge CDN).</p>
+  <p><b>Our assumptions</b> (the only inputs the rules leave open). <i>Tier mapping:</i> a 2 vCPU box is Small, 4 vCPU Medium, 8 vCPU / 64 GB Large; a database with 8 GB RAM is Small and 16&ndash;32 GB Medium; a cache node is Small up to about 25,000 ops/s and Medium above; a load-balancer pair is Medium up to 100,000 RPS at peak and Large above; DNS and Object Store are Small. <i>Average RPS for egress:</i> the budget-gate load, 25,500 RPS (24,000 reads + 1,500 writes). We also read the Multi-AZ multiplier as per box and not applied to egress, and we price the fleet sized for the wave-2 peak running all month, since a 20-second wave is too short to add machines.</p>
+  <div class="tbl"><table>
+    <tr><th>Arena box and our sizing</th><th>Tier (assumed)</th><th>Rules formula, worked</th><th>$/month</th></tr>
+    <tr><td>DNS &times;1</td><td>Small</td><td>$25 &times; 1 = $25; &times; 1.30 standalone = $32.50</td><td>$32.50</td></tr>
+    <tr><td>Load Balancer &times;2 (68K RPS peak)</td><td>Medium</td><td>$80 &times; 2 = $160; &times; 1.05 Multi-AZ = $168</td><td>$168</td></tr>
+    <tr><td>Service: cache routers &times;9, 2 vCPU / 4 GB</td><td>Small</td><td>$45 &times; 9 = $405; &times; 1.05 Multi-AZ = $425.25</td><td>$425.25</td></tr>
+    <tr><td>Cache (memcached) 2 shards &times; 16 GB, 2 replicas each (6 nodes)</td><td>Small</td><td>($65 &times; 2 + 16 GB extra &times; $3) &times; (1 + 2) = $534; &times; 1.05 Multi-AZ = $560.70</td><td>$560.70</td></tr>
+    <tr><td>NoSQL / KV store: 3 nodes = 1 shard group &times; (1 + 2 replicas), 4 vCPU / 32 GB</td><td>Medium</td><td>$210 &times; 1 shard &times; (1 + 2) &times; 1 = $630; &times; 1.05 Multi-AZ = $661.50</td><td>$661.50</td></tr>
+    <tr><td>Queue / Stream (change feed), 1 cluster, &le; 8 partitions, 2 replicas</td><td>Small</td><td>$60 &times; max(1, &lceil;8/8&rceil;) &times; (1 + 2) = $60 &times; 1 &times; 3 = $180; &times; 1.05 Multi-AZ = $189</td><td>$189</td></tr>
+    <tr><td>Lock / Consensus &times;3, 2 vCPU</td><td>Small</td><td>$55 &times; 3 = $165; &times; 1.05 Multi-AZ = $173.25</td><td>$173.25</td></tr>
+    <tr><td colspan="3"><b>Components subtotal</b></td><td><b>$2,210.20</b></td></tr>
+    <tr><td>Network egress</td><td>no Edge CDN</td><td>25,500 average RPS (assumed) &divide; 10,000 &times; $55 = $140.25</td><td>$140.25</td></tr>
+    <tr><td colspan="3"><b>Total per month</b></td><td><b>$2,350.45</b></td></tr>
+    <tr><td colspan="3"><b>Budget cap</b></td><td><b>$3,200</b>: 73% used, $849.55 spare</td></tr>
+  </table></div>
+  <p><b>Sensitivity.</b> If the judge averaged all three waves instead (about 39,667 RPS), egress would be $218.17 and the total $2,428.37: still under the $3,200 cap. Lines from a real cloud bill such as cross-AZ transfer and monitoring are not in Arena&rsquo;s formula (the Multi-AZ multiplier stands in for cross-AZ traffic), so they no longer appear.</p>
+  <p><b>Cross-AZ traffic</b> is not a line in Arena&rsquo;s formula (the 1.05&times; Multi-AZ multiplier stands in for it), but a real cloud bills it, so here it is worked at baseline. Cache upserts to the 2 remote replicas: 1.5k &times; 1 KB &times; 2 = 3 MB/s. Miss SETs to remote replicas: 1.2k &times; 1 KB &times; 2 = 2.4 MB/s. Store replication: 1.5k &times; 1 KB &times; 2 = 3 MB/s. Router to store leader (2/3 remote): 1 MB/s. Quorum reads (one remote reply): 1.2 MB/s. Total about 10.6 MB/s &times; 2.63M s/month &asymp; 28 TB, about $560 on a real bill. Local-AZ cache reads are why the 24k reads/s cost nothing here.</p>
+  <div class="note tip"><span class="k">If the budget were tighter</span><p>Drop from 3 to 2 copies per shard (1 replica) plus a small Gutter pool: the cache line falls from $560.70 to (65 &times; 2 + 48) &times; 2 &times; 1.05 = $373.80, saving $186.90 before the Gutter pool. Fold Lock / Consensus into the store ($173.25); compress values; on a real cloud, a 1-year commitment cuts compute 30&ndash;40%.</p></div>
+
+  <h3>p99 latency budget (target 28 ms; 56 ms for Case 1)</h3>
+  <div class="tbl"><table>
+    <tr><th>Hop</th><th>Hit</th><th>Miss (lease winner)</th><th>Miss (waiter, Z)</th><th>Write</th></tr>
+    <tr><td>Client &rarr; LB &rarr; router (A8)</td><td>5 ms</td><td>5 ms</td><td>5 ms</td><td>5 ms</td></tr>
+    <tr><td>Router: L1, hash</td><td>0.2 ms</td><td>0.2 ms</td><td>0.2 ms</td><td>0.2 ms</td></tr>
+    <tr><td>Router &rarr; cache (local AZ)</td><td>1 ms</td><td>1 ms</td><td>1 ms</td><td>&ndash;</td></tr>
+    <tr><td>Store</td><td>&ndash;</td><td>8 ms (quorum read)</td><td>&ndash;</td><td>10 ms (to leader + W = 2 commit)</td></tr>
+    <tr><td>Cache SET / upsert (parallel)</td><td>&ndash;</td><td>1 ms</td><td>&ndash;</td><td>2 ms</td></tr>
+    <tr><td>Wait and retry</td><td>&ndash;</td><td>&ndash;</td><td>up to 14 ms (2 + 4 + 8)</td><td>&ndash;</td></tr>
+    <tr><td>Return path</td><td>2 ms</td><td>2 ms</td><td>2 ms</td><td>2 ms</td></tr>
+    <tr><td><b>Total</b></td><td><b>~8 ms</b></td><td><b>~17 ms</b></td><td><b>&le; ~22 ms</b></td><td><b>~19 ms</b></td></tr>
+  </table></div>
+  <p>Misses are 5% of reads, more than 1%, so the p99 request is a miss: ~17&ndash;22 ms, under 28 ms. <b>Wave 3:</b> store hedging adds at most 5 ms to a miss (~22&ndash;27 ms worst). Writes whose partition leader was on the dead node wait up to ~0.5 s for a new leader; that is 1/3 of write keys &times; 6% writes &times; 0.5 s &divide; 20 s &asymp; 0.05% of requests, inside the 1% p99 allowance. <b>A cache node crash</b> adds a 10 ms timeout plus 2 ms to the other-AZ replica: a hit becomes ~20 ms.</p>
+
+  <h3>Availability maths</h3>
+  <ul>
+    <li><b>Cache tier for one key:</b> unavailable only if all 3 replicas are down: 0.001<sup>3</sup> = 10<sup>&minus;9</sup>; and even then the router falls back to the store.</li>
+    <li><b>Store:</b> 2 of 3 needed: 1 &minus; (3 &times; 0.001<sup>2</sup> &times; 0.999 + 0.001<sup>3</sup>) &asymp; 99.9997%.</li>
+    <li><b>Load balancer:</b> assume 99.99%; <b>routers:</b> any 1 of 9.</li>
+    <li><b>End to end:</b> &asymp; 0.9999 &times; 0.999997 &asymp; 99.99%, against a 99.5% target.</li>
+  </ul>
+
+  <h3>Surviving each wave and fault</h3>
+  <div class="tbl"><table>
+    <tr><th>Wave / fault</th><th>What happens</th></tr>
+    <tr><td>Wave 2: viral key herd</td><td>1) Every read of the viral key goes to its local-AZ replica, so the load splits 3 ways. 2) Sampling flags it within a second; the 1 s L1 then serves it from router memory (inside the 3 s staleness bound). 3) If it expires, one lease winner refills it; everyone else gets <code>Z</code> and retries in 2&ndash;8 ms. 4) Routers run at 76%, the cache at 16%.</td></tr>
+    <tr><td>Wave 3: backing shard (store) node crash</td><td>1) The cache keeps answering ~95% of reads; nothing changes for hits. 2) Misses use quorum reads with a 5 ms hedge, so the dead node costs at most 5 ms. 3) Partitions led by the dead node elect a new leader in under a second; writes to them retry with backoff. 4) Leases, singleflight and the per-key limiter keep miss traffic to about one store read per key, so the two surviving store nodes see 58% at worst. No herd, no data loss (W = 2).</td></tr>
+    <tr><td>Cache node crash (FR-4)</td><td>Requests fail fast or time out at 10 ms; routers read the same shard&rsquo;s replica in another AZ (+2 ms); the origin sees no extra load because 2 warm replicas remain. Routers stop trying the dead node after 3 failures, agreed through Lock / Consensus to avoid flapping. A replacement joins empty and warms from peer replicas before falling back to the store.</td></tr>
+    <tr><td>All replicas of a shard lost (e.g. bad deploy)</td><td>Leases vanish with the nodes, so the per-key limiter plus singleflight cap store reads: 9 routers &times; 4 = at most 36 concurrent reads of any one key, not 64k.</td></tr>
+    <tr><td>Network partition to a cache node</td><td>Invalidations to it fail; it is marked suspect within 1 s; routers stop reading it; it is flushed before rejoining. Staleness stays under 3 s.</td></tr>
+    <tr><td>Router crash</td><td>The load balancer health check removes it; a half-finished write is covered by the change feed.</td></tr>
+  </table></div>
+
+  <h3>FR coverage</h3>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>How it is met</th></tr>
+    <tr><td>FR-1 GET</td><td>Ketama ring routing (160 vnodes), local-AZ replica first; misses coalesced by singleflight in-process and memcached leases fleet-wide; hot keys in a 1 s L1.</td></tr>
+    <tr><td>FR-2 PUT</td><td>Durable quorum write (W = 2) with TTL and version to the store partitioned on <code>cache_key</code>, then a versioned upsert into all 3 cache replicas (never overwrites newer data); change feed as backstop.</td></tr>
+    <tr><td>FR-3 PATCH &amp; DELETE</td><td>PATCH: CAS read-modify-write at the store (TTL revoke included) plus versioned upsert; DELETE: store tombstone plus cache deletes; change feed and suspect-and-flush keep every replica within 3 s.</td></tr>
+    <tr><td>FR-4 crash safety</td><td>3 cache replicas across AZs with failover; 3-replica quorum store with hedged reads and sub-second leader failover; leases, singleflight and a per-key origin limiter so no crash causes a thundering herd.</td></tr>
+  </table></div>
+
+  <h3>Cost awareness</h3>
+  <ul>
+    <li><b>Memcached over Redis</b> for this pure-cache job: lower per-item overhead, no persistence cost.</li>
+    <li><b>No API Gateway or Edge CDN</b>: the router does auth and limits; a CDN only helps for public, immutable values.</li>
+    <li><b>Metadata-only change events</b> (key + version, EVCache style) keep the feed tiny; the invalidators run inside the routers, not on extra machines.</li>
+    <li><b>Biggest levers</b> if the cap shrank: cache replicas 3 &rarr; 2 with a Gutter pool, fewer routers with autoscaling between waves, compressed values, committed-use discounts.</li>
+  </ul>
+
+  <h3>Ready-to-paste write-up</h3>
+  <pre><code>### Architecture
+Client -&gt; DNS -&gt; Load Balancer (AZ-sticky) -&gt; Service (9 stateless mcrouter-style cache routers, 3 AZs:
+Ketama ring 160 vnodes/node, singleflight, 1 s hot-key L1, replica failover, TTL jitter, per-key origin
+limiter, change-feed invalidator) -&gt; Cache (memcached, 2 shards x 3 replicas one per AZ, 16 GB nodes,
+32 GB per copy for the 12 GB working set; write-all, read-local-AZ; leases via meta N/W/Z)
+-&gt; NoSQL / KV backing store partitioned on cache_key (3 nodes, N=3, W=2, R=2, value + TTL + version).
+Queue / Stream: store change feed (key + version). Lock / Consensus: ring membership + suspect marks.
+
+### FR-1 GET /cache/{cache_key}
+L1 -&gt; ring -&gt; local-AZ replica `mg key v N30`. Hit: return. Miss+W: lease winner; singleflight dedupes
+in-process; quorum read (5 ms hedge); SET on all replicas with the lease. Miss+Z: retry after 2/4/8 ms.
+Fallback store reads capped at 4 per key per router.
+
+### FR-2 PUT /cache/{cache_key}
+Write value + TTL + version to the store (W=2), then versioned upsert into all 3 cache replicas
+(gets; add if absent; cas if cached version is lower; else skip), then 200. Change feed re-applies.
+
+### FR-3 PATCH &amp; DELETE /cache/{cache_key}
+PATCH: CAS read-modify-write at the store (incl. TTL revoke) + versioned upsert. DELETE: store tombstone
++ cache delete on all replicas. Change feed backstop (&lt;1 s); unreachable replica marked suspect within
+1 s and skipped, flushed before rejoin =&gt; staleness &lt; 3 s.
+
+### FR-4 Availability and no thundering herd on node crash
+Cache node crash: other-AZ replica (+2 ms), origin load unchanged. Store node crash (wave 3): quorum
+continues on 2/3, hedged reads, leader failover &lt;1 s; leases + singleflight + limiter keep misses to
+~1 store read per key.
+
+### Sizing and cost
+Baseline 24k R / 1.5k W: routers 28%, cache 36.6k ops (6%), store 6.9k replica-ops (18%).
+Viral herd 64k R / 4k W: routers 76%, cache 97.6k ops (16%), store 18.4k (49%; 58% with a node down).
+Cost (HLD Arena formula, Multi-AZ): routers small x9 $425.25; memcached small 2 shards x 16 GB
+(+$48 extra RAM) x (1 + 2 replicas) $560.70; store medium 1 shard x (1 + 2 replicas) $661.50; change
+feed small RF 3 $189; consensus small x3 $173.25; LB medium x2 $168; DNS $32.50 = $2,210.20 + egress
+$140.25 (25.5k avg RPS) = ~$2,350/month vs $3,200 cap.
+
+### Latency and availability
+p99: hit ~8 ms, miss ~17 ms, coalesced waiter &lt;= ~22 ms, write ~19 ms vs 28 ms target.
+Availability ~99.99% (LB 99.99% x quorum store 99.9997%; 3 cache replicas) vs 99.5% target.</code></pre>
+</section>
+
+
+
+<section class="chapter" id="distributed-cache--ch17" style="--hue:var(--c6)">
+  <div class="ch-head"><div class="ch-num">17</div><div class="ch-label">Interview</div><h2>Interview playbook</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>A 45-minute plan</li><li>What to draw first</li><li>Twelve likely follow-ups with model answers</li></ul></div>
+  <div class="tbl"><table>
+    <tr><th>Minutes</th><th>Do this</th></tr>
+    <tr><td>0&ndash;5</td><td>Clarify: pure cache or store? read:write? regions? consistency? SLA? data structures? (chapter 3)</td></tr>
+    <tr><td>5&ndash;10</td><td>Estimate: 100 TB, 1 KB items, 100B items, 10M ops/s; node count from memory (1,000) vs QPS (100 Redis / 10 memcached).</td></tr>
+    <tr><td>10&ndash;15</td><td>API (GET/SET/DELETE/multi-get/CAS/meta) and item layout.</td></tr>
+    <tr><td>15&ndash;25</td><td>Draw look-aside: app, proxy, shards, replicas, origin, binlog invalidation. Walk read, write (delete-on-write) and invalidation paths.</td></tr>
+    <tr><td>25&ndash;38</td><td>Deep dives: consistent hashing, hot keys and stampedes (leases, singleflight, XFetch, shadows), eviction (LRU vs W-TinyLFU).</td></tr>
+    <tr><td>38&ndash;45</td><td>Failures (Gutter, replica promotion, partitions), scaling, Memcached vs Redis, monitoring.</td></tr>
+  </table></div>
+  <p><b>Draw first:</b> app &rarr; proxy &rarr; shards on a ring, with the origin <i>beside</i> the cache (look-aside) and a dashed arrow from the database&rsquo;s binlog back to the proxy labelled DELETE. That one picture answers half the follow-ups.</p>
+  <details class="q"><summary>Why delete on write instead of updating the cache?</summary><div><p>Concurrent SETs can land out of order and cache a stale value until TTL. Deletes commute: any order leaves the key absent, and the next reader loads the truth. Leases close the remaining slow-reader race.</p></div></details>
+  <details class="q"><summary>A key expires and 500K clients miss. What happens and how do you stop it?</summary><div><p>Stampede: all hit the origin, which is overrun. Leases (one refiller fleet-wide), singleflight (one per process), XFetch early refresh, and TTL jitter.</p></div></details>
+  <details class="q"><summary>Why consistent hashing over modulo?</summary><div><p>Modulo moves ~99% of keys when going from 100 to 101 nodes; the ring moves ~1%. Every moved key is a miss.</p></div></details>
+  <details class="q"><summary>Ring, jump hash or rendezvous?</summary><div><p>Ring (Ketama, 160 vnodes) for large, changing fleets; jump hash for sequentially numbered buckets with zero memory; rendezvous for small weighted pools (O(N) lookups).</p></div></details>
+  <details class="q"><summary>Should the cache be replicated?</summary><div><p>Not for cheap-to-regenerate data (Memcached style). Yes for expensive data or when the origin cannot absorb a shard&rsquo;s misses: replicas cost 2&times; RAM. A Gutter pool is a cheaper middle ground.</p></div></details>
+  <details class="q"><summary>Memcached or Redis?</summary><div><p>Memcached for simple blobs and predictable latency; Redis for data structures, persistence and managed failover. Neither as a system of record; MemoryDB if you need Redis with durability.</p></div></details>
+  <details class="q"><summary>How do you find hot keys?</summary><div><p>Per-key sampling at the proxy, <code>redis-cli --hotkeys</code>, memcached <code>lru_crawler metadump</code>, and per-shard QPS alerts at 80% of capacity.</p></div></details>
+  <details class="q"><summary>LRU is thrashing after a nightly batch scan. Fix?</summary><div><p>Scan pollution. Use W-TinyLFU (scans stay in the small window and fail the frequency check) or make the batch job bypass the cache.</p></div></details>
+  <details class="q"><summary>How does Redis Cluster route a key?</summary><div><p>CRC16(key) mod 16384 gives the slot; each primary owns slots; a wrong node answers MOVED (update map) or ASK (one-shot during migration). Hash tags co-locate related keys.</p></div></details>
+  <details class="q"><summary>How do you replicate a cache across regions cheaply?</summary><div><p>Netflix&rsquo;s pattern: publish key + TTL metadata to Kafka; a reader fetches the value locally and ships compressed batches to a writer in the other region; SQS for retries.</p></div></details>
+  <details class="q"><summary>A cache node is down. Where do its keys go?</summary><div><p>With replicas: to the replica. Without: to a Gutter pool with short TTL, not rehashed onto survivors, which would overload them and bounce keys when the node flaps.</p></div></details>
+  <details class="q"><summary>What would you monitor?</summary><div><p>Hit rate per pool, evictions per second, memory and fragmentation, per-shard QPS and p99, hot keys, slab stats, replication lag, invalidation lag (feed to delete), and origin QPS.</p></div></details>
+  <p>Related designs: <a href="#key-value-store">key-value store</a> (the durable store behind this cache), <a href="#api-gateway">API gateway</a> (next), <a href="#rate-limiter">rate limiter</a>, <a href="#news-feed">news feed</a>, <a href="#netflix">Netflix</a> and <a href="#llm-gateway">LLM gateway</a>.</p>
+</section>
+
+
+<section class="chapter" id="distributed-cache--timeline" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">A</div><div class="ch-label">Appendix</div><h2>Sources, part by part</h2></div>
+  <p>Every source used for this page, section by section, with where each part is covered here. This lesson has no videos.</p>
+  <div class="vtools"><span>2 sources · 0 videos</span></div>
+  <div class="vids">
+
+  <details class="vdet" style="--hue:var(--c2)">
+    <summary><span class="vnum">1</span><span class="vtitle"><b>8.16 Design a Distributed Cache (Memcached / Redis Cluster)</b><small>HLD Handbook · case study · intermediate · CC BY-SA 4.0 · reading</small></span></summary>
+    <div class="vbody">
+      <p>The handbook case study: a RAM fleet between stateless apps and a slower origin. Consistent hashing (ring, jump, rendezvous, Redis slots), memcached&rsquo;s protocol and slab allocator, look-aside with delete-on-write and binlog invalidation, hot keys and stampedes (leases, singleflight, XFetch, shadow keys), eviction (LRU, LFU, W-TinyLFU, ARC), Facebook memcache and Netflix EVCache, scaling and failure modes.</p>
+      <p class="vk">Key takeaways</p>
+      <ul><li>Consistent hashing is non-negotiable; modulo hashing causes near-total miss storms</li><li>LRU is fine for most workloads; W-TinyLFU wins on large Zipfian working sets</li><li>Hot keys are the hardest real problem; have a shadow-key promotion path ready</li><li>DELETE-on-write, not SET-on-write</li><li>The client library is the part you maintain most</li><li>Redis Cluster is not a system of record</li></ul>
+      <div class="tbl"><table><tr><th>Section</th><th>What it covers</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/distributed-cache/#learning-objectives">Learning Objectives</a></td><td>Hashing choice, eviction choice, replication, stampede defences, Memcached vs Redis, estimation</td><td><a href="#distributed-cache--ch1">Ch 1</a> (and the whole page)</td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/distributed-cache/#intuition">Intuition</a></td><td>Memory, hot keys, TTL cliffs; the cache is not a database</td><td><a href="#distributed-cache--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/distributed-cache/#clarifying-questions">Clarifying Questions</a></td><td>Pure cache, 100:1, multi-region, eventual, SLA, blobs</td><td><a href="#distributed-cache--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/distributed-cache/#functional-requirements">Functional / Non-Functional Requirements</a></td><td>TTL, ring routing, eviction, optional replication, memcached protocol; 10M ops/s, 100 TB, 99.99%, 1/N rebalance, p99 &lt; 2 ms</td><td><a href="#distributed-cache--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/distributed-cache/#capacity-estimation">Capacity Estimation</a></td><td>100 TB, 1 KB, 100B items, 10K/node, RF 2 = 200 TB, 80 Mbit/s; Redis vs memcached throughput; slab overhead; fragmentation</td><td><a href="#distributed-cache--ch4">Ch 4</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/distributed-cache/#api-design">API Design</a></td><td>GET/SET/DELETE/GETS/META GET, multi-get, CAS, meta commands</td><td><a href="#distributed-cache--ch5">Ch 5</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/distributed-cache/#data-model">Data Model</a></td><td>Item struct, slab classes (1.25 factor), CRC16 slots, hash tags</td><td><a href="#distributed-cache--ch6">Ch 6</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/distributed-cache/#high-level-architecture">High-Level Architecture</a></td><td>Look-aside, proxy, replicas, write/read/invalidation paths, McSqueal</td><td><a href="#distributed-cache--ch7">Ch 7</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/distributed-cache/#consistent-hashing-and-key-distribution">Consistent hashing and key distribution</a></td><td>Modulo, Ketama 160 vnodes, jump hash, HRW, production choices</td><td><a href="#distributed-cache--ch8">Ch 8</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/distributed-cache/#hot-keys-and-cache-stampedes">Hot keys and cache stampedes</a></td><td>500K reads/s stampede, leases, singleflight, XFetch, shadow keys</td><td><a href="#distributed-cache--ch9">Ch 9</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/distributed-cache/#eviction-policies-beyond-lru">Eviction policies beyond LRU</a></td><td>LRU, LFU, W-TinyLFU, ARC, comparison table, production reality</td><td><a href="#distributed-cache--ch10">Ch 10</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/distributed-cache/#real-world-example">Real-World Example</a></td><td>Facebook memcache, Gutter, mcrouter; Netflix EVCache and cross-region replication</td><td><a href="#distributed-cache--ch11">Ch 11</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/distributed-cache/#trade-offs">Trade-offs</a></td><td>Hashing, sharding location, eviction, replication; Memcached vs Redis vs MemoryDB</td><td><a href="#distributed-cache--ch13">Ch 13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/distributed-cache/#scaling-and-failure-modes">Scaling and Failure Modes</a></td><td>10&times;/100&times;/1000&times;; node failure, partition, slab calcification</td><td><a href="#distributed-cache--ch12">Ch 12</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/distributed-cache/#common-pitfalls">Common Pitfalls</a></td><td>Seven pitfalls</td><td><a href="#distributed-cache--ch13">Ch 13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/distributed-cache/#follow-up-questions">Follow-up Questions</a></td><td>Celebrity key, schema migration, multi-key, warm-up, upgrades, gossip at 1,000 nodes</td><td><a href="#distributed-cache--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/distributed-cache/#exercise">Exercise</a></td><td>Hot-key mitigation for 500K reads/s</td><td><a href="#distributed-cache--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/distributed-cache/#key-takeaways">Key Takeaways / Further Reading</a></td><td>Six takeaways, eight readings</td><td><a href="#distributed-cache--ch1">Ch 1</a>, <a href="#distributed-cache--refs">References</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/distributed-cache/#flashcards">Flashcards</a></td><td>Ten recall questions</td><td><a href="#distributed-cache--quiz">Check yourself</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+
+  <details class="vdet" style="--hue:var(--c5)">
+    <summary><span class="vnum">2</span><span class="vtitle"><b>HLD-119 Distributed Cache Proxy &amp; Consistent Hashing Router</b><small>HLD Arena · Easy · 500 points · Caching &amp; Edge · practice problem</small></span></summary>
+    <div class="vbody">
+      <p>A practice problem graded by simulated load (7 cases, a 60-second three-wave run and a $3,200/month cost gate): build an mcrouter-style router over sharded cache pools with consistent hashing, miss coalescing, bounded-staleness invalidation and crash safety. The paid editorial was not used; the solution here is our own.</p>
+      <p class="vk">Spec items</p>
+      <div class="tbl"><table><tr><th>Item</th><th>Content</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/key-value-cache-proxy">Summary &amp; company</a></td><td>Mcrouter/Twemproxy-style router, coalescing cold misses; Cloudflare</td><td><a href="#distributed-cache--ch15">Ch 15</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/key-value-cache-proxy">Consistency model</a></td><td>Bounded eventual refresh &lt; 3 s; writes durable</td><td><a href="#distributed-cache--ch15">Ch 15</a>, <a href="#distributed-cache--ch16">Ch 16</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/key-value-cache-proxy">FR-1 &hellip; FR-4</a></td><td>GET with ring + coalescing; PUT with TTL to store; PATCH/DELETE invalidation; crash safety without herds</td><td><a href="#distributed-cache--ch16">Ch 16</a> FR table</td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/key-value-cache-proxy">Scale specs</a></td><td>Baseline 24k R / 1.5k W; burst 64k R / 4k W; 12 GB working set; Zipf on prefixes</td><td><a href="#distributed-cache--ch15">Ch 15</a>, <a href="#distributed-cache--ch16">Ch 16</a> sizing</td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/key-value-cache-proxy">SLO and budget</a></td><td>p99 &le; 28 ms, &ge; 99.5%, $3,200/month</td><td><a href="#distributed-cache--ch16">Ch 16</a> latency, availability, cost tables</td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/key-value-cache-proxy">Sample cases 1&ndash;3</a></td><td>Smoke 2,000 / 150 (p99 &le; 56 ms); baseline 24k / 1.5k (p99 &le; 28 ms); budget gate (&le; $3,200)</td><td><a href="#distributed-cache--ch15">Ch 15</a>, <a href="#distributed-cache--ch16">Ch 16</a> per-case table</td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/key-value-cache-proxy">Waves (hidden 4&ndash;7)</a></td><td>Steady lookups; viral key herd 68k; backing shard node crash</td><td><a href="#distributed-cache--ch15">Ch 15</a>, <a href="#distributed-cache--ch16">Ch 16</a> fault table</td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/key-value-cache-proxy">Hints</a></td><td>Client &rarr; LB &rarr; Service &rarr; Cache &rarr; DB; Cache RAM &ge; 12 GB; partition on cache_key, multi-AZ + sync replica</td><td><a href="#distributed-cache--ch15">Ch 15</a>, <a href="#distributed-cache--ch16">Ch 16</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+  </div>
+</section>
+
+
+<section class="chapter" id="distributed-cache--words" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">B</div><div class="ch-label">Appendix</div><h2>Word list</h2></div>
+  <dl class="glossary">
+    <dt>ARC</dt><dd>Adaptive Replacement Cache: two LRU lists plus ghost lists; self-tuning; IBM patent.</dd>
+    <dt>Cache-aside / look-aside</dt><dd>The app reads the cache, and on a miss reads the database and fills the cache.</dd>
+    <dt>CAS token</dt><dd>A per-item version; a CAS write fails if someone changed the item since you read it.</dd>
+    <dt>Change data capture</dt><dd>Turning a database&rsquo;s change log (binlog) into a stream of events.</dd>
+    <dt>Consistent hashing</dt><dd>Ring mapping where adding a node moves only ~1/N of keys.</dd>
+    <dt>Count-min sketch</dt><dd>A tiny table of counters that estimates how often each key was seen.</dd>
+    <dt>Delete-on-write</dt><dd>After writing the database, delete the cached key instead of setting it.</dd>
+    <dt>Eviction</dt><dd>Removing items because memory is full.</dd>
+    <dt>Gutter pool</dt><dd>A small idle cache pool that serves keys whose owner node is down.</dd>
+    <dt>Hash slot</dt><dd>One of Redis Cluster&rsquo;s 16,384 buckets: CRC16(key) mod 16384.</dd>
+    <dt>Hash tag</dt><dd>The part of a Redis key in braces; only it is hashed, so related keys share a slot.</dd>
+    <dt>Hit rate</dt><dd>Share of reads answered by the cache.</dd>
+    <dt>Hot key</dt><dd>One key whose traffic exceeds a single shard&rsquo;s capacity.</dd>
+    <dt>Invalidation</dt><dd>Removing or replacing a cached item because the source data changed.</dd>
+    <dt>Jump hash</dt><dd>Zero-memory consistent hash for buckets numbered 0&hellip;N&minus;1.</dd>
+    <dt>Ketama</dt><dd>A ring consistent-hashing scheme with 160 vnodes per server and MD5.</dd>
+    <dt>L1 cache</dt><dd>A small in-process cache in each app or router, with a very short TTL.</dd>
+    <dt>Lease</dt><dd>Permission token from the cache to the first misser to refill a key; others wait.</dd>
+    <dt>LRU / LFU</dt><dd>Evict least recently / least frequently used.</dd>
+    <dt>mcrouter / Twemproxy</dt><dd>Proxies that route cache requests to the right node.</dd>
+    <dt>MOVED / ASK</dt><dd>Redis Cluster redirects: slot moved permanently / ask once during migration.</dd>
+    <dt>Origin</dt><dd>The database or service behind the cache: the source of truth.</dd>
+    <dt>Rendezvous hashing (HRW)</dt><dd>Pick the node with the highest hash(key, node) score.</dd>
+    <dt>Shadow keys</dt><dd>Copies of a hot key under several names so they land on several shards.</dd>
+    <dt>Singleflight</dt><dd>In-process coalescing: concurrent requests for one key share one load.</dd>
+    <dt>Slab allocator / calcification</dt><dd>Memcached&rsquo;s fixed-size chunk classes / memory stuck in the wrong class after a workload shift.</dd>
+    <dt>Stampede (thundering herd)</dt><dd>Many simultaneous misses of one key hitting the origin.</dd>
+    <dt>TTL / jitter</dt><dd>Time-to-live / a small random change to TTLs so keys do not expire together.</dd>
+    <dt>Versioned upsert</dt><dd>Write to the cache only if the cached version is older than yours.</dd>
+    <dt>W-TinyLFU</dt><dd>Small LRU window + frequency filter + segmented LRU main area.</dd>
+    <dt>XFetch</dt><dd>Probabilistic early refresh before expiry.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="distributed-cache--quiz" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">C</div><div class="ch-label">Appendix</div><h2>Check yourself</h2></div>
+  <details class="q"><summary>Why does consistent hashing move only about 1/N of keys when a node is added?</summary><div><p>Each key belongs to the next node clockwise. A new node only takes the keys between itself and its predecessor, about 1/N of the space.</p></div></details>
+  <details class="q"><summary>Adding one node to 100 with modulo hashing: what share of keys move?</summary><div><p>A key stays only if hash mod 100 equals hash mod 101, about 1 in 101. So ~99% move.</p></div></details>
+  <details class="q"><summary>Lease vs singleflight?</summary><div><p>A lease is server-side: the cache lets one caller refill and tells others to retry, protecting the origin fleet-wide. Singleflight is client-side: one process merges its own concurrent calls.</p></div></details>
+  <details class="q"><summary>Why DELETE-on-write instead of SET-on-write?</summary><div><p>Concurrent SETs can arrive out of order and cache stale data. Deletes commute: any order leaves the key empty and the next reader loads fresh data.</p></div></details>
+  <details class="q"><summary>What is slab calcification?</summary><div><p>Memory is pinned to size classes; when item sizes shift, one class starves while others hold unusable memory. Fix: <code>slabs automove 1</code> or restarts.</p></div></details>
+  <details class="q"><summary>What happens when a Redis Cluster node gets a key it does not own?</summary><div><p>It replies <code>-MOVED &lt;slot&gt; &lt;node&gt;</code>; the client updates its map and retries. During live resharding it replies <code>-ASK</code>, a one-shot redirect.</p></div></details>
+  <details class="q"><summary>Why can Redis Cluster lose acknowledged writes?</summary><div><p>Replication is asynchronous: the primary acks before the replica has the write. If the primary dies, the promoted replica lacks it. <code>WAIT</code> can force sync behaviour at a latency cost.</p></div></details>
+  <details class="q"><summary>Why does W-TinyLFU beat LRU on scans?</summary><div><p>New items enter a tiny LRU window and must beat the main area&rsquo;s victim on frequency (count-min sketch) to stay; scanned keys have low frequency, so the working set survives.</p></div></details>
+  <details class="q"><summary>How does EVCache replicate across regions without flooding Kafka?</summary><div><p>It sends only metadata (key, TTL, timestamp); a reader fetches the value locally and ships compressed batches to a writer in the other region over REST.</p></div></details>
+  <details class="q"><summary>With XFetch, delta = 0.1 s and beta = 1, what share of readers refresh when 1 s of TTL is left?</summary><div><p>Those with &minus;0.1 &times; ln(r) &ge; 1, i.e. r &le; e<sup>&minus;10</sup> &asymp; 0.0045%. At 500K reads/s that is ~23 per second.</p></div></details>
+  <details class="q"><summary>When does rendezvous hashing become impractical?</summary><div><p>It scores every node per lookup (O(N)); beyond ~1,000 nodes the CPU cost is noticeable. Use a ring (O(log V)) or jump hash (O(ln N)).</p></div></details>
+  <details class="q"><summary>100 TB at 100 GB per node vs 10M ops/s at 100K per Redis node: how many nodes?</summary><div><p>Memory needs 1,000; throughput needs 100. Memory binds, so 1,000 (plus ~20% for fragmentation).</p></div></details>
+  <details class="q"><summary>In the HLD-119 design, why is a versioned upsert safe where a plain SET is not?</summary><div><p>It never replaces a cached value with an older version, and any concurrent change alters the CAS token and forces a re-check, so racing writers cannot leave the older value behind.</p></div></details>
+</section>
+
+
+<section class="chapter" id="distributed-cache--refs" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">D</div><div class="ch-label">Appendix</div><h2>References</h2></div>
+  <ol class="refs">
+    <li><a href="https://hld.handbook.academy/curriculum/case-studies/distributed-cache/">8.16 Design a Distributed Cache (Memcached / Redis Cluster)</a><small>HLD Handbook · case study · CC BY-SA 4.0 · main source of chapters 1&ndash;14</small></li>
+    <li><a href="https://www.hldarena.com/problems/key-value-cache-proxy">HLD-119 Distributed Cache Proxy &amp; Consistent Hashing Router</a><small>HLD Arena · practice problem spec · chapters 15&ndash;16</small></li>
+    <li><a href="https://www.usenix.org/conference/nsdi13/technical-sessions/presentation/nishtala">Scaling Memcache at Facebook</a><small>Nishtala et al. · NSDI 2013 · cited by 8.16</small></li>
+    <li><a href="https://pdos.csail.mit.edu/6.5840/notes/l-memcached.txt">MIT 6.5840 notes on Scaling Memcache at Facebook</a><small>MIT · cited by 8.16</small></li>
+    <li><a href="https://www.infoq.com/articles/netflix-global-cache/">Building a Global Caching System at Netflix</a><small>Rangarajan and Karumanchi · InfoQ 2024 · cited by 8.16</small></li>
+    <li><a href="https://web.archive.org/web/20240126/http://techblog.netflix.com/2016/03/caching-for-global-netflix.html">Caching for a Global Netflix</a><small>Netflix TechBlog 2016 (archived) · cited by 8.16</small></li>
+    <li><a href="https://redis.io/docs/latest/develop/reference/eviction/">Redis: Key eviction policies</a><small>Redis docs · cited by 8.16</small></li>
+    <li><a href="https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/">Redis Cluster specification</a><small>Redis docs · slots, MOVED/ASK, failover · cited by 8.16</small></li>
+    <li><a href="https://github.com/memcached/memcached/wiki/UserInternals">Memcached: slab allocator and LRU internals</a><small>Memcached wiki · cited by 8.16</small></li>
+    <li><a href="https://github.com/memcached/memcached/blob/master/doc/protocol.txt">Memcached protocol reference (incl. meta commands)</a><small>Memcached · cited by 8.16</small></li>
+    <li><a href="https://github.com/facebook/mcrouter">mcrouter</a><small>Facebook · GitHub · cited by 8.16</small></li>
+    <li><a href="https://github.com/twitter/twemproxy">Twemproxy</a><small>Twitter · GitHub · cited by 8.16</small></li>
+    <li><a href="https://pelikan.io/blog/why-pelikan/">Why Pelikan</a><small>Yao Yue · 2019 · cited by 8.16</small></li>
+    <li><a href="https://tom-e-white.com/2007/11/consistent-hashing.html">A Brief History of Consistent Hashing</a><small>Tom White · 2007 · Ketama · cited by 8.16</small></li>
+    <li><a href="https://doi.org/10.1145/258533.258660">Consistent Hashing and Random Trees</a><small>Karger et al. · STOC 1997 · cited by 8.16</small></li>
+    <li><a href="https://arxiv.org/abs/1406.2294">A Fast, Minimal Memory, Consistent Hash Algorithm</a><small>Lamping and Veach · 2014 · cited by 8.16</small></li>
+    <li><a href="https://en.wikipedia.org/wiki/Rendezvous_hashing">Rendezvous hashing</a><small>Wikipedia · cited by 8.16</small></li>
+    <li><a href="https://github.com/golang/groupcache/blob/master/singleflight/singleflight.go">groupcache singleflight source</a><small>Go · cited by 8.16</small></li>
+    <li><a href="https://cseweb.ucsd.edu/~avattani/papers/cache_stampede.pdf">Optimal Probabilistic Cache Stampede Prevention</a><small>Vattani, Chierichetti, Lowenstein · PVLDB 2015 · cited by 8.16</small></li>
+    <li><a href="https://github.com/ben-manes/caffeine/wiki/Efficiency">Caffeine: Efficiency wiki</a><small>Ben Manes · cited by 8.16</small></li>
+    <li><a href="https://arxiv.org/abs/1512.00727">TinyLFU: A Highly Efficient Cache Admission Policy</a><small>Einziger, Friedman, Manes · 2015 · cited by 8.16</small></li>
+    <li><a href="https://docs.aws.amazon.com/memorydb/latest/devguide/what-is-memorydb.html">What is MemoryDB</a><small>AWS docs · cited by 8.16</small></li>
+    <li><a href="https://jazco.dev/2023/09/28/request-coalescing/">Solving Thundering Herds with Request Coalescing in Go</a><small>Jaz Volpert · cited by 8.16</small></li>
+  </ol>
+</section>
+<p class="origin">Notes made from the HLD Handbook case study 8.16 (CC BY-SA 4.0) and the HLD Arena problem HLD-119, written for complete beginners. The HLD Arena solution is our own, not the official editorial. All credit for the original material goes to its authors.</p>
+</main>
+</html>

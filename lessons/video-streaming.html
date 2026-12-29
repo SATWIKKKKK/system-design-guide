@@ -1,0 +1,1332 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Design a video platform (YouTube)</title>
+<!-- Loaded into ../index.html. Adapted from https://coderraj07.github.io/system-design-notes/media/video-streaming.html by coderraj07, CC BY-SA 4.0 -->
+<main>
+
+
+<section class="chapter" id="video-streaming--ch1" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">01</div><div class="ch-label">The problem</div><h2>What a video platform does, and why it is hard</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The product in one paragraph: creators, viewers, uploads, playback</li><li>Why &ldquo;put the MP4 in storage and share the link&rdquo; breaks at scale</li><li>The one idea that shapes the whole design: write once, read millions of times</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/video-streaming/#intuition">Read · HLD 8.10 Intuition</a></div>
+
+  <p>YouTube, TikTok and Twitch all do the same basic job. A <b>creator</b> records a video and uploads it. The platform stores it, prepares it, and lets <b>viewers</b> anywhere in the world press play. Twitch adds <b>live streaming</b>: the creator&rsquo;s camera feed reaches viewers a few seconds later.</p>
+  <p>The simplest version is tiny. You upload an MP4 file to cloud storage and hand out its link. For ten friends on fast home internet this works. The handbook explains why it collapses at ten million users on mixed networks. There are three reasons.</p>
+  <ol class="steps">
+    <li><b>Networks differ.</b> A 4K video at 60 megabits per second (Mbps) sent to a phone on a 4 Mbps connection either buffers forever or wastes 90% of the bytes. 60 Mbps needed &divide; 4 Mbps available = 15 times too much. You need the same video in several sizes.</li>
+    <li><b>Preparing video is slow.</b> Converting a 10-minute video into 7 sizes takes more than 30 minutes of computer time (CPU-minutes). YouTube receives 500 hours of video every minute. That is 500 &times; 60 = 30,000 minutes of video per minute, and at about 7 CPU-minutes per video-minute it means 30,000 &times; 7 = 210,000 CPU-minutes of work arriving every minute. One computer cannot do it; you need thousands working in parallel.</li>
+    <li><b>Watching is enormous.</b> People watch about a billion hours a day. Sending all of that from one data centre would need petabits per second of outgoing traffic. You need copies of the video close to every viewer.</li>
+  </ol>
+  <div class="story"><p>Think of a bakery that supplies a whole country. It does not bake one huge cake and let every customer drive to the factory for a slice. It bakes once, cuts the cake into slices of different sizes (a child&rsquo;s slice, a normal slice, a party slice), and ships boxes to corner shops in every town. Customers pick a slice at the shop nearest home. Baking is expensive but happens once; picking up a slice is cheap and happens millions of times. A video platform is that bakery: <b>transcoding</b> is the baking and slicing, the <b>CDN</b> is the corner shops, and <b>adaptive bitrate</b> is the customer choosing the slice that fits.</p></div>
+  <p>The handbook calls out the insight that unlocks the design: <b>video is write-once, read-millions</b>. YouTube takes in about 500 hours a minute but serves about a billion hours a day, a <b>read:write ratio</b> of roughly 100,000 to 1. So every dollar spent at upload time (encoding, packaging, copying to caches) saves thousands of dollars at view time. Almost every later decision follows from that.</p>
+  <div class="note key"><span class="k">Remember this</span><p>A video platform is four loosely joined pipelines that share one <b>video ID</b>: <b>ingest</b> (receive the upload), <b>transcode</b> (make many versions), <b>package</b> (cut them into small HTTP files with a playlist) and <b>deliver</b> (serve those files from caches near the viewer). Pay a big one-time cost at upload so that every view is a cheap cache hit.</p></div>
+  <p>This page links to the foundations whenever a building block appears. If a word is new, the next chapter defines it. Related lessons: <a href="#netflix">Design Netflix</a> (licensed catalogue, its own CDN), <a href="#photo-sharing">photo sharing</a> (the same upload-then-CDN idea for images), <a href="#live-comments">live comments</a> and <a href="#video-conferencing">video conferencing</a> (sub-second live video).</p>
+</section>
+
+
+<section class="chapter" id="video-streaming--ch2" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">02</div><div class="ch-label">Vocabulary</div><h2>Words you need first</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The video words: codec, bitrate, rendition, segment, manifest, GOP, keyframe</li><li>The delivery words: CDN, edge, origin, origin shield, ISP cache</li><li>The plumbing words: object store, queue, metadata database, idempotency</li></ul></div>
+  <p>Read this once quickly. Every word comes back later with numbers and pictures.</p>
+  <h3>Video words</h3>
+  <dl class="glossary">
+    <dt>Codec</dt><dd>The method used to squeeze video into fewer bytes and unsqueeze it for playback. <b>H.264</b> plays everywhere. <b>VP9</b> saves bandwidth. <b>AV1</b> saves even more (about 20&ndash;30% fewer bits than VP9 at the same quality) but costs much more computer time to encode.</dd>
+    <dt>Bitrate</dt><dd>How many bits per second the video needs, e.g. 3 Mbps. Higher bitrate means better picture and more bytes to send.</dd>
+    <dt>Resolution</dt><dd>Picture size: 360p, 720p, 1080p, 4K (2160p). The number is the picture height in pixels.</dd>
+    <dt>Transcoding</dt><dd>Converting the uploaded original into other codecs, resolutions and bitrates. Also called <b>encoding</b>.</dd>
+    <dt>Rendition</dt><dd>One prepared version of a video, e.g. &ldquo;720p, H.264, 2.8 Mbps&rdquo;.</dd>
+    <dt>ABR ladder</dt><dd>The full set of renditions for a video, from smallest to largest, like rungs of a ladder. <b>ABR</b> means <b>adaptive bitrate</b>: the player climbs up or down the ladder as the network changes.</dd>
+    <dt>Segment</dt><dd>A short piece of a rendition, usually 2&ndash;10 seconds, stored as its own small file. Players download video one segment at a time over plain HTTP.</dd>
+    <dt>Manifest / playlist</dt><dd>A small text file listing the renditions and their segment URLs. HLS uses <code>.m3u8</code> files, DASH uses an XML <code>.mpd</code> file.</dd>
+    <dt>Keyframe and GOP</dt><dd>A <b>keyframe</b> is a complete picture; frames after it only store changes. A <b>GOP</b> (group of pictures) is one keyframe plus the change-frames until the next keyframe. A player can only start or switch renditions cleanly at a keyframe.</dd>
+    <dt>HLS, DASH, CMAF</dt><dd>Three standard formats for streaming segments over HTTP. <b>CMAF</b> is one segment format that both HLS and DASH players can read.</dd>
+    <dt>VOD vs live</dt><dd><b>VOD</b> (video on demand) is a finished, uploaded video. <b>Live</b> is encoded and delivered while it is being recorded.</dd>
+  </dl>
+  <h3>Delivery and plumbing words</h3>
+  <dl class="glossary">
+    <dt>CDN</dt><dd>A content delivery network: many cache servers around the world that keep copies of files close to users. See <a href="#blocks-traffic">Building blocks 1: CDNs and caching</a>.</dd>
+    <dt>Edge / PoP</dt><dd>A <b>point of presence</b>: a CDN site in a city. &ldquo;Edge&rdquo; means the cache nearest the viewer.</dd>
+    <dt>Origin</dt><dd>The real, complete copy of every file (in our case, object storage). Caches fetch from it on a miss.</dd>
+    <dt>Origin shield</dt><dd>A middle cache layer between many edges and the origin. It merges duplicate requests so the origin is asked once.</dd>
+    <dt>ISP cache</dt><dd>A cache server placed inside an internet provider&rsquo;s own network, e.g. <b>Google Global Cache</b> (GGC). Bytes never leave the provider.</dd>
+    <dt>Cache hit rate</dt><dd>The share of requests a cache answers without asking the layer behind it. 95% hit rate means 5 in 100 requests go further back. See <a href="#blocks-traffic">caching</a>.</dd>
+    <dt>Object store</dt><dd>Storage for big files (&ldquo;objects&rdquo;) addressed by a key, such as Amazon S3 or Google&rsquo;s Colossus. Very durable, cheap per byte. See <a href="#blocks-async">blob storage</a>.</dd>
+    <dt>Message queue</dt><dd>A buffer where one service drops jobs and workers pick them up later, e.g. Kafka. It lets slow work happen in the background. See <a href="#blocks-async">queues and streams</a> and <a href="#message-queue">Design a message queue</a>.</dd>
+    <dt>Metadata database</dt><dd>The database of facts about each video: title, owner, status, which renditions exist. Not the video bytes. See <a href="#blocks-data">SQL vs NoSQL and sharding</a>.</dd>
+    <dt>Load balancer</dt><dd>A server that spreads incoming requests across many copies of a service. See <a href="#blocks-traffic">load balancers</a>.</dd>
+    <dt>Idempotent</dt><dd>Doing an operation twice has the same effect as doing it once. Essential for retries. See <a href="#blocks-async">idempotency</a>.</dd>
+    <dt>p99 latency</dt><dd>99% of requests finish faster than this time. See <a href="#numbers-and-estimation">numbers and latency</a>.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="video-streaming--ch3" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">03</div><div class="ch-label">Scope</div><h2>Requirements: what we build and what we skip</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The clarifying questions to ask first, with the handbook&rsquo;s assumed answers</li><li>Functional requirements (what the system does) from the handbook and HLD Arena</li><li>Non-functional requirements (how well) with real targets, and what is out of scope</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/video-streaming/#requirements">Read · HLD 8.10 Requirements</a></div>
+  <p>In an interview, never start drawing boxes. First ask questions that change the design. The method is in <a href="#how-to-approach">How to approach a design question</a>. Here are the handbook&rsquo;s questions and the answers it assumes.</p>
+  <div class="tbl"><table>
+    <tr><th>Question</th><th>Assumed answer</th><th>Why it matters</th></tr>
+    <tr><td>User-generated (UGC) or a licensed catalogue like Netflix?</td><td>UGC: unlimited uploads from anyone</td><td>Unlimited uploads means a huge long tail of videos nobody watches; licensed catalogues are covered in <a href="#netflix">Design Netflix</a></td></tr>
+    <tr><td>Upload volume?</td><td>500+ hours per minute (YouTube scale)</td><td>Sizes the transcode fleet and storage</td></tr>
+    <tr><td>Video start time target?</td><td>p99 under 200 ms for cached content; cold content may take seconds</td><td>Forces caching near viewers</td></tr>
+    <tr><td>Live streaming?</td><td>Yes: standard (15&ndash;30 s delay) and low-latency (2&ndash;8 s, often 2&ndash;5 s)</td><td>Adds a real-time path</td></tr>
+    <tr><td>Which codecs?</td><td>H.264 for compatibility, VP9 for savings, AV1 (mainstream since about 2024; over 75% of YouTube&rsquo;s library, about 30% of Netflix streams)</td><td>Multiplies the number of renditions</td></tr>
+    <tr><td>Geography?</td><td>Global, 200+ countries, ISP caches where possible</td><td>Shapes the CDN design</td></tr>
+  </table></div>
+  <h3>Functional requirements</h3>
+  <ul>
+    <li><b>Upload</b>: creators upload with a <b>resumable</b> HTTP upload that survives network drops mid-upload.</li>
+    <li><b>Transcode</b>: each upload becomes a multi-resolution, multi-codec ABR ladder.</li>
+    <li><b>Watch</b>: viewers stream with adaptive bitrate that follows their network.</li>
+    <li><b>Live</b>: live creators push RTMP or SRT streams that are transcoded and delivered in real time.</li>
+    <li><b>Manage</b>: creators edit title, description, thumbnails and see analytics.</li>
+  </ul>
+  <p>The HLD Arena problem <a href="#video-streaming--ch16">HLD-213</a> zooms into the <b>transcode control plane</b> and adds four sharper requirements: register uploaded raw chunks and enqueue 360p/720p/1080p/4K jobs (FR-1); a status endpoint the creator studio polls (FR-2); delete or expire jobs (FR-3); and completion changes must be visible immediately after they happen (<b>read-after-write</b>) and survive a database crash (FR-4). Its consistency model adds: <b>zero lost queued transcode tasks</b>.</p>
+  <h3>Non-functional requirements</h3>
+  <div class="tbl"><table>
+    <tr><th>Quality</th><th>Target</th><th>Plain meaning</th></tr>
+    <tr><td>Upload volume</td><td>500+ hours/min (~30,000 video-minutes per minute)</td><td>The ceiling we design for</td></tr>
+    <tr><td>Daily watch time</td><td>~1 billion hours/day</td><td>Sizes the CDN</td></tr>
+    <tr><td>Monthly active users</td><td>~2.58 billion (2025&ndash;2026; has ranged 2.5&ndash;2.7 B)</td><td>Sizes metadata reads</td></tr>
+    <tr><td>Video start latency</td><td>p99 &lt; 200 ms on cached content</td><td>Press play, picture appears</td></tr>
+    <tr><td>Edge hit rate</td><td>95%+ of segment requests never reach origin</td><td>Caches do almost all the work</td></tr>
+    <tr><td>Live latency</td><td>standard 15&ndash;30 s; low-latency 2&ndash;8 s</td><td>Delay from camera to screen</td></tr>
+    <tr><td>Availability</td><td>99.99% read path, 99.9% write path</td><td>Playback may be down ~4.3 min a month; uploads ~43 min (30 days &times; 1,440 min = 43,200 min; 0.01% = 4.3 min, 0.1% = 43 min)</td></tr>
+  </table></div>
+  <p>Notice the two availability numbers differ. Watching matters more than uploading: a creator can retry an upload, but a broken player loses a viewer. That lets us keep the write path simpler.</p>
+  <h3>Out of scope</h3>
+  <p>Recommendations (see <a href="#recommendation-system">Design a recommendation system</a>), comments (see <a href="#live-comments">live comments</a>), search, monetisation details and copyright matching. We mention DRM and ad insertion briefly in <a href="#video-streaming--ch13">chapter 13</a> because interviewers like them as follow-ups.</p>
+</section>
+
+
+<section class="chapter" id="video-streaming--ch4" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">04</div><div class="ch-label">Estimates</div><h2>Back-of-the-envelope numbers, worked</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Upload rate, transcode jobs and compute</li><li>Storage per day and per year</li><li>Watch traffic: concurrent viewers, segment requests per second, egress bandwidth</li><li>Metadata reads and a cache size</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/video-streaming/#capacity-estimation">Read · HLD 8.10 Capacity Estimation</a></div>
+  <p>Estimates tell you which part of the system is big. You round hard and say every assumption out loud. The rules are in <a href="#numbers-and-estimation">Numbers, latency and estimation</a>. First, the handbook&rsquo;s table:</p>
+  <div class="tbl"><table>
+    <tr><th>Metric</th><th>Value</th><th>How it is derived</th></tr>
+    <tr><td>Upload rate</td><td>500 hrs/min</td><td>YouTube&rsquo;s public figure</td></tr>
+    <tr><td>Upload QPS</td><td>~50 uploads/s</td><td>500 hrs/min &divide; average 10 min per video</td></tr>
+    <tr><td>Transcode jobs/min</td><td>500</td><td>1 job per uploaded video (as the handbook counts it)</td></tr>
+    <tr><td>Renditions per video</td><td>15&ndash;20</td><td>7 resolutions &times; 2&ndash;3 codecs</td></tr>
+    <tr><td>Storage per day (derivatives)</td><td>~1 PB</td><td>500 hrs/min &times; 1,440 min &times; 3&ndash;5&times; ladder multiplier</td></tr>
+    <tr><td>Daily watch hours</td><td>1 B hours</td><td>YouTube&rsquo;s public figure</td></tr>
+    <tr><td>Peak segment QPS</td><td>~50 M</td><td>1 B hrs/day &divide; 86,400 &times; segments/hr &times; peak multiplier</td></tr>
+    <tr><td>Egress bandwidth</td><td>~100 Tbps peak</td><td>1 B hrs &times; average 3 Mbps &divide; 86,400 s</td></tr>
+  </table></div>
+  <p>Now let us redo each line slowly, so you can do it on a whiteboard.</p>
+  <h3>Uploads and transcode work</h3>
+  <ol class="steps">
+    <li><b>Video-minutes per minute.</b> 500 hours &times; 60 = 30,000 minutes of new video every minute.</li>
+    <li><b>Uploads per second.</b> If the average video is 10 minutes (assumed), 30,000 &divide; 10 = 3,000 videos per minute, and 3,000 &divide; 60 = <b>50 uploads per second</b>. At a 2&times; daily peak (assumed), 100 per second. Tiny for an API, but each upload is heavy.</li>
+    <li><b>Encode passes.</b> 7 resolutions &times; 3 codecs = 21 encodes per video. 3,000 videos/min &times; 21 = 63,000 encode passes started every minute. (The handbook counts one &ldquo;job&rdquo; per video, then splits it into these passes.)</li>
+    <li><b>Compute.</b> The handbook&rsquo;s figure: about 7 CPU-minutes per minute of video for a 7-rendition ladder, so 30,000 &times; 7 = <b>210,000 CPU-minutes every minute</b>. That means about 210,000 CPU cores busy all the time just to keep up. With custom chips that are 20&ndash;33&times; more efficient (<a href="#video-streaming--ch8">chapter 8</a>), that falls to 210,000 &divide; 33 &asymp; 6,400 to 210,000 &divide; 20 = 10,500 core-equivalents.</li>
+  </ol>
+  <h3>Storage</h3>
+  <ol class="steps">
+    <li><b>Hours per day.</b> 500 hrs/min &times; 1,440 min/day = 720,000 hours of new video every day.</li>
+    <li><b>Bytes per stored hour.</b> The handbook&rsquo;s ~1 PB/day of derivatives means 1,000,000 GB &divide; 720,000 h &asymp; <b>1.4 GB per hour of video</b> across the whole ladder. Check it: 1.4 GB &times; 8 bits = 11.2 gigabits; &divide; 3,600 s &asymp; 3.1 Mbps of total ladder bitrate. That is plausible because most uploads are short phone videos in 720p/1080p, and the VP9/AV1 rungs are small.</li>
+    <li><b>Per year.</b> 1 PB &times; 365 = <b>~365 PB of derivatives per year</b>, plus the originals. This is why the handbook insists on tiering cold videos to cheaper storage (<a href="#video-streaming--ch14">chapter 14</a>).</li>
+  </ol>
+  <h3>Watching: viewers, requests, bandwidth</h3>
+  <ol class="steps">
+    <li><b>Average concurrent viewers.</b> 1 billion watch-hours a day spread over 24 hours: 1,000,000,000 &divide; 24 &asymp; <b>41.7 million people watching at any moment</b>, on average.</li>
+    <li><b>Egress.</b> At an average 3 Mbps per viewer: 41.7 M &times; 3 Mbps &asymp; 125 Tbps (terabits per second) on average. The handbook writes the same formula (1 B hrs &times; 3 Mbps &divide; 86,400 s, with hours turned into seconds) and rounds to &ldquo;~100 Tbps&rdquo;. Strictly that formula gives an average of ~125 Tbps; the evening peak is higher again (1.5&ndash;2&times;, assumed). Either way: no single data centre can send this.</li>
+    <li><b>Segment requests per second.</b> With 4-second segments (assumed), each viewer fetches one file every 4 s. 41.7 M &divide; 4 &asymp; 10.4 M requests per second on average. Times a peak factor of about 5, or 2-second segments with a 2.5&times; peak, gives the handbook&rsquo;s <b>~50 M per second</b> at peak.</li>
+    <li><b>What reaches origin.</b> At a 95% edge hit rate, 5% of 10.4 M = 520,000 requests/s reach the shield layer; at 99% before origin, only 1% = ~104,000 requests/s reach object storage. Caching turns an impossible load into a large but normal one.</li>
+  </ol>
+  <h3>Metadata reads and cache size</h3>
+  <ol class="steps">
+    <li><b>Reads.</b> Every play needs the video&rsquo;s metadata (title, status, manifest URL). If there are 5 billion plays a day (assumed), that is 5,000,000,000 &divide; 86,400 &asymp; 58,000 reads/s, about 175,000/s at a 3&times; peak.</li>
+    <li><b>Rows.</b> 3,000 videos/min &times; 1,440 = 4.3 M new videos/day, &times; 365 &asymp; 1.6 billion per year. At ~1 KB per row (assumed), that is 1.6 TB of metadata per year: small enough for a sharded SQL database.</li>
+    <li><b>Cache.</b> The top 10% of videos get most views. 10% of 1.6 billion = 160 M rows &times; 1 KB = 160 GB. That fits in a modest Redis cluster (for example 4 nodes with 64 GB each, leaving headroom). See <a href="#distributed-cache">Design a distributed cache</a>.</li>
+  </ol>
+  <div class="note key"><span class="k">Ratios to say out loud</span><ul><li><b>Read:write</b> ~100,000:1. Billions of views per upload batch.</li><li><b>Cache hit target</b>: 95% at ISP/edge, 99% before origin.</li><li><b>Hot storage</b>: the top 10% of videos by views; the bottom 50% are rarely watched at all.</li></ul></div>
+</section>
+
+
+<section class="chapter" id="video-streaming--ch5" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">05</div><div class="ch-label">API</div><h2>API design: resumable upload, manifests, segments, live</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The tus resumable upload protocol: POST, PATCH, HEAD</li><li>The playback API: one manifest, many segments, all plain HTTP</li><li>Creating a live stream and getting a stream key</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/video-streaming/#api-design">Read · HLD 8.10 API Design</a><a class="watch" href="https://tus.io/protocols/resumable-upload/1-0-x">Read · tus protocol 1.0</a></div>
+  <p>A 2 GB upload over hotel Wi-Fi will drop at some point. If the upload must restart from byte zero, it may never finish. The handbook uses the open <b>tus</b> resumable upload protocol: create an upload, send bytes, and after a drop ask the server &ldquo;how much did you get?&rdquo; and continue from there.</p>
+  <div class="story"><p>Moving house with a van that can break down. You number every box. If the van breaks halfway, you phone the new house and ask &ldquo;which box number did you last receive?&rdquo;. Then you send the next van starting from the next box, not from box one.</p></div>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Creates an upload of a known size and returns the URL to send bytes to, plus the new video&rsquo;s ID.</p>
+    <div class="code"><pre><code>POST /v1/uploads
+Tus-Resumable: 1.0.0
+Upload-Length: 2147483648
+
+201 Created
+{ "upload_url": "/v1/uploads/u_91f2", "video_id": "abc123" }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>POST /v1/uploads</dt><dd>&ldquo;I want to upload something&rdquo;; creates the upload resource</dd>
+      <dt>Tus-Resumable: 1.0.0</dt><dd>says which tus protocol version the client speaks</dd>
+      <dt>Upload-Length</dt><dd>total bytes the file will have (here 2 GiB)</dd>
+      <dt>video_id</dt><dd>the one ID all four pipelines share from now on</dd>
+    </dl>
+    <p class="result"><b>So:</b> the server has reserved a place for the file. No video bytes have moved yet.</p>
+  </div>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Sends (or resends) bytes starting at a given offset; then asks how many bytes arrived after a drop.</p>
+    <div class="code"><pre><code>PATCH /v1/uploads/u_91f2
+Upload-Offset: 1073741824
+Content-Type: application/offset+octet-stream
+[remaining bytes...]
+
+204 No Content
+Upload-Offset: 2147483648
+
+HEAD /v1/uploads/u_91f2
+200 OK
+Upload-Offset: 1073741824</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>PATCH</dt><dd>appends bytes to the upload</dd>
+      <dt>Upload-Offset</dt><dd>the byte position this chunk starts at; must equal what the server already holds</dd>
+      <dt>application/offset+octet-stream</dt><dd>the content type tus requires for raw bytes</dd>
+      <dt>HEAD</dt><dd>after a drop: &ldquo;how many bytes do you have?&rdquo; The client resumes from that number</dd>
+      <dt>409 Conflict</dt><dd>returned if the client&rsquo;s offset does not match the server&rsquo;s, so no byte is written twice or skipped</dd>
+    </dl>
+    <p class="result"><b>So:</b> a drop at 1 GB costs only a HEAD request; the next PATCH continues from byte 1,073,741,824.</p>
+  </div>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Playback: the player fetches one manifest, then many small segments, all over plain HTTP so any CDN can cache them.</p>
+    <div class="code"><pre><code>GET /v1/videos/abc123/manifest.m3u8
+200 OK  (HLS master playlist listing each variant stream)
+
+GET /v1/videos/abc123/segments/720p/42.m4s
+200 OK  (fMP4 segment bytes, served from the CDN)</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>manifest.m3u8</dt><dd>the master playlist: which renditions exist and where their segment lists are (<a href="#video-streaming--ch9">chapter 9</a> shows one)</dd>
+      <dt>segments/720p/42.m4s</dt><dd>segment number 42 of the 720p rendition; <code>.m4s</code> is a fragmented MP4 piece</dd>
+      <dt>served from the CDN</dt><dd>these URLs never change once created, so caches can keep them for a long time</dd>
+    </dl>
+    <p class="result"><b>So:</b> playback is just a series of cacheable GETs. No special streaming server is needed.</p>
+  </div>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Creates a live stream and returns the key and address the creator&rsquo;s encoder (e.g. OBS) pushes to.</p>
+    <div class="code"><pre><code>POST /v1/live/streams
+{ "title": "Friday Q&amp;A", "latency_mode": "low" }
+
+201 Created
+{ "stream_key": "live_7Hq...", "rtmp_url": "rtmp://ingest.example.com/live" }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>latency_mode</dt><dd><code>"low"</code> (LL-HLS, 2&ndash;8 s) or <code>"standard"</code> (15&ndash;30 s)</dd>
+      <dt>stream_key</dt><dd>a secret that proves the pushing encoder belongs to this creator</dd>
+      <dt>rtmp_url</dt><dd>the ingest address; DNS sends the encoder to a nearby ingest PoP</dd>
+    </dl>
+    <p class="result"><b>So:</b> the creator pastes two values into OBS and presses &ldquo;Start streaming&rdquo;.</p>
+  </div>
+  <p>Two more endpoints a real system needs: <code>PATCH /v1/videos/{id}</code> for title and description, and <code>GET /v1/videos/{id}</code> returning metadata and <code>status</code> (<code>uploading</code>, <code>processing</code>, <code>playable</code>, <code>failed</code>) so the creator&rsquo;s page can show progress. The Arena problem in <a href="#video-streaming--ch16">chapter 16</a> designs that status endpoint carefully.</p>
+</section>
+
+
+<section class="chapter" id="video-streaming--ch6" style="--hue:var(--c6)">
+  <div class="ch-head"><div class="ch-num">06</div><div class="ch-label">Data</div><h2>Data model: metadata in SQL, bytes in object storage</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The two tables: <code>videos</code> and <code>renditions</code></li><li>Why PostgreSQL sharded by <code>video_id</code>, and which index the creator page needs</li><li>How segments are named in object storage, and why the key layout matters at scale</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/video-streaming/#data-model">Read · HLD 8.10 Data Model</a></div>
+  <p>Split the data by kind. <b>Facts about a video</b> are small, change sometimes, and need transactions (status must move <code>processing &rarr; playable</code> exactly once). They go into a relational database. <b>Video bytes</b> are huge and never change once written. They go into an object store.</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>The handbook&rsquo;s metadata schema (PostgreSQL, sharded by <code>video_id</code>). Credit: HLD Handbook, CC BY-SA 4.0, lightly adapted to valid PostgreSQL.</p>
+    <div class="code"><pre><code>CREATE TYPE video_status AS ENUM ('uploading','processing','playable','failed');
+
+CREATE TABLE videos (
+  video_id      UUID PRIMARY KEY,
+  creator_id    UUID NOT NULL,
+  title         TEXT,
+  duration_sec  INT,
+  status        video_status NOT NULL,
+  manifest_url  TEXT,
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX videos_by_creator ON videos (creator_id, created_at DESC);
+
+-- which derivatives exist for a video
+CREATE TABLE renditions (
+  video_id       UUID,
+  codec          TEXT,     -- h264, vp9, av1
+  resolution     TEXT,     -- 720p, 1080p, 4k
+  bitrate_kbps   INT,
+  segment_count  INT,
+  storage_path   TEXT,
+  PRIMARY KEY (video_id, codec, resolution)
+);</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>video_id UUID</dt><dd>random 128-bit ID; random IDs spread evenly across shards (see <a href="#unique-id-generator">ID generators</a>)</dd>
+      <dt>status</dt><dd>the life cycle; the player only gets a manifest when it is <code>playable</code></dd>
+      <dt>videos_by_creator</dt><dd>serves &ldquo;my uploads, newest first&rdquo; on the creator&rsquo;s page</dd>
+      <dt>renditions PK (video_id, codec, resolution)</dt><dd>one row per rung of the ladder; all rows of one video live on the same shard because they share <code>video_id</code></dd>
+      <dt>storage_path</dt><dd>where that rendition&rsquo;s segments live in the object store</dd>
+    </dl>
+    <p class="result"><b>So:</b> the manifest is generated from the <code>renditions</code> rows of one video, a single-shard query, and then cached at the edge.</p>
+  </div>
+  <h3>Why this database, and how it is split</h3>
+  <p>Metadata is about 1.6 TB a year (<a href="#video-streaming--ch4">chapter 4</a>) and needs transactions and secondary indexes, so a relational database fits. One server cannot take ~175,000 reads per second plus writes, so we <b>shard</b> (split rows across many databases) by <code>video_id</code>. Reads of one video touch one shard. The creator index is the awkward part: a creator&rsquo;s videos are spread across shards. Two fixes: keep a small separate table <code>creator_videos(creator_id, created_at, video_id)</code> sharded by <code>creator_id</code>, or let a search index serve the creator page. Each shard has replicas for reads and failover. See <a href="#blocks-data">sharding and replication</a>.</p>
+  <h3>How segments are stored</h3>
+  <p>Segments are objects keyed by <code>video_id/codec/resolution/segment_N.m4s</code>. A 10-minute video with 4-second segments has 600 &divide; 4 = 150 segments per rendition; with 20 renditions that is 3,000 objects per video, and 3,000 videos/min &times; 3,000 = 9 million new objects per minute.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 290" role="img" aria-label="Object store key layout: a hash prefix spreads video folders across storage partitions">
+      <defs><marker id="vs-a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="20" y="24" class="d-th">OBJECT KEY</text>
+      <rect x="20" y="36" width="640" height="44" rx="10" class="d-soft"/>
+      <text x="40" y="64" class="d-tm">7f3a/abc123/</text><text x="150" y="64" class="d-tm">av1/</text><text x="200" y="64" class="d-tm">1080p/</text><text x="262" y="64" class="d-tm">segment_42.m4s</text>
+      <text x="410" y="56" class="d-ts">hash prefix + video_id + codec</text>
+      <text x="410" y="72" class="d-ts">+ resolution + segment number</text>
+      <line x1="80" y1="80" x2="110" y2="118" class="d-line" marker-end="url(#vs-a1)"/>
+      <text x="120" y="112" class="d-ts">first 4 hex chars of hash(video_id) pick the storage partition</text>
+      <rect x="20" y="140" width="150" height="120" rx="10" class="d-box"/><text x="95" y="164" text-anchor="middle" class="d-tb">Partition 0000&ndash;3fff</text><text x="95" y="190" text-anchor="middle" class="d-tm">1b2c/vid9/...</text><text x="95" y="210" text-anchor="middle" class="d-tm">3e01/vid4/...</text><text x="95" y="240" text-anchor="middle" class="d-ts">~25% of writes</text>
+      <rect x="185" y="140" width="150" height="120" rx="10" class="d-box"/><text x="260" y="164" text-anchor="middle" class="d-tb">Partition 4000&ndash;7fff</text><text x="260" y="190" text-anchor="middle" class="d-tm">7f3a/abc123/...</text><text x="260" y="210" text-anchor="middle" class="d-tm">4410/vid2/...</text><text x="260" y="240" text-anchor="middle" class="d-ts">~25% of writes</text>
+      <rect x="350" y="140" width="150" height="120" rx="10" class="d-box"/><text x="425" y="164" text-anchor="middle" class="d-tb">Partition 8000&ndash;bfff</text><text x="425" y="190" text-anchor="middle" class="d-tm">9a77/vid7/...</text><text x="425" y="210" text-anchor="middle" class="d-tm">b003/vid1/...</text><text x="425" y="240" text-anchor="middle" class="d-ts">~25% of writes</text>
+      <rect x="515" y="140" width="145" height="120" rx="10" class="d-box"/><text x="587" y="164" text-anchor="middle" class="d-tb">Partition c000&ndash;ffff</text><text x="587" y="190" text-anchor="middle" class="d-tm">c5d0/vid3/...</text><text x="587" y="210" text-anchor="middle" class="d-tm">fe12/vid8/...</text><text x="587" y="240" text-anchor="middle" class="d-ts">~25% of writes</text>
+    </svg>
+    <figcaption>At 9 million new segment objects a minute, writes must spread across storage partitions. The handbook&rsquo;s 100&times; scaling advice is to shard keys by a <code>video_id</code> prefix; a hash prefix like this keeps every partition equally busy.</figcaption>
+  </figure>
+  <p>Why a hash prefix? Object stores split their key space into partitions by key range. If every key started with today&rsquo;s date, all new writes would land in one partition and saturate it, which is exactly the bottleneck the handbook predicts at 100&times; load (&ldquo;object storage write throughput saturates on a single bucket prefix&rdquo;).</p>
+</section>
+
+
+<section class="chapter" id="video-streaming--ch7" style="--hue:var(--c7)">
+  <div class="ch-head"><div class="ch-num">07</div><div class="ch-label">Architecture</div><h2>High-level architecture and the life of a request</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The whole system on one picture: four pipelines and one metadata store</li><li>The write path (VOD upload), step by step, with a sequence diagram</li><li>The read path (playback) and the live path</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/video-streaming/#high-level-architecture">Read · HLD 8.10 High-Level Architecture</a></div>
+  <figure class="figure">
+    <svg viewBox="0 0 700 430" role="img" aria-label="High-level architecture: ingest, transcode, package and deliver pipelines sharing a metadata database; live path joins at the packager">
+      <defs><marker id="vs-a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="20" y="22" class="d-th">INGEST</text><text x="190" y="22" class="d-th">TRANSCODE</text><text x="370" y="22" class="d-th">PACKAGE</text><text x="530" y="22" class="d-th">DELIVER</text>
+      <rect x="20" y="40" width="120" height="44" rx="10" class="d-box"/><text x="80" y="67" text-anchor="middle" class="d-tb">Creator</text>
+      <rect x="20" y="120" width="120" height="50" rx="10" class="d-soft"/><text x="80" y="142" text-anchor="middle" class="d-tb">Ingest API</text><text x="80" y="160" text-anchor="middle" class="d-ts">resumable (tus)</text>
+      <line x1="80" y1="84" x2="80" y2="116" class="d-line" marker-end="url(#vs-a2)"/>
+      <rect x="20" y="210" width="120" height="54" rx="10" class="d-box"/><text x="80" y="232" text-anchor="middle" class="d-tb">Object store</text><text x="80" y="250" text-anchor="middle" class="d-ts">originals</text>
+      <line x1="80" y1="170" x2="80" y2="206" class="d-line" marker-end="url(#vs-a2)"/>
+      <rect x="20" y="300" width="120" height="54" rx="10" class="d-box"/><text x="80" y="322" text-anchor="middle" class="d-tb">Metadata DB</text><text x="80" y="340" text-anchor="middle" class="d-ts">sharded SQL</text>
+      <path d="M140,160 C160,200 160,300 140,320" class="d-line" marker-end="url(#vs-a2)"/>
+      <rect x="185" y="120" width="140" height="50" rx="10" class="d-box"/><text x="255" y="142" text-anchor="middle" class="d-tb">Transcode queue</text><text x="255" y="160" text-anchor="middle" class="d-ts">Kafka</text>
+      <line x1="140" y1="145" x2="181" y2="145" class="d-line" marker-end="url(#vs-a2)"/>
+      <rect x="185" y="210" width="140" height="54" rx="10" class="d-soft"/><text x="255" y="232" text-anchor="middle" class="d-tb">Transcode pool</text><text x="255" y="250" text-anchor="middle" class="d-ts">CPU / GPU / ASIC</text>
+      <line x1="255" y1="170" x2="255" y2="206" class="d-line" marker-end="url(#vs-a2)"/>
+      <rect x="185" y="300" width="140" height="54" rx="10" class="d-box"/><text x="255" y="322" text-anchor="middle" class="d-tb">Object store</text><text x="255" y="340" text-anchor="middle" class="d-ts">derivatives</text>
+      <line x1="255" y1="264" x2="255" y2="296" class="d-line" marker-end="url(#vs-a2)"/>
+      <rect x="365" y="210" width="130" height="54" rx="10" class="d-soft"/><text x="430" y="232" text-anchor="middle" class="d-tb">Packager</text><text x="430" y="250" text-anchor="middle" class="d-ts">HLS / DASH / CMAF</text>
+      <line x1="325" y1="237" x2="361" y2="237" class="d-line" marker-end="url(#vs-a2)"/>
+      <rect x="530" y="40" width="150" height="44" rx="10" class="d-box"/><text x="605" y="67" text-anchor="middle" class="d-tb">Origin shield</text>
+      <rect x="530" y="120" width="150" height="44" rx="10" class="d-box"/><text x="605" y="147" text-anchor="middle" class="d-tb">Edge PoPs</text>
+      <rect x="530" y="200" width="150" height="50" rx="10" class="d-box"/><text x="605" y="222" text-anchor="middle" class="d-tb">ISP cache</text><text x="605" y="240" text-anchor="middle" class="d-ts">GGC-class</text>
+      <rect x="530" y="290" width="150" height="50" rx="10" class="d-soft"/><text x="605" y="312" text-anchor="middle" class="d-tb">Player</text><text x="605" y="330" text-anchor="middle" class="d-ts">HLS.js / native</text>
+      <path d="M495,225 C515,180 510,80 526,64" class="d-line" marker-end="url(#vs-a2)"/>
+      <line x1="605" y1="84" x2="605" y2="116" class="d-line" marker-end="url(#vs-a2)"/>
+      <line x1="605" y1="164" x2="605" y2="196" class="d-line" marker-end="url(#vs-a2)"/>
+      <line x1="605" y1="250" x2="605" y2="286" class="d-line" marker-end="url(#vs-a2)"/>
+      <path d="M140,335 C300,400 480,380 526,325" class="d-line d-dash" marker-end="url(#vs-a2)"/>
+      <text x="300" y="398" class="d-ts">metadata + manifest URL to the player</text>
+      <rect x="365" y="40" width="130" height="50" rx="10" class="d-box"/><text x="430" y="62" text-anchor="middle" class="d-tb">Live creator</text><text x="430" y="80" text-anchor="middle" class="d-ts">OBS / SRT</text>
+      <rect x="365" y="120" width="130" height="50" rx="10" class="d-box"/><text x="430" y="142" text-anchor="middle" class="d-tb">Live ingest PoPs</text><text x="430" y="160" text-anchor="middle" class="d-ts">~100 globally</text>
+      <line x1="430" y1="90" x2="430" y2="116" class="d-line" marker-end="url(#vs-a2)"/>
+      <line x1="430" y1="170" x2="430" y2="206" class="d-hue" marker-end="url(#vs-a2)"/>
+      <text x="424" y="194" text-anchor="end" class="d-th">live transcoder</text>
+    </svg>
+    <figcaption>Redrawn from the handbook. Four pipelines share one <code>video_id</code> and one metadata store. Live (top middle) joins VOD at the packager, so both use the same CDN path.</figcaption>
+  </figure>
+  <h3>Write path: uploading a video (VOD)</h3>
+  <ol class="steps">
+    <li>The creator&rsquo;s app calls <code>POST /v1/uploads</code>. The ingest API creates a <code>videos</code> row with <code>status = uploading</code> and returns the upload URL.</li>
+    <li>The app sends the file with <code>PATCH</code> requests, resuming with <code>HEAD</code> after any drop. A <a href="#blocks-traffic">load balancer</a> spreads these across many ingest servers; bytes stream straight into the object store as a multipart upload.</li>
+    <li>When the last byte lands, the original is <b>durable</b> in object storage. Only now does the API answer success. It does <b>not</b> wait for transcoding (the handbook&rsquo;s first pitfall: never block the upload on transcode).</li>
+    <li>In one database transaction, the ingest service sets <code>status = processing</code> and records a transcode job. The job is published to the <b>transcode queue</b> (Kafka). A transactional outbox (job row and &ldquo;to publish&rdquo; row in one transaction) makes sure the job is never lost between the database and the queue; <a href="#video-streaming--ch16">chapter 16</a> shows a log-first alternative that keeps the database off the write path.</li>
+    <li>Transcode workers take the job, split the video into chunks, encode every rendition in parallel and write segments to the derivatives store (<a href="#video-streaming--ch8">chapter 8</a>).</li>
+    <li>The packager writes the HLS/DASH manifests. The service fills <code>renditions</code> rows and flips <code>status = playable</code>. Popular creators&rsquo; videos can be pre-warmed into top edges.</li>
+  </ol>
+  <figure class="figure">
+    <svg viewBox="0 0 700 430" role="img" aria-label="Sequence diagram of the upload write path from creator to playable status">
+      <defs><marker id="vs-a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="10" width="96" height="34" rx="8" class="d-box"/><text x="58" y="32" text-anchor="middle" class="d-tb">Creator</text>
+      <rect x="126" y="10" width="96" height="34" rx="8" class="d-box"/><text x="174" y="32" text-anchor="middle" class="d-tb">Ingest API</text>
+      <rect x="242" y="10" width="96" height="34" rx="8" class="d-box"/><text x="290" y="32" text-anchor="middle" class="d-tb">Object store</text>
+      <rect x="358" y="10" width="96" height="34" rx="8" class="d-box"/><text x="406" y="32" text-anchor="middle" class="d-tb">Metadata DB</text>
+      <rect x="474" y="10" width="96" height="34" rx="8" class="d-box"/><text x="522" y="32" text-anchor="middle" class="d-tb">Kafka</text>
+      <rect x="590" y="10" width="100" height="34" rx="8" class="d-box"/><text x="640" y="32" text-anchor="middle" class="d-tb">Workers</text>
+      <line x1="58" y1="44" x2="58" y2="420" class="d-line d-dash"/><line x1="174" y1="44" x2="174" y2="420" class="d-line d-dash"/><line x1="290" y1="44" x2="290" y2="420" class="d-line d-dash"/><line x1="406" y1="44" x2="406" y2="420" class="d-line d-dash"/><line x1="522" y1="44" x2="522" y2="420" class="d-line d-dash"/><line x1="640" y1="44" x2="640" y2="420" class="d-line d-dash"/>
+      <line x1="58" y1="70" x2="170" y2="70" class="d-hue" marker-end="url(#vs-a3)"/><text x="64" y="64" class="d-ts">1 POST /uploads</text>
+      <line x1="174" y1="86" x2="402" y2="86" class="d-line" marker-end="url(#vs-a3)"/><text x="230" y="80" class="d-ts">insert video (uploading)</text>
+      <line x1="58" y1="114" x2="170" y2="114" class="d-hue" marker-end="url(#vs-a3)"/><text x="64" y="108" class="d-ts">2 PATCH bytes</text>
+      <line x1="174" y1="130" x2="286" y2="130" class="d-line" marker-end="url(#vs-a3)"/><text x="180" y="124" class="d-ts">multipart put</text>
+      <line x1="58" y1="158" x2="170" y2="158" class="d-hue" marker-end="url(#vs-a3)"/><text x="64" y="152" class="d-ts">HEAD after drop</text>
+      <line x1="170" y1="176" x2="62" y2="176" class="d-line d-dash" marker-end="url(#vs-a3)"/><text x="72" y="192" class="d-ts">Upload-Offset</text>
+      <line x1="286" y1="214" x2="178" y2="214" class="d-line d-dash" marker-end="url(#vs-a3)"/><text x="190" y="208" class="d-ts">3 last part durable</text>
+      <line x1="174" y1="236" x2="402" y2="236" class="d-line" marker-end="url(#vs-a3)"/><text x="190" y="230" class="d-ts">4 txn: processing + job + outbox</text>
+      <line x1="170" y1="256" x2="62" y2="256" class="d-hue" marker-end="url(#vs-a3)"/><text x="72" y="272" class="d-ts">204 done</text>
+      <line x1="406" y1="292" x2="518" y2="292" class="d-line" marker-end="url(#vs-a3)"/><text x="412" y="286" class="d-ts">relay publishes</text>
+      <line x1="522" y1="316" x2="636" y2="316" class="d-line" marker-end="url(#vs-a3)"/><text x="530" y="310" class="d-ts">5 job</text>
+      <line x1="640" y1="340" x2="294" y2="340" class="d-line" marker-end="url(#vs-a3)"/><text x="440" y="334" class="d-ts">segments + manifests</text>
+      <line x1="640" y1="376" x2="410" y2="376" class="d-hue" marker-end="url(#vs-a3)"/><text x="450" y="370" class="d-ts">6 status = playable</text>
+      <text x="64" y="408" class="d-tm">upload returns at step 4; transcoding (5&ndash;6) runs minutes later, in the background</text>
+    </svg>
+    <figcaption>The upload answers as soon as the original is durable and the job is recorded. Everything heavy happens afterwards, driven by the queue.</figcaption>
+  </figure>
+  <h3>Read path: pressing play</h3>
+  <ol class="steps">
+    <li>The app asks for the video&rsquo;s metadata (from a cache in front of the metadata DB) and gets the manifest URL.</li>
+    <li>The player fetches the master manifest. It is cached at the edge.</li>
+    <li>The manifest lists the variant streams. The player picks a rendition from its measured download speed and buffer (<a href="#video-streaming--ch9">chapter 9</a>).</li>
+    <li>It fetches segments, one after another, from the nearest cache tier. The handbook: 90%+ of requests end at the ISP-resident cache, and 99% before origin.</li>
+    <li>Every few segments it re-measures and may switch to a higher or lower rendition.</li>
+  </ol>
+  <h3>Live path</h3>
+  <p>The creator pushes RTMP or SRT to a nearby <b>ingest PoP</b>. The PoP routes the stream to an origin data centre with spare transcoding capacity. That transcoder produces segments in real time and pushes them to the CDN. Viewers fetch them through the same edge hierarchy. Their delay depends on segment length and how many segments the player buffers (<a href="#video-streaming--ch11">chapter 11</a>).</p>
+  <div class="note interview"><span class="k">Interview angle</span><p>Draw the four pipelines left to right, then say the one sentence: &ldquo;Upload returns on durable persistence; transcoding is asynchronous through a queue; delivery is plain HTTP segments behind a cache hierarchy, so 99% of bytes never touch origin.&rdquo; That sentence alone shows you understand the asymmetry.</p></div>
+</section>
+
+
+<section class="chapter" id="video-streaming--ch8" style="--hue:var(--c8)">
+  <div class="ch-head"><div class="ch-num">08</div><div class="ch-label">Deep dive 1</div><h2>The transcode pipeline: chunked-parallel encoding, custom chips and per-title ladders</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why encoding is the most expensive step, in numbers</li><li>Chunked-parallel encoding and the GOP-alignment rule</li><li>YouTube&rsquo;s Argos VCU chip and when custom hardware pays off</li><li>Netflix&rsquo;s per-title encoding and why it does not fit UGC</li><li>A scheduler in pseudocode, with priority lanes</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/video-streaming/#deep-dive-1-transcode-pipeline-and-per-title-encoding">Read · HLD 8.10 Deep dive 1</a></div>
+  <h3>The problem in numbers</h3>
+  <p>A 10-minute 4K video encoded into 7 resolutions &times; 3 codecs needs 21 encode passes. At 500 hours a minute of uploads, the handbook says that is over 10,000 encode jobs running at the same moment. Codecs differ wildly in cost: software VP9 costs about 5&times; the CPU of H.264, and AV1 costs roughly 2&ndash;4&times; more than VP9 depending on the encoder preset. So one AV1 rung can cost 5 &times; 2 = 10 to 5 &times; 4 = 20 times an H.264 rung.</p>
+  <h3>Chunked-parallel encoding</h3>
+  <p>Encoding one long file on one machine takes hours. The fix: <b>cut the video into chunks</b> and encode them at the same time on many machines. The handbook&rsquo;s example: split a 60-minute video into 60 one-minute chunks and fan each across hundreds of workers. A job that took hours finishes in minutes.</p>
+  <div class="story"><p>One person painting a 60-metre fence takes all day. Sixty people, each with one metre, finish in the time it takes to paint one metre. The only rule: everyone must use the same colour mix and start each metre exactly at the marked post, or the joins show.</p></div>
+  <p>That &ldquo;marked post&rdquo; is the <b>GOP boundary</b>. Each chunk must begin with a keyframe, and keyframes must sit at the same timestamps in <i>every</i> rendition. Then segment 42 of the 720p rendition and segment 42 of the 1080p rendition cover exactly the same seconds, and the player can jump between them cleanly. If keyframes do not line up, every quality switch shows a visual glitch.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 360" role="img" aria-label="A 60 minute video split into one-minute chunks, encoded in parallel per rendition, with keyframes aligned across renditions">
+      <defs><marker id="vs-a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="20" y="22" class="d-th">ORIGINAL (60 MIN)</text>
+      <rect x="20" y="32" width="660" height="34" rx="8" class="d-soft"/>
+      <line x1="130" y1="32" x2="130" y2="66" class="d-line"/><line x1="240" y1="32" x2="240" y2="66" class="d-line"/><line x1="350" y1="32" x2="350" y2="66" class="d-line"/><line x1="460" y1="32" x2="460" y2="66" class="d-line"/><line x1="570" y1="32" x2="570" y2="66" class="d-line"/>
+      <text x="75" y="54" text-anchor="middle" class="d-tm">chunk 1</text><text x="185" y="54" text-anchor="middle" class="d-tm">chunk 2</text><text x="295" y="54" text-anchor="middle" class="d-tm">chunk 3</text><text x="405" y="54" text-anchor="middle" class="d-tm">...</text><text x="515" y="54" text-anchor="middle" class="d-tm">chunk 59</text><text x="625" y="54" text-anchor="middle" class="d-tm">chunk 60</text>
+      <line x1="75" y1="66" x2="75" y2="102" class="d-line" marker-end="url(#vs-a4)"/><line x1="185" y1="66" x2="185" y2="102" class="d-line" marker-end="url(#vs-a4)"/><line x1="295" y1="66" x2="295" y2="102" class="d-line" marker-end="url(#vs-a4)"/><line x1="515" y1="66" x2="515" y2="102" class="d-line" marker-end="url(#vs-a4)"/><line x1="625" y1="66" x2="625" y2="102" class="d-line" marker-end="url(#vs-a4)"/>
+      <text x="20" y="124" class="d-th">WORKERS (ONE PER CHUNK &times; RENDITION)</text>
+      <rect x="30" y="134" width="90" height="40" rx="8" class="d-box"/><text x="75" y="159" text-anchor="middle" class="d-ts">worker 1</text>
+      <rect x="140" y="134" width="90" height="40" rx="8" class="d-box"/><text x="185" y="159" text-anchor="middle" class="d-ts">worker 2</text>
+      <rect x="250" y="134" width="90" height="40" rx="8" class="d-box"/><text x="295" y="159" text-anchor="middle" class="d-ts">worker 3</text>
+      <rect x="470" y="134" width="90" height="40" rx="8" class="d-box"/><text x="515" y="159" text-anchor="middle" class="d-ts">worker 59</text>
+      <rect x="580" y="134" width="90" height="40" rx="8" class="d-box"/><text x="625" y="159" text-anchor="middle" class="d-ts">worker 60</text>
+      <text x="20" y="208" class="d-th">OUTPUT RENDITIONS, KEYFRAMES ALIGNED</text>
+      <text x="20" y="238" class="d-ts">1080p</text><rect x="70" y="222" width="610" height="26" rx="6" class="d-box"/>
+      <text x="20" y="276" class="d-ts">720p</text><rect x="70" y="260" width="610" height="26" rx="6" class="d-box"/>
+      <text x="20" y="314" class="d-ts">360p</text><rect x="70" y="298" width="610" height="26" rx="6" class="d-box"/>
+      <line x1="70" y1="214" x2="70" y2="332" class="d-hue"/><line x1="192" y1="214" x2="192" y2="332" class="d-hue"/><line x1="314" y1="214" x2="314" y2="332" class="d-hue"/><line x1="436" y1="214" x2="436" y2="332" class="d-hue"/><line x1="558" y1="214" x2="558" y2="332" class="d-hue"/><line x1="680" y1="214" x2="680" y2="332" class="d-hue"/>
+      <text x="20" y="352" class="d-ts">coloured lines = keyframes at identical timestamps in every rendition; switch only there</text>
+    </svg>
+    <figcaption>Wall-clock time falls from &ldquo;encode 60 minutes&rdquo; to &ldquo;encode 1 minute plus overhead&rdquo;. The price is the alignment rule: fixed keyframe interval in every rendition.</figcaption>
+  </figure>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Encodes one chunk into the 720p H.264 rung with a fixed keyframe every 4 seconds (30 fps &times; 4 s = 120 frames), so every rendition&rsquo;s keyframes line up.</p>
+    <div class="code"><pre><code>ffmpeg -i chunk_042.mp4 \
+  -c:v libx264 -b:v 2800k -s 1280x720 \
+  -g 120 -keyint_min 120 -sc_threshold 0 \
+  -c:a aac -b:a 128k \
+  -f mp4 -movflags +frag_keyframe+empty_moov out_720p_042.mp4</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>-c:v libx264 -b:v 2800k</dt><dd>H.264 video at about 2.8 Mbps</dd>
+      <dt>-s 1280x720</dt><dd>output size 720p</dd>
+      <dt>-g 120</dt><dd>maximum GOP length: a keyframe at least every 120 frames</dd>
+      <dt>-keyint_min 120</dt><dd>minimum GOP length too, so keyframes come exactly every 120 frames</dd>
+      <dt>-sc_threshold 0</dt><dd>stops the encoder adding extra keyframes on scene cuts, which would break alignment</dd>
+      <dt>frag_keyframe</dt><dd>writes fragmented MP4, ready to cut into CMAF segments</dd>
+    </dl>
+    <p class="result"><b>So:</b> run the same <code>-g</code>/<code>-keyint_min</code> for every rung; segment boundaries at 4 s then match across the whole ladder. This is exactly the handbook&rsquo;s pitfall fix (&ldquo;force fixed-interval keyframes with <code>-g</code> and <code>-keyint_min</code>&rdquo;).</p>
+  </div>
+  <h3>A scheduler, in pseudocode</h3>
+  <p>The scheduler turns one job into many small tasks, tracks them, and publishes the manifest when the important renditions are done. This is our own sketch of the handbook&rsquo;s sequence diagram.</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Splits a video into chunks, fans out (chunk, rendition) tasks by priority, and marks the video playable once the priority rungs are complete.</p>
+    <div class="code"><pre><code>PRIORITY = [("h264","720p"), ("h264","360p"),      # lane 1: playable fast
+            ("h264","1080p"), ("h264","4k"),       # lane 2
+            ("vp9","*"), ("av1","*")]              # lane 3: later / off-peak
+
+def on_job(video_id, duration_s):
+    chunks = split_at_keyframes(video_id, chunk_s=60)
+    for codec, res in expand(PRIORITY):
+        for c in chunks:
+            task = Task(video_id, codec, res, c.index, attempt=0)
+            db.insert(task, state="QUEUED")          # same txn as outbox row
+            queue.publish(lane_of(codec, res), task)
+
+def on_task_done(task):
+    db.mark_done(task)                               # idempotent: WHERE state != 'DONE'
+    if db.all_done(task.video_id, task.codec, task.res):
+        manifest.add_rendition(task.video_id, task.codec, task.res)
+        if lane_of(task.codec, task.res) == 1 and lane1_complete(task.video_id):
+            db.set_status(task.video_id, "playable")
+            cdn.prewarm_top_edges(task.video_id)     # only for popular creators</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>split_at_keyframes</dt><dd>cuts the original into ~60 s chunks at keyframes</dd>
+      <dt>lane_of</dt><dd>maps a rendition to a queue: lane 1 is consumed first by every worker</dd>
+      <dt>db.insert ... same txn as outbox row</dt><dd>the task and its &ldquo;please publish&rdquo; record are written together, so a crash cannot lose one without the other</dd>
+      <dt>mark_done idempotent</dt><dd>a worker that retries after a timeout does not double-count</dd>
+      <dt>manifest.add_rendition</dt><dd>progressive manifest: renditions appear as they finish (<a href="#video-streaming--ch15">chapter 15</a>)</dd>
+    </dl>
+    <p class="result"><b>So:</b> the video becomes watchable after the cheap, most-used rungs finish; expensive codecs fill in afterwards.</p>
+  </div>
+  <h3>Custom silicon: YouTube&rsquo;s Argos VCU</h3>
+  <p>YouTube built its own chip, the <b>Argos Video Coding Unit (VCU)</b>, an <b>ASIC</b> (application-specific integrated circuit: a chip that does one job very efficiently). The handbook reports 20&ndash;33&times; compute efficiency over software encoding on normal CPUs. Each PCIe card carries two Argos chips under a passive heatsink. Generation one (2018) targeted VP9; generation two added AV1. The ASPLOS 2021 paper describes the silicon team and video team designing together. It is a multi-year, multi-hundred-million-dollar bet that only pays off above roughly 100 million transcodes a day.</p>
+  <p>Worked check: in <a href="#video-streaming--ch4">chapter 4</a> we needed ~210,000 CPU cores. At 20&times;, that is 10,500 core-equivalents; at 33&times;, about 6,400. Saving roughly 200,000 cores justifies a chip project; saving 200 cores does not. Below hyperscale, use GPUs or cloud encoding services.</p>
+  <h3>Per-title encoding (the Netflix pattern)</h3>
+  <p>A fixed ladder gives every video the same bitrates. But a cartoon with flat colours needs far fewer bits than a rainy football match. <b>Per-title encoding</b> analyses each title&rsquo;s complexity (motion, texture) and picks its own ladder, using the <b>VMAF</b> quality score to plot bitrate against quality and keep the best points (the &ldquo;convex hull&rdquo;). Netflix reported about 20% bitrate savings at equal perceived quality. Its successor, <b>per-shot encoding</b> (2020), does this per shot for premium 4K content.</p>
+  <p>Why not for YouTube? The analysis is expensive up front. Netflix spreads it over millions of views of a finite catalogue. UGC has an endless long tail of videos watched a handful of times, so the analysis is never paid back. Netflix is covered in <a href="#netflix">the next lesson</a>.</p>
+  <div class="note interview"><span class="k">Interview angle</span><p>&ldquo;How do you make transcoding fast?&rdquo; Chunk at fixed GOP boundaries, fan out (chunk &times; rendition) tasks across a worker pool, prioritise the 720p/360p H.264 rungs so the video is playable in minutes, and defer VP9/AV1. Mention the alignment rule unprompted; it shows you know the failure mode.</p></div>
+</section>
+
+
+<section class="chapter" id="video-streaming--ch9" style="--hue:var(--c9)">
+  <div class="ch-head"><div class="ch-num">09</div><div class="ch-label">Deep dive 2</div><h2>Adaptive bitrate streaming: HLS, DASH, CMAF and BOLA</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What an ABR ladder looks like, with example bitrates</li><li>HLS master and media playlists, line by line</li><li>DASH and why CMAF halves segment storage</li><li>How the player picks a rendition: throughput vs buffer (BOLA)</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/video-streaming/#deep-dive-2-adaptive-bitrate-streaming-hls-dash-cmaf-bola">Read · HLD 8.10 Deep dive 2</a><a class="watch" href="https://tools.ietf.org/html/rfc8216">Read · RFC 8216 (HLS)</a></div>
+  <p>A viewer&rsquo;s network changes all the time: they walk out of Wi-Fi range, a sibling starts a download. A fixed bitrate means either buffering (too high) or a blurry picture on a fast line (too low). So the player adapts while playing.</p>
+  <div class="story"><p>A car with gears. On a flat road you shift up and go fast. On a steep hill you shift down so the engine does not stall. The driver watches the road ahead (the buffer) and the engine sound (download speed). The ABR ladder is the gearbox; the player is the driver.</p></div>
+  <h3>An example ladder</h3>
+  <p>These bitrates are typical illustrative H.264 values (our assumption, not from the handbook):</p>
+  <div class="tbl"><table>
+    <tr><th>Rung</th><th>Resolution</th><th>Bitrate</th><th>Who gets it</th></tr>
+    <tr><td>1</td><td>240p</td><td>0.4 Mbps</td><td>very weak mobile signal</td></tr>
+    <tr><td>2</td><td>360p</td><td>0.8 Mbps</td><td>low-bandwidth fallback</td></tr>
+    <tr><td>3</td><td>480p</td><td>1.4 Mbps</td><td>average mobile</td></tr>
+    <tr><td>4</td><td>720p</td><td>2.8 Mbps</td><td>most phones, many laptops</td></tr>
+    <tr><td>5</td><td>1080p</td><td>5 Mbps</td><td>home broadband</td></tr>
+    <tr><td>6</td><td>1440p</td><td>10 Mbps</td><td>large monitors</td></tr>
+    <tr><td>7</td><td>2160p (4K)</td><td>16 Mbps</td><td>4K TVs on fast lines</td></tr>
+  </table></div>
+  <p>Worked example: a viewer on 6 Mbps. The player keeps a safety margin (say it uses 80% of measured speed: 6 &times; 0.8 = 4.8 Mbps), so it picks 720p (2.8) rather than 1080p (5). If the speed drops to 2 Mbps, 2 &times; 0.8 = 1.6, so it steps down to 480p (1.4).</p>
+  <h3>HLS: playlists you can read</h3>
+  <p><b>HLS</b> (HTTP Live Streaming, RFC 8216, August 2017) uses plain-text <code>.m3u8</code> playlists. A <b>master playlist</b> lists the variant streams, one per rendition, each with its declared <code>BANDWIDTH</code>. Each variant points to a <b>media playlist</b> that lists segment URLs.</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>A master playlist offering three renditions (illustrative).</p>
+    <div class="code"><pre><code>#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-INDEPENDENT-SEGMENTS
+#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=640x360,CODECS="avc1.4d401e,mp4a.40.2"
+360p/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2"
+720p/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=5300000,RESOLUTION=1920x1080,CODECS="avc1.640028,mp4a.40.2"
+1080p/index.m3u8</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>#EXTM3U</dt><dd>&ldquo;this is an HLS playlist&rdquo;</dd>
+      <dt>#EXT-X-INDEPENDENT-SEGMENTS</dt><dd>every segment starts with a keyframe, so the player can switch at any segment boundary</dd>
+      <dt>#EXT-X-STREAM-INF</dt><dd>one variant: peak <code>BANDWIDTH</code> in bits per second, picture size, and codecs</dd>
+      <dt>360p/index.m3u8</dt><dd>the media playlist for that variant</dd>
+    </dl>
+    <p class="result"><b>So:</b> the player reads this once, picks a variant, then works from that variant&rsquo;s media playlist.</p>
+  </div>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>A VOD media playlist for the 720p variant with 4-second CMAF segments (illustrative).</p>
+    <div class="code"><pre><code>#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-TARGETDURATION:4
+#EXT-X-MEDIA-SEQUENCE:0
+#EXT-X-PLAYLIST-TYPE:VOD
+#EXT-X-MAP:URI="init.mp4"
+#EXTINF:4.000,
+seg_0.m4s
+#EXTINF:4.000,
+seg_1.m4s
+#EXTINF:4.000,
+seg_2.m4s
+#EXT-X-ENDLIST</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>#EXT-X-TARGETDURATION:4</dt><dd>the longest segment is at most 4 s. RFC 8216: the server must not produce longer segments, or clients stall</dd>
+      <dt>#EXT-X-MAP</dt><dd>the initialisation segment (codec setup) for fragmented MP4</dd>
+      <dt>#EXTINF:4.000,</dt><dd>the next segment lasts 4 seconds</dd>
+      <dt>#EXT-X-ENDLIST</dt><dd>no more segments will be added (VOD). A live playlist omits it and keeps growing</dd>
+    </dl>
+    <p class="result"><b>So:</b> 4-second segments of a 10-minute video give 600 &divide; 4 = 150 lines like these per rendition.</p>
+  </div>
+  <h3>DASH and CMAF</h3>
+  <p><b>DASH</b> (Dynamic Adaptive Streaming over HTTP, ISO/IEC 23009-1) is the same idea with an XML <code>.mpd</code> manifest. Historically HLS used MPEG-TS segments and DASH used fragmented MP4, so platforms stored every segment twice.</p>
+  <p><b>CMAF</b> (Common Media Application Format, ISO/IEC 23000-19, first published 2018, 3rd edition 2024) defines one fragmented-MP4 segment format that both HLS and DASH players accept. Encode once, store one set of segments, write two small manifests. The handbook: segment storage roughly halves compared with keeping separate TS and fMP4 copies. Worked: 365 PB/year of derivatives stored twice would be 730 PB; CMAF keeps it at ~365 PB.</p>
+  <h3>How the player chooses: throughput vs buffer</h3>
+  <p>The simplest player measures how fast the last segment downloaded and picks the highest rendition below that speed. The trouble: one fast sample shifts up, one slow sample shifts down, and quality flickers back and forth (<b>oscillation</b>).</p>
+  <p><b>BOLA</b> (Buffer Occupancy based Lyapunov Algorithm, by Spiteri, Urgaonkar and Sitaraman) decides mainly from how many seconds of video are already buffered. It treats the choice as maximising a &ldquo;utility&rdquo; (quality) while keeping the buffer safe. It won the 2026 IEEE INFOCOM Test of Time award and is the ABR most widely used in DASH reference players.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 330" role="img" aria-label="Player state machine: fetch manifest, select rendition, fetch segment, append buffer, measure, emergency downswitch">
+      <defs><marker id="vs-a5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="30" width="140" height="44" rx="22" class="d-box"/><text x="90" y="57" text-anchor="middle" class="d-tb">Fetch manifest</text>
+      <rect x="250" y="30" width="160" height="44" rx="22" class="d-soft"/><text x="330" y="57" text-anchor="middle" class="d-tb">Select rendition</text>
+      <rect x="500" y="30" width="160" height="44" rx="22" class="d-box"/><text x="580" y="57" text-anchor="middle" class="d-tb">Fetch segment</text>
+      <rect x="500" y="150" width="160" height="44" rx="22" class="d-box"/><text x="580" y="177" text-anchor="middle" class="d-tb">Append to buffer</text>
+      <rect x="250" y="150" width="160" height="44" rx="22" class="d-box"/><text x="330" y="177" text-anchor="middle" class="d-tb">Measure throughput</text>
+      <rect x="20" y="150" width="150" height="44" rx="22" class="d-box"/><text x="95" y="170" text-anchor="middle" class="d-tb">Emergency down</text><text x="95" y="186" text-anchor="middle" class="d-ts">force lowest rung</text>
+      <rect x="500" y="260" width="160" height="44" rx="22" class="d-box"/><text x="580" y="287" text-anchor="middle" class="d-tb">Playing</text>
+      <line x1="160" y1="52" x2="246" y2="52" class="d-line" marker-end="url(#vs-a5)"/><text x="170" y="44" class="d-ts">parsed</text>
+      <line x1="410" y1="52" x2="496" y2="52" class="d-line" marker-end="url(#vs-a5)"/><text x="420" y="44" class="d-ts">pick R</text>
+      <line x1="580" y1="74" x2="580" y2="146" class="d-line" marker-end="url(#vs-a5)"/><text x="588" y="115" class="d-ts">received</text>
+      <line x1="500" y1="172" x2="414" y2="172" class="d-line" marker-end="url(#vs-a5)"/><text x="420" y="164" class="d-ts">+duration</text>
+      <line x1="330" y1="150" x2="330" y2="78" class="d-good" marker-end="url(#vs-a5)"/><text x="338" y="118" class="d-ts">buffer above low mark</text>
+      <line x1="250" y1="172" x2="174" y2="172" class="d-bad" marker-end="url(#vs-a5)"/><text x="176" y="214" class="d-ts">buffer below critical</text>
+      <path d="M95,150 C95,110 200,90 250,70" class="d-line" marker-end="url(#vs-a5)"/>
+      <line x1="580" y1="194" x2="580" y2="256" class="d-line" marker-end="url(#vs-a5)"/><text x="572" y="232" text-anchor="end" class="d-ts">buffer at target</text>
+      <path d="M660,282 C690,200 690,90 664,60" class="d-line d-dash" marker-end="url(#vs-a5)"/><text x="660" y="322" text-anchor="end" class="d-ts">buffer drains: fetch next</text>
+    </svg>
+    <figcaption>Redrawn from the handbook&rsquo;s state diagram. The player keeps its buffer between a low and a high mark; good measurements allow upgrades, and a nearly empty buffer forces the lowest rung at once.</figcaption>
+  </figure>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>A simplified buffer-based chooser in the spirit of BOLA (our sketch, not the paper&rsquo;s exact formula).</p>
+    <div class="code"><pre><code>LADDER = [400, 800, 1400, 2800, 5000, 10000, 16000]   # kbps
+LOW, TARGET, CRITICAL = 10, 30, 4                      # seconds of buffer
+
+def choose(buffer_s, throughput_kbps, current):
+    if buffer_s &lt; CRITICAL:
+        return 0                                   # emergency: lowest rung
+    # map buffer level to a rung: more buffer allows a higher rung
+    frac = min(1.0, max(0.0, (buffer_s - LOW) / (TARGET - LOW)))
+    by_buffer = round(frac * (len(LADDER) - 1))
+    # never pick something the network clearly cannot carry
+    safe = max(i for i, r in enumerate(LADDER) if r &lt;= 0.8 * throughput_kbps or i == 0)
+    pick = min(by_buffer, safe)
+    # move at most one rung up at a time to avoid oscillation
+    return min(pick, current + 1)</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>CRITICAL</dt><dd>below 4 s of buffer, playback is about to stall: drop to the lowest rung</dd>
+      <dt>frac / by_buffer</dt><dd>buffer between 10 s and 30 s maps linearly onto the ladder</dd>
+      <dt>0.8 * throughput</dt><dd>a 20% safety margin on measured speed</dd>
+      <dt>current + 1</dt><dd>climb one rung at a time; a single fast sample cannot jump to 4K</dd>
+    </dl>
+    <p class="result"><b>So:</b> with 20 s buffered and 6 Mbps measured: frac = (20 &minus; 10) &divide; 20 = 0.5, by_buffer = rung 3 (2.8 Mbps); safe = 4.8 Mbps allows rung 3 too. The player picks 720p.</p>
+  </div>
+</section>
+
+
+<section class="chapter" id="video-streaming--ch10" style="--hue:var(--c10)">
+  <div class="ch-head"><div class="ch-num">10</div><div class="ch-label">Deep dive 3</div><h2>CDN architecture and ISP peering</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The cache hierarchy: ISP cache, regional edge, origin shield, origin</li><li>Google Global Cache and the economics that make ISPs host it</li><li>Request collapsing, cache headers, and multi-CDN steering</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/video-streaming/#deep-dive-3-cdn-architecture-and-isp-peering">Read · HLD 8.10 Deep dive 3</a><a class="watch" href="https://peering.google.com/#/options/google-global-cache">Read · Google Global Cache</a></div>
+  <p>We computed ~100&ndash;125 Tbps of video leaving the platform. No single data centre can do that. We need a <b>cache hierarchy</b> that answers 99% of requests before they reach origin. The CDN basics are in <a href="#blocks-traffic">Building blocks 1</a>.</p>
+  <div class="story"><p>A library system. Your street has a tiny book box with the 50 most borrowed books. The town library has thousands. The regional depot has everything popular in the region. Only rare books come from the national archive. Most people never need to leave their street.</p></div>
+  <figure class="figure">
+    <svg viewBox="0 0 680 320" role="img" aria-label="Cache hierarchy from viewer to ISP cache, regional edge, origin shield and origin, with hit percentages">
+      <defs><marker id="vs-a6" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="130" width="100" height="50" rx="10" class="d-soft"/><text x="70" y="160" text-anchor="middle" class="d-tb">Viewer</text>
+      <rect x="160" y="130" width="110" height="50" rx="10" class="d-box"/><text x="215" y="152" text-anchor="middle" class="d-tb">ISP cache</text><text x="215" y="170" text-anchor="middle" class="d-ts">GGC-class</text>
+      <rect x="310" y="130" width="110" height="50" rx="10" class="d-box"/><text x="365" y="152" text-anchor="middle" class="d-tb">Regional</text><text x="365" y="170" text-anchor="middle" class="d-tb">edge PoP</text>
+      <rect x="460" y="130" width="100" height="50" rx="10" class="d-box"/><text x="510" y="152" text-anchor="middle" class="d-tb">Origin</text><text x="510" y="170" text-anchor="middle" class="d-tb">shield</text>
+      <rect x="590" y="130" width="80" height="50" rx="10" class="d-box"/><text x="630" y="152" text-anchor="middle" class="d-tb">Origin</text><text x="630" y="170" text-anchor="middle" class="d-ts">object store</text>
+      <line x1="120" y1="155" x2="156" y2="155" class="d-line" marker-end="url(#vs-a6)"/>
+      <line x1="270" y1="155" x2="306" y2="155" class="d-line" marker-end="url(#vs-a6)"/><text x="276" y="146" class="d-ts">miss</text>
+      <line x1="420" y1="155" x2="456" y2="155" class="d-line" marker-end="url(#vs-a6)"/><text x="424" y="146" class="d-ts">miss</text>
+      <line x1="560" y1="155" x2="586" y2="155" class="d-line" marker-end="url(#vs-a6)"/>
+      <path d="M215,130 C200,70 100,70 80,126" class="d-good" marker-end="url(#vs-a6)"/><text x="110" y="70" class="d-ts">hit: the majority</text>
+      <path d="M365,180 C340,260 110,260 76,184" class="d-good" marker-end="url(#vs-a6)"/><text x="190" y="252" class="d-ts">hit</text>
+      <rect x="20" y="276" width="640" height="34" rx="8" class="d-box"/>
+      <text x="40" y="298" class="d-tm">100 requests &rarr; ~95 end at ISP cache or edge &rarr; ~4 at the shield &rarr; ~1 reaches origin</text>
+      <text x="460" y="112" class="d-th">request collapsing</text>
+      <text x="630" y="200" text-anchor="middle" class="d-th">~1%</text>
+    </svg>
+    <figcaption>Redrawn from the handbook. About 95% of requests end before the shield, about 99% before origin. The shield merges simultaneous misses into one origin fetch.</figcaption>
+  </figure>
+  <h3>Google Global Cache: caches inside the ISP</h3>
+  <p>Google gives ISPs servers for free. In return the ISP provides rack space, power and a network port. These <b>GGC</b> nodes cache popular YouTube content, so the bytes never leave the ISP&rsquo;s own network. As of 2021, Google&rsquo;s edge operated from 1,300+ cities in 200+ countries. The economic lever: traffic served from inside the ISP does not count against the ISP&rsquo;s <b>transit bill</b> (what it pays bigger networks to carry traffic). The ISP saves money, so the programme keeps growing.</p>
+  <h3>Request collapsing at the shield</h3>
+  <p>Imagine a video goes from unknown to viral. Hundreds of edge servers miss on the same segment within one second. Without protection, each forwards its miss and origin receives hundreds of identical requests: a <b>thundering herd</b>. The origin shield keeps one request in flight per object and makes everyone else wait for it.</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Request collapsing (&ldquo;singleflight&rdquo;) at the shield: the first miss fetches; all simultaneous misses for the same key wait for that one fetch.</p>
+    <div class="code"><pre><code>inflight = {}          # key -&gt; future
+
+async def get(key):
+    if (obj := cache.get(key)) is not None:
+        return obj                          # hit
+    if key in inflight:
+        return await inflight[key]          # someone is already fetching: wait
+    fut = inflight[key] = loop.create_future()
+    try:
+        obj = await origin.fetch(key)       # exactly one origin request
+        cache.put(key, obj, ttl=immutable_ttl(key))
+        fut.set_result(obj)
+        return obj
+    except Exception as e:
+        fut.set_exception(e); raise
+    finally:
+        del inflight[key]</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>inflight</dt><dd>a map of keys currently being fetched from origin</dd>
+      <dt>await inflight[key]</dt><dd>later callers share the first caller&rsquo;s result instead of fetching again</dd>
+      <dt>immutable_ttl</dt><dd>segments never change, so they can be cached for a very long time</dd>
+    </dl>
+    <p class="result"><b>So:</b> 500 edges missing at once on one segment cause 1 origin request, not 500.</p>
+  </div>
+  <h3>Cache headers: segments vs manifests</h3>
+  <p>A detail that makes the hierarchy work (our addition; standard HTTP practice): VOD segments and VOD manifests never change once published, so they get <code>Cache-Control: public, max-age=31536000, immutable</code> (one year). A <b>live</b> media playlist changes every segment, so it gets a very short <code>max-age</code> (about one segment duration or less). A <b>progressive</b> VOD manifest that is still gaining renditions (<a href="#video-streaming--ch15">chapter 15</a>) also needs a short TTL until it is final.</p>
+  <h3>Multi-CDN for everyone who is not Google</h3>
+  <p>Platforms without ISP deals use several commercial CDNs at once (the handbook names Akamai, Fastly and Cloudflare) with real-time <b>traffic steering</b>. A quality-of-experience platform (Conviva, NPAW) sends each viewer session to whichever CDN currently has the lowest rebuffering rate in that region. The trade-off table in <a href="#video-streaming--ch14">chapter 14</a> says when to graduate from one CDN to many: above about 1 PB a month of egress.</p>
+</section>
+
+
+<section class="chapter" id="video-streaming--ch11" style="--hue:var(--c11)">
+  <div class="ch-head"><div class="ch-num">11</div><div class="ch-label">Deep dive 4</div><h2>Live streaming: RTMP/SRT ingest, LL-HLS and dynamic routing</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why live cannot be pre-transcoded, and the latency targets</li><li>RTMP vs SRT ingest, and Twitch&rsquo;s ~100 ingest PoPs</li><li>Where the 15&ndash;30 seconds of delay come from, and how LL-HLS cuts it to 2&ndash;8</li><li>Twitch Intelligest: routing streams to spare capacity; tiered transcoding</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/video-streaming/#deep-dive-4-live-streaming-rtmpsrt-ingest-ll-hls-twitch-intelligest">Read · HLD 8.10 Deep dive 4</a><a class="watch" href="https://fr.blog.twitch.tv/en/2022/04/26/ingesting-live-video-streams-at-global-scale/">Read · Twitch Intelligest</a></div>
+  <p>A live stream cannot be prepared in advance; the video does not exist yet. Segments must be produced within seconds of capture, and the whole path (ingest, transcode, deliver) must fit a <b>latency budget</b>. The handbook&rsquo;s targets: standard HLS 15&ndash;30 s, LL-HLS 2&ndash;8 s, chunked CMAF under 3 s.</p>
+  <div class="story"><p>A live TV interview over a satellite link. The reporter finishes a question and the guest answers three seconds later because the signal travels far and is processed on the way. Live streaming is the same: every step adds a little delay, and the total is what viewers feel.</p></div>
+  <h3>Ingest: RTMP or SRT</h3>
+  <p>The creator&rsquo;s encoder (OBS, a hardware box) pushes the stream to a nearby <b>ingest PoP</b>. <b>RTMP</b> runs over TCP; it is old but still dominant. <b>SRT</b> runs over UDP with its own retransmission (ARQ), so a lost packet does not stall everything behind it (no TCP head-of-line blocking); it gives lower latency on bad networks. Twitch runs about 100 ingest PoPs worldwide.</p>
+  <h3>Where the delay comes from</h3>
+  <p>The handbook&rsquo;s breakdown for standard HLS: encoder GOP (2&ndash;4 s) + packager segment (6&ndash;10 s) + CDN propagation (1&ndash;2 s) + player buffer of 3 segments. Add it up: the player must hold 3 segments of 6&ndash;10 s before it starts, so total glass-to-glass delay is 18&ndash;30 s.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 270" role="img" aria-label="Latency bars: standard HLS around 24 seconds versus LL-HLS around 4 seconds">
+      <text x="20" y="24" class="d-th">STANDARD HLS (6 s segments, 3 buffered)</text>
+      <rect x="20" y="36" width="60" height="34" rx="4" class="d-soft"/><text x="50" y="58" text-anchor="middle" class="d-tm">GOP 2s</text>
+      <rect x="80" y="36" width="120" height="34" rx="4" class="d-box"/><text x="140" y="58" text-anchor="middle" class="d-tm">segment 6s</text>
+      <rect x="200" y="36" width="30" height="34" rx="4" class="d-soft"/><text x="215" y="58" text-anchor="middle" class="d-tm">1s</text>
+      <rect x="230" y="36" width="360" height="34" rx="4" class="d-box"/><text x="410" y="58" text-anchor="middle" class="d-tm">player buffer: 3 &times; 6s = 18s</text>
+      <text x="600" y="58" class="d-tb">&asymp; 27 s</text>
+      <text x="20" y="104" class="d-ts">scale: 20 px = 1 second</text>
+      <text x="20" y="144" class="d-th">LL-HLS (0.33 s partial segments, preload hints)</text>
+      <rect x="20" y="156" width="20" height="34" rx="4" class="d-soft"/>
+      <rect x="40" y="156" width="7" height="34" rx="2" class="d-box"/>
+      <rect x="47" y="156" width="20" height="34" rx="4" class="d-soft"/>
+      <rect x="67" y="156" width="40" height="34" rx="4" class="d-box"/>
+      <text x="120" y="178" class="d-tb">&asymp; 4 s</text>
+      <text x="170" y="170" class="d-ts">GOP 1 s + part 0.33 s + CDN 1 s + buffer ~2 s</text>
+      <text x="170" y="188" class="d-ts">(same CDN, same HTTP; the player asks for parts as they appear)</text>
+      <rect x="20" y="214" width="640" height="40" rx="8" class="d-box"/>
+      <text x="36" y="239" class="d-tm">lever: shorter pieces = lower delay, but more HTTP requests per second per viewer</text>
+    </svg>
+    <figcaption>Worked from the handbook&rsquo;s formula with mid-range values (our numbers): standard HLS 2 + 6 + 1 + 18 = 27 s; LL-HLS roughly 1 + 0.33 + 1 + 2 &asymp; 4 s, inside the 2&ndash;8 s range.</figcaption>
+  </figure>
+  <p><b>LL-HLS</b> (low-latency HLS) splits each segment into <b>partial segments</b> of 200&ndash;500 ms and adds <b>preload hints</b>: the playlist tells the player the URL of the next part before it exists, so the request is already waiting when the part is ready. The same CDN works. <b>WebRTC</b> goes below one second but needs a completely different delivery path (see <a href="#video-conferencing">video conferencing</a>).</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>The tail of a live LL-HLS media playlist (illustrative): finished parts, and a hint for the part being made right now.</p>
+    <div class="code"><pre><code>#EXT-X-TARGETDURATION:4
+#EXT-X-PART-INF:PART-TARGET=0.333
+#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,PART-HOLD-BACK=1.0
+#EXT-X-MEDIA-SEQUENCE:2210
+...
+#EXT-X-PART:DURATION=0.333,URI="seg2214.part0.m4s",INDEPENDENT=YES
+#EXT-X-PART:DURATION=0.333,URI="seg2214.part1.m4s"
+#EXT-X-PRELOAD-HINT:TYPE=PART,URI="seg2214.part2.m4s"</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>PART-TARGET=0.333</dt><dd>parts are about a third of a second</dd>
+      <dt>CAN-BLOCK-RELOAD</dt><dd>the server can hold a playlist request open until the next part exists, instead of the player polling</dd>
+      <dt>PART-HOLD-BACK=1.0</dt><dd>players should stay at least 1 s behind the live edge</dd>
+      <dt>INDEPENDENT=YES</dt><dd>this part starts with a keyframe; a player can join here</dd>
+      <dt>PRELOAD-HINT</dt><dd>&ldquo;the next part will be at this URL&rdquo;; the player requests it early</dd>
+    </dl>
+    <p class="result"><b>So:</b> delay is set by part length and hold-back, not by 6&ndash;10 s segments. Note there is no <code>#EXT-X-ENDLIST</code>: the stream is still going.</p>
+  </div>
+  <h3>Twitch Intelligest: send each stream where there is room</h3>
+  <p>Twitch used to route streams with static HAProxy rules. In 2022 it replaced them with a media proxy at each PoP that asks the <b>Intelligest Routing Service (IRS)</b> where to send each new stream. IRS looks at two signals: compute use (the <b>Capacitor</b> subsystem) and backbone network use (<b>The Well</b> subsystem), then picks an origin with spare capacity using a randomised greedy algorithm.</p>
+  <p>Why it matters: European creators go live in European evenings, American creators in American evenings. With static routing, each region needs enough transcoders for its own peak: you buy for the <i>sum of regional peaks</i>. With dynamic routing across regions, you buy for the <i>global peak</i>. Worked example with assumed numbers: EU peaks at 40,000 streams, the Americas at 60,000, but at different hours; the busiest single hour globally is 70,000. Static: 40,000 + 60,000 = 100,000 slots. Dynamic: 70,000 slots, 30% fewer machines.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 270" role="img" aria-label="Live ingest sequence: creator to PoP, routing service picks origin, origin transcodes and pushes to CDN">
+      <defs><marker id="vs-a7" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="10" width="100" height="34" rx="8" class="d-box"/><text x="60" y="32" text-anchor="middle" class="d-tb">Creator</text>
+      <rect x="125" y="10" width="100" height="34" rx="8" class="d-box"/><text x="175" y="32" text-anchor="middle" class="d-tb">Ingest PoP</text>
+      <rect x="240" y="10" width="100" height="34" rx="8" class="d-soft"/><text x="290" y="32" text-anchor="middle" class="d-tb">IRS</text>
+      <rect x="355" y="10" width="100" height="34" rx="8" class="d-box"/><text x="405" y="32" text-anchor="middle" class="d-tb">Origin DC</text>
+      <rect x="470" y="10" width="90" height="34" rx="8" class="d-box"/><text x="515" y="32" text-anchor="middle" class="d-tb">CDN</text>
+      <rect x="575" y="10" width="95" height="34" rx="8" class="d-box"/><text x="622" y="32" text-anchor="middle" class="d-tb">Viewer</text>
+      <line x1="60" y1="44" x2="60" y2="260" class="d-line d-dash"/><line x1="175" y1="44" x2="175" y2="260" class="d-line d-dash"/><line x1="290" y1="44" x2="290" y2="260" class="d-line d-dash"/><line x1="405" y1="44" x2="405" y2="260" class="d-line d-dash"/><line x1="515" y1="44" x2="515" y2="260" class="d-line d-dash"/><line x1="622" y1="44" x2="622" y2="260" class="d-line d-dash"/>
+      <line x1="60" y1="70" x2="171" y2="70" class="d-hue" marker-end="url(#vs-a7)"/><text x="66" y="64" class="d-ts">RTMP/SRT push</text>
+      <line x1="175" y1="96" x2="286" y2="96" class="d-line" marker-end="url(#vs-a7)"/><text x="180" y="90" class="d-ts">route stream?</text>
+      <line x1="290" y1="122" x2="179" y2="122" class="d-line d-dash" marker-end="url(#vs-a7)"/><text x="186" y="138" class="d-ts">origin = us-east-2</text>
+      <line x1="175" y1="170" x2="401" y2="170" class="d-line" marker-end="url(#vs-a7)"/><text x="200" y="164" class="d-ts">media over private backbone</text>
+      <text x="412" y="192" class="d-ts">real-time ABR transcode</text>
+      <line x1="405" y1="216" x2="511" y2="216" class="d-line" marker-end="url(#vs-a7)"/><text x="410" y="210" class="d-ts">push segments</text>
+      <line x1="515" y1="244" x2="618" y2="244" class="d-line" marker-end="url(#vs-a7)"/><text x="522" y="238" class="d-ts">serve</text>
+    </svg>
+    <figcaption>Redrawn from the handbook&rsquo;s live sequence. Each new stream is assigned to an origin with spare transcoding capacity; this evens out daily cycles and routes around a failed origin.</figcaption>
+  </figure>
+  <h3>Tiered transcoding</h3>
+  <p>Partner channels (big streamers) get the full ABR ladder. Small streams get pass-through (the original quality only) or a few rungs. Most viewing hours are on partner channels, so quality stays high where it matters while a lot of transcoding cost is saved. The same &ldquo;spend where the views are&rdquo; idea drives the VOD hybrid in <a href="#video-streaming--ch14">chapter 14</a>.</p>
+</section>
+
+
+<section class="chapter" id="video-streaming--ch12" style="--hue:var(--c12)">
+  <div class="ch-head"><div class="ch-num">12</div><div class="ch-label">Real world</div><h2>How YouTube and Twitch do it</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>YouTube: Colossus, VCU-accelerated transcoding, DASH, GGC</li><li>The three key engineering decisions, and why codec royalties matter</li><li>Twitch: optimising for latency instead of storage</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/video-streaming/#real-world-example">Read · HLD 8.10 Real-World Example</a><a class="watch" href="https://blog.youtube/inside-youtube/new-era-video-infrastructure/">Read · YouTube video infrastructure</a></div>
+  <h3>YouTube</h3>
+  <p>YouTube ingests 500+ hours a minute, serves about 1 billion watch-hours a day, and reaches about 2.58 billion monthly users (2025&ndash;2026; it has moved between 2.5 and 2.7 billion in recent years). During COVID-19, daily watch time rose 25% in Q1 2020 and daily livestreams grew 45% in the first half of 2020: a reminder to design headroom for sudden jumps.</p>
+  <ol class="steps">
+    <li><b>Upload.</b> A creator uploads with resumable HTTP to Google&rsquo;s edge. The original lands in <b>Colossus</b>, Google&rsquo;s cluster file system (the successor to GFS).</li>
+    <li><b>Transcode.</b> The ingest service writes metadata and enqueues jobs. Transcoding runs on VCU-accelerated servers: full-length PCIe cards, each with two Argos chips under a passive heatsink. The project started in 2015, deployed from 2018, and the paper appeared in 2021.</li>
+    <li><b>Why a chip.</b> VP9 costs about 5&times; the CPU of H.264, and AV1 about 10&times; with the 2018-era libaom reference encoder (modern SVT-AV1 is 2&ndash;4&times; VP9). Without custom silicon, the hardware budget would have grown in proportion.</li>
+    <li><b>Play.</b> The client fetches a DASH manifest URL. Google&rsquo;s global load balancing sends it to the nearest edge or, most often, to a GGC appliance inside the viewer&rsquo;s ISP. About 95% of segment fetches are served from that local cache.</li>
+  </ol>
+  <div class="note key"><span class="k">YouTube&rsquo;s three key decisions</span><ol><li>A custom ASIC instead of commodity encoding, justified only at hyperscaler volume.</li><li>ISP-resident caches that turn YouTube bytes into bytes that never leave the ISP.</li><li>VP9/AV1 over licensed HEVC, keeping the codec stack <b>royalty-free</b> (no per-device patent fees).</li></ol></div>
+  <h3>Twitch</h3>
+  <p>Twitch takes a different path for live: about 100 ingest PoPs, dynamic routing through Intelligest, tiered transcoding that saves a lot of compute, and delivery through a mix of AWS origin and the Fastly CDN. It optimises for <b>latency</b> (the 2&ndash;8 s LL-HLS range, often 2&ndash;5 s in practice) rather than storage efficiency, because chat interaction with a streamer only works if the delay is short (see <a href="#live-comments">live comments</a>).</p>
+</section>
+
+
+<section class="chapter" id="video-streaming--ch13" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">13</div><div class="ch-label">Operations</div><h2>Scaling, failure modes and security</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What breaks first at 10&times;, 100&times; and 1000&times; load</li><li>Three failure modes, how to detect them and how to recover</li><li>Security and abuse: DRM, signed URLs, stream keys, upload validation, ads</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/video-streaming/#scaling-and-failure-modes">Read · HLD 8.10 Scaling and Failure Modes</a></div>
+  <h3>Scaling: what breaks first</h3>
+  <div class="tbl"><table>
+    <tr><th>Load</th><th>Bottleneck</th><th>Mitigation</th></tr>
+    <tr><td>10&times; (5,000 hrs/min)</td><td>The transcode queue</td><td>Auto-scale worker pools horizontally; prioritise by creator tier (verified before new); defer AV1 encoding to off-peak hours</td></tr>
+    <tr><td>100&times; (50,000 hrs/min)</td><td>Object storage write throughput on a single bucket prefix</td><td>Shard keys by <code>video_id</code> prefix (<a href="#video-streaming--ch6">chapter 6</a>); multi-region writes with eventual consistency; custom VCU-class hardware becomes mandatory</td></tr>
+    <tr><td>1000&times;</td><td>The CDN itself: ISP caches cannot be deployed fast enough</td><td>Peer-to-peer segment sharing (BitTorrent-style) for viral content; edge compute that transcodes on demand at the PoP</td></tr>
+  </table></div>
+  <p>Worked 10&times; queue check: 10&times; the uploads means 500 uploads/s and 10 &times; 210,000 = 2.1 million CPU-minutes of work per minute. If the fleet can only grow 3&times; quickly, the backlog grows by 2.1 M &minus; 0.63 M = 1.47 M CPU-minutes every minute. Deferring AV1 (the most expensive rungs) and serving new creators only the 720p rung first is what keeps time-to-playable sane.</p>
+  <h3>Failure mode 1: origin shield saturation on a viral spike</h3>
+  <p>A video goes viral: 10 million viewers hit the CDN in 5 minutes, and 5% of edges miss at the same time. Without request collapsing at the shield, origin saturates, slow responses cause more timeouts and retries, and misses cascade.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 300" role="img" aria-label="Without collapsing, many edge misses hit origin; with collapsing, the shield sends one request and fans the answer back out">
+      <defs><marker id="vs-a8" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="20" y="22" class="d-th">WITHOUT COLLAPSING</text>
+      <rect x="20" y="36" width="70" height="28" rx="6" class="d-box"/><text x="55" y="55" text-anchor="middle" class="d-ts">edge</text>
+      <rect x="20" y="74" width="70" height="28" rx="6" class="d-box"/><text x="55" y="93" text-anchor="middle" class="d-ts">edge</text>
+      <rect x="20" y="112" width="70" height="28" rx="6" class="d-box"/><text x="55" y="131" text-anchor="middle" class="d-ts">edge</text>
+      <rect x="20" y="150" width="70" height="28" rx="6" class="d-box"/><text x="55" y="169" text-anchor="middle" class="d-ts">edge</text>
+      <rect x="220" y="80" width="100" height="56" rx="10" class="d-box"/><text x="270" y="104" text-anchor="middle" class="d-tb">Origin</text><text x="270" y="124" text-anchor="middle" class="d-ts">5xx, overload</text>
+      <line x1="90" y1="50" x2="216" y2="96" class="d-bad" marker-end="url(#vs-a8)"/><line x1="90" y1="88" x2="216" y2="104" class="d-bad" marker-end="url(#vs-a8)"/><line x1="90" y1="126" x2="216" y2="114" class="d-bad" marker-end="url(#vs-a8)"/><line x1="90" y1="164" x2="216" y2="124" class="d-bad" marker-end="url(#vs-a8)"/>
+      <text x="20" y="206" class="d-ts">N misses = N origin fetches, then retries</text>
+      <text x="370" y="22" class="d-th">WITH SHIELD + COLLAPSING</text>
+      <rect x="370" y="36" width="70" height="28" rx="6" class="d-box"/><text x="405" y="55" text-anchor="middle" class="d-ts">edge</text>
+      <rect x="370" y="74" width="70" height="28" rx="6" class="d-box"/><text x="405" y="93" text-anchor="middle" class="d-ts">edge</text>
+      <rect x="370" y="112" width="70" height="28" rx="6" class="d-box"/><text x="405" y="131" text-anchor="middle" class="d-ts">edge</text>
+      <rect x="370" y="150" width="70" height="28" rx="6" class="d-box"/><text x="405" y="169" text-anchor="middle" class="d-ts">edge</text>
+      <rect x="480" y="80" width="80" height="56" rx="10" class="d-soft"/><text x="520" y="112" text-anchor="middle" class="d-tb">Shield</text>
+      <rect x="590" y="80" width="80" height="56" rx="10" class="d-box"/><text x="630" y="112" text-anchor="middle" class="d-tb">Origin</text>
+      <line x1="440" y1="50" x2="476" y2="96" class="d-line" marker-end="url(#vs-a8)"/><line x1="440" y1="88" x2="476" y2="104" class="d-line" marker-end="url(#vs-a8)"/><line x1="440" y1="126" x2="476" y2="114" class="d-line" marker-end="url(#vs-a8)"/><line x1="440" y1="164" x2="476" y2="124" class="d-line" marker-end="url(#vs-a8)"/>
+      <line x1="560" y1="108" x2="586" y2="108" class="d-good" marker-end="url(#vs-a8)"/>
+      <text x="370" y="206" class="d-ts">N misses = 1 origin fetch per object</text>
+      <rect x="20" y="226" width="650" height="60" rx="8" class="d-box"/>
+      <text x="36" y="250" class="d-tm">detect: origin 5xx rate AND connection count spike together</text>
+      <text x="36" y="272" class="d-tm">recover: collapsing + pre-warm from virality signals + circuit-break origin at capacity</text>
+    </svg>
+    <figcaption>The shield is a funnel: many identical misses become one origin request. Pre-warming pushes a video into edges as soon as its view rate starts climbing.</figcaption>
+  </figure>
+  <h3>Failure mode 2: live manifest staleness cascade</h3>
+  <p>During a live stream, origin has a brief hiccup and cannot update the playlist for 15 seconds. Every viewer stops getting new segments. When the playlist comes back, all viewers ask for the missed segments at the same instant, a self-made traffic spike. <b>Detect</b>: viewers stall together with no encoder or CDN fault. <b>Recover</b>: generate playlists at the edge, predicting segment availability from timing (segment N appears every 4 s), so a central hiccup does not freeze every player.</p>
+  <h3>Failure mode 3: transcoder crash mid-live-stream</h3>
+  <p>A live transcoding worker crashes. <b>Detect</b>: its heartbeat stops. <b>Recover</b>: a new worker picks up from the last keyframe. Viewers see a short quality dip (keyframe-only segments for 2&ndash;3 segments) but no interruption. Planned scale-downs drain gracefully: stop assigning new streams, wait for existing ones to move.</p>
+  <h3>Security and abuse</h3>
+  <ul>
+    <li><b>DRM for paid content</b> (handbook follow-up): encrypt segments with AES-128 (HLS) or CENC (DASH). Keys come from a <b>license server</b> (Widevine, FairPlay, PlayReady). The playlist carries an <code>#EXT-X-KEY</code> tag pointing to the license URL; the player gets the key before decrypting. Rotating keys per session stops key sharing.</li>
+    <li><b>Signed URLs</b> (our addition): private or unlisted videos use short-lived signed CDN URLs, so a copied link stops working after minutes.</li>
+    <li><b>Stream keys</b>: a leaked key lets someone broadcast as the creator. Let creators reset keys, and alert on two encoders pushing to one key.</li>
+    <li><b>Upload abuse</b>: validate files before spending transcode money (container sanity check, duration limits for new accounts), rate-limit uploads per account (see <a href="#rate-limiter">rate limiter</a>), and run content checks as another consumer of the same job stream.</li>
+    <li><b>Ads without re-encoding</b>: server-side ad insertion (SSAI). A manifest stitcher swaps segment URLs for ad segments at cue points, personalised per session. Ads come from the same CDN path, which also makes ad blockers ineffective.</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="video-streaming--ch14" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">14</div><div class="ch-label">Judgement</div><h2>Trade-offs and common mistakes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Every big choice: what it buys, what it costs, the alternative</li><li>The meta-decision: pre-encode eagerly vs encode on demand, and the hybrid</li><li>Five pitfalls from the handbook, and the key takeaways</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/video-streaming/#trade-offs">Read · HLD 8.10 Trade-offs</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/video-streaming/#common-pitfalls">Read · HLD 8.10 Common Pitfalls</a></div>
+  <div class="tbl"><table>
+    <tr><th>Choice</th><th>Why (pros)</th><th>What we give up</th><th>Alternative / when</th></tr>
+    <tr><td><b>Pre-encode the full ladder</b> (our default for UGC at scale)</td><td>Fast start, warm cache, predictable cost per view</td><td>3&ndash;5&times; storage; wasted on videos nobody watches</td><td>On-demand (JIT) encoding: only for cold-tier restore and archives</td></tr>
+    <tr><td><b>On-demand JIT encoding</b></td><td>Store only the source</td><td>Cold-start delay and a CPU spike at view time</td><td>Use for long-tail recovery only</td></tr>
+    <tr><td><b>Per-title encoding</b></td><td>~20% bitrate savings at equal VMAF</td><td>Expensive analysis, never paid back on UGC long tail</td><td>Fixed ladder for UGC; per-title for premium/finite catalogues</td></tr>
+    <tr><td><b>Custom ASIC (VCU)</b></td><td>20&ndash;33&times; efficiency vs CPU</td><td>Multi-year design; return only at hyperscale</td><td>GPUs or cloud encoders below ~100 M daily transcodes</td></tr>
+    <tr><td><b>Single CDN</b> (start here)</td><td>Simple, volume discount</td><td>One provider&rsquo;s bad day is your bad day</td><td>Graduate to multi-CDN above ~1 PB/month egress</td></tr>
+    <tr><td><b>Multi-CDN + steering</b></td><td>Best CDN per session, failover</td><td>Orchestration cost and complexity</td><td>Global scale with tight SLOs</td></tr>
+    <tr><td><b>CMAF</b> (default for new builds)</td><td>One encode, one set of segments; storage halved</td><td>More complex packaging</td><td>Separate TS + fMP4 only for very old devices</td></tr>
+  </table></div>
+  <h3>The meta-decision: eager vs on demand</h3>
+  <p>With a ~100,000:1 read:write ratio, pre-encoding always wins for content that will be watched. The catch is the long tail: the bottom 50% of videos may never be watched. The handbook&rsquo;s hybrid:</p>
+  <ol class="steps">
+    <li>Pre-encode a <b>minimal ladder</b> (720p H.264, plus 360p) immediately.</li>
+    <li>Encode the <b>full ladder</b> (1080p, 4K, VP9, AV1) only after the video gets its first N views.</li>
+    <li><b>Demote</b> cold derivatives to archive storage after M days without views.</li>
+  </ol>
+  <p>Worked example with assumed numbers: if 50% of uploads never pass N = 100 views, and the minimal ladder is 25% of the full ladder&rsquo;s bytes, storage for those videos drops by 75%. Across all uploads: 0.5 &times; 75% = 37.5% less derivative storage, or about 0.375 &times; 365 PB &asymp; 137 PB saved per year.</p>
+  <h3>AV1: when is it worth it?</h3>
+  <p>AV1 costs 2&ndash;4&times; the CPU of VP9 but saves about 20&ndash;30% of bits. It pays when (a) a video is watched enough that bandwidth savings beat the encode cost, and (b) viewers can decode it (Chrome, Android 10+, newer smart TVs). So encode AV1 only above a view-count threshold, never for the long tail. Worked with assumed costs: if an extra AV1 encode costs the same as serving 50 GB, and AV1 saves 25% of a 1 GB average viewing session, you break even at 50 &divide; 0.25 = 200 views.</p>
+  <h3>Common mistakes</h3>
+  <div class="note careful"><span class="k">Synchronous transcoding on upload</span><p>Blocking the upload API until transcoding finishes holds HTTP connections open for 5&ndash;10 minutes and exhausts API workers. Return success once the file is durable; transcode asynchronously.</p></div>
+  <div class="note careful"><span class="k">No backfill plan for new codecs</span><p>Rolling out AV1 eighteen months in means re-encoding a multi-petabyte library. Without a rate-limited backfill controller that goes in order of view count, the backfill eats the whole fleet and new uploads stall.</p></div>
+  <div class="note careful"><span class="k">Single resolution, no ABR</span><p>A 4K 60 Mbps original sent to a 4 Mbps DSL viewer buffers forever. Even a 3-rung ladder (360p, 720p, 1080p) saves more bandwidth than it costs to make.</p></div>
+  <div class="note careful"><span class="k">Full ladder in hot storage forever</span><p>Popularity is heavy-tailed: the top 10% of videos get most views. After two years, derivative storage cost exceeds egress cost. Demote after N days since the last view.</p></div>
+  <div class="note careful"><span class="k">Ignoring GOP alignment</span><p>Keyframes not aligned to segment boundaries make every ABR switch glitch. Force fixed keyframe intervals with <code>-g</code> and <code>-keyint_min</code> equal to segment length (<a href="#video-streaming--ch8">chapter 8</a>).</p></div>
+  <div class="note key"><span class="k">Key takeaways (from the handbook)</span><ul><li>The <b>100,000:1 read-write asymmetry</b> drives everything: pay once at upload, serve from cache forever.</li><li><b>Chunked-parallel encoding</b> is the single biggest wall-clock improvement: hours become minutes.</li><li><b>CMAF</b> removes the HLS-vs-DASH storage tax; start new builds with it.</li><li><b>ISP caches or multi-CDN steering</b> are the only paths to 95%+ edge hit rates globally.</li><li><b>Live is the same pipeline squeezed into real time</b>; the lever is segment length (shorter = lower delay, more requests).</li><li><b>Per-title encoding is a Netflix pattern, not a YouTube one.</b></li></ul></div>
+</section>
+
+
+<section class="chapter" id="video-streaming--ch15" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">15</div><div class="ch-label">Exercise</div><h2>Exercise: a premiere live in 5 minutes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The handbook&rsquo;s exercise on progressive manifest publication</li><li>A priority lane, a manifest that grows, and what the player sees</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/video-streaming/#exercise">Read · HLD 8.10 Exercise</a></div>
+  <p><b>The task.</b> Your transcoder needs 30 minutes to produce all renditions of a 10-minute 1080p video. A creator wants it live 5 minutes after upload for a scheduled premiere. Design the priority lane: which renditions go first, how you publish a manifest with only some renditions, and what the player sees if a rendition is not ready.</p>
+  <details class="q"><summary>Hint</summary><div><p>Which renditions cover the most viewers? Mobile users on cellular dominate traffic. A manifest can list only the renditions that exist now and be updated as more appear.</p></div></details>
+  <details class="q"><summary>Solution</summary><div>
+    <p><b>Priority order.</b> 720p H.264 first (covers about 60% of mobile viewers), then 360p (the low-bandwidth fallback), then 1080p, then 4K. VP9 and AV1 variants after the H.264 ladder.</p>
+    <p><b>Progressive manifest.</b> Publish as soon as 720p and 360p are ready, about 5 minutes with chunked-parallel encoding. The manifest lists only those two. As 1080p and 4K finish, update it. New viewers get the full ladder; existing viewers discover new renditions on their next manifest refresh.</p>
+    <p><b>Missing renditions.</b> The player never asks for a rendition that is not in the manifest, because the manifest is the source of truth. If its cached copy is stale, the worst case is it stays on its current rendition until the next fetch. No error, no stall.</p>
+    <p><b>Cost.</b> A few minutes with only two quality options, in exchange for a much faster time-to-playable. For a premiere, the right trade.</p>
+  </div></details>
+  <h3>Worked timing (our numbers)</h3>
+  <p>Assume one worker encodes 720p H.264 at 2&times; real time and 360p at 4&times;. With 60-second chunks the 10-minute video has 10 chunks. Give each chunk its own worker: one 60 s chunk at 720p takes 60 &divide; 2 = 30 s; at 360p, 15 s. Add ~60 s to split and ~30 s to package and publish: about 30 + 15 + 90 = 135 s, roughly 2&frac14; minutes, well inside 5. Without chunking, 720p alone takes 600 &divide; 2 = 300 s = 5 minutes on one worker, already the whole budget. That is why the handbook calls chunking the biggest wall-clock win.</p>
+  <div class="note tip"><span class="k">Cache detail</span><p>While the manifest is still growing, serve it with a short <code>max-age</code> (for example 10 s, assumed) so edges pick up new renditions; switch to a long, immutable TTL once the ladder is complete.</p></div>
+</section>
+
+
+<section class="chapter" id="video-streaming--ch16" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">16</div><div class="ch-label">HLD Arena</div><h2>Solve it on HLD Arena: HLD-213, the transcode orchestrator</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The HLD-213 spec in plain words: requirements, scale, SLO, budget, the three load waves</li><li>Our design with the Arena whiteboard pieces: a log-first write path so a database crash cannot block writes</li><li>Sizing for every sample case and the peak, a p99 budget under 65 ms, availability maths and a cost table under $6,550/month</li><li>Chaos survival, FR mapping and a design write-up you can paste</li></ul></div>
+  <div class="arena">
+    <span class="k">HLD Arena · HLD-213 · Medium · 1,000 points</span>
+    <p><b>Video Upload &amp; Multi-Bitrate HLS Transcode Queue</b> (category: Storage &amp; Media). <a href="https://www.hldarena.com/problems/video-transcode-orchestrator">Open the problem</a>.</p>
+    <p><b>Our solution, written for these notes, not HLD Arena&rsquo;s official editorial.</b> The editorial is paid and we have not read it. Every number below that is not from the public spec is marked as an assumption.</p>
+  </div>
+
+  <h3>a) The spec, restated plainly</h3>
+  <p><b>Summary.</b> Design the <b>control plane</b> for video transcoding: the service that records uploaded raw chunks, hands chunked encoding tasks to workers, and tells the creator studio how far along each video is. The heavy encoding (<a href="#video-streaming--ch8">chapter 8</a>) is the data plane; the Arena tests the API and the state around it.</p>
+  <div class="tbl"><table>
+    <tr><th>Item</th><th>Spec</th><th>Plain meaning</th></tr>
+    <tr><td>FR-1</td><td><code>POST /videos/{video_id}/jobs</code> registers uploaded raw chunks and enqueues 360p/720p/1080p/4K worker jobs</td><td>&ldquo;Upload done; here are the chunks; encode all four rungs.&rdquo;</td></tr>
+    <tr><td>FR-2</td><td><code>GET /videos/{video_id}/status</code> polled by the creator studio for segment completion and publish state</td><td>A progress-bar endpoint, hit constantly</td></tr>
+    <tr><td>FR-3</td><td><code>DELETE /videos/{video_id}/jobs</code> for tenant retention-TTL expiry, rule updates or stream cleanup, keeping recent rollup caches fresh</td><td>Cancel or expire jobs and update every cached view at once</td></tr>
+    <tr><td>FR-4</td><td>Completed transcode state transitions reflect immediately (read-after-write) and survive a primary DB crash</td><td>Once a worker hears &ldquo;recorded&rdquo;, every later status read shows it, even if the database primary dies a moment later</td></tr>
+    <tr><td>Consistency</td><td>Read-after-write for completion transitions; zero lost queued transcode tasks</td><td>No stale &ldquo;processing&rdquo; after completion; no task vanishes</td></tr>
+    <tr><td>Scale: baseline</td><td>24,000 status read RPS / 7,500 job write RPS</td><td>What runs all day</td></tr>
+    <tr><td>Scale: weekend creator peak</td><td>68,000 read RPS / 24,000 write RPS (92,000 total, ~2.9&times; baseline)</td><td>The burst we must absorb</td></tr>
+    <tr><td>Active working set</td><td>18 GB of transcode DAG and manifest state</td><td>Small enough to keep entirely in memory</td></tr>
+    <tr><td>SLO</td><td>p99 &le; 65 ms, availability &ge; 99.5%</td><td>Tight: no room for slow hops</td></tr>
+    <tr><td>Budget</td><td>&le; $6,550 per month</td><td>Audited by sample case 3</td></tr>
+    <tr><td>Waves (60 s run)</td><td>W1 0&ndash;20 s baseline uploads and polls; W2 20&ndash;40 s weekend vlogger surge (92k RPS, skewed); W3 40&ndash;60 s primary job-metadata DB crash</td><td>Three phases of the test</td></tr>
+    <tr><td>Hints (public)</td><td>Offload read skew with caching/CDN or autoscaling rather than static peak compute; write-through or invalidate the cache on updates; hash-partition the store on salted <code>video_id</code> with Multi-AZ failover replicas</td><td>We follow all three</td></tr>
+    <tr><td>Companies / related</td><td>Google, Netflix; HLD-223, HLD-249, HLD-235</td><td>HLD-223 is solved in <a href="#netflix">Design Netflix</a></td></tr>
+  </table></div>
+
+  <h3>b) The test cases</h3>
+  <p>7 test cases in total: 3 samples (all public) and 4 hidden ones that run on Submit.</p>
+  <div class="tbl"><table>
+    <tr><th>Case</th><th>Read RPS</th><th>Write RPS</th><th>Key skew</th><th>Chaos fault</th><th>Pass criteria</th></tr>
+    <tr><td>1 &middot; Smoke &amp; API contract (20 s)</td><td>2,000</td><td>400</td><td>Uniform (low)</td><td>None</td><td>p99 &le; 130 ms; &ge; 99.5%; valid Client &rarr; Compute &rarr; Storage topology</td></tr>
+    <tr><td>2 &middot; Baseline steady state (20 s)</td><td>24,000</td><td>7,500</td><td>Normal production skew</td><td>None</td><td>p99 &le; 65 ms; &ge; 99.5%</td></tr>
+    <tr><td>3 &middot; Monthly budget gate (20 s)</td><td>24,000</td><td>7,500</td><td>Baseline provisioned cost</td><td>None (cost audit)</td><td>p99 &le; 65 ms; &ge; 99.5%; cluster + egress &le; $6,550/month</td></tr>
+    <tr><td>4&ndash;7 &middot; hidden (<i>inferred</i> from the waves)</td><td>24,000 &rarr; 68,000</td><td>7,500 &rarr; 24,000</td><td>Burst skew: hot <code>video_id</code>s during the surge</td><td>Primary metadata DB crash (wave 3); possibly a full 3-wave run</td><td>p99 &le; 65 ms; &ge; 99.5% throughout</td></tr>
+  </table></div>
+  <p>Two things make this hard. First, <b>65 ms p99 with a database crash in the middle</b>: if writes wait for a database failover (typically 5&ndash;30 s), thousands of requests in wave 3 fail or blow the latency. Second, <b>the budget</b>: we cannot buy peak-sized everything.</p>
+
+  <h3>c) Our solution: a log-first control plane</h3>
+  <p>The key idea: <b>do not put the database on the write path</b>. A completion is made durable by appending it to a replicated log (Kafka with 3 copies, acknowledged by at least 2). The status the studio reads lives in Redis, updated right after the append and before we reply. PostgreSQL is filled from the log in the background, as a durable, queryable copy. A database crash then pauses only that background copy.</p>
+  <div class="story"><p>A busy restaurant kitchen. When a dish is ready, the chef shouts it and writes it on the order ticket spike (the log) at the same moment the pass board (Redis) is updated, so waiters see it instantly. The accountant copies tickets into the ledger book (the database) later. If the accountant goes home sick, the kitchen keeps cooking and the board stays right; the ledger catches up tomorrow from the spike.</p></div>
+  <div class="tbl"><table>
+    <tr><th>Arena piece</th><th>Our use</th></tr>
+    <tr><td><b>Client</b></td><td>Creator studio (FR-1, FR-2, FR-3) and transcode workers (report completions)</td></tr>
+    <tr><td><b>DNS</b></td><td>Resolves the API name to the regional load balancer</td></tr>
+    <tr><td><b>Load Balancer</b></td><td>Spreads traffic across 3 availability zones (AZs); TLS termination; health checks</td></tr>
+    <tr><td><b>API Gateway</b></td><td>Token checks (studio users, worker identities), per-tenant rate limits, request IDs</td></tr>
+    <tr><td><b>Service</b> &middot; Job API</td><td>Stateless. Writes: validate against Redis, append event to the log, update Redis, reply. Reads: Redis</td></tr>
+    <tr><td><b>Queue / Stream</b></td><td>Kafka, 3 Small (2 vCPU) brokers (one per AZ), 24 partitions in all, replication factor 3, <code>acks=all</code>, <code>min.insync.replicas=2</code>. Topic <code>video-events</code> keyed by <code>video_id</code> (all events of one video in order); lane topics for tasks (lane 1 = 720p+360p, lane 2 = 1080p+4K)</td></tr>
+    <tr><td><b>Cache</b></td><td>Redis cluster, 3 shards &times; (primary + replica): <code>status:{video_id}</code> hashes holding the whole 18 GB working set (no eviction), each with a <code>v</code> = the event&rsquo;s log offset</td></tr>
+    <tr><td><b>Service</b> &middot; Dispatcher</td><td>Consumes <code>JobCreated</code> events, produces one task message per (chunk, rendition) to the lane topics, then commits its offset</td></tr>
+    <tr><td><b>Service</b> &middot; Materializer</td><td>Consumes <code>video-events</code>, applies them to PostgreSQL in batches (idempotent: only if the row&rsquo;s version is older), then commits its offset</td></tr>
+    <tr><td><b>SQL DB</b></td><td>PostgreSQL, 2 shards by hash of salted <code>video_id</code>, each primary + synchronous standby in another AZ. Long-term state, retention sweeps, cache rebuilds</td></tr>
+    <tr><td><b>Lock / Consensus</b></td><td>etcd (3 nodes): single-primary election for each PostgreSQL shard; leader election for the lease reaper</td></tr>
+    <tr><td><b>Service</b> &middot; Workers</td><td>Encode tasks; read raw chunks and write segments in the Object Store; report completion through the Job API</td></tr>
+    <tr><td><b>Object Store</b></td><td>Raw chunks, segments, manifests; lifecycle rules for retention (FR-3)</td></tr>
+    <tr><td><b>Edge CDN</b></td><td>Not used for status: a cached copy at the edge would break read-after-write</td></tr>
+  </table></div>
+  <figure class="figure">
+    <svg viewBox="0 0 700 450" role="img" aria-label="HLD-213 topology: client to load balancer, gateway and Job API; Job API appends to Kafka then updates Redis; dispatcher, materializer, PostgreSQL with standby, etcd, workers and object store">
+      <defs><marker id="vs-a9" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="30" width="120" height="46" rx="10" class="d-box"/><text x="80" y="50" text-anchor="middle" class="d-tb">Client</text><text x="80" y="67" text-anchor="middle" class="d-ts">studio, workers</text>
+      <rect x="20" y="96" width="120" height="32" rx="10" class="d-box"/><text x="80" y="117" text-anchor="middle" class="d-tb">DNS</text>
+      <rect x="170" y="30" width="120" height="46" rx="10" class="d-box"/><text x="230" y="58" text-anchor="middle" class="d-tb">Load Balancer</text>
+      <rect x="320" y="30" width="120" height="46" rx="10" class="d-box"/><text x="380" y="50" text-anchor="middle" class="d-tb">API Gateway</text><text x="380" y="67" text-anchor="middle" class="d-ts">auth, rate limit</text>
+      <rect x="470" y="22" width="210" height="62" rx="12" class="d-soft"/><text x="575" y="46" text-anchor="middle" class="d-tb">Service: Job API</text><text x="575" y="66" text-anchor="middle" class="d-ts">stateless, 3 AZs</text>
+      <line x1="140" y1="53" x2="166" y2="53" class="d-line" marker-end="url(#vs-a9)"/>
+      <line x1="80" y1="76" x2="80" y2="92" class="d-line" marker-end="url(#vs-a9)"/>
+      <line x1="290" y1="53" x2="316" y2="53" class="d-line" marker-end="url(#vs-a9)"/>
+      <line x1="440" y1="53" x2="466" y2="53" class="d-line" marker-end="url(#vs-a9)"/>
+      <rect x="470" y="130" width="210" height="56" rx="10" class="d-box"/><text x="575" y="152" text-anchor="middle" class="d-tb">Cache (Redis, 3 shards)</text><text x="575" y="171" text-anchor="middle" class="d-ts">status:{video_id}, v = offset</text>
+      <line x1="620" y1="84" x2="620" y2="126" class="d-line" marker-end="url(#vs-a9)"/><text x="628" y="110" class="d-th">2</text>
+      <rect x="220" y="130" width="220" height="56" rx="12" class="d-soft"/><text x="330" y="152" text-anchor="middle" class="d-tb">Queue / Stream (Kafka)</text><text x="330" y="171" text-anchor="middle" class="d-ts">RF 3, acks=all, min ISR 2</text>
+      <path d="M500,84 C480,105 460,120 444,140" class="d-hue" marker-end="url(#vs-a9)"/><text x="452" y="108" text-anchor="end" class="d-th">1 append</text>
+      <rect x="20" y="230" width="150" height="50" rx="10" class="d-box"/><text x="95" y="252" text-anchor="middle" class="d-tb">Dispatcher</text><text x="95" y="270" text-anchor="middle" class="d-ts">job &rarr; lane tasks</text>
+      <rect x="250" y="230" width="160" height="50" rx="10" class="d-box"/><text x="330" y="252" text-anchor="middle" class="d-tb">Materializer</text><text x="330" y="270" text-anchor="middle" class="d-ts">batched, idempotent</text>
+      <path d="M240,186 C200,205 150,215 120,226" class="d-line" marker-end="url(#vs-a9)"/>
+      <line x1="330" y1="186" x2="330" y2="226" class="d-line" marker-end="url(#vs-a9)"/>
+      <rect x="230" y="320" width="200" height="66" rx="12" class="d-soft"/><text x="330" y="342" text-anchor="middle" class="d-tb">SQL DB (PostgreSQL)</text><text x="330" y="360" text-anchor="middle" class="d-ts">2 shards, salted video_id</text><text x="330" y="376" text-anchor="middle" class="d-ts">primary + sync standby</text>
+      <line x1="330" y1="280" x2="330" y2="316" class="d-line" marker-end="url(#vs-a9)"/>
+      <rect x="20" y="330" width="160" height="46" rx="10" class="d-box"/><text x="100" y="350" text-anchor="middle" class="d-tb">Lock / Consensus</text><text x="100" y="367" text-anchor="middle" class="d-ts">etcd: shard primaries</text>
+      <line x1="180" y1="353" x2="226" y2="353" class="d-line d-dash" marker-end="url(#vs-a9)"/>
+      <rect x="490" y="230" width="190" height="50" rx="10" class="d-box"/><text x="585" y="252" text-anchor="middle" class="d-tb">Service: Workers</text><text x="585" y="270" text-anchor="middle" class="d-ts">consume lane topics</text>
+      <path d="M440,170 C470,190 500,205 520,226" class="d-line" marker-end="url(#vs-a9)"/>
+      <rect x="490" y="320" width="190" height="50" rx="10" class="d-box"/><text x="585" y="342" text-anchor="middle" class="d-tb">Object Store</text><text x="585" y="360" text-anchor="middle" class="d-ts">chunks, segments</text>
+      <line x1="585" y1="280" x2="585" y2="316" class="d-line" marker-end="url(#vs-a9)"/>
+      <path d="M680,255 C700,200 700,110 684,70" class="d-good" marker-end="url(#vs-a9)"/>
+      <rect x="20" y="404" width="660" height="36" rx="8" class="d-box"/>
+      <text x="36" y="427" class="d-tm">write: (1) append, durable on 2+ AZs; (2) Redis update; DB off the path</text>
+    </svg>
+    <figcaption>Our HLD-213 topology. Green: workers report completion through the Job API. The numbered arrows are the write path: append to the replicated log first, then update the cache, then reply.</figcaption>
+  </figure>
+
+  <h4>The write path, step by step</h4>
+  <ol class="steps">
+    <li><b>Validate.</b> For a completion, the Job API reads <code>task:{task_id}</code> in Redis and checks the worker&rsquo;s lease token. A late or duplicate worker is told &ldquo;already done&rdquo; (200, no change).</li>
+    <li><b>Append.</b> It produces a <code>TaskCompleted</code> event to <code>video-events</code> with key <code>video_id</code>. With <code>acks=all</code> and <code>min.insync.replicas=2</code>, Kafka replies only when at least 2 brokers in 2 AZs hold it. The reply includes the event&rsquo;s <b>offset</b> in its partition, a number that only grows: it becomes the status version.</li>
+    <li><b>Update the read model.</b> A Redis Lua script applies the change only if its offset is newer than the stored <code>v</code> (two racing writes cannot go backwards).</li>
+    <li><b>Reply 200.</b> Any status read from now on sees the completion (read-after-write), and the event is on 2+ machines (survives any single crash).</li>
+  </ol>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Redis Lua: apply a status change only if its log offset is newer than the cached one.</p>
+    <div class="code"><pre><code>-- KEYS[1] = status:{video_id}   ARGV[1] = offset   ARGV[2] = rendition   ARGV[3] = new publish state
+local cur = tonumber(redis.call('HGET', KEYS[1], 'v') or '-1')
+if tonumber(ARGV[1]) &lt;= cur then return 0 end         -- older or duplicate event: ignore
+redis.call('HINCRBY', KEYS[1], 'done:' .. ARGV[2], 1)
+if ARGV[3] ~= '' then redis.call('HSET', KEYS[1], 'state', ARGV[3]) end
+redis.call('HSET', KEYS[1], 'v', ARGV[1])
+return 1</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>v</dt><dd>the offset of the last event applied to this video&rsquo;s status</dd>
+      <dt>ARGV[1] &lt;= cur</dt><dd>a retried or reordered write is ignored, so counts are never double-added</dd>
+      <dt>done:720p</dt><dd>per-rendition completed-chunk counter, what the progress bar shows</dd>
+      <dt>state</dt><dd>QUEUED, RUNNING, PLAYABLE (all 720p+360p done), COMPLETE, CANCELLED</dd>
+    </dl>
+    <p class="result"><b>So:</b> the log decides the order; Redis just follows it. Keying the topic by <code>video_id</code> keeps every event of one video in one partition, so their offsets are comparable.</p>
+  </div>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>The materializer&rsquo;s batched, idempotent apply into PostgreSQL (one statement per batch of up to 500 events).</p>
+    <div class="code"><pre><code>INSERT INTO job_status (video_id, done_360, done_720, done_1080, done_4k, state, version)
+SELECT * FROM unnest($1::uuid[], $2::int[], $3::int[], $4::int[], $5::int[], $6::text[], $7::bigint[])
+ON CONFLICT (video_id) DO UPDATE
+   SET done_360 = EXCLUDED.done_360, done_720 = EXCLUDED.done_720,
+       done_1080 = EXCLUDED.done_1080, done_4k = EXCLUDED.done_4k,
+       state = EXCLUDED.state, version = EXCLUDED.version
+ WHERE job_status.version &lt; EXCLUDED.version;      -- replaying old events changes nothing</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>unnest(...)</dt><dd>turns arrays into rows: one round trip writes 500 videos&rsquo; latest state</dd>
+      <dt>ON CONFLICT ... DO UPDATE</dt><dd>insert new videos, update existing ones</dd>
+      <dt>WHERE version &lt; EXCLUDED.version</dt><dd>idempotent: after a crash the materializer re-reads events from its last committed offset and nothing is applied twice</dd>
+    </dl>
+    <p class="result"><b>So:</b> at the 24,000 writes/s peak, two shards each run about 24,000 &divide; 2 &divide; 500 = 24 batch transactions per second. Easy.</p>
+  </div>
+  <p><b>Zero lost tasks.</b> (1) <code>POST /jobs</code> replies only after its <code>JobCreated</code> event is on 2+ brokers. (2) The dispatcher produces every (chunk, rendition) task to its lane topic with <code>acks=all</code>, and only then commits its own consumer offset; a dispatcher crash re-dispatches, never skips (duplicates are harmless: tasks carry stable IDs). (3) Workers commit their lane offset only after their completion is accepted. (4) A lease reaper (one active copy, elected via etcd) re-enqueues tasks whose lease expired without a completion. Compare this with the database-first outbox pattern in <a href="#message-queue">Design a message queue</a>: same guarantee, but there the database is on the critical path.</p>
+  <p><b>Reads.</b> The full 18 GB working set lives in Redis (no eviction), so practically every status read is a hit. On a rare miss (a Redis shard failing over), the Job API reads PostgreSQL, but first checks that the materializer has applied that partition up to the newest offset it has seen; if not, it waits for the gap to close (normally a few milliseconds) so a completion is never hidden.</p>
+
+  <h3>d) Sizing for every case and the peak</h3>
+  <p>Per-node capacities are <b>assumptions</b> for typical 2025-era cloud instances; measure before trusting them.</p>
+  <div class="tbl"><table>
+    <tr><th>Assumption</th><th>Value</th></tr>
+    <tr><td>Job API node (4 vCPU)</td><td>~25,000 status reads/s (Redis GET + small JSON) or ~5,000 writes/s (waiting on Kafka acks), at 100% CPU</td></tr>
+    <tr><td>Gateway node (2 vCPU proxy)</td><td>~20,000 requests/s</td></tr>
+    <tr><td>Redis shard</td><td>~100,000 simple ops/s; 13 GB usable memory</td></tr>
+    <tr><td>Kafka broker (2 vCPU)</td><td>~25 MB/s of produce traffic with RF 3; events ~300 bytes</td></tr>
+    <tr><td>PostgreSQL shard (4 vCPU, 32 GB)</td><td>~15,000 batched row upserts/s</td></tr>
+  </table></div>
+  <div class="tbl"><table>
+    <tr><th>Quantity</th><th>Case 1 (2,000 R / 400 W)</th><th>Cases 2&ndash;3 baseline (24,000 R / 7,500 W)</th><th>Wave 2 peak (68,000 R / 24,000 W)</th></tr>
+    <tr><td>Job API node-equivalents</td><td>2,000 &divide; 25,000 + 400 &divide; 5,000 = 0.16</td><td>24,000 &divide; 25,000 + 7,500 &divide; 5,000 = 0.96 + 1.5 = 2.46</td><td>68,000 &divide; 25,000 + 24,000 &divide; 5,000 = 2.72 + 4.8 = 7.52</td></tr>
+    <tr><td>Job API nodes provisioned</td><td colspan="3"><b>12</b> (4 per AZ) always: 21% busy at baseline, 63% at peak, and 8 survivors after an AZ loss still cover the peak at 94%. A 20-second burst is too short for autoscaling to react, so the headroom must already exist; autoscaling handles hour-long weekend peaks</td></tr>
+    <tr><td>Gateway nodes</td><td colspan="3"><b>6</b>: peak 92,000 &divide; 20,000 = 4.6 node-equivalents (77% of 6)</td></tr>
+    <tr><td>Redis</td><td colspan="3"><b>3 shards &times; 2</b>: 39 GB primary memory for the 18 GB working set (2&times; headroom); peak 68,000 reads + 24,000 writes &asymp; 31,000 ops/s per shard. A hot <code>video_id</code> lives on one shard; even 30,000 reads/s on one key fits</td></tr>
+    <tr><td>Kafka</td><td>tiny</td><td>7,500 &times; 300 B = 2.3 MB/s (+ ~20 task messages per job)</td><td>24,000 &times; 300 B = 7.2 MB/s; <b>3 brokers</b> are plenty (29% of one broker&rsquo;s assumed 25 MB/s); partitions: 24 in all, 16 on <code>video-events</code> and 4 per lane topic</td></tr>
+    <tr><td>PostgreSQL</td><td colspan="3"><b>2 shards &times; (primary + sync standby)</b>: peak 24,000 upserts/s &divide; 2 = 12,000 per shard (80% of 15,000), in ~24 batches/s</td></tr>
+    <tr><td>Dispatcher / materializer</td><td colspan="3"><b>2 + 2</b> small nodes (consumer groups; any one can die)</td></tr>
+  </table></div>
+
+  <h3>e) p99 latency budget and availability</h3>
+  <p>We assume the Arena measures latency inside the topology, so the public-internet leg is not counted.</p>
+  <div class="tbl"><table>
+    <tr><th>Hop (p99)</th><th>Status read (hit)</th><th>Status read (rare miss)</th><th>Write (POST / completion)</th></tr>
+    <tr><td>Load balancer</td><td>1 ms</td><td>1 ms</td><td>1 ms</td></tr>
+    <tr><td>API Gateway</td><td>2 ms</td><td>2 ms</td><td>2 ms</td></tr>
+    <tr><td>Job API compute</td><td>2 ms</td><td>2 ms</td><td>2 ms</td></tr>
+    <tr><td>Redis read (validate / status)</td><td>2 ms</td><td>2 ms (miss)</td><td>2 ms</td></tr>
+    <tr><td>Kafka append, acks from 2 AZs</td><td>&ndash;</td><td>&ndash;</td><td>12 ms</td></tr>
+    <tr><td>Redis Lua update</td><td>&ndash;</td><td>&ndash;</td><td>2 ms</td></tr>
+    <tr><td>PostgreSQL read + materializer-lag check</td><td>&ndash;</td><td>6 ms + up to 20 ms</td><td>&ndash;</td></tr>
+    <tr><td>Queueing / GC margin</td><td>10 ms</td><td>10 ms</td><td>10 ms</td></tr>
+    <tr><td><b>Total p99</b></td><td><b>17 ms</b></td><td><b>43 ms</b></td><td><b>31 ms</b></td></tr>
+    <tr><td>Target</td><td colspan="3">&le; 65 ms in cases 2&ndash;7 (130 ms in case 1): met on every path</td></tr>
+  </table></div>
+  <p><b>Availability.</b> On the write path in series (assumed figures): load balancer 99.99% &times; gateway fleet 99.99% &times; Job API fleet 99.99% &times; Kafka cluster 99.95% &asymp; <b>99.92%</b>. The read path does not include Kafka or PostgreSQL. Both are well above 99.5%, which allows 0.5% failures (in a 20-second wave at baseline, 31,500 &times; 20 = 630,000 requests, so up to 3,150 may fail).</p>
+  <p><b>Why log-first matters in wave 3, in numbers.</b> Suppose instead that writes went to PostgreSQL directly and one of two shard primaries crashed with an 8-second failover. Half of the 7,500 writes/s = 3,750/s &times; 8 s = 30,000 requests, or 4.8% of wave 3: a clear fail on availability, and on p99 too if they were held. With the log-first path, those writes never touch PostgreSQL: 0 failed.</p>
+
+  <h3>f) Surviving each fault, and covering each FR</h3>
+  <h4>Wave 3: primary job-metadata DB crash</h4>
+  <ol class="steps">
+    <li>A PostgreSQL shard primary dies. The Job API does not notice: writes go to Kafka and Redis, reads come from Redis.</li>
+    <li>The materializer&rsquo;s batches to that shard fail; it stops committing offsets for those partitions and retries with backoff. Events wait safely in Kafka (retention days, not seconds).</li>
+    <li>The failover manager sees the primary&rsquo;s etcd key expire and promotes the synchronous standby (it already has every committed batch). etcd guarantees one primary.</li>
+    <li>The materializer resumes from its last committed offset. Backlog after an 8-second outage: 3,750 events/s &times; 8 s = 30,000 events, applied at 15,000/s in about 2 seconds. Replays are harmless (version check).</li>
+    <li>Rare Redis misses during the outage read the standby (it is readable) after the lag check.</li>
+  </ol>
+  <div class="tbl"><table>
+    <tr><th>Other fault</th><th>What happens</th></tr>
+    <tr><td>Wave 2 hot keys (burst skew)</td><td>Hot statuses are single Redis keys at well under one shard&rsquo;s 100,000 ops/s; the API fleet has 37% headroom at peak; no in-process caching (it would break read-after-write)</td></tr>
+    <tr><td>Kafka broker lost</td><td>Partitions it led elect new leaders from in-sync replicas in seconds; producers retry; with 2 of 3 replicas still in sync, <code>acks=all</code> keeps working and nothing acknowledged is lost</td></tr>
+    <tr><td>Redis shard primary lost</td><td>Replica promoted; meanwhile its keys are read from PostgreSQL with the lag check; writes keep landing in Kafka and are re-applied to the promoted replica by the version check (a small rebuild job replays the last minute of events for that shard)</td></tr>
+    <tr><td>API node or AZ lost</td><td>Load balancer drops it; 8 of 12 API nodes cover the peak</td></tr>
+    <tr><td>Worker crash mid-task</td><td>Lease expires; reaper re-enqueues; a late duplicate completion is rejected by the lease token</td></tr>
+  </table></div>
+  <h4>FR mapping</h4>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>How it is satisfied</th></tr>
+    <tr><td>FR-1 <code>POST /videos/{id}/jobs</code></td><td><code>JobCreated</code> event (raw chunk list, 4 renditions) appended with <code>acks=all</code>; status set to QUEUED in Redis; dispatcher fans out (chunk &times; rendition) tasks to lane 1 (720p, 360p) and lane 2 (1080p, 4K). Idempotent on <code>video_id</code> (a repeat POST finds the existing job)</td></tr>
+    <tr><td>FR-2 <code>GET /videos/{id}/status</code></td><td>Redis hash with per-rendition done counts, publish state and version; p99 17 ms; PostgreSQL fallback with lag check</td></tr>
+    <tr><td>FR-3 <code>DELETE /videos/{id}/jobs</code></td><td><code>JobCancelled</code>/<code>JobExpired</code> event appended; Redis status and the per-creator rollup counter updated before the reply (rollups stay fresh); workers check state before each chunk; materializer marks rows; a daily sweeper emits expiry events for jobs past the tenant TTL; object-store lifecycle rules delete raw chunks and segments</td></tr>
+    <tr><td>FR-4 read-after-write, survives DB crash</td><td>Durable append on 2+ AZs, then a versioned Redis update, both before the 200; PostgreSQL is off the write path, so its crash changes nothing visible</td></tr>
+    <tr><td>Zero lost tasks</td><td>Append before reply; dispatcher commits offsets after producing tasks; workers commit after completion; lease reaper</td></tr>
+  </table></div>
+
+  <h3>g) Cost: under $6,550 a month</h3>
+  <div class="note key"><span class="k">How HLD Arena grades this</span><p>The judge is deterministic (no LLM). <b>60%</b> of the marks come from the write-up: A1 FR coverage (22.5%), A2 plain-English explanation (10.5%), A3 data model, keys and partitioning (10.5%), A4 consistency and failure handling (9%), A5 one-to-one diagram and write-up with sizing for every box (7.5%). <b>40%</b> comes from simulating the drawn diagram over 3 sample and 4 hidden waves: B1 p50/p99 latency (11%), B2 throughput and burst goodput (11%), B3 resilience and availability (9%), B4 monthly cost efficiency (6%), B5 topology clarity (3%). A total above the budget cap returns <code>MLE_OVER_BUDGET</code>, and each opt-in hint you reveal costs 5% of the marks. Source: the <a href="https://www.hldarena.com/rules">HLD Arena rules page</a>.</p></div>
+  <p>Below, the design is priced with the formula published on the <a href="https://www.hldarena.com/rules">HLD Arena rules page</a>, not with cloud list prices: total = the cost of every drawn box + network egress. Each box has a Small / Medium / Large unit price and a scaling rule: compute, gateways, load balancers, object stores and locks cost unit &times; instances; a queue costs unit &times; max(instances, &lceil;partitions &divide; 8&rceil;) &times; (1 + min(2, replicas)); a cache costs (unit &times; nodes + $3 per GB above 8 GB a node) &times; (1 + replicas); a database costs unit &times; shards &times; (1 + replicas) &times; instances. Multi-AZ adds &times;1.05 to a redundant box and &times;1.30 to a standalone one. Egress is $55 per 10,000 average RPS ($32 behind an Edge CDN). Only the inputs are ours, and they are <b>assumptions</b>:</p>
+  <ul>
+    <li><b>Tier mapping:</b> Small &asymp; 2 vCPU / 8 GB, Medium &asymp; 4 vCPU / 16 GB, Large &asymp; 8 vCPU or 32 GB, by whichever the box needs more of. Caches stay Small and pay the $3/GB surcharge for memory instead. Kafka with RF 3 counts as 2 replicas.</li>
+    <li><b>Multi-AZ</b> is applied box by box (our reading of the rule); DNS (flat per node) and the Edge CDN (global edge, 1.0&times;) get no multiplier.</li>
+    <li><b>No auto-scaling:</b> this design pre-provisions its stateless tiers for the peak (see sizing), so every count below is the drawn count.</li>
+    <li><b>Egress</b> uses the Sample 3 load (read + write RPS) as the monthly average.</li>
+  </ul>
+  <div class="tbl"><table>
+    <tr><th>Box</th><th>Tier &times; count (assumed)</th><th>HLD Arena formula, worked</th><th>$/month</th></tr>
+    <tr><td>DNS</td><td>Small &times; 1</td><td>1 &times; $25</td><td>$25</td></tr>
+    <tr><td>Load Balancer</td><td>Medium &times; 1 (managed, standalone)</td><td>1 &times; $80 &times; 1.30 Multi-AZ</td><td>$104</td></tr>
+    <tr><td>API Gateway</td><td>Small (2 vCPU) &times; 6</td><td>6 &times; $50 &times; 1.05 Multi-AZ</td><td>$315</td></tr>
+    <tr><td>Service: Job API</td><td>Medium (4 vCPU) &times; 12</td><td>12 &times; $95 &times; 1.05 Multi-AZ</td><td>$1,197</td></tr>
+    <tr><td>Cache</td><td>Small &times; 3 nodes of 13 GB, 1 replica each</td><td>($65 &times; 3 + 15 GB &times; $3) &times; (1 + 1) &times; 1.05 Multi-AZ</td><td>$504</td></tr>
+    <tr><td>Queue / Stream</td><td>Small (2 vCPU) &times; 3 brokers, 24 partitions in all, RF 3 <b>(changed)</b></td><td>$60 &times; max(3, &lceil;24/8&rceil;) &times; (1 + 2) = $60 &times; 3 &times; 3 &times; 1.05 Multi-AZ</td><td>$567</td></tr>
+    <tr><td>Service: Dispatcher</td><td>Small &times; 2</td><td>2 &times; $45 &times; 1.05 Multi-AZ</td><td>$95</td></tr>
+    <tr><td>Service: Materializer</td><td>Small &times; 2</td><td>2 &times; $45 &times; 1.05 Multi-AZ</td><td>$95</td></tr>
+    <tr><td>SQL DB</td><td>Large (4 vCPU, 32 GB): 2 shards, 1 sync standby each</td><td>$520 &times; 2 shards &times; (1 + 1) &times; 1 &times; 1.05 Multi-AZ</td><td>$2,184</td></tr>
+    <tr><td>Lock / Consensus</td><td>Small &times; 3 (etcd)</td><td>3 &times; $55 &times; 1.05 Multi-AZ</td><td>$173</td></tr>
+    <tr><td>Service: Workers</td><td>Small &times; 2 (count assumed)</td><td>2 &times; $45 &times; 1.05 Multi-AZ</td><td>$95</td></tr>
+    <tr><td>Object Store</td><td>Small &times; 1</td><td>1 &times; $35 &times; 1.30 Multi-AZ</td><td>$46</td></tr>
+    <tr><td>Network egress</td><td>average goodput 31,500 RPS (assumed = Sample 3)</td><td>31,500 avg RPS &divide; 10,000 &times; $55</td><td>$173</td></tr>
+    <tr><td><b>Total</b></td><td colspan="2">cap $6,550: under by $977 (85% of the cap)</td><td><b>$5,573</b></td></tr>
+  </table></div>
+  <p><b>Result, and one change.</b> The old list-price table said $5,375. Priced by HLD Arena&rsquo;s formula, the design as first written cost <b>$7,558</b>, $1,008 over the $6,550 cap (<code>MLE_OVER_BUDGET</code>). The culprit was the Kafka box at $2,552: 48 partitions bill as &lceil;48 &divide; 8&rceil; = 6 broker units, each tripled by RF 3, at the Medium price of a 4-vCPU broker. <b>What changed:</b> Kafka now runs <b>24 partitions in all</b> (16 on <code>video-events</code>, 4 on each lane topic) on <b>3 Small (2 vCPU) brokers</b>. Because 24 &divide; 8 = 3 = the broker count, the formula bills 3 units instead of 6, and the Small price applies: $567 instead of $2,552. <b>Why it is safe:</b> the peak is only 7.2 MB/s against an assumed ~25 MB/s per Small broker; all events of one video still share one partition, so offsets stay comparable; the dispatcher and materializer (2 nodes each) still have more partitions than consumers; and the 12 ms append in the latency budget comes from acks across 2 AZs, not from broker size. The new total is <b>$5,573</b>, 85% of the cap. Nothing else changed; the database (2 Large shards with synchronous standbys, $2,184) is now the largest line.</p>
+  <ul>
+    <li><b>Outside this budget</b> (our reading of the problem): the real encoding fleet and the bytes of raw chunks and segments. That data plane is where real money goes (~22,800 cores in our <a href="#video-streaming--ch4">chapter 4</a>-style estimate for 19 videos/s); run lanes 2&ndash;3 on spot instances and defer AV1/4K for low-view videos. On the Arena whiteboard the Workers box is billed only as drawn (2 Small nodes, assumed).</li>
+    <li><b>Not modelled</b>: cross-AZ replication traffic (Kafka, Redis, PostgreSQL), which real clouds bill per GB and the Arena formula does not (it only charges cross-region links). Keep events small (~300 B) to keep it low.</li>
+    <li><b>If the budget were tighter</b>: drop to 9 API nodes (still 84% at peak, but no AZ-loss headroom; saves $299) or 2 Redis shards (26 GB for 18 GB; saves $168). On a real cloud, 1-year reserved capacity is typically 30&ndash;40% cheaper; the Arena formula has no such discount.</li>
+    <li><b>Do not</b> put a CDN in front of status to save money: edge copies would serve stale progress and break FR-4.</li>
+  </ul>
+
+  <h3>h) Design write-up (ready to paste)</h3>
+  <pre><code>### Architecture
+Client (creator studio, transcode workers) -&gt; DNS -&gt; Load Balancer (3 AZs) -&gt; API
+Gateway (auth, per-tenant rate limits) -&gt; Service "Job API" (stateless, 12 nodes) -&gt;
+Queue / Stream (Kafka, 3 Small brokers, 24 partitions, RF 3, acks=all,
+min.insync.replicas=2; topic video-events (16 partitions) keyed by video_id; lane
+topics lane1=720p+360p, lane2=1080p+4K (4 partitions each)) and
+Cache (Redis cluster 3 shards x primary+replica holding the full 18 GB working set,
+status:{video_id} with version = log offset). Service "Dispatcher" fans JobCreated
+into lane tasks; Service "Materializer" batch-upserts events into SQL DB (PostgreSQL,
+2 shards on salted video_id, primary + synchronous standby, failover via Lock /
+Consensus = etcd). Service "Workers" consume lanes, use the Object Store for chunks
+and segments, and report completion through the Job API. No CDN on status.
+
+### Write path (log-first)
+Validate lease in Redis -&gt; append event to Kafka (durable on 2+ AZs, returns offset)
+-&gt; Redis Lua "apply only if offset &gt; v" -&gt; 200. The database is off the write path.
+
+### FR-1 POST /videos/{video_id}/jobs
+Append JobCreated (chunks + 360p/720p/1080p/4K); set QUEUED in Redis; dispatcher
+produces one task per (chunk, rendition) with acks=all before committing its offset.
+
+### FR-2 GET /videos/{video_id}/status
+Redis hash (per-rendition done counts, publish state, version). Miss -&gt; PostgreSQL
+after confirming the materializer applied the partition up to the latest offset.
+
+### FR-3 DELETE /videos/{video_id}/jobs
+Append JobCancelled/JobExpired; update status and per-creator rollups in Redis
+before replying; workers check state per chunk; daily TTL sweeper; lifecycle rules.
+
+### FR-4 Read-after-write that survives a primary DB crash
+Completion is durable in Kafka (2+ AZs) and visible in Redis before the 200.
+PostgreSQL crash only pauses the materializer; standby promoted via etcd; backlog
+(~30k events) replays idempotently in ~2 s.
+
+### Zero lost tasks
+Append before reply; dispatcher/worker offsets committed only after downstream
+acks; elected lease reaper re-enqueues expired leases; stable task ids dedupe.
+
+### Sizing
+Baseline 24k R / 7.5k W = ~2.5 API node-equivalents; peak 68k R / 24k W = ~7.5;
+12 API nodes (63% at peak, survives AZ loss), 6 gateway, Redis 3x2, Kafka 3 Small
+brokers / 24 partitions (7.2 MB/s at peak), PostgreSQL 2x2 (~12k batched upserts/s
+per shard at peak), dispatcher 2, materializer 2, workers 2 (control-plane test only).
+
+### Latency and availability
+p99: read hit ~17 ms, read miss ~43 ms, write ~31 ms (SLO 65 ms). Availability
+~99.92% on the write path; reads avoid Kafka and PostgreSQL.
+
+### Cost
+HLD Arena formula: ~$5,573/month (DNS 25, LB 104, gateway 315, Job API 1,197,
+Redis 504, Kafka 567, dispatcher + materializer 190, PostgreSQL 2,184, etcd 173,
+workers 95, object store 46, egress 31.5k RPS 173) under the $6,550 cap. Kafka was
+cut from 48 to 24 partitions on Small brokers to fit (it alone was $2,552).</code></pre>
+</section>
+
+
+<section class="chapter" id="video-streaming--ch17" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">17</div><div class="ch-label">Interview</div><h2>Interview playbook</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>A 45-minute plan, minute by minute</li><li>What to draw first</li><li>Twelve follow-up questions with model answers, including all six from the handbook</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/video-streaming/#follow-up-questions">Read · HLD 8.10 Follow-up Questions</a></div>
+  <div class="tbl"><table>
+    <tr><th>Minutes</th><th>What you do</th><th>What you say or draw</th></tr>
+    <tr><td>0&ndash;5</td><td>Clarify</td><td>UGC or catalogue? Upload volume? Live? Codecs? Global? Start-time target?</td></tr>
+    <tr><td>5&ndash;10</td><td>Estimate</td><td>50 uploads/s, 210,000 CPU-min/min, ~1 PB/day, 41.7 M concurrent viewers, ~100&ndash;125 Tbps, ~10&ndash;50 M segment req/s; the 100,000:1 ratio</td></tr>
+    <tr><td>10&ndash;15</td><td>API</td><td>tus POST/PATCH/HEAD, manifest + segment GETs, live stream key</td></tr>
+    <tr><td>15&ndash;25</td><td>Architecture</td><td>Four pipelines on one line; write path and read path</td></tr>
+    <tr><td>25&ndash;38</td><td>Deep dives (pick 2&ndash;3)</td><td>Chunked-parallel transcoding with GOP alignment; ABR + CMAF; cache hierarchy with request collapsing; live latency</td></tr>
+    <tr><td>38&ndash;45</td><td>Trade-offs and failures</td><td>Eager vs on-demand hybrid; viral spike; manifest staleness; what breaks at 10&times;</td></tr>
+  </table></div>
+  <div class="note interview"><span class="k">What to draw first</span><p>One horizontal line of four boxes: <b>Ingest &rarr; Transcode &rarr; Package &rarr; Deliver</b>, with the object store under the first two and the metadata DB under all of them. Then draw the cache funnel on the right (ISP &rarr; edge &rarr; shield &rarr; origin) with &ldquo;95% / 99%&rdquo; written on it. Everything else hangs off these two pictures.</p></div>
+  <h3>Follow-up questions</h3>
+  <details class="q"><summary>1. How do you support DVR / rewind on a live stream?</summary><div><p>Keep the last N minutes of live segments in hot storage as a sliding window. The manifest advertises that window (the handbook calls it a <code>DVR_WINDOW</code> attribute; in standard HLS this is done by keeping older segments in the playlist), and the player seeks back with the same segment fetches as VOD. Beyond the window, segments age into the VOD archive.</p></div></details>
+  <details class="q"><summary>2. How does the recommendation system plug in?</summary><div><p>The platform sends watch events, completion rates and engagement signals to the recommender. The recommender returns ranked video IDs; the platform turns those into manifest URLs. They share the <code>video_id</code> namespace and nothing else. See <a href="#recommendation-system">Design a recommendation system</a>.</p></div></details>
+  <details class="q"><summary>3. How do you add DRM for paid streams?</summary><div><p>Encrypt segments (AES-128 for HLS, CENC for DASH). A license server (Widevine, FairPlay, PlayReady) hands out keys; the playlist&rsquo;s <code>#EXT-X-KEY</code> points to it; the player fetches the key before decrypting. Rotate keys per session to stop key sharing.</p></div></details>
+  <details class="q"><summary>4. How do you insert ads without re-encoding?</summary><div><p>Server-side ad insertion: a manifest stitcher replaces content segment URLs with ad segment URLs at cue points, personalised per viewer session. Ads come from the same CDN path as content, so ad blockers cannot tell them apart.</p></div></details>
+  <details class="q"><summary>5. What changes with WebRTC ingest?</summary><div><p>WebRTC replaces RTMP/SRT for sub-second ingest (no TCP head-of-line blocking). The ingest PoP ends the WebRTC session and repackages into CMAF for CDN delivery. It is harder to scale (SRTP, DTLS and ICE negotiation per stream) but removes the encoder-to-PoP delay RTMP adds.</p></div></details>
+  <details class="q"><summary>6. When is AV1 worth its encode cost?</summary><div><p>AV1 costs 2&ndash;4&times; the CPU of VP9 for about 20&ndash;30% fewer bits. Worth it when the video will be watched enough to repay the encode in bandwidth and the audience can decode AV1 (Chrome, Android 10+, newer TVs). Encode it only above a view-count threshold.</p></div></details>
+  <details class="q"><summary>7. A video goes viral in 5 minutes. What protects origin?</summary><div><p>Request collapsing at the origin shield (one origin fetch per object), pre-warming edges from virality signals (view rate climbing), immutable long TTLs on segments, and a circuit breaker that sheds load at origin capacity instead of melting down.</p></div></details>
+  <details class="q"><summary>8. How do you guarantee no transcode job is lost?</summary><div><p>Write the job and an outbox row in the same database transaction; a relay publishes with broker acknowledgements; workers ack after recording completion; a reaper re-enqueues expired leases from the database. Make completion idempotent so duplicates are harmless (<a href="#video-streaming--ch16">chapter 16</a>).</p></div></details>
+  <details class="q"><summary>9. How do you roll out a new codec to the whole library?</summary><div><p>A rate-limited backfill controller on its own low-priority lane, ordered by view count (most-watched first), with a cap on the share of the fleet it may use, so new uploads never stall. Off-peak hours get a bigger share.</p></div></details>
+  <details class="q"><summary>10. Storage is growing 365 PB a year. What do you do?</summary><div><p>Tier: keep the hot top ~10% on fast storage, demote derivatives after M days without views, keep only a minimal ladder for low-view videos and re-encode on demand from the original if they come back. Use CMAF to avoid double storage.</p></div></details>
+  <details class="q"><summary>11. How would you get live latency from 25 s to 3 s?</summary><div><p>Shorter GOPs (1 s), LL-HLS partial segments of 200&ndash;500 ms with preload hints and blocking playlist reloads, a smaller player hold-back, SRT ingest, and edge-generated playlists. Below 1 s needs WebRTC and a different delivery path.</p></div></details>
+  <details class="q"><summary>12. Why not stream the original MP4 with HTTP range requests?</summary><div><p>One bitrate cannot fit every network, so you lose adaptation; a huge single file caches poorly (partial objects, cache keys per range); and switching quality mid-play is impossible. Small segments with a manifest are cache-friendly and switchable.</p></div></details>
+</section>
+
+
+<section class="chapter" id="video-streaming--timeline" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">A</div><div class="ch-label">Appendix</div><h2>Sources, part by part</h2></div>
+  <p>Every source used for this page, section by section, with where each part is covered. This lesson has no videos.</p>
+  <div class="vtools"><span>1 case study · 1 practice problem · 0 videos</span></div>
+  <div class="vids">
+  <details class="vdet" style="--hue:var(--c8)">
+    <summary><span class="vnum">1</span><span class="vtitle"><b>8.10 Design a Video Streaming Service (YouTube / Twitch / TikTok)</b><small>HLD Handbook · case study · CC BY-SA 4.0 · reading</small></span></summary>
+    <div class="vbody">
+      <p>A UGC video platform as four loosely joined pipelines (ingest, transcode, package, deliver) sharing one video ID. It exploits a ~100,000:1 read:write ratio: pay heavily once at upload so every view is a cache hit. Covers resumable upload, chunked-parallel and per-title encoding, the Argos VCU, HLS/DASH/CMAF and BOLA, ISP caches and origin shields, and live ingest with LL-HLS and Twitch Intelligest.</p>
+      <p class="vk">Key takeaways</p>
+      <ul><li>Pre-encode eagerly for watched content; hybrid minimal-ladder-first for the long tail</li><li>Chunked-parallel encoding with aligned GOPs is the biggest wall-clock win</li><li>CMAF halves segment storage; ISP caches or multi-CDN get 95%+ edge hits</li><li>Live is the same pipeline in real time; segment length is the latency lever</li></ul>
+      <div class="tbl"><table><tr><th>Section</th><th>What it covers</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-streaming/#learning-objectives">Learning Objectives</a></td><td>ABR ladder, HLS vs DASH vs CMAF, estimation, CDN hierarchy, live vs VOD, ASIC vs CPU</td><td><a href="#video-streaming--ch1">Ch 1</a>&ndash;<a href="#video-streaming--ch11">11</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-streaming/#intuition">Intuition</a></td><td>Why the naive MP4 link fails; write-once read-millions</td><td><a href="#video-streaming--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-streaming/#clarifying-questions">Clarifying Questions</a></td><td>UGC, volume, start latency, live, codecs, geography</td><td><a href="#video-streaming--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-streaming/#functional-requirements">Functional / Non-Functional Requirements</a></td><td>Upload, transcode, ABR, live, metadata; 500 hrs/min, 1 B hrs/day, 2.58 B MAU, p99 &lt; 200 ms, 95% edge, 99.99/99.9</td><td><a href="#video-streaming--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-streaming/#capacity-estimation">Capacity Estimation</a></td><td>Upload QPS, renditions, ~1 PB/day, ~50 M segment QPS, ~100 Tbps, ratios</td><td><a href="#video-streaming--ch4">Ch 4</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-streaming/#api-design">API Design</a></td><td>tus POST/PATCH/HEAD, manifest, segments, live streams</td><td><a href="#video-streaming--ch5">Ch 5</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-streaming/#data-model">Data Model</a></td><td><code>videos</code>, <code>renditions</code>, segment key layout</td><td><a href="#video-streaming--ch6">Ch 6</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-streaming/#high-level-architecture">High-Level Architecture</a></td><td>Diagram; write, read and live paths</td><td><a href="#video-streaming--ch7">Ch 7</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-streaming/#deep-dive-1-transcode-pipeline-and-per-title-encoding">Deep dive 1</a></td><td>Chunked-parallel encoding, GOP alignment, VCU, per-title / per-shot</td><td><a href="#video-streaming--ch8">Ch 8</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-streaming/#deep-dive-2-adaptive-bitrate-streaming-hls-dash-cmaf-bola">Deep dive 2</a></td><td>HLS, DASH, CMAF, BOLA, player state machine</td><td><a href="#video-streaming--ch9">Ch 9</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-streaming/#deep-dive-3-cdn-architecture-and-isp-peering">Deep dive 3</a></td><td>GGC, cache hierarchy, request collapsing, multi-CDN</td><td><a href="#video-streaming--ch10">Ch 10</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-streaming/#deep-dive-4-live-streaming-rtmpsrt-ingest-ll-hls-twitch-intelligest">Deep dive 4</a></td><td>RTMP/SRT, Intelligest, tiered transcoding, latency breakdown, LL-HLS, WebRTC</td><td><a href="#video-streaming--ch11">Ch 11</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-streaming/#real-world-example">Real-World Example</a></td><td>YouTube (Colossus, VCU, DASH, GGC, COVID numbers) and Twitch</td><td><a href="#video-streaming--ch12">Ch 12</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-streaming/#trade-offs">Trade-offs</a></td><td>Seven-row table and the eager-vs-on-demand hybrid</td><td><a href="#video-streaming--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-streaming/#scaling-and-failure-modes">Scaling and Failure Modes</a></td><td>10&times;/100&times;/1000&times;; shield saturation; manifest staleness; transcoder crash</td><td><a href="#video-streaming--ch13">Ch 13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-streaming/#common-pitfalls">Common Pitfalls</a></td><td>Five warnings</td><td><a href="#video-streaming--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-streaming/#follow-up-questions">Follow-up Questions</a></td><td>DVR, recommendations, DRM, SSAI, WebRTC ingest, AV1</td><td><a href="#video-streaming--ch17">Ch 17</a>, <a href="#video-streaming--ch13">Ch 13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-streaming/#exercise">Exercise</a></td><td>Progressive manifest publication for a premiere</td><td><a href="#video-streaming--ch15">Ch 15</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-streaming/#key-takeaways">Key Takeaways</a></td><td>Six takeaways</td><td><a href="#video-streaming--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-streaming/#flashcards">Flashcards</a></td><td>Ten flashcards</td><td><a href="#video-streaming--quiz">Appendix C</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/video-streaming/#further-reading">Further Reading / References</a></td><td>Primary sources</td><td><a href="#video-streaming--refs">Appendix D</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+  <details class="vdet" style="--hue:var(--c4)">
+    <summary><span class="vnum">2</span><span class="vtitle"><b>HLD-213 Video Upload &amp; Multi-Bitrate HLS Transcode Queue</b><small>HLD Arena · Medium · Storage &amp; Media · 1,000 points · practice problem</small></span></summary>
+    <div class="vbody">
+      <p>Design the control plane that registers uploaded raw chunks, dispatches chunked encoding tasks for four renditions, and serves readiness status to a creator studio, with read-after-write completions and zero lost tasks. Solved in <a href="#video-streaming--ch16">chapter 16</a> with our own design (not the paid editorial).</p>
+      <p class="vk">Spec items</p>
+      <div class="tbl"><table><tr><th>Item</th><th>Content</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/video-transcode-orchestrator">Summary</a></td><td>Upload metadata and transcode orchestration control plane</td><td><a href="#video-streaming--ch16">Ch 16 a</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/video-transcode-orchestrator">Consistency</a></td><td>RAW for completion transitions; zero lost queued tasks</td><td><a href="#video-streaming--ch16">Ch 16 c, f</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/video-transcode-orchestrator">Companies</a></td><td>Google, Netflix</td><td><a href="#video-streaming--ch16">Ch 16 a</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/video-transcode-orchestrator">FR-1 to FR-4</a></td><td>POST jobs, GET status, DELETE jobs, RAW + crash survival</td><td><a href="#video-streaming--ch16">Ch 16 f</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/video-transcode-orchestrator">Sample cases 1&ndash;3</a></td><td>Smoke 2,000 R / 400 W (p99 130 ms); baseline 24,000 R / 7,500 W (p99 65 ms); budget gate &le; $6,550/month; all &ge; 99.5%</td><td><a href="#video-streaming--ch16">Ch 16 b, d, e, g</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/video-transcode-orchestrator">Scale, SLO, budget</a></td><td>Baseline 24k/7.5k, peak 68k/24k, 18 GB working set, p99 65 ms, $6,550</td><td><a href="#video-streaming--ch16">Ch 16 a, d, g</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/video-transcode-orchestrator">Waves and hidden cases 4&ndash;7</a></td><td>Baseline, 92k skewed surge, primary DB crash</td><td><a href="#video-streaming--ch16">Ch 16 b, f</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/video-transcode-orchestrator">Hints</a></td><td>Cache/autoscale for skew; write-through; salted video_id sharding with Multi-AZ replicas</td><td><a href="#video-streaming--ch16">Ch 16 a, c</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/video-transcode-orchestrator">Related</a></td><td>HLD-223, HLD-249, HLD-235</td><td><a href="#video-streaming--ch16">Ch 16 a</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+  </div>
+</section>
+
+
+<section class="chapter" id="video-streaming--words" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">B</div><div class="ch-label">Appendix</div><h2>Word list</h2></div>
+  <dl class="glossary">
+    <dt>ABR</dt><dd>Adaptive bitrate: the player switches between renditions as the network changes.</dd>
+    <dt>ABR ladder</dt><dd>The set of renditions for one video, smallest to largest.</dd>
+    <dt>ASIC</dt><dd>A chip built for one job; YouTube&rsquo;s Argos VCU encodes video.</dd>
+    <dt>AV1 / VP9 / H.264</dt><dd>Video codecs: AV1 smallest files and costliest to encode; H.264 plays everywhere.</dd>
+    <dt>Bitrate</dt><dd>Bits per second a video needs.</dd>
+    <dt>BOLA</dt><dd>A buffer-based ABR algorithm that avoids quality oscillation.</dd>
+    <dt>CDN</dt><dd>Cache servers near users that keep copies of files.</dd>
+    <dt>Chunked-parallel encoding</dt><dd>Cutting a video into chunks and encoding them at the same time on many machines.</dd>
+    <dt>CMAF</dt><dd>One fragmented-MP4 segment format read by both HLS and DASH players.</dd>
+    <dt>Colossus</dt><dd>Google&rsquo;s cluster file system, successor to GFS.</dd>
+    <dt>DASH</dt><dd>Streaming standard with an XML <code>.mpd</code> manifest.</dd>
+    <dt>DRM</dt><dd>Encryption plus licence keys so only paying viewers can play.</dd>
+    <dt>GGC</dt><dd>Google Global Cache: YouTube cache servers inside ISPs.</dd>
+    <dt>GOP / keyframe</dt><dd>A keyframe is a full picture; a GOP is a keyframe plus the frames until the next one.</dd>
+    <dt>HLS</dt><dd>Apple&rsquo;s HTTP Live Streaming, with <code>.m3u8</code> playlists (RFC 8216).</dd>
+    <dt>Idempotent</dt><dd>Doing it twice has the same effect as once.</dd>
+    <dt>Intelligest</dt><dd>Twitch&rsquo;s system that routes each live stream to an origin with spare capacity.</dd>
+    <dt>LL-HLS</dt><dd>Low-latency HLS with partial segments and preload hints (2&ndash;8 s delay).</dd>
+    <dt>Manifest / playlist</dt><dd>A small file listing renditions and segment URLs.</dd>
+    <dt>Origin / origin shield</dt><dd>The full copy of all files / a middle cache that merges misses.</dd>
+    <dt>Outbox (transactional)</dt><dd>Writing a &ldquo;to publish&rdquo; row in the same DB transaction as the data, then relaying it to a queue.</dd>
+    <dt>Per-title encoding</dt><dd>Choosing a custom ladder per video based on its complexity (VMAF).</dd>
+    <dt>Read-after-write</dt><dd>After a write is acknowledged, every later read shows it.</dd>
+    <dt>Rendition</dt><dd>One prepared version: codec + resolution + bitrate.</dd>
+    <dt>Request collapsing</dt><dd>Merging simultaneous identical misses into one backend fetch.</dd>
+    <dt>RPO</dt><dd>Recovery point objective: how much acknowledged data you may lose in a failure (0 = none).</dd>
+    <dt>RTMP / SRT</dt><dd>Live ingest protocols: RTMP over TCP, SRT over UDP with retransmission.</dd>
+    <dt>Segment</dt><dd>A 2&ndash;10 s piece of a rendition, fetched over HTTP.</dd>
+    <dt>SSAI</dt><dd>Server-side ad insertion: ads stitched into the manifest.</dd>
+    <dt>tus</dt><dd>An open protocol for resumable HTTP uploads.</dd>
+    <dt>Transcoding</dt><dd>Converting a video into other codecs, sizes and bitrates.</dd>
+    <dt>UGC</dt><dd>User-generated content.</dd>
+    <dt>VMAF</dt><dd>Netflix&rsquo;s perceptual video quality score.</dd>
+    <dt>VOD</dt><dd>Video on demand: finished videos, as opposed to live.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="video-streaming--quiz" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">C</div><div class="ch-label">Appendix</div><h2>Check yourself</h2></div>
+  <details class="q"><summary>What is the read:write asymmetry at YouTube scale, and how does it shape the design?</summary><div><p>About 500 hours/min in versus about 1 billion hours/day out: roughly 100,000:1. So the platform pays a big one-time cost at upload (transcode, package, replicate) to make every view a CDN cache hit.</p></div></details>
+  <details class="q"><summary>Uploads are 500 hrs/min with 10-minute videos. How many uploads per second?</summary><div><p>500 &times; 60 = 30,000 video-minutes per minute; &divide; 10 = 3,000 videos per minute; &divide; 60 = 50 per second.</p></div></details>
+  <details class="q"><summary>What is chunked-parallel encoding and what rule must it obey?</summary><div><p>Split the video into chunks (e.g. 60 one-minute pieces) and encode them in parallel on many workers, turning hours into minutes. Keyframes must be at the same timestamps in every rendition (fixed GOP) so players can switch cleanly.</p></div></details>
+  <details class="q"><summary>What efficiency does YouTube&rsquo;s Argos VCU deliver, and when is such a chip worth building?</summary><div><p>20&ndash;33&times; over software encoding on CPUs (ASPLOS 2021). Worth it only at hyperscale, roughly above 100 million transcodes a day.</p></div></details>
+  <details class="q"><summary>Why is per-title encoding a Netflix pattern but not a YouTube pattern?</summary><div><p>It spends expensive analysis per title for ~20% bitrate savings. Netflix repays it over millions of views of a finite catalogue; YouTube&rsquo;s endless long tail never repays it.</p></div></details>
+  <details class="q"><summary>What is CMAF and why does it cut storage?</summary><div><p>One fragmented-MP4 segment format read by both HLS and DASH players. Store one set of segments plus two small manifests instead of separate TS and fMP4 copies: roughly half the segment storage.</p></div></details>
+  <details class="q"><summary>What does <code>#EXT-X-TARGETDURATION:4</code> promise?</summary><div><p>No segment in that playlist is longer than 4 seconds. RFC 8216 forbids longer segments because clients would stall.</p></div></details>
+  <details class="q"><summary>What is BOLA and why is it better than naive throughput-based ABR?</summary><div><p>A buffer-occupancy-based algorithm that treats rendition choice as utility maximisation over the buffer. Naive throughput rules over-react to each sample and oscillate; BOLA switches stably with provable near-optimality.</p></div></details>
+  <details class="q"><summary>What is an origin shield and why is it critical for video?</summary><div><p>A regional mid-tier cache between edges and origin. It collapses duplicate concurrent misses into one origin fetch, preventing a thundering herd when a video goes viral.</p></div></details>
+  <details class="q"><summary>Standard HLS vs LL-HLS latency, and where does standard HLS&rsquo;s delay come from?</summary><div><p>Standard: 15&ndash;30 s (GOP 2&ndash;4 s + segment 6&ndash;10 s + CDN 1&ndash;2 s + a 3-segment player buffer). LL-HLS: 2&ndash;8 s, using 200&ndash;500 ms partial segments and preload hints on the same CDN.</p></div></details>
+  <details class="q"><summary>How does Twitch&rsquo;s Intelligest solve cyclical load, and how does tiered transcoding save cost?</summary><div><p>Intelligest routes each new stream to an origin with spare compute and backbone capacity, so the fleet is sized for the global peak, not the sum of regional peaks. Tiered transcoding gives full ladders to partner channels and pass-through to small streams, where few view-hours are.</p></div></details>
+  <details class="q"><summary>Average egress for 1 billion watch-hours/day at 3 Mbps?</summary><div><p>1 B &divide; 24 &asymp; 41.7 M concurrent viewers; &times; 3 Mbps &asymp; 125 Tbps average (the handbook rounds to ~100 Tbps); peaks are higher.</p></div></details>
+  <details class="q"><summary>In HLD-213, why does an in-process cache of job status break the spec?</summary><div><p>A local copy on one API node is not updated when another node records a completion, so a studio read routed to that node could show &ldquo;processing&rdquo; after the worker was told &ldquo;done&rdquo;: a read-after-write violation. Use one shared, versioned cache updated before acknowledging the write.</p></div></details>
+  <details class="q"><summary>In our HLD-213 design, why does a primary DB crash in wave 3 fail zero requests?</summary><div><p>Writes are made durable by appending to Kafka (acks from 2+ AZs) and made visible by a versioned Redis update, both before the reply. PostgreSQL is filled by a background materializer, so its crash only pauses that copy; the standby is promoted and the backlog replays idempotently. Had writes gone straight to one of two DB shards, an 8 s failover would have hit ~4.8% of wave 3.</p></div></details>
+  <details class="q"><summary>Name the mechanisms that together give &ldquo;zero lost transcode tasks&rdquo;.</summary><div><p>Append the job event durably before replying; the dispatcher commits its offset only after producing every task with acks=all; workers commit only after their completion is accepted; an elected lease reaper re-enqueues expired leases. Stable task IDs make duplicates harmless. (The database-first equivalent is the transactional outbox.)</p></div></details>
+</section>
+
+
+<section class="chapter" id="video-streaming--refs" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">D</div><div class="ch-label">Appendix</div><h2>References</h2></div>
+  <ol class="refs">
+    <li><a href="https://hld.handbook.academy/curriculum/case-studies/video-streaming/">8.10 Design a Video Streaming Service (YouTube / Twitch / TikTok)</a><small>HLD Handbook · case study (CC BY-SA 4.0) · source of chapters 1&ndash;15, 17</small></li>
+    <li><a href="https://www.hldarena.com/problems/video-transcode-orchestrator">HLD-213 Video Upload &amp; Multi-Bitrate HLS Transcode Queue</a><small>HLD Arena · practice problem · chapter 16</small></li>
+    <li><a href="https://blog.youtube/inside-youtube/new-era-video-infrastructure/">Reimagining video infrastructure to empower YouTube</a><small>YouTube blog, 2021 · cited by the handbook</small></li>
+    <li><a href="https://dl.acm.org/doi/10.1145/3445814.3446723">Warehouse-Scale Video Acceleration: Co-design and Deployment in the Wild</a><small>Ranganathan et al., ASPLOS 2021 · cited by the handbook</small></li>
+    <li><a href="https://arstechnica.com/gadgets/2021/04/youtube-is-now-building-its-own-video-transcoding-chips/">YouTube is now building its own video-transcoding chips</a><small>Ars Technica, 2021 · cited by the handbook</small></li>
+    <li><a href="https://tools.ietf.org/html/rfc8216">RFC 8216: HTTP Live Streaming</a><small>IETF, 2017 · cited by the handbook</small></li>
+    <li><a href="https://www.iso.org/standard/83314.html">ISO/IEC 23009-1 (DASH)</a><small>ISO · cited by the handbook</small></li>
+    <li><a href="https://www.iso.org/standard/71975.html">ISO/IEC 23000-19 (CMAF)</a><small>ISO · cited by the handbook</small></li>
+    <li><a href="https://arxiv.org/abs/1601.06748">BOLA: Near-Optimal Bitrate Adaptation for Online Videos</a><small>Spiteri, Urgaonkar, Sitaraman · cited by the handbook</small></li>
+    <li><a href="https://www.cics.umass.edu/news/2026-ieee-infocom-test-time-award">2026 IEEE INFOCOM Test of Time award for BOLA</a><small>UMass CICS · cited by the handbook</small></li>
+    <li><a href="https://netflixtechblog.com/per-title-encode-optimization-7e99442b62a2">Per-Title Encode Optimization</a><small>Netflix Tech Blog, 2015 · cited by the handbook</small></li>
+    <li><a href="https://research.netflix.com/publication/optimized-shot-based-encodes-for-4k-now-streaming">Optimized shot-based encodes for 4K</a><small>Netflix Research, 2020 · cited by the handbook</small></li>
+    <li><a href="https://tus.io/protocols/resumable-upload/1-0-x">tus resumable upload protocol 1.0</a><small>tus.io · cited by the handbook</small></li>
+    <li><a href="https://peering.google.com/#/options/google-global-cache">Google Global Cache</a><small>Google peering · cited by the handbook</small></li>
+    <li><a href="https://cloud.google.com/blog/products/networking/understanding-google-cloud-network-edge-points">Understanding the Google Cloud network edge</a><small>Google Cloud blog, 2021 · cited by the handbook</small></li>
+    <li><a href="https://fr.blog.twitch.tv/en/2022/04/26/ingesting-live-video-streams-at-global-scale/">Ingesting Live Video Streams at Global Scale</a><small>Twitch blog, 2022 · cited by the handbook</small></li>
+    <li><a href="https://cloudinary.com/guides/live-streaming-video/low-latency-hls-ll-hls-cmaf-and-webrtc-which-is-best">Low-Latency HLS, CMAF and WebRTC: which is best</a><small>Cloudinary · cited by the handbook</small></li>
+    <li><a href="https://systemdr.substack.com/p/live-streaming-architecture-ingest">Live Streaming Architecture: Ingest, Transcoding, and Delivery at Scale</a><small>SystemDR, 2026 · cited by the handbook</small></li>
+    <li><a href="https://sujeet.pro/articles/video-transcoding-pipeline">Video Transcoding Pipeline Design</a><small>Jaiswal · cited by the handbook</small></li>
+    <li><a href="https://www.demandsage.com/youtube-stats/">YouTube statistics (MAU, watch hours)</a><small>DemandSage · cited by the handbook</small></li>
+  </ol>
+</section>
+<p class="origin">Notes made from the HLD Handbook case study 8.10 (CC BY-SA 4.0) and the HLD Arena problem HLD-213, written for complete beginners. The HLD Arena solution is our own, not the official editorial. All credit for the original material goes to its authors.</p>
+</main>
+</html>

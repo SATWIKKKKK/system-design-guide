@@ -1,0 +1,1168 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Design a recommendation system</title>
+<!-- Loaded into ../index.html. Adapted from https://coderraj07.github.io/system-design-notes/search/recommendation-system.html by coderraj07, CC BY-SA 4.0 -->
+<main>
+
+
+<section class="chapter" id="recommendation-system--ch1" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">01</div><div class="ch-label">The problem</div><h2>Picking ten videos out of a billion, in 200 ms</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What a recommendation system does and why companies care so much</li><li>Why one model cannot score every item</li><li>The two-stage funnel: retrieve, then rank</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/recommendation-system/#intuition">Read · HLD 8.17 Intuition</a></div>
+
+  <p>A <b>recommendation system</b> (a <b>recommender</b>) decides what to show you next: the rows on the Netflix home page, the next YouTube video, the next TikTok clip, the &ldquo;you may also like&rdquo; shelf in a shop. You did not search for anything; the system guessed.</p>
+  <p>It matters enormously. The handbook cites Netflix estimating that personalisation is worth <b>over $1 billion a year</b> in retained subscribers, recommendations driving about <b>80% of hours streamed</b> on Netflix, and YouTube reporting that about <b>70% of watch time</b> comes from recommendations.</p>
+
+  <div class="story"><p>Imagine a bookshop with 100 million titles. A customer walks in and says &ldquo;recommend something&rdquo;. You have 200 milliseconds before they walk out. Reading every back cover would take hours. So you use a mental map: &ldquo;people who liked this also liked that&rdquo;. In 50 ms you walk to the three right aisles and grab 1,000 plausible books. In the next 150 ms you read those back covers carefully, thinking about this customer&rsquo;s mood, the time of day and what they bought last week. Then you hand over the best ten, slipping in one unusual pick to learn something new about them.</p></div>
+
+  <h3>Why one model is not enough</h3>
+  <p>The naive approach: run one model that scores every item for this user and sort. With 10,000 items that is fine. With 1 billion items, the ranker would need 100,000&times; more work per request. At 10 million requests per second (the handbook&rsquo;s target):</p>
+  <p><code>1,000,000,000 items &times; 10,000,000 requests/s = 10<sup>16</sup> scores per second</code></p>
+  <p>No data centre can do that. So the work is split into stages, each one narrowing the list so the next, more expensive stage only looks at a few items.</p>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 280" role="img" aria-label="Funnel from one billion items to one thousand candidates to one hundred ranked to fifty shown">
+      <polygon points="40,40 640,40 560,100 120,100" class="d-soft"/>
+      <text x="340" y="66" text-anchor="middle" class="d-tb">Corpus: 1,000,000,000 items</text>
+      <text x="340" y="88" text-anchor="middle" class="d-ts">precomputed item embeddings in an ANN index</text>
+      <polygon points="120,110 560,110 500,165 180,165" class="d-soft"/>
+      <text x="340" y="134" text-anchor="middle" class="d-tb">Retrieval: ~1,000 candidates</text>
+      <text x="340" y="154" text-anchor="middle" class="d-ts">cheap · ~40 ms · several sources merged</text>
+      <polygon points="180,175 500,175 450,225 230,225" class="d-soft"/>
+      <text x="340" y="198" text-anchor="middle" class="d-tb">Ranking: score all 1,000</text>
+      <text x="340" y="216" text-anchor="middle" class="d-ts">heavy · ~85 ms · ~100 features each</text>
+      <polygon points="230,235 450,235 410,270 270,270" class="d-fill"/>
+      <text x="340" y="258" text-anchor="middle" class="d-tw">Re-rank: 50 shown</text>
+    </svg>
+    <figcaption>The two-stage funnel (plus a final re-rank). Each stage is more expensive per item and looks at far fewer items. The handbook calls this not an optimisation but the only architecture that fits the latency budget at scale.</figcaption>
+  </figure>
+  <ol class="steps">
+    <li><b>Candidate generation (retrieval)</b> is cheap and fast. It turns a billion items into about a thousand using precomputed number-lists called embeddings and an approximate nearest-neighbour search.</li>
+    <li><b>Ranking</b> is expensive and precise. It scores those thousand items using hundreds of features per (user, item) pair, including <b>cross-features</b> such as &ldquo;how often has this user watched this creator in the last 7 days&rdquo;, which the retrieval stage cannot use.</li>
+    <li><b>Re-ranking</b> applies business rules: variety (not ten clips from one creator), freshness, and a few deliberate <b>exploration</b> slots.</li>
+  </ol>
+  <div class="note key"><span class="k">Remember this</span><p>The handbook&rsquo;s summary: a production recommender is <b>a pipeline, not a model</b>. The pivotal trade-off is recommendation quality versus serving latency, controlled by how wide the funnel is at each stage.</p></div>
+  <div class="note interview"><span class="k">Interview angle</span><p>Draw the funnel with numbers on it in the first ten minutes: 1B &rarr; 1,000 &rarr; 100 &rarr; 50, with a millisecond budget per stage. Everything else in the interview hangs off that picture.</p></div>
+</section>
+
+
+<section class="chapter" id="recommendation-system--ch2" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">02</div><div class="ch-label">Vocabulary</div><h2>Words you need first</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Machine-learning words in plain English: embedding, similarity, model, feature</li><li>Recommender words: collaborative filtering, two-tower, ANN, cold start, bandit</li><li>System words, linked to the foundations lessons</li></ul></div>
+
+  <h3>ML words, plainly</h3>
+  <dl class="glossary">
+    <dt>Model</dt><dd>A function learned from data. Give it inputs, it returns a guess, such as &ldquo;70% chance this user watches this video to the end&rdquo;.</dd>
+    <dt>Feature</dt><dd>One input to a model: the user&rsquo;s country, the video&rsquo;s length, how many times the user watched this creator this week.</dd>
+    <dt>Embedding</dt><dd>A list of numbers (a <b>vector</b>), e.g. 128 numbers, that describes a user or an item so that similar things get similar lists. &ldquo;Cooking videos&rdquo; end up near each other.</dd>
+    <dt>Dot product / cosine similarity</dt><dd>Multiply two vectors number by number and add up: a high result means &ldquo;similar&rdquo;. Cosine similarity is the same after scaling both to length 1.</dd>
+    <dt>Training / serving</dt><dd>Training: learning the model from past data (offline, hours). Serving: using it to answer live requests (online, milliseconds).</dd>
+    <dt>Label</dt><dd>The answer the model learns to predict: clicked or not, watched 80% or not.</dd>
+    <dt>Implicit feedback</dt><dd>Signals users give without meaning to: watches, skips, dwell time. Explicit feedback is ratings and likes.</dd>
+  </dl>
+
+  <h3>Recommender words</h3>
+  <dl class="glossary">
+    <dt>Collaborative filtering (CF)</dt><dd>&ldquo;People who liked what you liked also liked this.&rdquo; Uses only the interaction history, not what the items are.</dd>
+    <dt>Content-based filtering</dt><dd>&ldquo;This is similar to what you liked&rdquo;, judged from the item itself: text, image, audio, category.</dd>
+    <dt>Two-tower model</dt><dd>Two small networks: one turns a user into an embedding, the other turns an item into an embedding in the same space. Score = dot product.</dd>
+    <dt>ANN (approximate nearest neighbour)</dt><dd>Finds the items whose embeddings are closest to a query vector, very fast, at the cost of missing a few (95&ndash;99% <b>recall</b>). FAISS and HNSW are common tools.</dd>
+    <dt>Candidate generation</dt><dd>The retrieval stage: picks about 1,000 plausible items.</dd>
+    <dt>Ranker</dt><dd>The heavy model that scores each candidate with many features.</dd>
+    <dt>Feature store</dt><dd>A system that computes features once and serves the same values to training (offline) and serving (online).</dd>
+    <dt>Training-serving skew</dt><dd>A feature computed one way in training and another way in serving. The model then behaves worse live than in tests.</dd>
+    <dt>Cold start</dt><dd>A new user or new item with no history.</dd>
+    <dt>Exploration vs exploitation</dt><dd>Showing what you already think is best (exploit) versus trying uncertain items to learn (explore).</dd>
+    <dt>Bandit</dt><dd>An algorithm that balances exploring and exploiting (e.g. Thompson sampling, LinUCB). &ldquo;Contextual&rdquo; bandits also use user/context features.</dd>
+    <dt>A/B test</dt><dd>Show version A to some users and version B to others, compare real outcomes. See <a href="#feature-flags">feature flags and experiments</a>.</dd>
+  </dl>
+
+  <h3>System words (links go to foundations lessons)</h3>
+  <dl class="glossary">
+    <dt>Load balancer</dt><dd>Spreads requests over servers. <a href="#blocks-traffic">Building blocks 1</a>.</dd>
+    <dt>Cache</dt><dd>Fast memory copy of data. <a href="#blocks-traffic">Building blocks 1</a>; deep dive in <a href="#distributed-cache">Design a distributed cache</a>.</dd>
+    <dt>CDN</dt><dd>Edge servers that deliver the video bytes themselves. <a href="#blocks-traffic">Building blocks 1</a>.</dd>
+    <dt>Sharding / replication</dt><dd>Splitting data by key / keeping copies. <a href="#blocks-data">Building blocks 2</a>.</dd>
+    <dt>Queue / stream (Kafka)</dt><dd>Durable log of events, split into partitions. <a href="#blocks-async">Building blocks 3</a>.</dd>
+    <dt>Stream processing (Flink)</dt><dd>Programs that read a stream continuously and keep running aggregates.</dd>
+    <dt>Read-after-write</dt><dd>After you write something, your next read sees it. <a href="#blocks-data">Consistency models</a>.</dd>
+    <dt>p99 latency</dt><dd>99% of requests are faster than this. <a href="#numbers-and-estimation">Numbers and estimation</a>.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="recommendation-system--ch3" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">03</div><div class="ch-label">Scope</div><h2>Requirements</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Six clarifying questions and the assumed answers</li><li>Functional and non-functional requirements</li><li>What the HLD Arena problem adds, and what is out of scope</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/recommendation-system/#requirements">Read · HLD 8.17 Requirements</a></div>
+
+  <div class="tbl"><table>
+    <tr><th>Question</th><th>Assumed answer</th><th>Why it matters</th></tr>
+    <tr><td>Catalogue size and growth?</td><td>1B items. YouTube receives roughly 500+ hours of video per minute; Netflix and Spotify grow slower but still add thousands of items a day.</td><td>Sets the retrieval index size and how fast new items must become retrievable.</td></tr>
+    <tr><td>Latency target?</td><td>End-to-end p99 under 200 ms.</td><td>Sets the funnel width.</td></tr>
+    <tr><td>Real-time or batch?</td><td>Score online at request time; precompute for heavy users as an optimisation.</td><td>Online needs a fast feature store; batch needs storage and goes stale.</td></tr>
+    <tr><td>How fresh must the model be?</td><td>Daily retraining baseline; near-real-time learning for short video (TikTok reaches minute-scale freshness).</td><td>Drives the training pipeline design.</td></tr>
+    <tr><td>One metric or several?</td><td>Multi-task: predict click, watch, like, share; combine with tunable weights.</td><td>Avoids optimising for clickbait.</td></tr>
+    <tr><td>New users and items?</td><td>A first-class cold-start path: content features plus bandits with a 2&ndash;5% exploration budget.</td><td>Cold start is permanent traffic, not an edge case.</td></tr>
+  </table></div>
+
+  <h3>Functional requirements</h3>
+  <ul>
+    <li>Return a personalised, ordered list of N items for a user and context (device, time, location).</li>
+    <li>Support several retrieval sources: collaborative, content-based, trending, editorial.</li>
+    <li>Score candidates with a multi-task model that outputs probabilities for several engagement types.</li>
+    <li>Apply diversity constraints and exploration slots in a final re-ranking stage.</li>
+    <li>Log impressions and interactions with full attribution, for retraining.</li>
+  </ul>
+
+  <h3>Non-functional requirements</h3>
+  <div class="tbl"><table>
+    <tr><th>Quality</th><th>Target</th></tr>
+    <tr><td>Load</td><td>10M recommendation requests/s at peak (1B daily users)</td></tr>
+    <tr><td>Latency</td><td>p50 &lt; 100 ms, p99 &lt; 200 ms end to end</td></tr>
+    <tr><td>Availability</td><td>99.99% on the read path, with graceful fallback to popularity-based lists</td></tr>
+    <tr><td>Freshness</td><td>Model weights daily; streaming features within seconds</td></tr>
+    <tr><td>Catalogue</td><td>1B items indexed for retrieval; embeddings refreshed nightly</td></tr>
+  </table></div>
+
+  <h3>What HLD Arena&rsquo;s HLD-315 adds</h3>
+  <p>The practice problem (<a href="#recommendation-system--ch15">chapter 15</a>) is a TikTok-style &ldquo;For You&rdquo; feed. It adds two hard rules: watch and skip signals must update the user&rsquo;s interests <b>within seconds</b>, and a video you already swiped past must <b>never be shown again in the same session</b>, which is a <b>read-after-write</b> requirement on the &ldquo;seen&rdquo; filter, under a 65 ms p99, at 58,000 feed reads per second (150,000 at the evening peak) and within ,900 a month.</p>
+
+  <h3>Out of scope</h3>
+  <ul>
+    <li>Video upload, transcoding and delivery (see <a href="#video-streaming">Design a video platform</a>).</li>
+    <li>Search ranking (see <a href="#search-engine">Design a web search engine</a> and <a href="#search-autocomplete">search autocomplete</a>).</li>
+    <li>Ads auctions; content moderation; the internals of training deep models.</li>
+    <li>The social graph fan-out of a follower feed (see <a href="#news-feed">Design a news feed</a>).</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="recommendation-system--ch4" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">04</div><div class="ch-label">Estimates</div><h2>Back-of-the-envelope numbers, worked</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Every line of the handbook&rsquo;s capacity table, computed</li><li>A check that reveals what &ldquo;10M QPS&rdquo; really assumes</li><li>Why item features cannot be fetched remotely at this scale</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/recommendation-system/#capacity-estimation">Read · HLD 8.17 Capacity</a><a class="watch" href="#numbers-and-estimation">Foundations · estimation</a></div>
+
+  <h3>Requests per second: check the derivation</h3>
+  <p>The handbook writes &ldquo;10M QPS = 1B DAU &times; 10 sessions/day &divide; 86,400 &times; 3 peak&rdquo;. Do the sum:</p>
+  <p><code>1,000,000,000 &times; 10 &divide; 86,400 = 115,741 requests/s on average; &times; 3 = ~347,000/s peak</code></p>
+  <p>That is about 350k, not 10M. The formula only reaches 10M if each session makes many requests. Work backwards: <code>10M &divide; 3 = 3.33M/s average &times; 86,400 = 2.88 &times; 10<sup>11</sup> requests/day &divide; 1B users = 288 per user per day</code>, about 29 per session. That is realistic for an infinite-scroll feed that fetches a fresh page every few items. Either way, keep 10M/s as the design target; just say in an interview what it assumes.</p>
+
+  <h3>The rest of the table</h3>
+  <ol class="steps">
+    <li><b>Candidates per request:</b> 1,000 from the ANN index.</li>
+    <li><b>Ranker input:</b> 1,000 items &times; ~100 features = <code>100,000 feature values per request</code>.</li>
+    <li><b>One embedding:</b> 128 numbers &times; 4 bytes (float32) = <code>512 bytes</code>.</li>
+    <li><b>All item embeddings:</b> <code>1B &times; 512 B = 512 GB</code>. Too big for one machine&rsquo;s RAM uncompressed (chapter 8 shows how compression shrinks it to 64 GB).</li>
+    <li><b>Feature-store reads:</b> one user feature vector per request = <code>10M reads/s</code>.</li>
+    <li><b>Interaction events:</b> 1B users &times; ~100 impressions/day = <code>100B events/day</code>, i.e. <code>100B &divide; 86,400 &asymp; 1.16M events/s</code> on average.</li>
+    <li><b>Training data:</b> 100B events &times; ~100 B = <code>10 TB/day</code>.</li>
+    <li><b>Ranker model size:</b> 1&ndash;10 GB, mostly embedding tables for IDs.</li>
+    <li><b>Ranker work:</b> <code>10M requests/s &times; 1,000 candidates = 10B scores/s</code>.</li>
+  </ol>
+  <div class="tbl"><table>
+    <tr><th>Metric</th><th>Value</th><th>Derivation</th></tr>
+    <tr><td>Peak QPS</td><td>10M (target)</td><td>see the check above</td></tr>
+    <tr><td>Candidates</td><td>1,000</td><td>per request, from ANN</td></tr>
+    <tr><td>Ranker input</td><td>100k feature lookups</td><td>1,000 &times; ~100</td></tr>
+    <tr><td>Embedding</td><td>512 B</td><td>128 &times; 4 B</td></tr>
+    <tr><td>Embedding storage</td><td>512 GB</td><td>1B &times; 512 B</td></tr>
+    <tr><td>Feature-store reads</td><td>10M/s</td><td>one per request</td></tr>
+    <tr><td>Events</td><td>~100B/day</td><td>1B &times; 100</td></tr>
+    <tr><td>Training data</td><td>~10 TB/day</td><td>100B &times; 100 B</td></tr>
+    <tr><td>Ranker model</td><td>1&ndash;10 GB</td><td>embedding tables dominate</td></tr>
+  </table></div>
+  <p><b>Key ratios.</b> Retrieval is a 1,000,000 : 1 reduction (1B to 1,000; the handbook writes &ldquo;1,000:1&rdquo;, but 1B &divide; 1,000 is a million); the ranker sees 0.0001% of the catalogue per request. The feature store must answer in under 30 ms to fit the budget. ANN recall of 95&ndash;99% is fine because the ranker compensates for a few missed candidates.</p>
+
+  <div class="note careful"><span class="k">Our own check: item features</span><p>If each candidate needs ~1 KB of item features, one request moves <code>1,000 &times; 1 KB = 1 MB</code>. At 10M requests/s that is <code>10 TB/s</code>, far beyond any remote store. So ranker hosts keep item features for hot items in local memory (say the top 10M items &times; 1 KB = 10 GB per host) and fetch only the long tail remotely. Only the user&rsquo;s own features (one vector) come from the feature store per request.</p></div>
+  <div class="note careful"><span class="k">Our own check: ranker hardware</span><p>10B scores/s. If one GPU scores about 1M candidates/s with a mid-size ranker (an assumption), that is <code>10,000 GPUs</code>. This is why the handbook adds distillation (a cheap first-pass ranker) and precomputation at higher scale (<a href="#recommendation-system--ch13">chapter 13</a>).</p></div>
+</section>
+
+
+<section class="chapter" id="recommendation-system--ch5" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">05</div><div class="ch-label">API</div><h2>API design: one read, two fire-and-forget writes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The four endpoints, with examples</li><li>Why context travels with the request</li><li>Why impressions and interactions return 202</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/recommendation-system/#api-design">Read · HLD 8.17 API design</a></div>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Asks for the next 50 recommended items for this user in this context.</p>
+    <div class="code"><pre><code>GET /v1/recommendations?user_id=u_42&amp;context=mobile,evening,IN&amp;limit=50
+
+200 OK
+{ "items": [ { "item_id": "v_901", "source": "two_tower" },
+             { "item_id": "v_112", "source": "trending" } ],
+  "request_id": "abc",
+  "next_cursor": "..." }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>context</dt><dd>device type, time of day, location. It changes both retrieval (evening &rarr; longer videos) and ranking, so it travels with the request</dd>
+      <dt>request_id</dt><dd>ties this list to the impressions and clicks that follow, so training knows exactly what was shown, where and why</dd>
+      <dt>source</dt><dd>which retrieval source nominated the item; used for explanations (&ldquo;because you watched X&rdquo;) and debugging</dd>
+    </dl>
+  </div>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Records what was actually shown, and what the user did.</p>
+    <div class="code"><pre><code>POST /v1/impressions
+{ "request_id": "abc", "items_shown": ["v_901","v_112"], "positions": [1,2] }
+202 Accepted
+
+POST /v1/interactions
+{ "user_id": "u_42", "item_id": "v_901", "action": "watch", "dwell_ms": 4500 }
+202 Accepted          (action: click | watch | like | skip)</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>impressions</dt><dd>&ldquo;shown but not clicked&rdquo; is a crucial negative label; without impressions you cannot learn it</dd>
+      <dt>positions</dt><dd>items at the top get more clicks just for being at the top (<b>position bias</b>); training corrects for it</dd>
+      <dt>202</dt><dd>fire-and-forget: the app does not wait. Events go to Kafka and feed the streaming features and the training pipeline</dd>
+    </dl>
+  </div>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Returns items similar to one item (the &ldquo;more like this&rdquo; shelf).</p>
+    <div class="code"><pre><code>GET /v1/items/v_901/similar?limit=20
+200 OK  { "items": [ ... ] }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>similar</dt><dd>an ANN query using the item&rsquo;s own embedding as the query vector; no user needed, so it is easy to cache per item</dd>
+    </dl>
+  </div>
+</section>
+
+
+<section class="chapter" id="recommendation-system--ch6" style="--hue:var(--c6)">
+  <div class="ch-head"><div class="ch-num">06</div><div class="ch-label">Data model</div><h2>Data model: features, embeddings and events</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>User and item feature records, and which parts are batch vs streaming</li><li>The ANN index as a materialised view of item embeddings</li><li>The interactions log that everything learns from</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/recommendation-system/#data-model">Read · HLD 8.17 Data model</a></div>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Shows the feature records (online in Redis, offline in Parquet/Hive), from the handbook.</p>
+    <div class="code"><pre><code>key: user:{user_id}
+value: {
+  embedding_128d:  float[128],      -- from the user tower, refreshed daily
+  recent_items_50: list&lt;item_id&gt;,   -- streaming, updated per interaction
+  demographics:    {age_bucket, country, device},
+  long_term_prefs: float[64]        -- batch, refreshed weekly
+}
+
+key: item:{item_id}
+value: {
+  embedding_128d:    float[128],    -- from the item tower, refreshed nightly
+  content_embedding: float[256],    -- from a text/image/audio encoder
+  metadata:          {category, creator_id, publish_ts, duration},
+  popularity_7d:     float          -- streaming aggregate
+}
+
+-- ANN index (FAISS IVF-PQ or HNSW, dedicated cluster)
+-- 1B item embeddings, 128 dims, rebuilt nightly
+-- query: user_embedding -&gt; top-1000 item_ids in &lt; 10 ms</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>embedding_128d</dt><dd>the two-tower outputs; the user&rsquo;s is used as the ANN query</dd>
+      <dt>recent_items_50</dt><dd>a <b>streaming feature</b>: Flink updates it within seconds of each interaction</dd>
+      <dt>long_term_prefs</dt><dd>a <b>batch feature</b>: recomputed weekly from months of history</dd>
+      <dt>content_embedding</dt><dd>computed at upload from the item itself, so a brand-new item has a usable vector (cold start)</dd>
+      <dt>ANN index</dt><dd>a <b>materialised view</b>: derived data, rebuilt from item embeddings, never the source of truth</dd>
+    </dl>
+  </div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 690 300" role="img" aria-label="Entity diagram: users and items generate interactions; each has a feature record; item features feed the ANN index">
+      <rect x="20" y="25" width="170" height="105" rx="10" class="d-box"/><text x="105" y="48" text-anchor="middle" class="d-tb">USER</text>
+      <text x="35" y="72" class="d-tm">user_id PK</text><text x="35" y="92" class="d-tm">country</text><text x="35" y="112" class="d-tm">created_at</text>
+      <rect x="260" y="20" width="170" height="125" rx="10" class="d-soft"/><text x="345" y="43" text-anchor="middle" class="d-tb">INTERACTION</text>
+      <text x="275" y="66" class="d-tm">user_id FK</text><text x="275" y="84" class="d-tm">item_id FK</text><text x="275" y="102" class="d-tm">action</text><text x="275" y="120" class="d-tm">dwell_ms · ts</text>
+      <rect x="500" y="25" width="170" height="105" rx="10" class="d-box"/><text x="585" y="48" text-anchor="middle" class="d-tb">ITEM</text>
+      <text x="515" y="72" class="d-tm">item_id PK</text><text x="515" y="92" class="d-tm">category</text><text x="515" y="112" class="d-tm">publish_ts</text>
+      <line x1="190" y1="78" x2="260" y2="78" class="d-line"/><text x="225" y="70" text-anchor="middle" class="d-ts">generates</text>
+      <line x1="430" y1="78" x2="500" y2="78" class="d-line"/><text x="465" y="70" text-anchor="middle" class="d-ts">receives</text>
+      <rect x="20" y="190" width="170" height="80" rx="10" class="d-box"/><text x="105" y="218" text-anchor="middle" class="d-tb">USER_FEATURES</text><text x="105" y="240" text-anchor="middle" class="d-ts">online Redis + offline Parquet</text>
+      <rect x="500" y="190" width="170" height="80" rx="10" class="d-box"/><text x="585" y="218" text-anchor="middle" class="d-tb">ITEM_FEATURES</text><text x="585" y="240" text-anchor="middle" class="d-ts">online Redis + offline Parquet</text>
+      <rect x="260" y="200" width="170" height="60" rx="10" class="d-fill"/><text x="345" y="226" text-anchor="middle" class="d-tw">ANN_INDEX</text><text x="345" y="246" text-anchor="middle" class="d-tw">rebuilt nightly</text>
+      <line x1="105" y1="130" x2="105" y2="190" class="d-line"/><text x="113" y="165" class="d-ts">has 1:1</text>
+      <line x1="585" y1="130" x2="585" y2="190" class="d-line"/><text x="593" y="165" class="d-ts">has 1:1</text>
+      <line x1="500" y1="230" x2="430" y2="230" class="d-line"/><text x="465" y="222" text-anchor="middle" class="d-ts">indexed in</text>
+    </svg>
+    <figcaption>Users and items generate interactions (the training data). Each has a feature record in a dual store. The ANN index is a materialised view of item embeddings, refreshed nightly.</figcaption>
+  </figure>
+  <div class="tbl"><table>
+    <tr><th>Data</th><th>Store</th><th>Partition key</th><th>Why</th></tr>
+    <tr><td>Online features</td><td>Redis / DynamoDB</td><td><code>user_id</code>, <code>item_id</code></td><td>single-digit-ms key lookups</td></tr>
+    <tr><td>Offline features</td><td>Parquet on S3 / Hive</td><td>date partitions</td><td>cheap, point-in-time joins for training</td></tr>
+    <tr><td>Item embeddings</td><td>ANN cluster (FAISS / HNSW)</td><td>sharded by item-ID range</td><td>vector search in &lt; 10 ms</td></tr>
+    <tr><td>Interactions</td><td>Kafka &rarr; data lake</td><td><code>user_id</code></td><td>append-only, ~100B/day</td></tr>
+  </table></div>
+</section>
+
+
+<section class="chapter" id="recommendation-system--ch7" style="--hue:var(--c7)">
+  <div class="ch-head"><div class="ch-num">07</div><div class="ch-label">Architecture</div><h2>High-level architecture and the life of a request</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Every box on the read path and the write (learning) path</li><li>The read path step by step, with a 200 ms timeline</li><li>Why retrieval runs from several sources in parallel</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/recommendation-system/#high-level-architecture">Read · HLD 8.17 Architecture</a></div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 380" role="img" aria-label="Architecture: client, load balancer, rec service, context builder, feature store, user tower, ANN index, trending pool, content retrieval, merger, ranker, reranker, plus Kafka and Flink learning path">
+      <defs><marker id="rec-a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="40" width="70" height="44" rx="10" class="d-box"/><text x="45" y="67" text-anchor="middle" class="d-tb">Client</text>
+      <line x1="80" y1="62" x2="96" y2="62" class="d-line" marker-end="url(#rec-a1)"/>
+      <rect x="100" y="40" width="70" height="44" rx="10" class="d-box"/><text x="135" y="67" text-anchor="middle" class="d-tb">LB</text>
+      <line x1="170" y1="62" x2="186" y2="62" class="d-line" marker-end="url(#rec-a1)"/>
+      <rect x="190" y="35" width="95" height="54" rx="10" class="d-soft"/><text x="237" y="58" text-anchor="middle" class="d-tb">Rec</text><text x="237" y="76" text-anchor="middle" class="d-tb">Service</text>
+      <line x1="237" y1="89" x2="237" y2="111" class="d-line" marker-end="url(#rec-a1)"/>
+      <rect x="190" y="115" width="95" height="44" rx="10" class="d-box"/><text x="237" y="142" text-anchor="middle" class="d-tb">Context</text>
+      <line x1="285" y1="130" x2="321" y2="80" class="d-line" marker-end="url(#rec-a1)"/>
+      <line x1="285" y1="137" x2="321" y2="137" class="d-line" marker-end="url(#rec-a1)"/>
+      <line x1="285" y1="145" x2="321" y2="190" class="d-line" marker-end="url(#rec-a1)"/>
+      <line x1="270" y1="159" x2="321" y2="245" class="d-line" marker-end="url(#rec-a1)"/>
+      <rect x="325" y="55" width="105" height="44" rx="10" class="d-box"/><text x="377" y="82" text-anchor="middle" class="d-tb">User tower</text>
+      <line x1="430" y1="77" x2="446" y2="77" class="d-line" marker-end="url(#rec-a1)"/>
+      <rect x="450" y="55" width="95" height="44" rx="10" class="d-box"/><text x="497" y="82" text-anchor="middle" class="d-tb">ANN index</text>
+      <rect x="325" y="115" width="105" height="44" rx="10" class="d-box"/><text x="377" y="142" text-anchor="middle" class="d-tb">Trending</text>
+      <rect x="325" y="170" width="105" height="44" rx="10" class="d-box"/><text x="377" y="197" text-anchor="middle" class="d-tb">Content</text>
+      <rect x="325" y="225" width="105" height="44" rx="10" class="d-soft"/><text x="377" y="246" text-anchor="middle" class="d-tb">Feature</text><text x="377" y="262" text-anchor="middle" class="d-ts">store (Redis)</text>
+      <line x1="545" y1="77" x2="572" y2="120" class="d-line" marker-end="url(#rec-a1)"/>
+      <line x1="430" y1="137" x2="571" y2="137" class="d-line" marker-end="url(#rec-a1)"/>
+      <line x1="430" y1="192" x2="572" y2="150" class="d-line" marker-end="url(#rec-a1)"/>
+      <rect x="575" y="115" width="110" height="44" rx="10" class="d-box"/><text x="630" y="135" text-anchor="middle" class="d-tb">Merger</text><text x="630" y="151" text-anchor="middle" class="d-ts">~1,000 unique</text>
+      <line x1="630" y1="159" x2="630" y2="196" class="d-line" marker-end="url(#rec-a1)"/>
+      <rect x="575" y="200" width="110" height="50" rx="10" class="d-soft"/><text x="630" y="222" text-anchor="middle" class="d-tb">Ranker</text><text x="630" y="239" text-anchor="middle" class="d-ts">multi-task DNN</text>
+      <line x1="430" y1="240" x2="571" y2="228" class="d-line d-dash" marker-end="url(#rec-a1)"/><text x="500" y="216" text-anchor="middle" class="d-ts">features</text>
+      <line x1="630" y1="250" x2="630" y2="276" class="d-line" marker-end="url(#rec-a1)"/>
+      <rect x="575" y="280" width="110" height="50" rx="10" class="d-box"/><text x="630" y="302" text-anchor="middle" class="d-tb">Re-ranker</text><text x="630" y="319" text-anchor="middle" class="d-ts">diversity, explore</text>
+      <path d="M575,318 L180,318 L180,76 L186,76" class="d-hue" marker-end="url(#rec-a1)"/><text x="410" y="311" text-anchor="middle" class="d-th">~50 final</text>
+      <text x="20" y="345" class="d-th">LEARNING PATH</text>
+      <text x="20" y="366" class="d-tm">events → Kafka → Flink (streaming features, seconds) + data lake → daily retrain</text>
+    </svg>
+    <figcaption>The read path is online and stateless apart from feature lookups: several retrieval sources run in parallel, merge to ~1,000 unique items, the ranker scores them with full features, and the re-ranker returns ~50. The learning path runs separately.</figcaption>
+  </figure>
+
+  <h3>Read path, step by step</h3>
+  <ol class="steps">
+    <li>The app calls <code>GET /recommendations</code>. The Rec Service builds the context (device, time, location).</li>
+    <li>In parallel: fetch the user&rsquo;s online features from the feature store; run the <b>user tower</b> (one forward pass, ~5 ms) to get the 128-d user vector.</li>
+    <li>Retrieval runs in parallel from several sources: the ANN index with the user vector (collaborative signal, ~1,000 items), a content-based source (helps cold items), and a trending/editorial pool (freshness and coverage).</li>
+    <li>The merger deduplicates to ~1,000 unique candidates.</li>
+    <li>Fetch item features for the candidates (hot ones are local to the ranker hosts).</li>
+    <li>The ranker scores all candidates and outputs several probabilities per item; a value formula combines them.</li>
+    <li>The re-ranker enforces diversity and inserts 2&ndash;5% exploration items; ~50 are returned with a <code>request_id</code>.</li>
+  </ol>
+  <h3>Write (learning) path</h3>
+  <ol class="steps">
+    <li>The app posts impressions and interactions (202).</li>
+    <li>Events go into Kafka, keyed by user.</li>
+    <li><b>Flink</b> (stream processing) updates streaming features in the online store within seconds: recent items, session dwell, popularity counters.</li>
+    <li>The same events land in the data lake; a daily job retrains the models and rebuilds item embeddings and the ANN index.</li>
+  </ol>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 330" role="img" aria-label="Timeline of a 200 ms request: user tower, parallel ANN and feature fetch, item features, ranking, rerank">
+      <text x="20" y="24" class="d-th">ONE REQUEST, 0 TO 200 MS (HANDBOOK TIMELINE)</text>
+      <line x1="130" y1="45" x2="680" y2="45" class="d-line"/>
+      <text x="130" y="40" text-anchor="middle" class="d-tm">0</text><text x="267" y="40" text-anchor="middle" class="d-tm">50</text><text x="405" y="40" text-anchor="middle" class="d-tm">100</text><text x="542" y="40" text-anchor="middle" class="d-tm">150</text><text x="680" y="40" text-anchor="end" class="d-tm">200 ms</text>
+      <text x="20" y="77" class="d-t">User tower</text><rect x="130" y="62" width="14" height="22" rx="4" class="d-fill"/><text x="152" y="79" class="d-ts">0&ndash;5</text>
+      <text x="20" y="112" class="d-t">ANN query</text><rect x="157" y="97" width="83" height="22" rx="4" class="d-soft"/><text x="248" y="114" class="d-ts">10&ndash;40 (parallel)</text>
+      <text x="20" y="147" class="d-t">User features</text><rect x="157" y="132" width="69" height="22" rx="4" class="d-soft"/><text x="234" y="149" class="d-ts">10&ndash;35 (parallel)</text>
+      <text x="20" y="182" class="d-t">Item features</text><rect x="254" y="167" width="96" height="22" rx="4" class="d-soft"/><text x="358" y="184" class="d-ts">45&ndash;80</text>
+      <text x="20" y="217" class="d-t">Ranking</text><rect x="364" y="202" width="234" height="22" rx="4" class="d-fill"/><text x="481" y="218" text-anchor="middle" class="d-tw">85&ndash;170</text>
+      <text x="20" y="252" class="d-t">Re-rank</text><rect x="598" y="237" width="28" height="22" rx="4" class="d-soft"/><text x="590" y="278" text-anchor="end" class="d-ts">170&ndash;180</text>
+      <text x="20" y="300" class="d-t">Response</text><rect x="626" y="285" width="40" height="22" rx="4" class="d-box"/><text x="618" y="300" text-anchor="end" class="d-ts">done at 195</text>
+    </svg>
+    <figcaption>Budget roughly: 40 ms retrieval and 40 ms feature fetch in parallel, 85 ms ranking, 15 ms re-ranking. Running retrieval and feature fetch in parallel is what keeps the tail in check.</figcaption>
+  </figure>
+</section>
+
+
+<section class="chapter" id="recommendation-system--ch8" style="--hue:var(--c8)">
+  <div class="ch-head"><div class="ch-num">08</div><div class="ch-label">Deep dive 1</div><h2>Two-stage retrieval and ranking</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Collaborative filtering and embeddings, with tiny numbers</li><li>The two-tower model and why it makes retrieval cacheable</li><li>How ANN indexes (IVF, PQ, HNSW) search a billion vectors in 10 ms</li><li>The ranker: cross-features, multi-task outputs, a value formula, DLRM</li><li>Training tricks: full-corpus negatives and sampling-bias correction</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/recommendation-system/#deep-dive-1-two-stage-retrieval-and-ranking">Read · HLD 8.17 Deep dive 1</a></div>
+
+  <p>The two-stage design was formalised by Covington, Adams and Sargin in the 2016 YouTube paper: split the problem into &ldquo;find plausible items fast&rdquo; and &ldquo;rank them precisely&rdquo;.</p>
+
+  <h3>From &ldquo;people like you&rdquo; to embeddings</h3>
+  <p>Classic <b>collaborative filtering</b> (matrix factorisation, e.g. ALS) gives every user and every item a short vector so that <code>user &middot; item</code> predicts how much the user likes the item. Tiny example with 2 numbers per vector:</p>
+  <div class="tbl"><table>
+    <tr><th></th><th>Vector</th><th>Dot product with user [0.6, 0.8]</th></tr>
+    <tr><td>Cooking video</td><td>[0.8, 0.6]</td><td>0.6&times;0.8 + 0.8&times;0.6 = <b>0.96</b> (very similar)</td></tr>
+    <tr><td>Football clip</td><td>[&minus;0.6, 0.8]</td><td>&minus;0.36 + 0.64 = <b>0.28</b></td></tr>
+  </table></div>
+  <p>Nobody told the system what the two numbers mean; it learned them from who watched what. Real systems use 64&ndash;256 numbers. CF is cheap at inference and captures hidden tastes, but it knows nothing about a brand-new item (no interactions yet) and ignores what the item actually is.</p>
+
+  <h3>The two-tower model</h3>
+  <figure class="figure">
+    <svg viewBox="0 0 680 290" role="img" aria-label="Two-tower model: user features into user tower, item features into item tower, both produce 128-d vectors, dot product gives score; item vectors precomputed into ANN index">
+      <defs><marker id="rec-a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="30" y="200" width="200" height="60" rx="10" class="d-box"/><text x="130" y="225" text-anchor="middle" class="d-tb">User features</text><text x="130" y="245" text-anchor="middle" class="d-ts">history, searches, demographics</text>
+      <rect x="450" y="200" width="200" height="60" rx="10" class="d-box"/><text x="550" y="225" text-anchor="middle" class="d-tb">Item features</text><text x="550" y="245" text-anchor="middle" class="d-ts">content embedding, metadata</text>
+      <line x1="130" y1="200" x2="130" y2="164" class="d-line" marker-end="url(#rec-a2)"/>
+      <line x1="550" y1="200" x2="550" y2="164" class="d-line" marker-end="url(#rec-a2)"/>
+      <rect x="60" y="110" width="140" height="50" rx="10" class="d-soft"/><text x="130" y="140" text-anchor="middle" class="d-tb">User tower</text>
+      <rect x="480" y="110" width="140" height="50" rx="10" class="d-soft"/><text x="550" y="140" text-anchor="middle" class="d-tb">Item tower</text>
+      <line x1="130" y1="110" x2="130" y2="74" class="d-line" marker-end="url(#rec-a2)"/>
+      <line x1="550" y1="110" x2="550" y2="74" class="d-line" marker-end="url(#rec-a2)"/>
+      <rect x="70" y="40" width="120" height="30" rx="8" class="d-box"/><text x="130" y="60" text-anchor="middle" class="d-tm">u: 128 floats</text>
+      <rect x="490" y="40" width="120" height="30" rx="8" class="d-box"/><text x="550" y="60" text-anchor="middle" class="d-tm">v: 128 floats</text>
+      <line x1="190" y1="55" x2="296" y2="55" class="d-line" marker-end="url(#rec-a2)"/>
+      <line x1="490" y1="55" x2="384" y2="55" class="d-line" marker-end="url(#rec-a2)"/>
+      <circle cx="340" cy="55" r="40" class="d-fill"/><text x="340" y="52" text-anchor="middle" class="d-tw">u · v</text><text x="340" y="70" text-anchor="middle" class="d-tw">score</text>
+      <text x="340" y="130" text-anchor="middle" class="d-ts">online, ~5 ms per request</text>
+      <text x="130" y="185" text-anchor="middle" class="d-th">ONLINE</text>
+      <text x="550" y="185" text-anchor="middle" class="d-th">OFFLINE, NIGHTLY</text>
+      <text x="550" y="282" text-anchor="middle" class="d-ts">all 1B v vectors → ANN index</text>
+    </svg>
+    <figcaption>The towers never see each other&rsquo;s inputs; they only meet at the dot product. That separation is what lets all item vectors be computed in advance and searched with ANN.</figcaption>
+  </figure>
+  <p>The <b>user tower</b> turns watch history, search history and demographics into a 128-number vector; the <b>item tower</b> turns content embeddings and metadata into a vector in the same space. Training uses a <b>sampled softmax</b> loss so that (user, item) pairs that really happened get a high dot product and random pairs a low one.</p>
+  <p>At serving time the item vectors are precomputed and loaded into an ANN index. Only the user vector is computed live (~5 ms), then used as the query. The handbook cites FAISS returning the top 1,000 in under 10 ms at billion scale with 95&ndash;99% recall.</p>
+
+  <h3>How ANN search is fast</h3>
+  <dl class="glossary">
+    <dt>IVF (inverted file)</dt><dd>Cluster all vectors into, say, 65,536 groups. At query time look only at the closest 64 groups: <code>64 &divide; 65,536 &asymp; 0.1%</code> of 1B = about 1M vectors scanned instead of 1B.</dd>
+    <dt>PQ (product quantisation)</dt><dd>Compress each vector: split 128 numbers into 64 pieces and store each piece as a 1-byte code. 512 B becomes 64 B, so <code>1B &times; 64 B = 64 GB</code> fits in a few machines&rsquo; RAM (vs 512 GB raw).</dd>
+    <dt>HNSW</dt><dd>A layered graph where each vector links to its near neighbours; the search hops greedily towards the query. Very fast and accurate, but uses more memory.</dd>
+    <dt>nprobe / efSearch</dt><dd>The knobs that trade recall for speed: look at more clusters or more graph neighbours for higher recall and more latency.</dd>
+  </dl>
+  <p>Our worked numbers above (cluster count, PQ code size) are illustrative choices; the FAISS documentation describes the techniques.</p>
+
+  <h3>Ranking: where the accuracy comes from</h3>
+  <p>The ranker sees each (user, item) pair together, so it can use <b>cross-features</b>, e.g. &ldquo;this user watched 7 videos from this creator in the last 7 days&rdquo;. These are the strongest signals, but they break the separability ANN depends on: you cannot precompute an item vector if it depends on who is asking. That is the deep reason for two stages.</p>
+  <p>The ranker is <b>multi-task</b>: one model outputs P(click), P(long watch), P(like), P(share), P(&ldquo;see less&rdquo;). A <b>value model</b> combines them. Example with illustrative weights 1, 3, 2 and &minus;5:</p>
+  <div class="tbl"><table>
+    <tr><th>Item</th><th>P(click)</th><th>P(long watch)</th><th>P(like)</th><th>P(see less)</th><th>Value = 1&middot;c + 3&middot;w + 2&middot;l &minus; 5&middot;s</th></tr>
+    <tr><td>X (clickbait)</td><td>0.30</td><td>0.05</td><td>0.02</td><td>0.10</td><td>0.30 + 0.15 + 0.04 &minus; 0.50 = <b>&minus;0.01</b></td></tr>
+    <tr><td>Y (solid)</td><td>0.15</td><td>0.10</td><td>0.03</td><td>0.01</td><td>0.15 + 0.30 + 0.06 &minus; 0.05 = <b>0.46</b></td></tr>
+  </table></div>
+  <p>X gets twice the clicks but loses. This is how multi-objective ranking stops clickbait. The handbook adds a <b>regret label</b> (user clicks back within 5 s) as a negative, and notes that YouTube&rsquo;s ranker originally optimised expected watch time and, as of early 2026, weights satisfaction signals (surveys, repeat views, shares) above raw watch time.</p>
+  <p><b>DLRM</b> (Meta&rsquo;s Deep Learning Recommendation Model) is the standard ranker shape: dense features go through a bottom MLP, sparse IDs are looked up in embedding tables, pairwise dot products capture interactions, and a top MLP outputs the probabilities. At 10M QPS &times; 1,000 candidates the ranker cluster performs 10B scorings per second.</p>
+  <p><b>Instagram Explore</b> extends the funnel to four stages: retrieval, a lightweight first-stage ranker (two-tower), a heavy multi-task second-stage ranker, and final re-ranking.</p>
+
+  <h3>Two training details that matter</h3>
+  <ol class="steps">
+    <li><b>Negatives from the whole corpus.</b> The YouTube paper trains retrieval on implicit feedback (watches) with negatives sampled from the entire catalogue, not just items that were shown. At serving time retrieval considers every item, so training must too.</li>
+    <li><b>Sampling-bias correction.</b> With in-batch negatives, popular items appear as negatives far more often and get unfairly pushed down. The fix (Yi et al., 2019) subtracts the log of each item&rsquo;s sampling probability from its logit during training: an item sampled with p = 0.01 is adjusted by log(0.01) = &minus;4.6, a rare one with p = 0.0001 by &minus;9.2, which cancels the over-representation.</li>
+  </ol>
+  <div class="note interview"><span class="k">Interview angle</span><p>&ldquo;Why can&rsquo;t retrieval use cross-features?&rdquo; Because cross-features need the user and item together, which destroys the precomputed item vectors that make ANN possible. Retrieval must be separable; ranking need not be.</p></div>
+</section>
+
+
+<section class="chapter" id="recommendation-system--ch9" style="--hue:var(--c9)">
+  <div class="ch-head"><div class="ch-num">09</div><div class="ch-label">Deep dive 2</div><h2>The feature store and training-serving skew</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The most common production ML bug, in plain words</li><li>A feature store: one definition, two stores, one registry</li><li>Batch vs streaming features; Feast in code</li><li>Point-in-time correctness, worked</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/recommendation-system/#deep-dive-2-feature-store-and-training-serving-skew">Read · HLD 8.17 Deep dive 2</a></div>
+
+  <p>The handbook&rsquo;s framing: the feature store is <b>infrastructure</b>, not an ML artefact. It solves the most common production failure: a feature computed one way in the training pipeline and another way in the serving path.</p>
+  <div class="story"><p>A chef learns a recipe from a cookbook that measures in grams. The restaurant kitchen measures in ounces, and nobody notices. Every dish tastes slightly wrong, though the chef &ldquo;passed&rdquo; every test at school. Training-serving skew is that: &ldquo;average watch time in the last 7 days&rdquo; computed in UTC days offline and in local days online. The model looks great in offline tests and loses the A/B test.</p></div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 690 300" role="img" aria-label="Feature store: registry of definitions feeds batch and streaming pipelines into an offline store for training and an online store for serving">
+      <defs><marker id="rec-a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="215" y="15" width="260" height="50" rx="10" class="d-fill"/><text x="345" y="37" text-anchor="middle" class="d-tw">Registry</text><text x="345" y="55" text-anchor="middle" class="d-tw">one definition per feature</text>
+      <line x1="290" y1="65" x2="170" y2="101" class="d-line" marker-end="url(#rec-a3)"/>
+      <line x1="400" y1="65" x2="520" y2="101" class="d-line" marker-end="url(#rec-a3)"/>
+      <rect x="40" y="105" width="230" height="60" rx="10" class="d-box"/><text x="155" y="130" text-anchor="middle" class="d-tb">Batch pipeline</text><text x="155" y="150" text-anchor="middle" class="d-ts">daily/weekly: lifetime prefs, popularity</text>
+      <rect x="420" y="105" width="230" height="60" rx="10" class="d-box"/><text x="535" y="130" text-anchor="middle" class="d-tb">Streaming pipeline</text><text x="535" y="150" text-anchor="middle" class="d-ts">Kafka → Flink: last items, session</text>
+      <line x1="155" y1="165" x2="155" y2="201" class="d-line" marker-end="url(#rec-a3)"/>
+      <line x1="230" y1="165" x2="460" y2="201" class="d-line" marker-end="url(#rec-a3)"/>
+      <line x1="535" y1="165" x2="535" y2="201" class="d-line" marker-end="url(#rec-a3)"/>
+      <line x1="470" y1="165" x2="240" y2="201" class="d-line d-dash" marker-end="url(#rec-a3)"/>
+      <rect x="40" y="205" width="230" height="60" rx="10" class="d-soft"/><text x="155" y="230" text-anchor="middle" class="d-tb">Offline store</text><text x="155" y="250" text-anchor="middle" class="d-ts">Parquet/Hive · point-in-time joins</text>
+      <rect x="420" y="205" width="230" height="60" rx="10" class="d-soft"/><text x="535" y="230" text-anchor="middle" class="d-tb">Online store</text><text x="535" y="250" text-anchor="middle" class="d-ts">Redis/DynamoDB · single-digit ms</text>
+      <text x="155" y="290" text-anchor="middle" class="d-th">→ TRAINING</text>
+      <text x="535" y="290" text-anchor="middle" class="d-th">→ SERVING (RANKER)</text>
+    </svg>
+    <figcaption>Both stores are filled from the same definitions, so training and serving see identical computations. Batch features are materialised on a schedule; streaming features are pushed within seconds (dashed: streamed values are also logged offline).</figcaption>
+  </figure>
+
+  <ul>
+    <li><b>Offline store</b> (Parquet on S3, Hive): serves <b>point-in-time correct</b> joins for training.</li>
+    <li><b>Online store</b> (Redis, DynamoDB): serves the latest feature vector at inference in milliseconds.</li>
+    <li><b>Registry</b>: the single list of feature definitions both are built from.</li>
+    <li><b>Batch features</b> (lifetime preferences, item popularity aggregates) are recomputed daily or weekly. <b>Streaming features</b> (last 10 items watched, session context) flow from Kafka through Flink to the online store within seconds.</li>
+  </ul>
+
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Fetches features with Feast, the open-source reference feature store: the same feature list online (serving) and historically (training).</p>
+    <div class="code"><pre><code>from feast import FeatureStore
+store = FeatureStore(repo_path=".")
+
+features = ["user_stats:watch_time_7d", "user_stats:recent_items_50"]
+
+# serving: latest values, single-digit milliseconds
+online = store.get_online_features(
+    features=features,
+    entity_rows=[{"user_id": 1001}],
+).to_dict()
+
+# training: values as they were at each event's timestamp
+training_df = store.get_historical_features(
+    entity_df=events_df,          # columns: user_id, event_timestamp, label
+    features=features,
+).to_df()</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>features</dt><dd>one list, used in both calls: that is what removes skew by construction</dd>
+      <dt>get_online_features</dt><dd>reads the online store for live requests</dd>
+      <dt>get_historical_features</dt><dd>joins each training row with feature values <i>as of</i> its timestamp</dd>
+      <dt>entity_df</dt><dd>the training events (who, when, what happened)</dd>
+    </dl>
+    <p class="result">Feature names here are our illustration; the two method names are Feast&rsquo;s API as cited by the handbook.</p>
+  </div>
+
+  <h3>Point-in-time correctness, worked</h3>
+  <p>A user watched a cooking video on Monday at 10:00 (label = 1). Their &ldquo;cooking watches in the last 7 days&rdquo; was 3 at 09:59 and became 4 after that watch. The training row must use <b>3</b>. If the join used today&rsquo;s value (say 12), the model learns from information it would never have had at serving time, called <b>label leakage</b>, and offline metrics look better than reality.</p>
+  <p>Uber&rsquo;s Michelangelo <b>Palette</b> extends the pattern at scale: auto-generated feature pipelines, freshness SLAs per feature, and one contract between features and model serving.</p>
+  <div class="note key"><span class="k">Why it matters here</span><p>The ranker uses ~100 features per pair. If even one (say &ldquo;average watch time, last 7 days&rdquo;) is computed differently online, the score distribution shifts: good offline, worse in A/B tests. One definition, two stores, zero divergence.</p></div>
+</section>
+
+
+<section class="chapter" id="recommendation-system--ch10" style="--hue:var(--c10)">
+  <div class="ch-head"><div class="ch-num">10</div><div class="ch-label">Deep dive 3</div><h2>Cold start and exploration</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why cold start is permanent traffic</li><li>New items vs new users, and the routing by interaction count</li><li>Bandits: explore slots and Thompson sampling, worked</li><li>The handbook exercise: a new user&rsquo;s first hour</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/recommendation-system/#deep-dive-3-cold-start-and-exploration">Read · HLD 8.17 Deep dive 3</a></div>
+
+  <p>New users arrive every minute and new items every second. A recommender that only works for &ldquo;warm&rdquo; users and items is broken for a permanent slice of traffic; the handbook puts it at 5&ndash;15% of traffic getting poor results if cold start is treated as an edge case.</p>
+  <ul>
+    <li><b>New items</b> get a content-based embedding at upload: the item tower reads text, image and audio and produces a reasonable 128-d vector with zero interactions. It enters the ANN index immediately, so the item is retrievable from day one.</li>
+    <li><b>New users</b> have no history for CF. Mitigations: onboarding that asks for 3&ndash;5 explicit preferences, demographic priors, and more exploration. Cold users take a path that weights content-based retrieval over collaborative retrieval.</li>
+  </ul>
+
+  <figure class="figure">
+    <svg viewBox="0 0 690 300" role="img" aria-label="Decision flow: interactions over 50 go warm path, over 0 go lukewarm, else cold; all reserve explore slots">
+      <defs><marker id="rec-a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="125" width="110" height="50" rx="10" class="d-box"/><text x="75" y="155" text-anchor="middle" class="d-tb">Request</text>
+      <line x1="130" y1="150" x2="156" y2="150" class="d-line" marker-end="url(#rec-a4)"/>
+      <rect x="160" y="120" width="130" height="60" rx="10" class="d-soft"/><text x="225" y="145" text-anchor="middle" class="d-tb">How many</text><text x="225" y="165" text-anchor="middle" class="d-tb">interactions?</text>
+      <path d="M290,135 L320,135 L320,50 L346,50" class="d-good" marker-end="url(#rec-a4)"/>
+      <path d="M290,165 L320,165 L320,150 L346,150" class="d-line" marker-end="url(#rec-a4)"/>
+      <path d="M320,165 L320,250 L346,250" class="d-line" marker-end="url(#rec-a4)"/>
+      <rect x="350" y="25" width="200" height="50" rx="10" class="d-box"/><text x="450" y="46" text-anchor="middle" class="d-tb">Warm (&gt; 50)</text><text x="450" y="64" text-anchor="middle" class="d-ts">two-tower + heavy ranker</text>
+      <rect x="350" y="125" width="200" height="50" rx="10" class="d-box"/><text x="450" y="146" text-anchor="middle" class="d-tb">Lukewarm (1&ndash;50)</text><text x="450" y="164" text-anchor="middle" class="d-ts">content-weighted + bandit re-rank</text>
+      <rect x="350" y="225" width="200" height="50" rx="10" class="d-box"/><text x="450" y="246" text-anchor="middle" class="d-tb">Cold (0)</text><text x="450" y="264" text-anchor="middle" class="d-ts">demographic + seeds + high explore</text>
+      <line x1="550" y1="50" x2="586" y2="135" class="d-line" marker-end="url(#rec-a4)"/>
+      <line x1="550" y1="150" x2="586" y2="150" class="d-line" marker-end="url(#rec-a4)"/>
+      <line x1="550" y1="250" x2="586" y2="165" class="d-line" marker-end="url(#rec-a4)"/>
+      <rect x="590" y="115" width="90" height="70" rx="10" class="d-fill"/><text x="635" y="142" text-anchor="middle" class="d-tw">2&ndash;5%</text><text x="635" y="162" text-anchor="middle" class="d-tw">explore</text>
+    </svg>
+    <figcaption>Cold start routes around the collaborative-heavy default path. Every path reserves 2&ndash;5% of slots for deliberate exploration to prevent filter bubbles.</figcaption>
+  </figure>
+
+  <h3>Bandits: learning while serving</h3>
+  <p>A <b>multi-armed bandit</b> is named after a row of slot machines (&ldquo;one-armed bandits&rdquo;) with unknown payouts. Pull only the one that paid best so far and you may never find a better one; pull at random and you waste money. <b>Contextual bandits</b> (LinUCB, Thompson sampling) explicitly give a fraction of impressions to uncertain items, accepting a little short-term loss (<b>regret</b>) for long-term learning.</p>
+  <div class="term">
+    <p class="does"><span class="tag">Worked example</span>Thompson sampling chooses between two thumbnails for one title.</p>
+    <div class="code"><pre><code>A: 30 clicks / 1,000 views -&gt; belief Beta(1+30, 1+970) = Beta(31, 971)  mean 3.1%
+B:  5 clicks /   100 views -&gt; belief Beta(1+5,  1+95)  = Beta(6, 96)    mean 5.9%
+
+each request:
+  draw a random CTR from each belief
+  show the thumbnail with the higher draw
+  update that belief with click / no-click</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>Beta(a, b)</dt><dd>a probability distribution for an unknown rate; a = clicks + 1, b = non-clicks + 1</dd>
+      <dt>B is uncertain</dt><dd>with only 100 views, B&rsquo;s draws spread widely, so B is shown often until the system knows whether 5.9% is real</dd>
+      <dt>self-balancing</dt><dd>as evidence grows, beliefs narrow and the better arm wins almost every draw; exploration fades by itself</dd>
+    </dl>
+  </div>
+  <p><b>Explore slots.</b> Reserve 2&ndash;5% of the final list for deliberately out-of-model items. For a 50-item page at 4%: <code>50 &times; 0.04 = 2 slots</code>. Without them the model only gets labels on items it already recommends and narrows over time.</p>
+  <p>Netflix uses contextual bandits for <b>artwork personalisation</b>: each title has dozens of artwork variants and the system learns which drives clicks for each member segment; in 2017 it handled a peak of over 20 million requests per second. Spotify&rsquo;s <b>BaRT</b> (Bandits for Recommendations as Treatments) jointly learns which shelves to show, what goes in each, and which explanation to display.</p>
+
+  <h3>Exercise: a new user&rsquo;s first hour</h3>
+  <div class="arena"><span class="k">Handbook exercise 1</span><p>A new user signs up: age 25, US, clicked three items during onboarding. Design their first feed. After 1 hour and 50 interactions, how does it change? What is the cold-to-warm threshold?</p></div>
+  <ol class="steps">
+    <li><b>First feed.</b> No user embedding yet, so skip the two-tower ANN path. Sources: content similarity to the 3 onboarding items (average their item embeddings into a pseudo-user vector and query ANN with it), cohort popularity (US, age 25), and the trending pool. The ranker uses demographics plus the 3 interactions as sparse history. Exploration budget <b>10%</b>, above the 2&ndash;5% steady state.</li>
+    <li><b>After 50 interactions (~1 hour).</b> The user tower now produces a meaningful embedding; enable two-tower retrieval. Cut exploration to <b>5%</b>. Streaming features (last 50 items, session dwell) give the ranker strong signal.</li>
+    <li><b>Threshold: 50 interactions.</b> Below it the user embedding is too noisy for ANN; above it collaborative signal beats content-based. The number is empirical: plot online CTR or NDCG against interaction count and find the crossover. Industry values range from 20 to 100 depending on the domain.</li>
+  </ol>
+</section>
+
+
+<section class="chapter" id="recommendation-system--ch11" style="--hue:var(--c11)">
+  <div class="ch-head"><div class="ch-num">11</div><div class="ch-label">Deep dive 4</div><h2>Real-time signals: TikTok-speed freshness and the seen filter</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why short video needs minute-scale freshness and long-form does not</li><li>Monolith: online training with collisionless embeddings</li><li>Updating a user&rsquo;s interest vector in seconds, worked</li><li>A Bloom-filter &ldquo;seen&rdquo; set with read-after-write, sized</li><li>Viral items, multi-region serving</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/recommendation-system/#follow-up-questions">Read · HLD 8.17 Follow-ups 1, 3, 6</a></div>
+
+  <p>Content velocity decides freshness. Topics on short-video apps trend within hours, so TikTok needs minute-scale model updates. Movie tastes shift slowly, so Netflix retrains daily and validates through sequential A/B tests. The handbook&rsquo;s point: same funnel, but the training cadence differs by about 1000&times;.</p>
+  <p><b>Monolith</b> (ByteDance, 2022) trains online: the model keeps learning from the live event stream and pushes updated parameters to serving every few minutes. Its embedding tables are <b>collisionless</b> (each ID gets its own row instead of sharing hashed rows), and it deliberately relaxes consistency between training and serving for freshness, trading some system reliability for speed.</p>
+
+  <h3>Updating interests within seconds (without retraining)</h3>
+  <p>You do not need to retrain a model to react to the last few swipes. A stream processor can nudge the user&rsquo;s vector towards what they just finished and away from what they skipped. A simple rule of our own (an <b>exponentially weighted moving average</b>):</p>
+  <p><code>u_new = normalise( (1 &minus; &alpha;) &middot; u + &alpha; &middot; w &middot; v )</code>, where v is the video&rsquo;s embedding and w is +1 for a full watch, negative for a fast skip.</p>
+  <div class="tbl"><table>
+    <tr><th>Step</th><th>Numbers (2-d toy, &alpha; = 0.2, w = 1)</th></tr>
+    <tr><td>Before</td><td>u = [0.60, 0.80]</td></tr>
+    <tr><td>Watched video</td><td>v = [1.00, 0.00]</td></tr>
+    <tr><td>Mix</td><td>0.8 &times; [0.60, 0.80] + 0.2 &times; [1, 0] = [0.68, 0.64]</td></tr>
+    <tr><td>Normalise</td><td>length &radic;(0.68&sup2; + 0.64&sup2;) = 0.934 &rarr; u = [0.728, 0.685]</td></tr>
+  </table></div>
+  <p>The vector moved towards the watched topic. The next ANN query, issued with the new vector, returns more of it. This is how the HLD-315 problem&rsquo;s &ldquo;interest embeddings within seconds&rdquo; can be met.</p>
+
+  <h3>Never show the same video twice: the seen filter</h3>
+  <p>On an endless feed, a repeat feels broken. The system needs a per-user &ldquo;seen&rdquo; set that is checked for every candidate and updated <b>before</b> the next request (read-after-write). Storing every seen ID exactly is large; a <b>Bloom filter</b> stores membership in a fixed bit array.</p>
+  <div class="story"><p>A bouncer with a stamp pad: each guest gets several stamps in random-looking spots on a big card. To check someone, look at their spots: if any is blank, they have <i>definitely</i> not been in. If all are stamped, they <i>probably</i> have, though occasionally another guest&rsquo;s stamps cover the same spots. A Bloom filter never says &ldquo;not seen&rdquo; for a seen video (no false negatives), and rarely says &ldquo;seen&rdquo; for an unseen one, which only costs us one skipped candidate.</p></div>
+  <div class="term">
+    <p class="does"><span class="tag">Worked sizing</span>How big is a per-user Bloom filter for the last 10,000 videos at a 1% false-positive rate?</p>
+    <div class="code"><pre><code>m = -n * ln(p) / (ln 2)^2 = -10,000 * ln(0.01) / 0.4805
+  = 10,000 * 4.605 / 0.4805 = 95,851 bits = ~11.7 KB
+k = (m / n) * ln 2 = 9.585 * 0.693 = 6.6  -&gt; 7 hash functions
+
+BF.MADD   seen:{u42} v_901 v_112 ...     # mark served videos
+BF.MEXISTS seen:{u42} v_7 v_88 v_901 ... # filter 500 candidates in one call</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>n, p</dt><dd>capacity (10,000 videos) and acceptable false-positive rate (1%)</dd>
+      <dt>m, k</dt><dd>bits needed and hash functions per item, from the standard formulas (our calculation)</dd>
+      <dt>BF.MADD / BF.MEXISTS</dt><dd>Bloom filter commands from the RedisBloom module (part of Redis Stack); batching means one round trip for hundreds of IDs</dd>
+      <dt>{u42}</dt><dd>a Redis Cluster hash tag: all of one user&rsquo;s keys live on one shard, so one pipelined call reads them</dd>
+    </dl>
+    <p class="result">At 10M active users that is 117 GB of filters, sharded by user. When a filter fills up, start a new one and check both for a while (two generations).</p>
+  </div>
+  <p>Read-after-write needs three habits: mark videos as seen <b>when they are served</b>, not only when a watch signal arrives later; read the filter from the shard <b>primary</b>, not a lagging replica; and have the client send the IDs it has shown this session, so even a cache failover cannot cause a same-session repeat. Chapter 15 uses all three.</p>
+
+  <h3>Viral items and multiple regions</h3>
+  <ul>
+    <li><b>A viral item 100M users want at once.</b> Its embedding is already in the index from the nightly refresh; for same-day virality, a <b>trending pool</b> retrieval source bypasses ANN entirely. Cache its features aggressively. The ranker scores it normally.</li>
+    <li><b>Multiple regions.</b> Replicate the ANN index and feature store to each region; the 1&ndash;10 GB ranker model deploys everywhere. Streaming features lag across regions by seconds, which is acceptable: models are robust to small feature staleness.</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="recommendation-system--ch12" style="--hue:var(--c12)">
+  <div class="ch-head"><div class="ch-num">12</div><div class="ch-label">Deep dive 5</div><h2>Evaluation, safe rollout and how real systems do it</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Offline metrics (AUC, NDCG) with a worked NDCG</li><li>Why A/B tests are the decision and offline metrics only a filter</li><li>Shadow, canary and rollback for a new model</li><li>Netflix&rsquo;s layered models and Spotify&rsquo;s Discover Weekly</li><li>Explainability: &ldquo;Because you watched X&rdquo;</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/recommendation-system/#real-world-example">Read · HLD 8.17 Real-world example</a></div>
+
+  <h3>Offline metrics</h3>
+  <p><b>AUC</b> asks: if I pick one item the user engaged with and one they did not, how often does the model score the engaged one higher? <b>NDCG</b> asks: are the good items near the top of the list? Each position&rsquo;s relevance is divided by log2(position + 1), so the top matters most.</p>
+  <div class="tbl"><table>
+    <tr><th>Position</th><th>1</th><th>2</th><th>3</th><th>4</th></tr>
+    <tr><td>Relevance shown</td><td>3</td><td>2</td><td>0</td><td>1</td></tr>
+    <tr><td>&divide; log2(pos+1)</td><td>3 &divide; 1 = 3.000</td><td>2 &divide; 1.585 = 1.262</td><td>0</td><td>1 &divide; 2.322 = 0.431</td></tr>
+  </table></div>
+  <p>DCG = 3 + 1.262 + 0 + 0.431 = 4.693. The ideal order (3, 2, 1, 0) gives 3 + 1.262 + 0.5 + 0 = 4.762. <b>NDCG = 4.693 &divide; 4.762 = 0.985</b>. Swapping items 3 and 4 would make it perfect.</p>
+
+  <h3>Offline is a filter; online is the decision</h3>
+  <p>Logged data was produced by the <i>old</i> model, so it only has labels for what the old model chose to show (<b>selection bias</b>). A new model with higher NDCG offline can lose online. Netflix treats offline evaluation as a filter (reject any model that regresses on a held-out metric) and A/B testing as the ground truth; it runs hundreds of A/B tests at once, and uses <b>sequential testing</b> to detect harm early and stop a bad experiment before damage accumulates. <b>Unbiased replay</b> on logs from randomised (explore) traffic gives a better offline estimate, one more reason exploration matters.</p>
+
+  <h3>Shipping a new model safely</h3>
+  <ol class="steps">
+    <li>Train offline; evaluate on held-out data and with unbiased replay on logged randomised traffic.</li>
+    <li><b>Shadow</b>: the new model scores live requests but its output is not shown; compare distributions and latency.</li>
+    <li><b>Canary</b>: serve it to 5% of traffic; watch engagement metrics for 24 hours.</li>
+    <li>Ramp to 100% if metrics hold. Keep the old model hot for instant rollback.</li>
+  </ol>
+
+  <figure class="figure">
+    <svg viewBox="0 0 690 300" role="img" aria-label="Netflix pipeline: homepage request, row selection, rows, title ranker, artwork bandit, render, then logs, replay evaluation, A/B gate, deploy">
+      <defs><marker id="rec-a5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="20" y="22" class="d-th">SERVING</text>
+      <rect x="15" y="35" width="100" height="50" rx="10" class="d-box"/><text x="65" y="56" text-anchor="middle" class="d-tb">Homepage</text><text x="65" y="74" text-anchor="middle" class="d-ts">request</text>
+      <line x1="115" y1="60" x2="136" y2="60" class="d-line" marker-end="url(#rec-a5)"/>
+      <rect x="140" y="35" width="110" height="50" rx="10" class="d-soft"/><text x="195" y="56" text-anchor="middle" class="d-tb">Row</text><text x="195" y="74" text-anchor="middle" class="d-ts">selection model</text>
+      <line x1="250" y1="60" x2="264" y2="60" class="d-line" marker-end="url(#rec-a5)"/>
+      <rect x="268" y="30" width="140" height="60" rx="10" class="d-box"/><text x="338" y="50" text-anchor="middle" class="d-ts">Continue watching</text><text x="338" y="66" text-anchor="middle" class="d-ts">Because you watched X</text><text x="338" y="82" text-anchor="middle" class="d-ts">Trending now</text>
+      <line x1="408" y1="60" x2="426" y2="60" class="d-line" marker-end="url(#rec-a5)"/>
+      <rect x="430" y="35" width="105" height="50" rx="10" class="d-soft"/><text x="482" y="56" text-anchor="middle" class="d-tb">Title ranker</text><text x="482" y="74" text-anchor="middle" class="d-ts">per row</text>
+      <line x1="535" y1="60" x2="556" y2="60" class="d-line" marker-end="url(#rec-a5)"/>
+      <rect x="560" y="30" width="120" height="60" rx="10" class="d-fill"/><text x="620" y="52" text-anchor="middle" class="d-tw">Artwork bandit</text><text x="620" y="72" text-anchor="middle" class="d-tw">~20M req/s</text>
+      <line x1="620" y1="90" x2="620" y2="126" class="d-line" marker-end="url(#rec-a5)"/>
+      <rect x="560" y="130" width="120" height="44" rx="10" class="d-box"/><text x="620" y="157" text-anchor="middle" class="d-tb">Rendered page</text>
+      <text x="20" y="210" class="d-th">LEARNING LOOP</text>
+      <path d="M620,174 L620,250 L541,250" class="d-line" marker-end="url(#rec-a5)"/>
+      <rect x="400" y="225" width="137" height="50" rx="10" class="d-box"/><text x="468" y="246" text-anchor="middle" class="d-tb">Impression +</text><text x="468" y="264" text-anchor="middle" class="d-tb">click logs</text>
+      <line x1="400" y1="250" x2="379" y2="250" class="d-line" marker-end="url(#rec-a5)"/>
+      <rect x="250" y="225" width="125" height="50" rx="10" class="d-soft"/><text x="312" y="246" text-anchor="middle" class="d-tb">Unbiased</text><text x="312" y="264" text-anchor="middle" class="d-ts">replay evaluation</text>
+      <line x1="250" y1="250" x2="229" y2="250" class="d-line" marker-end="url(#rec-a5)"/>
+      <rect x="130" y="225" width="95" height="50" rx="10" class="d-soft"/><text x="177" y="246" text-anchor="middle" class="d-tb">A/B test</text><text x="177" y="264" text-anchor="middle" class="d-ts">gate</text>
+      <line x1="130" y1="250" x2="104" y2="250" class="d-good" marker-end="url(#rec-a5)"/><text x="117" y="242" text-anchor="middle" class="d-ts">pass</text>
+      <rect x="15" y="225" width="85" height="50" rx="10" class="d-box"/><text x="57" y="255" text-anchor="middle" class="d-tb">Deploy</text>
+    </svg>
+    <figcaption>Netflix layers several personalisation models (row selection, title ranking, artwork bandits) and validates every change through unbiased replay evaluation before live A/B tests.</figcaption>
+  </figure>
+
+  <h3>Real systems</h3>
+  <div class="compare">
+    <div style="--hue:var(--c8)"><h4>Netflix</h4><p>Recommendations drive ~80% of hours streamed, worth an estimated $1B+ a year. A member loses interest after 60&ndash;90 s of browsing. Many models: row selection, title-within-row, artwork, search. In 2025 Netflix began scaling generative recommender models from about 1M to about 1B parameters with transformers, moving towards one foundation model that replaces many specialised ones.</p></div>
+    <div style="--hue:var(--c6)"><h4>Spotify Discover Weekly</h4><p>The batch-precompute pattern: about 1 TB of new data is processed to refresh personalised playlists every Monday. By its 10th anniversary in 2025 it had passed 100 billion tracks streamed and was sparking 56 million new artist discoveries a week. It mixes CF on listening logs, NLP on text and CNN audio embeddings, and caches the result.</p></div>
+    <div style="--hue:var(--c5)"><h4>TikTok (Monolith)</h4><p>Online training, minute-scale freshness, collisionless embeddings; consistency relaxed for speed.</p></div>
+    <div style="--hue:var(--c9)"><h4>YouTube</h4><p>The 2016 two-stage paper; ~70% of watch time from recommendations; satisfaction signals now outrank raw watch time.</p></div>
+  </div>
+
+  <h3>Explainability: &ldquo;Because you watched X&rdquo;</h3>
+  <p>At retrieval, record which source nominated each candidate and which seed items drove the ANN query. At ranking, find the top-contributing features (SHAP values or attention weights). Show the strongest explanation. Spotify&rsquo;s BaRT optimises the explanation together with the recommendation.</p>
+</section>
+
+
+<section class="chapter" id="recommendation-system--ch13" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">13</div><div class="ch-label">Scale &amp; failure</div><h2>Scaling and failure modes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What breaks at 10&times;, 100&times;, 1000&times;</li><li>Three failure modes from the handbook, with detection and response</li><li>A graceful-degradation ladder so the feed is never empty</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/recommendation-system/#scaling-and-failure-modes">Read · HLD 8.17 Scaling and failure</a></div>
+
+  <div class="tbl"><table>
+    <tr><th>Load</th><th>Bottleneck</th><th>Mitigation</th></tr>
+    <tr><td>10&times; (100M QPS)</td><td>ANN index</td><td>Shard the index by item-ID range across replicas; route queries to the nearest shard set; pre-warm indexes on deploy to avoid cold-cache spikes.</td></tr>
+    <tr><td>100&times; (1B QPS)</td><td>Ranker</td><td>Distillation: train a light student model from the heavy ranker for first-pass scoring, heavy ranker only on the top 100. Precompute recommendations for the top 10% of users off-peak and serve from cache.</td></tr>
+    <tr><td>1000&times;</td><td>Everything at origin</td><td>Edge-first: pre-render personalised feeds at CDN edges for high-engagement users; origin becomes the slow path for cold users and fresh items.</td></tr>
+  </table></div>
+  <p>Distillation maths (illustrative): if the student is 10&times; cheaper and scores all 1,000 candidates, then the heavy ranker scores only 100, total cost is <code>1,000 &times; 0.1 + 100 &times; 1 = 200</code> heavy-equivalents instead of 1,000, a 5&times; saving.</p>
+
+  <h3>Failure modes</h3>
+  <div class="tbl"><table>
+    <tr><th>Failure</th><th>Impact</th><th>Detection</th><th>Response</th></tr>
+    <tr><td>Feature store outage</td><td>Ranker gets null features; scores meaningless</td><td>Feature-fetch error rate &gt; 1%</td><td>Circuit breaker &rarr; retrieval-only ordering (ANN scores). Replicas in several AZs; stale cache serves last-known features for up to 5 minutes.</td></tr>
+    <tr><td>ANN index corrupted after nightly rebuild</td><td>Irrelevant candidates</td><td>CTR and watch time drop within minutes of deploy</td><td>Canary index deploys with engagement gates; automatic rollback to the previous index version.</td></tr>
+    <tr><td>Feedback-loop collapse</td><td>Diversity drops over weeks; long-term retention falls</td><td>Entropy of recommended categories and catalogue coverage fall below thresholds</td><td>Raise exploration from 2% to 5%; add diversity constraints in the re-ranker.</td></tr>
+  </table></div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 690 290" role="img" aria-label="Degradation ladder from full pipeline down to a static popular list">
+      <text x="20" y="22" class="d-th">GRACEFUL DEGRADATION: STEP DOWN, NEVER EMPTY</text>
+      <rect x="20" y="40" width="650" height="40" rx="10" class="d-fill"/><text x="40" y="65" class="d-tw">1  Full pipeline: multi-source retrieval → heavy ranker → re-rank</text>
+      <rect x="60" y="90" width="610" height="40" rx="10" class="d-soft"/><text x="80" y="115" class="d-t">2  Ranker slow or down → order by retrieval (ANN) score</text>
+      <rect x="100" y="140" width="570" height="40" rx="10" class="d-soft"/><text x="120" y="165" class="d-t">3  Feature store down → last-known features (≤ 5 min stale)</text>
+      <rect x="140" y="190" width="530" height="40" rx="10" class="d-box"/><text x="160" y="215" class="d-t">4  ANN down → cached per-user list or trending pool</text>
+      <rect x="180" y="240" width="490" height="40" rx="10" class="d-box"/><text x="200" y="265" class="d-t">5  Everything down → static popular list from CDN</text>
+    </svg>
+    <figcaption>The handbook&rsquo;s availability target (99.99% with graceful fallback) is met by stepping down this ladder. Each rung is worse but still a valid feed.</figcaption>
+  </figure>
+</section>
+
+
+<section class="chapter" id="recommendation-system--ch14" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">14</div><div class="ch-label">Trade-offs</div><h2>Trade-offs and common mistakes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The handbook&rsquo;s eight-row trade-off table</li><li>The two biggest trade-offs: quality vs latency, freshness vs stability</li><li>Our decision table and six pitfalls</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/recommendation-system/#trade-offs">Read · HLD 8.17 Trade-offs</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/recommendation-system/#common-pitfalls">Read · HLD 8.17 Pitfalls</a></div>
+
+  <div class="tbl"><table>
+    <tr><th>Approach</th><th>Pros</th><th>Cons</th><th>When to use</th></tr>
+    <tr><td>Collaborative filtering (MF/ALS)</td><td>Captures latent tastes; cheap inference</td><td>Cold start; ignores content</td><td>Large interaction data, stable catalogue</td></tr>
+    <tr><td>Content-based</td><td>Works day one for new items; interpretable</td><td>Over-specialises; ignores social signal</td><td>New catalogue, sparse interactions</td></tr>
+    <tr><td>Hybrid two-tower</td><td>Best of both; cacheable towers</td><td>No cross-features; in-batch negative bias</td><td>Production retrieval</td></tr>
+    <tr><td>Single-stage scoring</td><td>Simple</td><td>Infeasible above ~100K items</td><td>Small catalogues, prototypes</td></tr>
+    <tr><td>Two-stage funnel</td><td>Scales to billions; latency-bounded</td><td>Two models; recall loss at retrieval</td><td>All production recommenders at scale</td></tr>
+    <tr><td>Pointwise ranking</td><td>Simple training, fast inference</td><td>Ignores list context and diversity</td><td>Low-diversity needs</td></tr>
+    <tr><td>Listwise ranking</td><td>Optimises NDCG; considers diversity</td><td>Complex training, slower convergence</td><td>Video feeds, playlists</td></tr>
+    <tr><td>Explore 2&ndash;5% slots</td><td>Long-term engagement; prevents narrowing</td><td>Small visible quality hit</td><td>All production systems</td></tr>
+  </table></div>
+  <p>The biggest trade-off is <b>quality vs latency</b>: a heavier ranker with more features is better but slower, and the funnel resolves it by spending heavy compute only on the last few hundred candidates. The second is <b>freshness vs stability</b>: Monolith trades reliability for minute-scale freshness; Netflix retrains daily behind sequential A/B tests. Choose by content velocity.</p>
+
+  <h3>Our decisions</h3>
+  <div class="tbl"><table>
+    <tr><th>Choice</th><th>Why</th><th>What we give up</th><th>Alternative</th></tr>
+    <tr><td>Two-stage funnel</td><td>Only design that fits 200 ms at 1B items</td><td>Retrieval recall loss; two models</td><td>Single-stage (small catalogues only)</td></tr>
+    <tr><td>Two-tower + ANN for retrieval</td><td>Precomputed item vectors; &lt; 10 ms search</td><td>No cross-features in retrieval</td><td>Item-to-item CF tables</td></tr>
+    <tr><td>Feature store (one definition)</td><td>Removes skew by construction</td><td>A platform to build and run</td><td>Ad-hoc pipelines (skew bugs)</td></tr>
+    <tr><td>Multi-task value model</td><td>Resists clickbait; tunable</td><td>Weights need A/B tuning</td><td>Optimise CTR alone</td></tr>
+    <tr><td>2&ndash;5% exploration</td><td>Keeps learning; avoids bubbles</td><td>Small short-term engagement loss</td><td>Pure exploitation</td></tr>
+    <tr><td>Daily retrain + streaming features</td><td>Stable models, fresh signals</td><td>Model weights up to a day old</td><td>Online training (Monolith)</td></tr>
+  </table></div>
+
+  <h3>Six common mistakes</h3>
+  <ol class="steps">
+    <li><b>Scoring every item with the heavy ranker.</b> 1B items &times; 10M QPS = 10<sup>16</sup> scores/s. Impossible.</li>
+    <li><b>Training-serving skew</b> from ad-hoc feature code. One definition, two stores.</li>
+    <li><b>Treating cold start as rare.</b> 5&ndash;15% of traffic then gets poor results. Build a first-class cold path.</li>
+    <li><b>Trusting offline metrics as ground truth.</b> Selection bias in logs; offline is a filter, A/B is the decision.</li>
+    <li><b>Pure exploitation.</b> Filter bubbles within weeks. Reserve 2&ndash;5% explore slots.</li>
+    <li><b>Popularity bias from in-batch negatives.</b> Subtract log item frequency from the logit during training.</li>
+  </ol>
+  <div class="note key"><span class="k">Key takeaways (handbook)</span><ul><li>Two-stage is mandatory at scale: retrieve 1,000, rank, serve 50.</li><li>The feature store is infrastructure.</li><li>Cold start is permanent.</li><li>Exploration is not optional.</li><li>Offline metrics are filters, not decisions.</li><li>Freshness depends on content velocity: minutes for short video, daily for long-form.</li></ul></div>
+</section>
+
+
+<section class="chapter" id="recommendation-system--ch15" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">15</div><div class="ch-label">HLD Arena</div><h2>Solve it on HLD Arena: HLD-315 short-video feed ranker</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The full spec: requirements, scale, SLO, budget, waves, hints</li><li>Every sample test case, and the waves the hidden cases are built from</li><li>Our solution with HLD Arena&rsquo;s component names and a read-after-write seen filter</li><li>Sizing for each case and the 182k RPS peak, a 62 ms latency budget, a cost table under $8,900/month</li><li>Surviving a feature-store primary shard crash; FR mapping; a ready-to-paste write-up</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://www.hldarena.com/problems/tiktok-realtime-feed-ranker">Open · HLD-315 on HLD Arena</a></div>
+
+  <div class="arena"><span class="k">HLD-315 · Hard · Messaging &amp; Fan-out · 1,500 points</span>
+    <p><b>Short-Video Multi-Stage Recall, Watch-Signal &amp; Feed Ranker.</b> Design TikTok / Reels&rsquo; &ldquo;For You&rdquo; candidate retrieval plus a real-time watch/skip feature pipeline that updates user interest embeddings within seconds.</p>
+    <ul>
+      <li><b>Consistency model:</b> read-after-write seen-filter updates per <code>user_id</code>, so swiped videos are never served twice in the same session.</li>
+      <li><b>Relevant practice for:</b> Meta.</li>
+      <li><b>Scale:</b> baseline 58,000 feed read RPS / 14,000 watch-signal RPS; prime-time peak 150,000 read / 32,000 signal write RPS; working set 42 GB of per-user seen-video Bloom filters and item embeddings; heavy hot-item skew on trending viral candidates.</li>
+      <li><b>SLO:</b> p99 &le; 62 ms, availability &ge; 99.5%. <b>Budget cap:</b> $8,900/month.</li>
+      <li><b>FR-1</b> <code>GET /fyp/{user_id}</code> runs low-latency candidate recall + ranking, excluding already-watched <code>video_id</code>s.</li>
+      <li><b>FR-2</b> <code>POST /fyp/{user_id}/signals</code> streams watch duration, completion and skip events into the feature store.</li>
+      <li><b>FR-3</b> <code>PATCH</code> and <code>DELETE /fyp/{user_id}</code> update, cancel or delete <code>user_id</code> records and immediately invalidate or update cached state (read-after-write).</li>
+      <li><b>FR-4</b> already-watched videos must never repeat (read-after-write Bloom/history) under <b>65 ms p99</b>. We design to the stricter 62 ms SLO.</li>
+      <li><b>Public hints (paraphrased):</b> buffer write spikes with a partitioned Queue / Stream and shard storage on a salted <code>user_id</code>; for the chaos wave, pair Multi-AZ synchronous or quorum replicas with circuit breakers, exponential back-off and connection pooling.</li>
+    </ul>
+  </div>
+  <p class="d-ts">Our solution &mdash; written for these notes, not HLD Arena&rsquo;s official editorial.</p>
+
+  <h3>a&ndash;b. Test cases and waves</h3>
+  <div class="tbl"><table>
+    <tr><th>Case</th><th>Read RPS</th><th>Write RPS</th><th>Key skew</th><th>Chaos fault</th><th>Pass criteria</th></tr>
+    <tr><td>1 Smoke &amp; API contract</td><td>2,000</td><td>400</td><td>Uniform (low)</td><td>None (healthy)</td><td>p99 &le; 124 ms; &ge; 99.5%; valid Client &rarr; Compute &rarr; Storage topology</td></tr>
+    <tr><td>2 Baseline steady state</td><td>58,000</td><td>14,000</td><td>Normal production skew</td><td>None (healthy)</td><td>p99 &le; 62 ms; &ge; 99.5%</td></tr>
+    <tr><td>3 Monthly budget gate</td><td>58,000</td><td>14,000</td><td>Baseline provisioned cost</td><td>None (cost audit)</td><td>p99 &le; 62 ms; &ge; 99.5%; cost &le; $8,900/month</td></tr>
+  </table></div>
+  <p>7 test cases in total (4 hidden, run on Submit). We treat the hidden cases as built from the spec&rsquo;s three waves:</p>
+  <div class="tbl"><table>
+    <tr><th>Wave</th><th>Time</th><th>Type</th><th>What it does to us</th></tr>
+    <tr><td>1 Continuous swipes</td><td>0&ndash;20 s</td><td>baseline</td><td>58k reads / 14k signals</td></tr>
+    <tr><td>2 Prime-time viral challenge</td><td>20&ndash;40 s</td><td>burst + skew</td><td>182k RPS (150k reads / 32k signals); everyone&rsquo;s candidates include the same viral videos</td></tr>
+    <tr><td>3 Feature-store primary shard crash</td><td>40&ndash;60 s</td><td>chaos</td><td>one primary of the online feature store (user state + seen filters) dies</td></tr>
+  </table></div>
+
+  <h3>c. Our solution</h3>
+  <p>Four ideas carry the design. (1) <b>Precomputed candidate pools</b>: a stream processor refreshes each active user&rsquo;s ~500-video pool when their interests change, so requests rarely wait for the ANN index. (2) <b>Mark-on-serve seen filter</b>: videos enter the user&rsquo;s Bloom filter the moment they are served, on the shard primary, before the response leaves. (3) <b>Ranking in-process</b>: the light ranker runs as a library inside the FYP Service, scoring the top 100 candidates without a network hop, which is what makes the budget work. (4) <b>Every stage has a deadline and a fallback</b>, so the 62 ms bound holds when something is slow or down.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 400" role="img" aria-label="HLD-315 topology: Client, DNS, Edge CDN, Load Balancer, API Gateway, FYP Service, Ranker Service, Cache, Search Index, Queue / Stream, stream processor, NoSQL / KV, Object Store">
+      <defs><marker id="rec-a6" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="15" y="60" width="80" height="44" rx="10" class="d-box"/><text x="55" y="87" text-anchor="middle" class="d-tb">DNS</text>
+      <rect x="15" y="150" width="80" height="50" rx="10" class="d-box"/><text x="55" y="180" text-anchor="middle" class="d-tb">Client</text>
+      <line x1="55" y1="150" x2="55" y2="108" class="d-line d-dash" marker-end="url(#rec-a6)"/>
+      <rect x="15" y="250" width="80" height="50" rx="10" class="d-box"/><text x="55" y="272" text-anchor="middle" class="d-tb">Edge</text><text x="55" y="290" text-anchor="middle" class="d-tb">CDN</text>
+      <line x1="55" y1="200" x2="55" y2="246" class="d-line d-dash" marker-end="url(#rec-a6)"/><text x="62" y="228" class="d-ts">video bytes</text>
+      <line x1="95" y1="175" x2="111" y2="175" class="d-line" marker-end="url(#rec-a6)"/>
+      <rect x="115" y="150" width="85" height="50" rx="10" class="d-box"/><text x="157" y="172" text-anchor="middle" class="d-tb">Load</text><text x="157" y="190" text-anchor="middle" class="d-tb">Balancer</text>
+      <line x1="200" y1="175" x2="216" y2="175" class="d-line" marker-end="url(#rec-a6)"/>
+      <rect x="220" y="150" width="85" height="50" rx="10" class="d-box"/><text x="262" y="172" text-anchor="middle" class="d-tb">API</text><text x="262" y="190" text-anchor="middle" class="d-tb">Gateway</text>
+      <line x1="305" y1="175" x2="326" y2="175" class="d-line" marker-end="url(#rec-a6)"/>
+      <rect x="330" y="140" width="110" height="70" rx="10" class="d-soft"/><text x="385" y="168" text-anchor="middle" class="d-tb">FYP Service</text><text x="385" y="188" text-anchor="middle" class="d-ts">orchestrator</text>
+      <rect x="330" y="30" width="110" height="50" rx="10" class="d-box"/><text x="385" y="52" text-anchor="middle" class="d-tb">Ranker</text><text x="385" y="70" text-anchor="middle" class="d-ts">in-process library</text>
+      <line x1="385" y1="140" x2="385" y2="84" class="d-line" marker-end="url(#rec-a6)"/>
+      <rect x="480" y="20" width="205" height="60" rx="10" class="d-soft"/><text x="582" y="44" text-anchor="middle" class="d-tb">Cache (Redis Cluster)</text><text x="582" y="64" text-anchor="middle" class="d-ts">seen Bloom · pool · user state</text>
+      <line x1="440" y1="150" x2="500" y2="84" class="d-hue" marker-end="url(#rec-a6)"/>
+      <rect x="480" y="100" width="95" height="50" rx="10" class="d-box"/><text x="527" y="122" text-anchor="middle" class="d-tb">Search</text><text x="527" y="140" text-anchor="middle" class="d-ts">Index (ANN)</text>
+      <line x1="440" y1="168" x2="476" y2="135" class="d-line d-dash" marker-end="url(#rec-a6)"/>
+      <rect x="480" y="185" width="95" height="50" rx="10" class="d-box"/><text x="527" y="207" text-anchor="middle" class="d-tb">Queue /</text><text x="527" y="225" text-anchor="middle" class="d-tb">Stream</text>
+      <line x1="440" y1="192" x2="476" y2="206" class="d-line" marker-end="url(#rec-a6)"/>
+      <rect x="590" y="185" width="95" height="50" rx="10" class="d-box"/><text x="637" y="207" text-anchor="middle" class="d-tb">Stream</text><text x="637" y="225" text-anchor="middle" class="d-ts">processor</text>
+      <line x1="575" y1="210" x2="586" y2="210" class="d-line" marker-end="url(#rec-a6)"/>
+      <line x1="637" y1="185" x2="637" y2="84" class="d-line" marker-end="url(#rec-a6)"/><text x="643" y="130" class="d-ts">pool,</text><text x="643" y="146" class="d-ts">vector</text>
+      <rect x="590" y="275" width="95" height="50" rx="10" class="d-box"/><text x="637" y="297" text-anchor="middle" class="d-tb">NoSQL</text><text x="637" y="315" text-anchor="middle" class="d-ts">/ KV (quorum)</text>
+      <line x1="637" y1="235" x2="637" y2="271" class="d-line" marker-end="url(#rec-a6)"/>
+      <rect x="480" y="275" width="95" height="50" rx="10" class="d-box"/><text x="527" y="297" text-anchor="middle" class="d-tb">Object</text><text x="527" y="315" text-anchor="middle" class="d-tb">Store</text>
+      <line x1="527" y1="235" x2="527" y2="271" class="d-line" marker-end="url(#rec-a6)"/>
+      <path d="M 420 210 L 420 255 L 610 255 L 610 271" class="d-line" marker-end="url(#rec-a6)"/><text x="540" y="250" class="d-ts">user records</text>
+      <text x="20" y="352" class="d-th">READ: Gateway → FYP → Cache (pool, seen, user) → Ranker → mark seen → reply</text>
+      <text x="20" y="374" class="d-tm">SIGNALS: FYP → Cache (seen) + Stream → processor → features, embedding, pool</text>
+      <text x="20" y="394" class="d-tm">PATCH/DELETE: FYP → NoSQL quorum commit → update/invalidate Cache in the same request</text>
+    </svg>
+    <figcaption>The read path touches the Cache and the Ranker; the ANN Search Index only on a pool miss (dashed). Signals update the seen filter synchronously and everything else through the stream. Video bytes come from the Edge CDN, outside the ranking path.</figcaption>
+  </figure>
+  <dl class="glossary">
+    <dt>Load Balancer, API Gateway</dt><dd>An application LB in three AZs; gateway duties (auth, per-user rate limit, routing) run as an Envoy sidecar next to each FYP pod, so there is no separate gateway fleet to pay for.</dd>
+    <dt>FYP Service</dt><dd>Stateless orchestrator for all four FRs, with the <b>ranker as an in-process library</b> (a small multi-task model). Keeps an in-process copy of the trending pool and of hot video features/embeddings (top 100k items, refreshed every 5 s), so viral items never hammer one cache key. Pools connections to Redis and uses circuit breakers per shard.</dd>
+    <dt>Cache (Redis Cluster) = online feature store</dt><dd>Per user, all under hash tag <code>{u}</code> so they share a shard (the hash slot acts as the salt that spreads users evenly): <code>seen:{u}</code> Bloom filter, <code>sess:{u}</code> last 200 served IDs, <code>pool:{u}</code> ~500 candidates with recall scores, <code>user:{u}</code> embedding, session features and <code>version</code>. 6 shards &times; (primary + replica) across AZs.</dd>
+    <dt>Search Index</dt><dd>HNSW vector index over video embeddings, replicated on each node; queried on pool refresh and pool miss only.</dd>
+    <dt>Queue / Stream</dt><dd>Kafka topic <code>signals</code>, 24 partitions keyed by <code>user_id</code>: buffers the 14k&ndash;32k signals/s and keeps per-user order.</dd>
+    <dt>Stream processor</dt><dd>Flink job: updates the user embedding (EWMA, chapter 11) and watch/completion/skip counters, writes them to NoSQL / KV and the Cache, then refreshes <code>pool:{u}</code> with an ANN query, debounced to once per user per 30 s.</dd>
+    <dt>NoSQL / KV</dt><dd>Cassandra-style store with RF 3 across AZs and <code>LOCAL_QUORUM</code> reads/writes: the durable feature store and watch history (partition <code>user_id</code>, rows batched per user every 10 s). Source for rebuilding a lost Bloom filter and the fallback during a cache shard crash. It also holds the user records FR-3 changes (settings, &ldquo;not interested&rdquo; lists, resets, deletion tombstones) in a <code>users</code> table, written with <code>LOCAL_QUORUM</code>; this replaced a separate SQL DB to fit the budget (see g).</dd>
+    <dt>Object Store</dt><dd>Event logs for training, model artefacts, nightly index snapshots.</dd>
+  </dl>
+
+  <h3>The read path, step by step</h3>
+  <ol class="steps">
+    <li>One pipelined call to the user&rsquo;s shard: <code>HGETALL user:{u}</code> and <code>LRANGE pool:{u}</code> from the replica; <code>LRANGE sess:{u}</code> from the primary (2 ms).</li>
+    <li>If the pool is empty or its version is stale, query the Search Index with the user embedding for 500 candidates (15 ms deadline; on timeout use the trending pool). Merge ~10% trending/explore candidates.</li>
+    <li>Seen filter on the <b>primary</b>: <code>BF.MEXISTS seen:{u}</code> on all candidates in one call, plus drop anything in <code>sess:{u}</code> or in the client&rsquo;s <code>exclude</code> list (2 ms).</li>
+    <li>Rank the top 100 survivors by recall score in-process (~8 ms p99). Re-rank for diversity (max 2 per creator in 10) and 5% explore slots.</li>
+    <li><b>Mark on serve</b>: <code>BF.MADD seen:{u}</code> and <code>LPUSH sess:{u}</code> for the 10 returned IDs, then <code>WAIT 1 5</code> so one replica has them before replying (~3 ms).</li>
+    <li>Return 10 videos. The next request, even a refresh a millisecond later, sees them as seen: read-after-write.</li>
+  </ol>
+
+  <h3>d. Sizing for every case and the peak</h3>
+  <p>Assumptions (ours, labelled C1&ndash;C7):</p>
+  <ul>
+    <li><b>C1</b> One FYP pod on an 8-vCPU node, ranking 100 candidates per request in-process: ~4,000 feed reads/s (the ranker does ~1M scores/s per node with batching; orchestration takes the rest). A signal costs about a quarter of a read. Ranking 60 instead of 100 candidates raises capacity to ~6,000 reads/s.</li>
+    <li><b>C2</b> Pool refreshes debounced to &le; 1 per user per 30 s: ~3,000 ANN queries/s at baseline, ~6,000 at peak.</li>
+    <li><b>C3</b> One HNSW node (4 vCPU, 32 GB): ~1,500 queries/s at 10 ms p99.</li>
+    <li><b>C4</b> One Redis node (2 vCPU, 11 GB): ~100,000 ops/s; a Bloom command counts as one op.</li>
+    <li><b>C5</b> Prime-time pods come from HLD Arena&rsquo;s Auto-scaling option (+25% on the FYP box; see g). On a real cloud you would schedule spot capacity ahead of prime time.</li>
+    <li><b>C6</b> One Flink node: ~8,000 events/s with keyed state. <b>C7</b> One Cassandra node: ~10,000 replica-writes/s.</li>
+  </ul>
+  <div class="tbl"><table>
+    <tr><th>Component</th><th>Case 1 (2k r / 400 w)</th><th>Cases 2&ndash;3 (58k r / 14k w)</th><th>Wave 2 peak (150k r / 32k w)</th></tr>
+    <tr><td>FYP load (read-equivalents)</td><td>2,100</td><td>58k + 14k &divide; 4 = <b>61,500</b></td><td>150k + 32k &divide; 4 = <b>158,000</b></td></tr>
+    <tr><td>FYP Service + ranker</td><td>1 needed; deploy 3 (one per AZ)</td><td>61.5k &divide; 4k = 15.4 &rarr; <b>18 pods</b> (6 per AZ; after an AZ loss, 12 pods switch to 60 candidates = 72k)</td><td>switch to 60 candidates: 158k &divide; 6k = 26.3 &rarr; <b>27 pods</b> (+9 via Auto-scaling, scheduled ahead of prime time)</td></tr>
+    <tr><td>Redis primary ops</td><td>~7k/s</td><td>58k &times; 3 (MEXISTS, MADD, LPUSH) + 14k &times; 2 = <b>202k/s</b> &divide; 6 = 34k per primary</td><td>150k &times; 3 + 32k &times; 2 = <b>514k/s</b> &divide; 6 = 86k per primary (near C4; see cost notes)</td></tr>
+    <tr><td>Redis replica reads</td><td>~4k/s</td><td>58k &times; 2 = 116k &divide; 6 = 19k per replica</td><td>300k &divide; 6 = 50k per replica</td></tr>
+    <tr><td>Redis memory</td><td colspan="3">42 GB working set &times; 1.25 = 52.5 GB &rarr; <b>6 shards &times; 11 GB</b> (66 GB, 26% spare) + 1 replica each = 12 nodes. Bloom sizing: 12 KB per user (10,000 IDs, 1%) &rarr; ~3M active users per 36 GB</td></tr>
+    <tr><td>Search Index (ANN)</td><td>1 node enough; run 3</td><td>3,000 qps &divide; 1.5k = 2 &rarr; <b>3 nodes</b></td><td>6,000 qps &rarr; 4 needed; pools keep serving if ANN lags, so <b>3 nodes</b> + longer debounce at peak</td></tr>
+    <tr><td>Queue / Stream</td><td colspan="3">14k&ndash;32k events &times; 200 B = 2.8&ndash;6.4 MB/s &rarr; <b>24 partitions</b> (~1,330 events/s each at the peak; 8 per Flink node), RF 3, 3 brokers; peak bursts simply queue</td></tr>
+    <tr><td>Stream processor</td><td>1</td><td>14k &divide; 8k &rarr; <b>3 nodes</b></td><td>32k &divide; 8k = 4 needed; the 3 nodes fall behind by 8k/s &times; 20 s = 160k events (~7 s of lag at the end of the wave), then drain in ~16 s on 10k/s of spare capacity: still &ldquo;within seconds&rdquo;</td></tr>
+    <tr><td>NoSQL / KV</td><td>3 nodes</td><td>~6k row writes/s &times; RF 3 = 18k &divide; 10k &rarr; <b>3 nodes</b> at 60%</td><td>~12k &times; 3 = 36k &rarr; batch window grows from 10 s to 20 s to stay on 3 nodes</td></tr>
+  </table></div>
+
+  <h3>e. Latency budget and availability</h3>
+  <div class="tbl"><table>
+    <tr><th>Hop (GET /fyp)</th><th>p99, pool hit</th><th>p99, pool miss</th><th>Deadline / fallback</th></tr>
+    <tr><td>Load Balancer + gateway sidecar</td><td>3 ms</td><td>3 ms</td><td></td></tr>
+    <tr><td>User state + pool (replica), session (primary)</td><td>2 ms</td><td>2 ms</td><td>breaker &rarr; NoSQL quorum read (~6 ms)</td></tr>
+    <tr><td>ANN recall</td><td>0</td><td>12 ms</td><td>15 ms &rarr; trending pool</td></tr>
+    <tr><td>Seen filter (BF.MEXISTS, primary)</td><td>2 ms</td><td>2 ms</td><td>breaker &rarr; client exclude + history</td></tr>
+    <tr><td>Ranker, in-process (100 candidates)</td><td>8 ms</td><td>8 ms</td><td>15 ms &rarr; recall-score order</td></tr>
+    <tr><td>Re-rank</td><td>1 ms</td><td>1 ms</td><td></td></tr>
+    <tr><td>Mark on serve + WAIT 1 5</td><td>3 ms</td><td>3 ms</td><td>WAIT times out at 5 ms; reply anyway</td></tr>
+    <tr><td>Network + serialisation</td><td>4 ms</td><td>4 ms</td><td></td></tr>
+    <tr><td><b>Total</b></td><td><b>~23 ms</b></td><td><b>~35 ms</b></td><td>SLO 62 ms; FR-4 65 ms; case 1 124 ms</td></tr>
+  </table></div>
+  <p>Hop latencies are assumptions for one region. Signals path: LB + sidecar 3 + <code>BF.ADD</code> 2 + produce 2 &asymp; 7 ms.</p>
+  <p><b>Availability.</b> Target 99.5% (3.6 h/month). Because each stage degrades instead of failing, a request fails only if the LB, the FYP tier, or a Redis shard <i>and</i> its NoSQL fallback are all down. LB 99.99% &times; FYP (18 pods) ~100% &times; (Redis shard pair 99.95% or NoSQL quorum 99.9%: <code>1 &minus; 0.0005 &times; 0.001 &asymp; 99.99995%</code>) &asymp; <b>99.99%</b>.</p>
+
+  <h3>f. Waves, chaos faults and FR coverage</h3>
+  <ol class="steps">
+    <li><b>Wave 1 (baseline).</b> 18 pods at ~85% of their 100-candidate capacity; pools serve ~80% of requests.</li>
+    <li><b>Wave 2 (viral peak, 182k RPS).</b> Extra pods are scaled up ahead of prime time on a schedule (reactive autoscaling alone is too slow for a sudden burst). Pods switch to ranking 60 candidates (a small, measured quality loss). Viral videos&rsquo; features and embeddings come from each pod&rsquo;s in-process cache, so the hot-item skew never reaches Redis. The 32k signals/s queue in the stream partitions; the processor may lag a few seconds; seen marks are already done at serve time, so correctness does not depend on that lag.</li>
+    <li><b>Wave 3 (feature-store primary shard crash).</b> One of 6 Redis primaries dies, affecting ~1/6 of users. The per-shard <b>circuit breaker</b> opens after a few timeouts (no retry storms; retries use exponential back-off with jitter over pooled connections). Redis Cluster promotes the replica within ~5 s (<code>cluster-node-timeout 5000</code>). Meanwhile, affected requests read the user embedding from NoSQL / KV with <code>LOCAL_QUORUM</code> (Multi-AZ quorum replicas, ~6 ms), recall from the trending pool and ANN, and exclude seen videos with the client&rsquo;s session list plus the last 500 watched from NoSQL history. Because every mark-on-serve waited for one replica (<code>WAIT 1 5</code>), the promoted replica already holds nearly all seen marks (Redis documents <code>WAIT</code> as a best-effort safety improvement, not strong consistency); the client exclude list covers the rest. If a filter is lost, it is rebuilt from history in the background.</li>
+    <li><b>AZ loss.</b> Replicas live in other AZs; pods switch to 60 candidates; quorum stores keep a majority.</li>
+  </ol>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>How it is satisfied</th></tr>
+    <tr><td>FR-1 recall + ranking</td><td>Pool (or ANN on miss) &rarr; seen filter &rarr; in-process ranker &rarr; re-rank, all with deadlines; watched IDs excluded via Bloom + session list + client exclude.</td></tr>
+    <tr><td>FR-2 signals</td><td><code>BF.ADD seen:{u}</code> synchronously, produce to the stream (202); the processor updates watch-time/completion/skip features and the user embedding in NoSQL / KV and the Cache within seconds, then refreshes the pool.</td></tr>
+    <tr><td>FR-3 patch / delete user</td><td>Commit the user record to NoSQL / KV with <code>LOCAL_QUORUM</code>, then in the same request write through the Cache on the primary: PATCH updates <code>user:{u}</code> and bumps <code>version</code> (invalidating <code>pool:{u}</code>); DELETE removes <code>seen</code>, <code>pool</code>, <code>user</code>, <code>sess</code>, writes a tombstone, and queues erasure from NoSQL / KV and the Object Store. The next read sees the change: read-after-write.</td></tr>
+    <tr><td>FR-4 no repeats &lt; 65 ms</td><td>Mark on serve on the primary + <code>WAIT 1 5</code>; seen checks on the primary; session list and client exclude as a second guard; Bloom filters have no false negatives; budget ~23&ndash;35 ms.</td></tr>
+  </table></div>
+
+  <h3>g. Cost table (budget gate: $8,900/month)</h3>
+  <div class="note key"><span class="k">How HLD Arena grades</span><p>Every problem splits its marks 60/40 (<a href="https://www.hldarena.com/rules">HLD Arena rules</a>). <b>Part A, 60%, is the write-up</b>: A1 every FR covered end to end (22.5%), A2 plain-English explanation (10.5%), A3 data model, keys and partitioning (10.5%), A4 consistency and failure handling (9%), A5 diagram and write-up matching one to one, with sizing for every box (7.5%). <b>Part B, 40%, is the simulation</b>: B1 latency against the SLO (11%), B2 throughput and burst goodput (11%), B3 resilience and availability (9%), B4 monthly cost efficiency (6%), B5 topology clarity (3%). For this Hard problem that is 900 + 600 of the 1,500 points. A design over the budget cap gets the verdict <code>MLE_OVER_BUDGET</code>, and each opt-in hint you reveal costs 5% of the maximum.</p></div>
+  <p>HLD Arena publishes its exact cost formula on its <a href="https://www.hldarena.com/rules">rules page</a>: each drawn box costs a Small, Medium or Large unit price times its scaling formula, times a Multi-AZ multiplier, plus network egress. Only these inputs are ours (<b>assumed</b>):</p>
+  <ul>
+    <li><b>Tier per box</b>, mapped from our sizing: about 2 vCPU = Small, 4 vCPU = Medium, 8 vCPU = Large. Redis nodes (2 vCPU) are Small plus $3 per GB above the 8 GB included per node; the HNSW nodes (4 vCPU, 32 GB) and the Cassandra-style nodes (4 vCPU) are Medium, each as 1 shard with 2 replicas. The Load Balancer is two Medium instances (72K RPS), DNS one Small node, the Object Store one Small instance. The API Gateway box is drawn, so it is priced (two Small instances) even though its work runs as a sidecar in the FYP pods.</li>
+    <li><b>Multi-AZ multiplier per box</b>: 1.05 for a box with more than one instance or at least one replica, 1.30 for a single-instance box, 1.0 for the global Edge CDN.</li>
+    <li><b>Average RPS for egress</b> = the baseline load the budget gate audits, 58,000 + 14,000 = 72,000 RPS, rounded up to whole 10K blocks. The Edge CDN (video bytes) is drawn, so egress is $32 per 10K instead of $55.</li>
+    <li><b>Auto-scaling</b>: where our design scales a tier up for the peak, we tick HLD Arena&rsquo;s Auto-scaling option on that box, which adds 25% to its cost. The rules page says only &ldquo;+25% burst pool&rdquo;; we read it as the price of elastic capacity, not a promise of exactly 25% more instances.</li>
+  </ul>
+  <div class="tbl"><table>
+    <tr><th>Box</th><th>Our sizing &rarr; tier (assumed)</th><th>Arena formula, worked</th><th>$/month</th></tr>
+    <tr><td>Anycast DNS</td><td>1 node &rarr; Small</td><td>$25 &times; 1 &times; 1.30</td><td>32.50</td></tr>
+    <tr><td>Edge CDN (video bytes)</td><td>1 &rarr; Small</td><td>$75 &times; 1</td><td>75</td></tr>
+    <tr><td>Load Balancer</td><td>2 instances &rarr; Medium (72K RPS)</td><td>$80 &times; 2 &times; 1.05</td><td>168</td></tr>
+    <tr><td>API Gateway (Envoy sidecar box)</td><td>2 instances &rarr; Small (the work runs in the FYP pods)</td><td>$50 &times; 2 &times; 1.05</td><td>105</td></tr>
+    <tr><td>Service: FYP + in-process ranker</td><td>18 &times; 8 vCPU &rarr; Large; Auto-scaling on (18 &rarr; 27 at prime time)</td><td>$195 &times; 18 &times; 1.25 &times; 1.05</td><td>4,606.88</td></tr>
+    <tr><td>Cache (Redis, online feature store)</td><td>6 shards &times; 11 GB, 1 replica each &rarr; Small</td><td>($65 &times; 6 + 18 GB &times; $3) &times; (1+1) &times; 1.05</td><td>932.40</td></tr>
+    <tr><td>Search Index (HNSW)</td><td>3 &times; 4 vCPU, 32 GB = 1 shard + 2 replicas &rarr; Medium</td><td>$235 &times; 1 &times; (1+2) &times; 1.05</td><td>740.25</td></tr>
+    <tr><td>Queue / Stream (Kafka)</td><td>3 small brokers, 24 partitions, RF 3 &rarr; Small</td><td>$60 &times; max(3, &lceil;24/8&rceil;) &times; (1+2) &times; 1.05</td><td>567</td></tr>
+    <tr><td>Service: Stream processor (Flink)</td><td>3 &times; 8 vCPU &rarr; Large</td><td>$195 &times; 3 &times; 1.05</td><td>614.25</td></tr>
+    <tr><td>NoSQL / KV (Cassandra-style; now also user records)</td><td>3 nodes (4 vCPU), RF 3 = 1 shard + 2 replicas &rarr; Medium</td><td>$210 &times; 1 &times; (1+2) &times; 1.05</td><td>661.50</td></tr>
+    <tr><td>Object Store</td><td>1 instance &rarr; Small</td><td>$35 &times; 1 &times; 1.30</td><td>45.50</td></tr>
+    <tr><td>Network egress</td><td>avg 72,000 RPS (assumed = baseline read + write), Edge CDN rate</td><td>&lceil;72,000/10,000&rceil; = 8 &times; $32</td><td>256</td></tr>
+    <tr><td><b>Total</b></td><td></td><td></td><td><b>8,804.28</b> (cap $8,900; headroom $95.72)</td></tr>
+  </table></div>
+  <div class="note careful"><span class="k">What changed, and why</span><p>Priced as first drawn, this design costs <b>$9,841.94</b> under the formula: $941.94 over the cap, so Sample 3 would fail with <code>MLE_OVER_BUDGET</code>. The old table fitted only because 12 of the 18 pods were spot instances at ~60% off and the prime-time pods were billed by the hour; HLD Arena&rsquo;s formula has no spot or hourly pricing, only the +25% Auto-scaling tick. We made four small changes, none on the read path:</p>
+  <ul>
+    <li><b>Queue partitions 48 &rarr; 24 (&minus;$567):</b> the formula bills one queue unit per 8 partitions, so 48 partitions meant 6 units &times; 3 copies. At the 32k signals/s peak, 24 partitions carry ~1,330 events/s (~270 KB/s) each, far below one partition&rsquo;s limit, and still give each of the 3 Flink nodes 8 partitions to work on.</li>
+    <li><b>SQL DB folded into NoSQL / KV (&minus;$241.50)</b>, a saving this table already listed: FR-3&rsquo;s user records are single-key reads and writes, so a <code>users</code> table written with <code>LOCAL_QUORUM</code> in the store we already run does the job.</li>
+    <li><b>No Auto-scaling tick on the Stream processor (&minus;$153.56):</b> at the peak the 3 Flink nodes lag ~7 s and catch up ~16 s after the wave (sizing table). Features still update within seconds, and seen marks never depended on the processor.</li>
+    <li><b>Redis nodes 13 GB &rarr; 11 GB (&minus;$75.60):</b> 6 &times; 11 = 66 GB still holds the 52.5 GB working set with 26% spare, and every GB above the included 8 costs $3 per copy.</li>
+  </ul>
+  <p>The result is <b>$8,804.28</b>, $95.72 under the cap. The latency budget (23&ndash;35 ms), the no-repeat guarantee and the Wave 3 fallback are unchanged, and so is availability: the removed SQL DB was never on the read path.</p></div>
+  <p>The Auto-scaling tick is what pays for prime time (18 &rarr; 27 pods). If the simulator adds only 25% more pods (22.5), the 158k read-equivalents at 60 candidates exceed 22.5 &times; 6,000 = 135k by about 15%. Those overflow requests take the ranker&rsquo;s existing fallback (recall-score order, see the latency table) instead of queueing, so p99 holds and only their ranking quality dips.</p>
+  <ul>
+    <li><b>Headroom is thin ($95.72):</b> if load tests show Redis primaries saturating at the peak (86k ops/s each against an assumed 100k), two more shards would cost +$310.80 and break the cap. Pay for them by ranking 60 candidates at baseline too: 16 pods then carry 61.5k read-equivalents at 64% (16 &times; 6,000 = 96k), and dropping 2 pods saves 2 &times; $255.94 = $511.88.</li>
+    <li><b>Why it fits:</b> a separate ranker fleet scoring 300 candidates per request would need ~17M scores/s at baseline, far beyond the budget. Ranking 100 in-process, precomputing pools and buying prime time with the Auto-scaling tick (27 always-on Large pods would cost $195 &times; 27 &times; 1.05 = $5,528.25 on their own) are what make $8,900 possible.</li>
+    <li><b>More savings:</b> cap Bloom filters at 5,000 IDs with two generations (half the filter memory); keep pools only for users active in the last 24 h.</li>
+    <li><b>Honest caveat:</b> the formula charges egress by request rate ($256 here). On a real cloud bill, 58k rps of ~1 KB responses is ~150 TB a month and would cost thousands of dollars by itself; say that out loud in an interview.</li>
+  </ul>
+
+  <h3>h. Ready-to-paste write-up</h3>
+  <pre><code>### Architecture
+Client -&gt; DNS -&gt; Load Balancer (3 AZs) -&gt; API Gateway (Envoy sidecar: auth, rate limit)
+ -&gt; FYP Service (stateless, 18 pods, Auto-scaling to 27 at prime time; ranker = in-process library;
+    in-process cache of trending pool + hot video features)
+ -&gt; Cache = online feature store (Redis Cluster, 6 shards x primary+replica, 66 GB for the
+    42 GB working set; per-user keys share hash tag {u}): seen:{u} Bloom, sess:{u} last 200
+    served ids, pool:{u} ~500 precomputed candidates, user:{u} embedding+version
+ -&gt; Search Index (HNSW, 3 nodes) only on pool refresh/miss (15 ms deadline).
+Signals: FYP -&gt; BF.ADD seen:{u} + Queue / Stream (Kafka, 24 partitions, key user_id)
+ -&gt; Stream processor (Flink, 3 nodes): EWMA user embedding, watch/skip/completion features
+ -&gt; NoSQL / KV (RF 3, LOCAL_QUORUM; durable features, watch history, user records) and Cache;
+    refresh pool:{u} via ANN (debounced 30 s).
+No SQL DB: user records live in NoSQL / KV. Object Store = event logs, models, index snapshots.
+
+### Functional requirements
+FR-1 GET /fyp/{user_id}: pool (or ANN) -&gt; BF.MEXISTS + session/client exclude -&gt; rank top
+     100 in-process -&gt; diversity + 5% explore -&gt; mark served (BF.MADD + LPUSH + WAIT 1 5).
+FR-2 POST /fyp/{user_id}/signals: BF.ADD, produce event, 202; features and embedding
+     updated within seconds by the stream processor.
+FR-3 PATCH/DELETE /fyp/{user_id}: NoSQL quorum commit, then write-through/delete cache keys on the
+     primary in the same request (version bump invalidates pool) = read-after-write.
+FR-4 no repeats under 65 ms p99: mark-on-serve on primary, replica ack, primary seen checks,
+     client exclude list; budget ~23 ms (pool hit) / ~35 ms (pool miss).
+
+### Sizing
+Case 1 (2k/400): 3 pods. Cases 2-3 (58k/14k): 61.5k read-equivalents on 18 pods,
+202k Redis primary ops/s on 6 shards, 3k ANN qps on 3 nodes, 3 Flink, 3 Cassandra.
+Wave 2 (150k/32k, viral skew): 27 pods ranking 60 candidates, in-process hot-item cache,
+stream buffers signals. Wave 3 (primary shard crash): breaker -&gt; NoSQL quorum fallback,
+replica promotion in ~5 s, client exclude list keeps the no-repeat guarantee.
+
+### Latency, availability, cost
+p99 ~23-35 ms (SLO 62). Availability ~99.99% with fallbacks (target 99.5).
+Cost $8,804.28/month by HLD Arena's price formula, egress included (cap $8,900).</code></pre>
+</section>
+
+
+<section class="chapter" id="recommendation-system--ch16" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">16</div><div class="ch-label">Interview</div><h2>Interview playbook</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>A 45-minute plan and what to draw first</li><li>Twelve follow-up questions with model answers, including the handbook&rsquo;s six</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/recommendation-system/#follow-up-questions">Read · HLD 8.17 Follow-ups</a><a class="watch" href="#how-to-approach">Foundations · interview framework</a></div>
+
+  <div class="tbl"><table>
+    <tr><th>Minutes</th><th>What you do</th></tr>
+    <tr><td>0&ndash;5</td><td>Clarify: catalogue size, latency, real-time vs batch, freshness, objectives, cold start.</td></tr>
+    <tr><td>5&ndash;10</td><td>Estimate: QPS (and what it assumes), 512 GB of embeddings, 10B scores/s, 100B events/day. Conclude: single-stage is impossible.</td></tr>
+    <tr><td>10&ndash;15</td><td>API (recommendations, impressions, interactions, similar) and data (feature records, ANN index, event log).</td></tr>
+    <tr><td>15&ndash;25</td><td>Draw the funnel and the architecture: multi-source retrieval &rarr; ranker &rarr; re-ranker; feature store; Kafka + Flink learning path.</td></tr>
+    <tr><td>25&ndash;40</td><td>Deep dives: two-tower + ANN, feature store and skew, cold start and bandits, real-time freshness.</td></tr>
+    <tr><td>40&ndash;45</td><td>Evaluation (offline filter, A/B decision), failure ladder, scaling.</td></tr>
+  </table></div>
+  <p><b>Draw first:</b> the funnel with numbers and a millisecond budget (chapter 1). Then hang the architecture off it.</p>
+
+  <details class="q"><summary>How do you handle a viral item 100M users want at once?</summary><div><p>A trending-pool retrieval source injects it without waiting for the nightly ANN rebuild; its features are cached aggressively (locally on rankers); the ranker scores it normally.</p></div></details>
+  <details class="q"><summary>How do you stop the model optimising for clickbait?</summary><div><p>Multi-objective ranking: combine P(click), P(long watch), P(like) and P(see less) with tuned weights; penalise high-click low-dwell items; add a regret label (back within 5 s). YouTube now weights satisfaction signals above raw watch time.</p></div></details>
+  <details class="q"><summary>How do you serve several regions with consistent models?</summary><div><p>Replicate the ANN index and feature store per region; deploy the 1&ndash;10 GB ranker everywhere; accept seconds of cross-region lag on streaming features, which models tolerate.</p></div></details>
+  <details class="q"><summary>How would you add &ldquo;Because you watched X&rdquo;?</summary><div><p>Record the nominating source and seed items at retrieval, and top-contributing features (SHAP or attention) at ranking; show the strongest. BaRT optimises the explanation jointly.</p></div></details>
+  <details class="q"><summary>How do you retrain without serving stale or broken predictions?</summary><div><p>Offline evaluation plus unbiased replay, then shadow, then a 5% canary for 24 hours, then ramp; keep the old model hot for instant rollback.</p></div></details>
+  <details class="q"><summary>What changes for TikTok versus Netflix?</summary><div><p>Content velocity. TikTok needs minute-scale freshness (Monolith: online training, collisionless embeddings, relaxed consistency). Netflix retrains daily behind sequential A/B tests. Same funnel, ~1000&times; different training cadence.</p></div></details>
+  <details class="q"><summary>Why can retrieval not use cross-features?</summary><div><p>Cross-features need user and item together, which breaks the precomputed item vectors ANN depends on. Retrieval must be separable; the ranker need not be.</p></div></details>
+  <details class="q"><summary>The feature store is down. What does the user see?</summary><div><p>A circuit breaker trips at &gt; 1% fetch errors; the ranker uses last-known features (&le; 5 min) or the service orders by ANN score. The feed is slightly worse, never empty.</p></div></details>
+  <details class="q"><summary>How do you guarantee a swiped video never repeats in the session?</summary><div><p>Mark videos seen when served (Bloom filter on the user&rsquo;s shard primary, replica-acknowledged), read from the primary, and have the client send its session&rsquo;s shown IDs as an exclude list.</p></div></details>
+  <details class="q"><summary>How do you shrink 512 GB of embeddings?</summary><div><p>Product quantisation: 128 floats &rarr; 64 one-byte codes = 64 B per item, 64 GB total, with a small recall loss; IVF limits each query to a fraction of the vectors.</p></div></details>
+  <details class="q"><summary>How do you detect a slowly collapsing feedback loop?</summary><div><p>Track entropy of recommended categories and catalogue coverage; alert on decline; raise exploration from 2% to 5% and add diversity constraints.</p></div></details>
+  <details class="q"><summary>Offline NDCG went up but the A/B test lost. Why?</summary><div><p>Logged data reflects the old model&rsquo;s choices (selection bias), and position bias inflates top items. Offline metrics filter; A/B tests decide. Use replay on randomised traffic for better offline estimates.</p></div></details>
+</section>
+
+
+<section class="chapter" id="recommendation-system--timeline" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">A</div><div class="ch-label">Appendix</div><h2>Sources, part by part</h2></div>
+  <p>Every source used for this page, section by section, with where each part is covered. This lesson has no videos.</p>
+  <div class="vtools"><span>1 reading · 1 practice problem</span></div>
+  <div class="vids">
+
+  <details class="vdet" style="--hue:var(--c3)">
+    <summary><span class="vnum">1</span><span class="vtitle"><b>HLD Handbook 8.17: Design a Recommendation System (Netflix / YouTube / TikTok)</b><small>hld.handbook.academy · case study · CC BY-SA 4.0</small></span></summary>
+    <div class="vbody">
+      <p>A two-stage recommender for 10M requests/s in 200 ms over a billion items: ANN retrieval over two-tower embeddings, a multi-task ranker, a feature store that removes training-serving skew, a first-class cold-start path with bandits, and evaluation through A/B tests.</p>
+      <p class="vk">Key takeaways</p>
+      <ul><li>The funnel is mandatory at scale; quality vs latency is set by its width</li><li>One feature definition, two stores</li><li>Cold start is permanent; exploration is not optional; offline metrics only filter</li></ul>
+      <div class="tbl"><table><tr><th>Section</th><th>What it covers</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/recommendation-system/">TL;DR, learning objectives</a></td><td>Pipeline not model; $1B; 70%</td><td><a href="#recommendation-system--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/recommendation-system/#intuition">Intuition</a></td><td>Bookstore analogy; why single-stage fails</td><td><a href="#recommendation-system--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/recommendation-system/#requirements">Requirements</a></td><td>6 clarifying questions, FRs, NFRs</td><td><a href="#recommendation-system--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/recommendation-system/#capacity-estimation">Capacity estimation</a></td><td>QPS, embeddings, events, training data, ratios</td><td><a href="#recommendation-system--ch4">Ch 4</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/recommendation-system/#api-design">API design</a></td><td>Four endpoints, 202 writes</td><td><a href="#recommendation-system--ch5">Ch 5</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/recommendation-system/#data-model">Data model</a></td><td>User/item features, ANN index, ER diagram</td><td><a href="#recommendation-system--ch6">Ch 6</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/recommendation-system/#high-level-architecture">High-level architecture</a></td><td>Read path, write path, multi-source retrieval, DLRM</td><td><a href="#recommendation-system--ch7">Ch 7</a>, <a href="#recommendation-system--ch8">Ch 8</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/recommendation-system/#deep-dive-1-two-stage-retrieval-and-ranking">Deep dive 1: Two-stage retrieval and ranking</a></td><td>Two-tower, ANN, cross-features, Instagram 4 stages, timeline, negatives</td><td><a href="#recommendation-system--ch8">Ch 8</a>, <a href="#recommendation-system--ch7">Ch 7</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/recommendation-system/#deep-dive-2-feature-store-and-training-serving-skew">Deep dive 2: Feature store and training-serving skew</a></td><td>Offline/online/registry, batch vs streaming, Feast, Palette</td><td><a href="#recommendation-system--ch9">Ch 9</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/recommendation-system/#deep-dive-3-cold-start-and-exploration">Deep dive 3: Cold start and exploration</a></td><td>New items/users, bandits, explore slots, BaRT, routing diagram</td><td><a href="#recommendation-system--ch10">Ch 10</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/recommendation-system/#real-world-example">Real-world example</a></td><td>Netflix models, artwork bandits, A/B testing, Spotify Discover Weekly</td><td><a href="#recommendation-system--ch12">Ch 12</a>, <a href="#recommendation-system--ch10">Ch 10</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/recommendation-system/#trade-offs">Trade-offs</a></td><td>Eight approaches; quality vs latency; freshness vs stability</td><td><a href="#recommendation-system--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/recommendation-system/#scaling-and-failure-modes">Scaling and failure modes</a></td><td>10&times;/100&times;/1000&times;; feature store, ANN, feedback loop</td><td><a href="#recommendation-system--ch13">Ch 13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/recommendation-system/#common-pitfalls">Common pitfalls</a></td><td>Six warnings</td><td><a href="#recommendation-system--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/recommendation-system/#follow-up-questions">Follow-up questions</a></td><td>Viral item, clickbait, regions, explainability, retraining, TikTok vs Netflix</td><td><a href="#recommendation-system--ch11">Ch 11</a>, <a href="#recommendation-system--ch12">Ch 12</a>, <a href="#recommendation-system--ch16">Ch 16</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/recommendation-system/#exercise">Exercise</a></td><td>Cold-to-warm transition</td><td><a href="#recommendation-system--ch10">Ch 10</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/recommendation-system/#key-takeaways">Key takeaways</a></td><td>Six lessons</td><td><a href="#recommendation-system--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/recommendation-system/#flashcards">Flashcards</a></td><td>Ten cards</td><td><a href="#recommendation-system--quiz">Appendix C</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+
+  <details class="vdet" style="--hue:var(--c3)">
+    <summary><span class="vnum">2</span><span class="vtitle"><b>HLD Arena HLD-315: Short-Video Multi-Stage Recall, Watch-Signal &amp; Feed Ranker</b><small>hldarena.com · Hard · Messaging &amp; Fan-out · practice problem</small></span></summary>
+    <div class="vbody">
+      <p>TikTok/Reels &ldquo;For You&rdquo; recall and ranking with a seconds-fresh watch-signal pipeline and a read-after-write seen filter under 65 ms p99.</p>
+      <p class="vk">Spec items</p>
+      <div class="tbl"><table><tr><th>Item</th><th>Content</th><th>Where on this page</th></tr>
+        <tr><td>Summary &amp; consistency</td><td>Read-after-write seen filter per user_id</td><td><a href="#recommendation-system--ch15">Ch 15</a></td></tr>
+        <tr><td>Companies</td><td>Meta</td><td><a href="#recommendation-system--ch15">Ch 15</a></td></tr>
+        <tr><td>FR-1 &hellip; FR-4</td><td>Recall + rank; signals; patch/delete with RAW; no repeats &lt; 65 ms</td><td><a href="#recommendation-system--ch15">Ch 15 (f)</a></td></tr>
+        <tr><td>Scale, SLO, budget</td><td>58k/14k baseline, 150k/32k peak, 42 GB working set, viral hot-item skew; p99 &le; 62 ms, &ge; 99.5%; $8,900/month; 1,500 points</td><td><a href="#recommendation-system--ch15">Ch 15</a></td></tr>
+        <tr><td>Sample cases 1&ndash;3</td><td>Smoke 2k/400 (p99 &le; 124); baseline 58k/14k (p99 &le; 62); budget gate 58k/14k (&le; $8,900; our design $8,804.28)</td><td><a href="#recommendation-system--ch15">Ch 15 (b, d, e, g)</a></td></tr>
+        <tr><td>Waves &amp; hidden cases</td><td>7 cases total; waves: continuous swipes, prime-time viral peak (182k RPS), feature-store primary shard crash</td><td><a href="#recommendation-system--ch15">Ch 15 (b, f)</a></td></tr>
+        <tr><td>Hints</td><td>Partitioned stream + salted user_id sharding; Multi-AZ quorum replicas, circuit breakers, back-off, connection pooling</td><td><a href="#recommendation-system--ch15">Ch 15 (c, f)</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+  </div>
+</section>
+
+
+<section class="chapter" id="recommendation-system--words" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">B</div><div class="ch-label">Appendix</div><h2>Word list</h2></div>
+  <dl class="glossary">
+    <dt>A/B test</dt><dd>Compare two versions on real users; the ground truth for model changes.</dd>
+    <dt>ALS / matrix factorisation</dt><dd>Classic CF: learn a vector per user and item so their dot product predicts preference.</dd>
+    <dt>ANN</dt><dd>Approximate nearest-neighbour search over vectors; trades a little recall for big speed.</dd>
+    <dt>AUC</dt><dd>Chance the model ranks a random positive above a random negative.</dd>
+    <dt>Bandit (contextual)</dt><dd>Algorithm balancing exploring and exploiting, optionally using context.</dd>
+    <dt>BaRT</dt><dd>Spotify&rsquo;s Bandits for Recommendations as Treatments.</dd>
+    <dt>Bloom filter</dt><dd>Compact &ldquo;probably seen / definitely not seen&rdquo; set.</dd>
+    <dt>Candidate generation</dt><dd>Retrieval stage producing ~1,000 plausible items.</dd>
+    <dt>Cold start</dt><dd>A new user or item with little or no history.</dd>
+    <dt>Collaborative filtering</dt><dd>Recommending from patterns of who liked what.</dd>
+    <dt>Content-based filtering</dt><dd>Recommending from item attributes.</dd>
+    <dt>Cross-feature</dt><dd>A feature that depends on both user and item.</dd>
+    <dt>Distillation</dt><dd>Training a small model to imitate a big one.</dd>
+    <dt>DLRM</dt><dd>Meta&rsquo;s ranker architecture: MLPs + embedding tables + dot-product interactions.</dd>
+    <dt>Embedding</dt><dd>A vector representing a user or item.</dd>
+    <dt>EWMA</dt><dd>Exponentially weighted moving average; blends new evidence into an old value.</dd>
+    <dt>Feature store</dt><dd>One feature definition served to training (offline) and serving (online).</dd>
+    <dt>HNSW</dt><dd>Graph-based ANN index.</dd>
+    <dt>IVF / PQ</dt><dd>Cluster-based ANN index / vector compression into short codes.</dd>
+    <dt>Label leakage</dt><dd>Training on information that would not exist at prediction time.</dd>
+    <dt>Monolith</dt><dd>ByteDance&rsquo;s online-training recommender with collisionless embeddings.</dd>
+    <dt>Multi-task ranker</dt><dd>One model predicting several engagement probabilities.</dd>
+    <dt>NDCG</dt><dd>Ranking metric that rewards good items near the top.</dd>
+    <dt>Point-in-time join</dt><dd>Joining each training row with feature values as of its timestamp.</dd>
+    <dt>Position bias</dt><dd>Top positions get more engagement regardless of quality.</dd>
+    <dt>Recall (ANN)</dt><dd>Share of the true nearest neighbours the index returns.</dd>
+    <dt>Regret</dt><dd>Short-term loss from exploring instead of exploiting.</dd>
+    <dt>Re-ranker</dt><dd>Final stage applying diversity, freshness and exploration.</dd>
+    <dt>Sampled softmax</dt><dd>Training loss comparing a true item with sampled negatives.</dd>
+    <dt>Selection bias</dt><dd>Logs only contain outcomes for items the old model chose.</dd>
+    <dt>Thompson sampling</dt><dd>Bandit that samples from each arm&rsquo;s belief and picks the best draw.</dd>
+    <dt>Training-serving skew</dt><dd>Features computed differently offline and online.</dd>
+    <dt>Two-tower model</dt><dd>Separate user and item networks meeting at a dot product.</dd>
+    <dt>Value model</dt><dd>Weighted combination of ranker probabilities into one score.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="recommendation-system--quiz" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">C</div><div class="ch-label">Appendix</div><h2>Check yourself</h2></div>
+  <details class="q"><summary>What are the two stages of a production recommender?</summary><div><p>Candidate generation (fast ANN retrieval over precomputed embeddings, billions to thousands) and ranking (a heavy multi-task model over hundreds of features, thousands to tens).</p></div></details>
+  <details class="q"><summary>Why can the ranker use cross-features but retrieval cannot?</summary><div><p>Cross-features need user and item at the same time, breaking the separability that lets item embeddings be precomputed for ANN.</p></div></details>
+  <details class="q"><summary>What share of Netflix hours come from recommendations, and what is it worth?</summary><div><p>About 80%, estimated at over $1 billion a year in retention.</p></div></details>
+  <details class="q"><summary>What is training-serving skew and how does a feature store prevent it?</summary><div><p>Features computed differently in training and serving. One definition populates both the offline store (training) and the online store (serving).</p></div></details>
+  <details class="q"><summary>What exploration budget is typical, and how many slots is that on a 50-item page at 4%?</summary><div><p>2&ndash;5%, via contextual bandits; 50 &times; 0.04 = 2 slots.</p></div></details>
+  <details class="q"><summary>How does the cold path differ from the warm path?</summary><div><p>Content-based retrieval, demographic priors and more exploration (5&ndash;10% vs 2&ndash;5%); switch to the warm two-tower path after about 50 interactions.</p></div></details>
+  <details class="q"><summary>Why train retrieval with negatives from the whole corpus?</summary><div><p>Serving retrieval considers every item; training only on shown items creates a distribution mismatch.</p></div></details>
+  <details class="q"><summary>Key difference between TikTok&rsquo;s Monolith and Netflix?</summary><div><p>Monolith trains online for minute-scale freshness with collisionless embeddings and relaxed consistency; Netflix retrains daily behind sequential A/B tests. Driven by content velocity.</p></div></details>
+  <details class="q"><summary>What recall-latency trade-off do ANN indexes make?</summary><div><p>95&ndash;99% recall instead of 100% for orders-of-magnitude speedups; nprobe/efSearch slide along the curve.</p></div></details>
+  <details class="q"><summary>Why are offline metrics (NDCG, AUC) not enough?</summary><div><p>They are measured on logs from the old model (selection bias). Use them to reject regressions; let A/B tests decide.</p></div></details>
+  <details class="q"><summary>1B daily users, 10 sessions each, peak factor 3. What QPS does that give, and what must be true to reach 10M?</summary><div><p>1B &times; 10 &divide; 86,400 &times; 3 &asymp; 347k/s. 10M needs about 288 requests per user per day, roughly 29 page fetches per session.</p></div></details>
+  <details class="q"><summary>Size a Bloom filter for 10,000 items at 1% false positives.</summary><div><p>m = 10,000 &times; 4.605 &divide; 0.4805 &asymp; 95,851 bits &asymp; 11.7 KB; k &asymp; 7 hash functions.</p></div></details>
+  <details class="q"><summary>Compute the value score for P(click) 0.2, P(long watch) 0.1, P(like) 0.05, P(see less) 0.02 with weights 1, 3, 2, &minus;5.</summary><div><p>0.2 + 0.3 + 0.1 &minus; 0.1 = 0.5.</p></div></details>
+  <details class="q"><summary>In HLD-315, why mark videos as seen at serve time instead of waiting for the watch signal?</summary><div><p>A refresh can arrive before any signal; marking on serve (on the shard primary, replica-acknowledged) makes the very next read exclude them: read-after-write. The client&rsquo;s exclude list covers a failover gap.</p></div></details>
+</section>
+
+
+<section class="chapter" id="recommendation-system--refs" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">D</div><div class="ch-label">Appendix</div><h2>References</h2></div>
+  <ol class="refs">
+    <li><a href="https://hld.handbook.academy/curriculum/case-studies/recommendation-system/">8.17 Design a Recommendation System (Netflix / YouTube / TikTok)</a><small>HLD Handbook · case study · CC BY-SA 4.0 · source of chapters 1&ndash;14 and 16</small></li>
+    <li><a href="https://www.hldarena.com/problems/tiktok-realtime-feed-ranker">HLD-315 Short-Video Multi-Stage Recall, Watch-Signal &amp; Feed Ranker</a><small>HLD Arena · practice problem spec · chapter 15</small></li>
+    <li><a href="https://redis.io/docs/latest/commands/bf.mexists/">Redis: BF.MEXISTS</a><small>Redis docs · Bloom filter batch membership (opened for this page)</small></li>
+    <li><a href="https://redis.io/docs/latest/commands/wait/">Redis: WAIT</a><small>Redis docs · replica acknowledgement, best-effort (opened for this page)</small></li>
+    <li><a href="https://research.google/pubs/deep-neural-networks-for-youtube-recommendations/">Deep Neural Networks for YouTube Recommendations</a><small>Covington, Adams, Sargin · RecSys 2016 · cited by 8.17</small></li>
+    <li><a href="https://www.businessinsider.com/netflix-recommendation-engine-worth-1-billion-per-year-2016-6">Netflix recommendation engine worth $1 billion per year</a><small>Business Insider, 2016 · cited by 8.17</small></li>
+    <li><a href="https://www.cnet.com/tech/services-and-software/youtube-ces-2018-neal-mohan/">YouTube&rsquo;s AI recommendations drive 70 percent of viewing</a><small>CNET, 2018 · cited by 8.17</small></li>
+    <li><a href="https://engineering.fb.com/2023/08/09/ml-applications/scaling-instagram-explore-recommendations-system/">Scaling the Instagram Explore recommendations system</a><small>Meta Engineering, 2023 · cited by 8.17</small></li>
+    <li><a href="https://whatsthebigdata.com/youtube-statistics/">YouTube statistics</a><small>500+ hours uploaded per minute · cited by 8.17</small></li>
+    <li><a href="https://arxiv.org/abs/2209.07663">Monolith: Real Time Recommendation System With Collisionless Embedding Table</a><small>ByteDance, 2022 · cited by 8.17</small></li>
+    <li><a href="https://netflixtechblog.com/artwork-personalization-c589f074ad76">Artwork Personalization at Netflix</a><small>Netflix TechBlog, 2017 · cited by 8.17</small></li>
+    <li><a href="https://research.atspotify.com/publications/explore-exploit-explain-personalizing-explainable-recommendations-with-bandits">Explore, Exploit, Explain (BaRT)</a><small>Spotify Research, RecSys 2018 · cited by 8.17</small></li>
+    <li><a href="https://github.com/facebookresearch/dlrm">DLRM: Deep Learning Recommendation Model</a><small>Meta, 2019 · cited by 8.17</small></li>
+    <li><a href="https://github.com/facebookresearch/faiss">FAISS</a><small>Meta FAIR · similarity search library · cited by 8.17</small></li>
+    <li><a href="https://research.google/pubs/sampling-bias-corrected-neural-modeling-for-large-corpus-item-recommendations/">Sampling-Bias-Corrected Neural Modeling for Large Corpus Item Recommendations</a><small>Yi et al., RecSys 2019 · cited by 8.17</small></li>
+    <li><a href="https://github.com/feast-dev/feast">Feast</a><small>Open-source feature store · cited by 8.17</small></li>
+    <li><a href="https://docs.feast.dev/">Feast documentation</a><small>cited by 8.17</small></li>
+    <li><a href="https://www.uber.com/us/en/blog/palette-meta-store-journey/">Palette Meta Store Journey</a><small>Uber Engineering, 2024 · cited by 8.17</small></li>
+    <li><a href="https://dl.acm.org/doi/10.1145/2843948">The Netflix Recommender System: Algorithms, Business Value, and Innovation</a><small>Gomez-Uribe and Hunt, ACM TMIS 2016 · cited by 8.17</small></li>
+    <li><a href="https://netflixtechblog.com/its-all-a-bout-testing-the-netflix-experimentation-platform-4e1ca458c15">It&rsquo;s All A/Bout Testing</a><small>Netflix TechBlog, 2016 · cited by 8.17</small></li>
+    <li><a href="https://netflixtechblog.com/sequential-a-b-testing-keeps-the-world-streaming-netflix-part-1-continuous-data-cba6c7ed49df">Sequential A/B Testing Keeps the World Streaming Netflix</a><small>Netflix TechBlog, 2024 · cited by 8.17</small></li>
+    <li><a href="https://newsroom.spotify.com/2025-06-30/discover-weekly-turns-10-celebrating-100-billion-tracks-streamed-and-a-decade-of-personalized-discovery">Discover Weekly turns 10</a><small>Spotify Newsroom, 2025 · cited by 8.17</small></li>
+  </ol>
+</section>
+<p class="origin">Notes made from the HLD Handbook case study 8.17 (CC BY-SA 4.0) and the HLD Arena problem spec HLD-315, written for complete beginners. The Arena solution is our own, not HLD Arena&rsquo;s editorial. Related lessons: <a href="#news-feed">news feed</a>, <a href="#netflix">Netflix</a>, <a href="#enterprise-rag">enterprise RAG (vector search)</a>, <a href="#feature-flags">experiments</a>.</p>
+</main>
+</html>

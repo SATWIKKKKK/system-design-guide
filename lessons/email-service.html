@@ -1,0 +1,1401 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Design an email service (Gmail)</title>
+<!-- Loaded into ../index.html. Adapted from https://coderraj07.github.io/system-design-notes/platform/email-service.html by coderraj07, CC BY-SA 4.0 -->
+<main>
+
+
+<section class="chapter" id="email-service--ch1" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">01</div><div class="ch-label">The problem</div><h2>What an email service does, and why it is hard</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The product: receive, store, show, search and send mail for every user</li><li>Three forces that break the simple design: spam, storage and search</li><li>The handbook&rsquo;s one-line summary: &ldquo;a storage problem wearing a messaging costume&rdquo;</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/gmail-scale-email/#intuition">Read · HLD 8.44 Intuition</a></div>
+  <p>An email service does five things. It <b>receives</b> mail sent to its users from anywhere on the internet. It <b>stores</b> that mail, often for ten years or more. It <b>shows</b> the inbox on the web and on phones, grouped into conversations. It lets users <b>search</b> everything they ever received. And it <b>sends</b> mail out to other providers.</p>
+  <p>For 100 users this is easy. One server accepts mail, writes each message to a file, and the user&rsquo;s app downloads it. The handbook explains why that collapses at Gmail&rsquo;s size: 1.8 billion users, in a world that sends about 300 billion emails a day. Three forces break it at once.</p>
+  <ol class="steps">
+    <li><b>The adversarial flood.</b> Most incoming mail is junk: spam, phishing (fake &ldquo;your bank&rdquo; mail) and malware. Estimates range from 45% to 85% depending on the provider and the year. Every message must be judged <i>before</i> it lands in an inbox, within about 2 seconds, and the judge must almost never be wrong. Blocking a real job offer is a disaster; letting a scam through costs someone money.</li>
+    <li><b>The storage cliff.</b> Each free user gets 15 GB (shared with their files and photos). 1.8 billion users using about 8 GB each is about 15 exabytes (1 EB = 1 billion GB). Attachments are most of it: a large provider (Mail.Ru) measured that bodies and indexes are only 15% of mailbox storage; files are the other 85%. You cannot store the same 5 MB newsletter PDF 10 million times.</li>
+    <li><b>The search expectation.</b> People search a decade of mail and expect answers in under 200 ms. One giant shared index would let one bug leak someone else&rsquo;s mail. The fix (one small index per user) means running billions of tiny indexes.</li>
+  </ol>
+  <div class="story"><p>Think of a huge post office for a whole country. At the loading dock, inspectors throw away obvious junk before it ever goes inside: letters from known fraud addresses go straight into the bin, and only the doubtful ones get opened and read. Inside, every person has a personal pigeonhole, newest letters on top. Big parcels (attachments) go to a separate warehouse; if a million people are sent the same catalogue, the warehouse keeps one copy and each pigeonhole holds a ticket pointing at it. Each person also has their own little card index of everything they ever received, so a search never touches anyone else&rsquo;s cards.</p></div>
+  <p>That story is the whole design: a <b>cheap-first spam filter</b> at the dock, a <b>per-user mailbox</b> sorted newest-first, a <b>content-addressed attachment store</b> that keeps one copy of identical files, and a <b>per-user search index</b> built in the background. The handbook&rsquo;s summary: email at hyperscale is &ldquo;a storage problem wearing a messaging costume&rdquo;.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 300" role="img" aria-label="The journey of an email: sender's mail server, our inbound edge with checks and spam filter, the mailbox store and attachment store, then the user's devices">
+      <defs><marker id="em-a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="16" y="40" width="120" height="60" rx="10" class="d-box"/><text x="76" y="66" text-anchor="middle" class="d-tb">Sender&#8217;s</text><text x="76" y="86" text-anchor="middle" class="d-tb">mail server</text>
+      <rect x="176" y="30" width="150" height="80" rx="12" class="d-soft"/><text x="251" y="56" text-anchor="middle" class="d-tb">Our inbound edge</text><text x="251" y="76" text-anchor="middle" class="d-ts">SMTP, sender checks</text><text x="251" y="94" text-anchor="middle" class="d-ts">spam filter</text>
+      <line x1="136" y1="70" x2="172" y2="70" class="d-line" marker-end="url(#em-a1)"/>
+      <text x="154" y="60" text-anchor="middle" class="d-th">SMTP</text>
+      <rect x="370" y="20" width="150" height="56" rx="10" class="d-box"/><text x="445" y="44" text-anchor="middle" class="d-tb">Mailbox store</text><text x="445" y="62" text-anchor="middle" class="d-ts">per user, newest first</text>
+      <rect x="370" y="96" width="150" height="56" rx="10" class="d-box"/><text x="445" y="120" text-anchor="middle" class="d-tb">Attachment store</text><text x="445" y="138" text-anchor="middle" class="d-ts">one copy per file</text>
+      <line x1="326" y1="60" x2="366" y2="50" class="d-line" marker-end="url(#em-a1)"/>
+      <line x1="326" y1="86" x2="366" y2="118" class="d-line" marker-end="url(#em-a1)"/>
+      <rect x="560" y="40" width="124" height="60" rx="10" class="d-box"/><text x="622" y="66" text-anchor="middle" class="d-tb">Web and</text><text x="622" y="86" text-anchor="middle" class="d-tb">phone apps</text>
+      <line x1="520" y1="50" x2="556" y2="64" class="d-line" marker-end="url(#em-a1)"/>
+      <line x1="520" y1="124" x2="556" y2="88" class="d-line" marker-end="url(#em-a1)"/>
+      <rect x="176" y="150" width="150" height="40" rx="10" class="d-box"/><text x="251" y="175" text-anchor="middle" class="d-ts">junk: 550 / Spam</text>
+      <line x1="251" y1="110" x2="251" y2="146" class="d-bad" marker-end="url(#em-a1)"/>
+      <text x="20" y="226" class="d-th">THREE FORCES</text>
+      <rect x="20" y="238" width="210" height="48" rx="8" class="d-soft"/><text x="125" y="258" text-anchor="middle" class="d-tb">Spam flood</text><text x="125" y="276" text-anchor="middle" class="d-ts">most inbound is junk</text>
+      <rect x="245" y="238" width="210" height="48" rx="8" class="d-soft"/><text x="350" y="258" text-anchor="middle" class="d-tb">Storage cliff</text><text x="350" y="276" text-anchor="middle" class="d-ts">~15 EB, 85% attachments</text>
+      <rect x="470" y="238" width="210" height="48" rx="8" class="d-soft"/><text x="575" y="258" text-anchor="middle" class="d-tb">Search in 200 ms</text><text x="575" y="276" text-anchor="middle" class="d-ts">over ten years of mail</text>
+    </svg>
+    <figcaption>The journey of one email, and the three forces that shape every box on the way.</figcaption>
+  </figure>
+  <p>Related lessons: <a href="#notification-system">Design a notification system</a> (push to phones when mail arrives), <a href="#search-engine">Design a search engine</a> (inverted indexes in depth), <a href="#file-sync">Design file storage and sync</a> (content-addressed dedup, the same idea as our attachments) and <a href="#multi-tenant-saas">Design a multi-tenant SaaS platform</a> (keeping each customer&rsquo;s data apart, which per-user shards also do).</p>
+</section>
+
+
+<section class="chapter" id="email-service--ch2" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">02</div><div class="ch-label">Vocabulary</div><h2>Words you need first</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>How mail travels: SMTP, MTA, MX, 250 OK, MIME</li><li>How senders are checked: SPF, DKIM, DMARC</li><li>How mail is read, grouped, stored and searched</li></ul></div>
+  <h3>How mail travels</h3>
+  <dl class="glossary">
+    <dt>SMTP</dt><dd>Simple Mail Transfer Protocol. The language mail servers use to hand a message to each other, normally on TCP port 25.</dd>
+    <dt>MTA</dt><dd>Mail Transfer Agent: a mail server that sends or receives over SMTP. The sender&rsquo;s MTA is a &ldquo;peer MTA&rdquo; to us.</dd>
+    <dt>MX record</dt><dd>A DNS entry that says which servers accept mail for a domain. &ldquo;Mail for example.com goes to mx1.example.com.&rdquo;</dd>
+    <dt>250 OK</dt><dd>The SMTP reply that means &ldquo;I have accepted this message and it is now my responsibility&rdquo;. After it, losing the message is our fault.</dd>
+    <dt>550 reject</dt><dd>A permanent &ldquo;no&rdquo;. The sender gives up. A <b>4xx</b> reply means &ldquo;try again later&rdquo;.</dd>
+    <dt>MIME</dt><dd>The format that packs a message body, its HTML version and attachments into one text stream.</dd>
+    <dt>Envelope sender</dt><dd>The return address given in the SMTP conversation (<code>MAIL FROM</code>). It can differ from the <b>From:</b> header the user sees.</dd>
+    <dt>Bounce (DSN / NDR)</dt><dd>An automatic &ldquo;could not deliver&rdquo; message sent back to the envelope sender.</dd>
+  </dl>
+  <h3>How senders are checked</h3>
+  <dl class="glossary">
+    <dt>SPF</dt><dd>Sender Policy Framework. A domain publishes in DNS the list of server IP addresses allowed to send its mail. Receivers check the connecting IP against it.</dd>
+    <dt>DKIM</dt><dd>DomainKeys Identified Mail. The sending domain signs headers and body with a private key; receivers check the signature with the public key from DNS. It proves the content was not changed.</dd>
+    <dt>DMARC</dt><dd>A domain&rsquo;s policy that ties SPF and DKIM to the visible From: domain (<b>alignment</b>) and says what to do on failure: <code>p=none</code>, <code>p=quarantine</code> or <code>p=reject</code>.</dd>
+    <dt>IP reputation</dt><dd>A score for a sending IP built from history and blocklists (for example Spamhaus).</dd>
+    <dt>False positive / negative</dt><dd>A real mail marked as spam / a spam that got through.</dd>
+  </dl>
+  <h3>How mail is read, grouped, stored and searched</h3>
+  <dl class="glossary">
+    <dt>IMAP, IDLE</dt><dd>The classic protocol apps use to read mail on the server. <b>IDLE</b> keeps a connection open so the server can say &ldquo;new mail&rdquo;.</dd>
+    <dt>JMAP</dt><dd>A modern JSON-over-HTTPS replacement for IMAP (RFC 8620/8621). Many operations go in one request.</dd>
+    <dt>Message-ID, In-Reply-To, References</dt><dd>Headers defined by RFC 5322. Every message has a unique <b>Message-ID</b>; a reply names its parent in <b>In-Reply-To</b> and its whole ancestor chain in <b>References</b>.</dd>
+    <dt>Thread (conversation)</dt><dd>A message and all its replies, shown together.</dd>
+    <dt>Label</dt><dd>A tag on a message (INBOX, STARRED, &ldquo;Work&rdquo;). Gmail&rsquo;s folders are labels.</dd>
+    <dt>Wide-column store</dt><dd>A database like Google Bigtable or Apache Cassandra: rows sorted by a key, with groups of columns (<b>column families</b>). Reading a range of neighbouring keys is fast. See <a href="#blocks-data">SQL vs NoSQL</a>.</dd>
+    <dt>Row key, inverted timestamp</dt><dd>The sort key of a row. Storing <code>MAX &minus; time</code> instead of time makes the newest row sort first.</dd>
+    <dt>Inverted index</dt><dd>A map from each word to the messages that contain it, like the index at the back of a book. See <a href="#search-engine">Design a search engine</a>.</dd>
+    <dt>Shard</dt><dd>One slice of data stored on its own machine(s). See <a href="#blocks-data">sharding and replication</a>.</dd>
+    <dt>Content addressing</dt><dd>Naming a file by a fingerprint of its bytes (for example <b>SHA-256</b>, 32 bytes). Same bytes, same name, so duplicates are found for free.</dd>
+    <dt>Reference count</dt><dd>How many messages point at one stored attachment. At zero it can be deleted.</dd>
+    <dt>Tiered storage</dt><dd>Fast expensive disks (SSD) for recent data, slow cheap ones (HDD, archive) for old data.</dd>
+    <dt>Delivery log</dt><dd>A durable, ordered stream of &ldquo;message delivered&rdquo; events (Kafka) that other services read at their own pace. See <a href="#blocks-async">queues and streams</a>.</dd>
+    <dt>Cache, load balancer</dt><dd>A fast in-memory copy of hot data / a box that spreads requests over servers. See <a href="#blocks-traffic">Building blocks 1</a>.</dd>
+    <dt>Idempotent</dt><dd>Doing it twice has the same effect as once. See <a href="#blocks-async">idempotency</a>.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="email-service--ch3" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">03</div><div class="ch-label">Requirements</div><h2>Requirements: what we build and what we skip</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Six clarifying questions and the answers we assume</li><li>Functional requirements from the handbook and from HLD Arena</li><li>Load, latency, availability and durability targets</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/gmail-scale-email/#requirements">Read · HLD 8.44 Requirements</a></div>
+  <h3>Ask first</h3>
+  <div class="tbl"><table>
+    <tr><th>Question</th><th>Assumed answer</th><th>Why it matters</th></tr>
+    <tr><td>Can the server read mail, or is it end-to-end encrypted?</td><td><b>Cloud trust</b>: the server can read content</td><td>Server-side search, spam ML and Smart Compose all need plaintext. The zero-access model (Proton Mail) gives them up (<a href="#email-service--ch14">chapter 14</a>)</td></tr>
+    <tr><td>Full-text search including attachments?</td><td>Yes for bodies and metadata; attachments best-effort (text pulled from PDF/DOCX at index time)</td><td>Decides indexer cost</td></tr>
+    <tr><td>Which client protocols?</td><td>SMTP in and out; IMAP with IDLE; JMAP; a private web/mobile REST API</td><td>Decides the API layer (<a href="#email-service--ch5">chapter 5</a>)</td></tr>
+    <tr><td>Spam: before delivery or after?</td><td><b>Before delivery</b>, in real time. Users never see classified spam in the inbox</td><td>Puts the spam filter on the write path, inside a 2 s budget</td></tr>
+    <tr><td>Attachment size limit?</td><td>25 MB inline; bigger files become a drive link</td><td>Caps message size</td></tr>
+    <tr><td>Threading model?</td><td>RFC 5322 <code>References</code> / <code>In-Reply-To</code> first, subject line as a fallback</td><td><a href="#email-service--ch11">Chapter 11</a></td></tr>
+  </table></div>
+  <h3>Functional requirements</h3>
+  <ul>
+    <li>Compose, send and receive messages over SMTP with SPF, DKIM and DMARC authentication.</li>
+    <li>Group messages into conversations using RFC 5322 headers, with a subject-line fallback.</li>
+    <li>Full-text search across a user&rsquo;s whole mailbox (bodies, subjects, senders, labels).</li>
+    <li>Labels, filters, forwarding, vacation auto-reply and archive.</li>
+    <li>Attachment upload with virus scan, preview images and CDN-backed download.</li>
+    <li>Spam, phishing and malware classification before delivery, with a user feedback loop (&ldquo;Report spam&rdquo;, &ldquo;Not spam&rdquo;).</li>
+  </ul>
+  <p>The HLD Arena problem (<a href="#email-service--ch16">chapter 16</a>) narrows this to the inbound side: an inbound endpoint that checks SPF/DKIM, moves big attachments to object storage and queues spam classification; a fast thread-list endpoint with unread counts; a flag-update endpoint (read, archive, label); and zero loss of accepted mail when a mailbox database shard crashes.</p>
+  <h3>Non-functional requirements</h3>
+  <div class="tbl"><table>
+    <tr><th>Property</th><th>Target</th><th>Plain meaning</th></tr>
+    <tr><td>Load</td><td>3.5 M messages/s peak inbound; 5 M search queries/s peak</td><td>Worked out in <a href="#email-service--ch4">chapter 4</a></td></tr>
+    <tr><td>Latency</td><td>Search p99 &lt; 200 ms; delivery p99 &lt; 2 s including spam checks</td><td>99 of every 100 searches answer within 200 ms</td></tr>
+    <tr><td>Availability</td><td>99.99% read path; 99.9% write path</td><td>Reading the inbox may be down ~4 min a month; sending ~43 min</td></tr>
+    <tr><td>Durability</td><td>11 nines; no message lost after <b>250 OK</b></td><td>Once we said &ldquo;accepted&rdquo;, it must survive any crash</td></tr>
+    <tr><td>Storage</td><td>~15 EB across tiers; 15 GB per user</td><td><a href="#email-service--ch12">Chapter 12</a></td></tr>
+  </table></div>
+  <div class="note key"><span class="k">Why reads and writes get different availability</span><p>A failed send can be retried by the sender&rsquo;s server (SMTP retries for days on a 4xx). A failed inbox view is a person staring at an error. So the read path gets the extra nine.</p></div>
+  <h3>Out of scope</h3>
+  <p>Calendar and contacts, Smart Compose model training, the ad system, and the outbound reputation business (warming IPs, feedback loops with other providers) beyond what we need to send reliably. Drive and Photos share the quota but are separate systems.</p>
+</section>
+
+
+<section class="chapter" id="email-service--ch4" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">04</div><div class="ch-label">Estimates</div><h2>Back-of-the-envelope numbers, worked</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Inbound messages per second and bandwidth</li><li>Total storage, and how much of it is attachments</li><li>Search queries per second and index size</li><li>The ratios to say out loud</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/gmail-scale-email/#capacity-estimation">Read · HLD 8.44 Capacity Estimation</a></div>
+  <p>The handbook&rsquo;s table first, then each line worked. Method: <a href="#numbers-and-estimation">Numbers, latency and estimation</a>.</p>
+  <div class="tbl"><table>
+    <tr><th>Metric</th><th>Value</th><th>Derivation</th></tr>
+    <tr><td>Messages/day (all providers)</td><td>300 B</td><td>Industry total (Radicati via Statista)</td></tr>
+    <tr><td>Peak inbound</td><td>3.5 M msg/s</td><td>300 B &divide; 86,400 &times; burst factor</td></tr>
+    <tr><td>Average message size</td><td>50 KB</td><td>Headers + body + small attachments</td></tr>
+    <tr><td>Raw inbound bandwidth</td><td>175 GB/s</td><td>3.5 M &times; 50 KB</td></tr>
+    <tr><td>Quota per user</td><td>15 GB</td><td>Google shared quota</td></tr>
+    <tr><td>Total storage</td><td>~15 EB</td><td>1.8 B &times; ~8 GB average used</td></tr>
+    <tr><td>Search QPS (peak)</td><td>5 M</td><td>1.8 B users &times; 10 searches/day, commute spike</td></tr>
+    <tr><td>Attachment share of storage</td><td>85%</td><td>Mail.Ru measurement</td></tr>
+    <tr><td>Dedup savings</td><td>36%</td><td>50 PB reduced to 32 PB (Mail.Ru)</td></tr>
+  </table></div>
+  <h3>Messages in</h3>
+  <ol class="steps">
+    <li><b>Average across the world.</b> 300,000,000,000 &divide; 86,400 s &asymp; 3,470,000, so about <b>3.5 M messages per second</b> on average, summed over every provider on earth.</li>
+    <li><b>Our peak.</b> One provider receives only a share of that, but traffic is bursty. If we receive about a third of the world&rsquo;s mail (assumed) that is ~1.2 M/s on average; a 3&times; burst at peak gives ~3.5 M/s. So the handbook&rsquo;s 3.5 M/s is a sensible peak design target for one huge provider. (Note: 300 B &divide; 86,400 alone already gives 3.5 M, so read the table&rsquo;s &ldquo;&times; burst factor&rdquo; as &ldquo;our share &times; burst &asymp; 1&rdquo;.)</li>
+    <li><b>Bandwidth.</b> 3,500,000 &times; 50 KB = 175,000,000 KB/s = <b>175 GB/s</b>, which is 175 &times; 8 = 1,400 Gbps (1.4 Tbps). That is why inbound is spread over a fleet of edge servers in many regions.</li>
+    <li><b>After the spam filter.</b> If roughly 80% of inbound is rejected at the first, cheapest check (the handbook&rsquo;s cascade figure, <a href="#email-service--ch9">chapter 9</a>), only ~700,000 messages/s go further, and only a fraction of those are written to storage.</li>
+  </ol>
+  <h3>Storage</h3>
+  <ol class="steps">
+    <li><b>Total.</b> 1.8 B users &times; 8 GB average used = 14.4 B GB = 14.4 EB, rounded to <b>~15 EB</b>.</li>
+    <li><b>Attachments.</b> 85% of 15 EB = 12.75 EB is attachments; bodies, headers and indexes are ~2.25 EB.</li>
+    <li><b>Dedup.</b> Mail.Ru cut 50 PB to 32 PB: (50 &minus; 32) &divide; 50 = 36% saved. Applied to our 12.75 EB of attachments that would be ~4.6 EB we do not have to buy, if our mail looked like theirs (assumed).</li>
+    <li><b>Growth per day (assumed).</b> Suppose ~60 B messages a day are actually delivered to our mailboxes after spam. 60 B &times; 50 KB = 3 PB a day, ~1.1 EB a year before dedup and deletions.</li>
+    <li><b>The newsletter example.</b> One 5 MB PDF sent to 10 M users: 5 MB &times; 10,000,000 = 50,000,000 MB = <b>50 TB</b> without dedup; 5 MB plus 10 M small references with it.</li>
+  </ol>
+  <h3>Search and reads</h3>
+  <ol class="steps">
+    <li><b>Average.</b> 1.8 B &times; 10 searches = 18 B a day &divide; 86,400 &asymp; 208,000 searches/s.</li>
+    <li><b>Peak.</b> The handbook sizes for <b>5 M/s</b>, which is 5,000,000 &divide; 208,000 &asymp; 24&times; the average. That is a generous safety margin for the morning commute spike; in an interview say both numbers and that you are sizing high on purpose.</li>
+    <li><b>Reads vs writes.</b> Inbox views dominate: about <b>50 reads per write</b> per user per day. Each search hits exactly one user&rsquo;s index shard (<a href="#email-service--ch10">chapter 10</a>).</li>
+    <li><b>Index size.</b> A heavy user&rsquo;s index is ~5 GB; the last 30 days usually fit in a few hundred MB, which is what must sit in memory to answer fast.</li>
+  </ol>
+  <h3>Storage tiers</h3>
+  <p>The handbook&rsquo;s split: the last <b>30 days</b> on SSD (hot), <b>30&ndash;365 days</b> on HDD (warm), <b>older than a year</b> on archive storage (cold). Attachments use a 90-day hot window (<a href="#email-service--ch12">chapter 12</a>). Most reads hit the newest mail, so a small, fast tier serves most traffic.</p>
+  <div class="note key"><span class="k">Ratios to say out loud</span><ul><li><b>~80%</b> of inbound killed at the first, cheapest spam check; ML runs on only <b>5&ndash;10%</b>.</li><li><b>85%</b> of storage is attachments; dedup saves <b>~36%</b>.</li><li>Reads to writes about <b>50 : 1</b>; every search touches <b>one</b> user&rsquo;s shard.</li></ul></div>
+</section>
+
+
+<section class="chapter" id="email-service--ch5" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">05</div><div class="ch-label">API</div><h2>API design: SMTP outside, REST and JMAP inside</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The SMTP conversation a peer server has with us</li><li>The five client endpoints from the handbook: send, list, search, update labels, upload</li><li>Why JMAP beats IMAP for phones</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/gmail-scale-email/#api-design">Read · HLD 8.44 API Design</a></div>
+  <p>An email service has two kinds of API. Outside, other mail servers talk to us in <b>SMTP</b>, a standard we cannot change. Inside, our own web and phone apps talk to us over HTTPS, where we choose the shape.</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>The SMTP conversation when another provider delivers a message to one of our users (simplified; S = our server, C = the sender&rsquo;s server).</p>
+    <div class="code"><pre><code>S: 220 mx.ourmail.example ESMTP ready
+C: EHLO mail.sender.example
+S: 250-mx.ourmail.example  250-STARTTLS  250 SIZE 26214400
+C: STARTTLS                       (switch to an encrypted channel)
+C: MAIL FROM:&lt;news@sender.example&gt;
+S: 250 OK
+C: RCPT TO:&lt;alice@ourmail.example&gt;
+S: 250 OK
+C: DATA
+S: 354 End data with &lt;CR&gt;&lt;LF&gt;.&lt;CR&gt;&lt;LF&gt;
+C: (headers, body, MIME attachments) .
+S: 250 OK queued as 7f3a9c     (or 550 rejected, or 451 try later)</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>EHLO / STARTTLS</dt><dd>greeting, then upgrade to TLS. MTA-STS (<a href="#email-service--ch8">chapter 8</a>) stops an attacker from removing this step</dd>
+      <dt>MAIL FROM</dt><dd>the envelope sender; SPF checks the connecting IP against this domain</dd>
+      <dt>RCPT TO</dt><dd>one line per recipient; we can refuse unknown users here</dd>
+      <dt>SIZE 26214400</dt><dd>we advertise the 25 MB limit up front</dd>
+      <dt>final 250</dt><dd>the moment responsibility passes to us. It must only be sent after the message is stored durably</dd>
+    </dl>
+    <p class="result"><b>So:</b> we can reject junk <i>during</i> the conversation (550) instead of accepting it and bouncing later, which matters for backscatter (<a href="#email-service--ch8">chapter 8</a>).</p>
+  </div>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Sends a message from our app. Credit: HLD Handbook, CC BY-SA 4.0.</p>
+    <div class="code"><pre><code>POST /v1/messages/send
+Idempotency-Key: 4c1e-...-9a2f
+{ "to": ["bob@other.example"], "subject": "Lunch?",
+  "body_html": "&lt;p&gt;Noon?&lt;/p&gt;",
+  "attachments": ["obj_id_1"], "thread_id": "t_884" }
+
+201 { "message_id": "m_19af", "thread_id": "t_884" }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>Idempotency-Key</dt><dd>a random key the app makes once per send; if the phone retries after a timeout, the server sees the same key and does not send twice (<a href="#blocks-async">idempotency</a>)</dd>
+      <dt>attachments</dt><dd>IDs from an earlier upload, not the bytes</dd>
+      <dt>thread_id</dt><dd>the conversation this reply belongs to</dd>
+    </dl>
+    <p class="result"><b>So:</b> a flaky mobile network never produces two copies of the same email in Bob&rsquo;s inbox.</p>
+  </div>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Lists threads in a label, searches, and changes labels.</p>
+    <div class="code"><pre><code>GET /v1/messages?label=INBOX&amp;before=&lt;cursor&gt;&amp;limit=50
+200 { "threads": [ ... ], "next_cursor": "c_7781" }
+
+GET /v1/search?q=from:alice+has:attachment&amp;limit=20
+200 { "messages": [ ... ], "total_estimate": 342 }
+
+PATCH /v1/messages/{id}
+{ "add_labels": ["STARRED"], "remove_labels": ["UNREAD"] }
+200</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>before=&lt;cursor&gt;</dt><dd>cursor pagination: &ldquo;the 50 threads older than this point&rdquo;. Stable even while new mail arrives, unlike page numbers</dd>
+      <dt>q=from:alice+has:attachment</dt><dd>Gmail-style operators, parsed by the search service (<a href="#email-service--ch10">chapter 10</a>)</dd>
+      <dt>total_estimate</dt><dd>an approximate count; exact counts over a decade of mail are expensive</dd>
+      <dt>remove_labels: UNREAD</dt><dd>&ldquo;mark as read&rdquo; is just removing a label</dd>
+    </dl>
+    <p class="result"><b>So:</b> read, archive, star and move-to-folder are all one call: add or remove labels.</p>
+  </div>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Uploads an attachment before sending.</p>
+    <div class="code"><pre><code>POST /v1/attachments/upload
+Content-Type: multipart/form-data      (file &lt;= 25 MB)
+
+201 { "object_id": "sha256:abc...", "preview_url": "https://..." }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>object_id: sha256:...</dt><dd>the ID <i>is</i> the file&rsquo;s fingerprint. Upload the same file twice and you get the same ID (<a href="#email-service--ch12">chapter 12</a>)</dd>
+      <dt>preview_url</dt><dd>a thumbnail made after a virus scan</dd>
+    </dl>
+    <p class="result"><b>So:</b> dedup is built into the API: identical files are stored once.</p>
+  </div>
+  <h3>IMAP vs JMAP for phones</h3>
+  <p><b>IMAP</b> keeps a long-lived TCP connection per folder and needs a chain of commands (select folder, fetch flags, fetch headers, fetch body). On a phone that means many round trips and a radio that never sleeps, which drains the battery. <b>JMAP</b> sends one HTTPS request containing several method calls; a later call can use the result of an earlier one (a <b>back-reference</b>), so &ldquo;find the 20 newest threads, then fetch their first messages&rdquo; is one round trip. It also resyncs efficiently from a &ldquo;state&rdquo; string (&ldquo;what changed since state 41?&rdquo;). We support both: IMAP for old clients, JMAP preferred.</p>
+</section>
+
+
+<section class="chapter" id="email-service--ch6" style="--hue:var(--c6)">
+  <div class="ch-head"><div class="ch-num">06</div><div class="ch-label">Data</div><h2>Data model: a sorted mailbox, threads, blobs and indexes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The mailbox row key that makes &ldquo;newest first&rdquo; one range scan</li><li>Why each kind of data lives in a different store</li><li>Threads in PostgreSQL, attachments by hash, search per user</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/gmail-scale-email/#data-model">Read · HLD 8.44 Data Model</a></div>
+  <p>Four kinds of data, four stores, each picked for how it is read.</p>
+  <div class="tbl"><table>
+    <tr><th>Data</th><th>Store</th><th>Key</th><th>Why this store</th></tr>
+    <tr><td>Messages (headers, body, flags)</td><td>Bigtable-style wide-column store</td><td><code>user_id | inverted_ts | message_id</code></td><td>Petabytes, huge write rate, and the main read is &ldquo;newest N rows of one user&rdquo;: a range scan</td></tr>
+    <tr><td>Attachments</td><td>Object storage, content-addressed</td><td>SHA-256 of the bytes</td><td>Large immutable blobs; identical files share one key</td></tr>
+    <tr><td>Thread state</td><td>PostgreSQL, regional primary + read replicas</td><td><code>(user_id, thread_id)</code></td><td>Small rows, needs transactions when replies arrive at the same time</td></tr>
+    <tr><td>Search index</td><td>Per-user inverted index shards</td><td><code>user_id</code></td><td>Privacy, isolation, bounded tail latency (<a href="#email-service--ch10">chapter 10</a>)</td></tr>
+  </table></div>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>The handbook&rsquo;s schema notes. Credit: HLD Handbook, CC BY-SA 4.0.</p>
+    <div class="code"><pre><code>-- Mailbox messages (Bigtable-style columnar store)
+-- Row key: user_id | inverted_timestamp | message_id
+-- Column families: headers, body, flags, thread_ref
+-- Range scan on user_id prefix serves inbox view (newest first)
+
+-- Attachment store (object storage, content-addressed)
+-- Key: SHA-256 of file content
+-- Metadata: { ref_count, content_type, size, upload_ts }
+-- Lifecycle: hot (SSD, &lt;90d) -&gt; cold (archive, &gt;90d)
+
+-- Thread state (PostgreSQL, regional primary + read replicas)
+CREATE TABLE threads (
+    user_id       bigint,
+    thread_id     bigint,
+    message_ids   bigint[],
+    participants  text[],
+    subject_norm  text,
+    last_updated  timestamp,
+    PRIMARY KEY (user_id, thread_id)
+);
+
+-- Search index (per-user sharded inverted index)
+-- Shard key: user_id
+-- Terms: tokenized per-locale (language detect, stem, stopword)
+-- Supports operators: from:, to:, has:attachment, older_than:, label:</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>user_id first in the row key</dt><dd>all of one user&rsquo;s mail sits together, so one user is one contiguous key range (and one shard)</dd>
+      <dt>inverted_timestamp</dt><dd><code>MAX &minus; received_time</code>: rows are sorted ascending, so the newest message comes first</dd>
+      <dt>message_id last</dt><dd>breaks ties when two messages arrive in the same millisecond</dd>
+      <dt>column families</dt><dd>headers, body, flags and thread_ref are stored separately, so the inbox list reads small headers without loading big bodies</dd>
+      <dt>ref_count</dt><dd>how many messages use this attachment (<a href="#email-service--ch12">chapter 12</a>)</dd>
+      <dt>subject_norm</dt><dd>the subject with &ldquo;Re:&rdquo;, &ldquo;Fwd:&rdquo; and list tags removed, for the threading fallback</dd>
+    </dl>
+    <p class="result"><b>So:</b> &ldquo;show my inbox&rdquo; is <code>scan(start = user_id|, limit 50)</code> on one machine, no sorting at read time.</p>
+  </div>
+  <figure class="figure">
+    <svg viewBox="0 0 700 330" role="img" aria-label="Rows in the wide-column store sorted by user id then inverted timestamp; one user's rows form a contiguous range on one tablet, scanned from the top for the newest messages">
+      <defs><marker id="em-a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="20" y="22" class="d-th">SORTED ROW KEYS (ONE TABLET SERVER HOLDS A KEY RANGE)</text>
+      <rect x="20" y="34" width="440" height="30" rx="6" class="d-box"/><text x="32" y="54" class="d-tm">u1041 | 8276...001 | m_77  (yesterday)</text>
+      <rect x="20" y="70" width="440" height="30" rx="6" class="d-soft"/><text x="32" y="90" class="d-tm">u1042 | 8276...512 | m_93  (2 min ago)</text>
+      <rect x="20" y="104" width="440" height="30" rx="6" class="d-soft"/><text x="32" y="124" class="d-tm">u1042 | 8276...640 | m_91  (1 hour ago)</text>
+      <rect x="20" y="138" width="440" height="30" rx="6" class="d-soft"/><text x="32" y="158" class="d-tm">u1042 | 8276...904 | m_85  (yesterday)</text>
+      <rect x="20" y="172" width="440" height="30" rx="6" class="d-soft"/><text x="32" y="192" class="d-tm">u1042 | 8277...215 | m_12  (last year)</text>
+      <rect x="20" y="208" width="440" height="30" rx="6" class="d-box"/><text x="32" y="228" class="d-tm">u1043 | 8276...333 | m_40</text>
+      <path d="M470,74 L486,74 L486,198 L470,198" class="d-hue"/>
+      <text x="496" y="100" class="d-tb">user u1042</text>
+      <text x="496" y="120" class="d-ts">one contiguous range,</text>
+      <text x="496" y="138" class="d-ts">newest at the top</text>
+      <line x1="560" y1="160" x2="470" y2="86" class="d-line d-dash" marker-end="url(#em-a2)"/>
+      <text x="566" y="166" class="d-ts">scan from here,</text>
+      <text x="566" y="184" class="d-ts">stop after 50 rows</text>
+      <text x="20" y="266" class="d-th">EACH ROW: COLUMN FAMILIES</text>
+      <rect x="20" y="278" width="150" height="40" rx="6" class="d-box"/><text x="95" y="303" text-anchor="middle" class="d-ts">headers (small)</text>
+      <rect x="180" y="278" width="150" height="40" rx="6" class="d-box"/><text x="255" y="303" text-anchor="middle" class="d-ts">body (large)</text>
+      <rect x="340" y="278" width="150" height="40" rx="6" class="d-box"/><text x="415" y="303" text-anchor="middle" class="d-ts">flags (labels)</text>
+      <rect x="500" y="278" width="180" height="40" rx="6" class="d-box"/><text x="590" y="303" text-anchor="middle" class="d-ts">thread_ref, blob hashes</text>
+    </svg>
+    <figcaption>The keystone of the mailbox store. Sorting by <code>user_id</code> then inverted time puts one user&rsquo;s newest mail at the start of one contiguous range; the inbox list reads only the small <code>headers</code> and <code>flags</code> families.</figcaption>
+  </figure>
+  <h3>How the pieces relate</h3>
+  <p>The handbook&rsquo;s entity diagram, in words: a <b>user</b> owns one mailbox shard and one search shard, and defines filter rules. A mailbox shard stores many <b>messages</b> by inverted timestamp. Each message belongs to exactly one <b>thread</b> and may reference zero or more <b>attachments</b> by SHA-256; many messages can point to the same attachment.</p>
+  <div class="note tip"><span class="k">Partition key in one sentence</span><p>Everything is partitioned by <code>user_id</code>. That one choice makes the inbox a single-machine scan, keeps one user&rsquo;s search on one shard, and means a hot user can only overload their own range. The cost: a mail sent to 10 million users is 10 million row writes (plus one shared attachment).</p></div>
+</section>
+
+
+<section class="chapter" id="email-service--ch7" style="--hue:var(--c7)">
+  <div class="ch-head"><div class="ch-num">07</div><div class="ch-label">Architecture</div><h2>High-level architecture and the life of a message</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The full picture: SMTP edge, checks, spam cascade, delivery router, stores, delivery log</li><li>The write path, the read path and the async path, step by step</li><li>Exactly when it is safe to say 250 OK</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/gmail-scale-email/#high-level-architecture">Read · HLD 8.44 High-Level Architecture</a></div>
+  <figure class="figure">
+    <svg viewBox="0 0 700 440" role="img" aria-label="Architecture: peer MTA to SMTP ingress, authentication, spam cascade, delivery router, filter rules, mailbox store; router writes the delivery log which feeds search indexer, push and legal hold; edge sends attachments to the dedup object store; clients reach the API gateway which reads the mailbox and the index">
+      <defs><marker id="em-a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="30" width="96" height="48" rx="10" class="d-box"/><text x="58" y="52" text-anchor="middle" class="d-tb">Peer MTA</text><text x="58" y="68" text-anchor="middle" class="d-ts">SMTP :25</text>
+      <rect x="126" y="30" width="110" height="48" rx="10" class="d-soft"/><text x="181" y="52" text-anchor="middle" class="d-tb">SMTP ingress</text><text x="181" y="68" text-anchor="middle" class="d-ts">MX edge fleet</text>
+      <rect x="256" y="30" width="110" height="48" rx="10" class="d-box"/><text x="311" y="52" text-anchor="middle" class="d-tb">SPF/DKIM/</text><text x="311" y="68" text-anchor="middle" class="d-tb">DMARC</text>
+      <rect x="386" y="30" width="130" height="48" rx="10" class="d-soft"/><text x="451" y="52" text-anchor="middle" class="d-tb">Spam cascade</text><text x="451" y="68" text-anchor="middle" class="d-ts">IP, auth, ML, hash</text>
+      <rect x="540" y="30" width="150" height="48" rx="10" class="d-box"/><text x="615" y="52" text-anchor="middle" class="d-tb">Reject 550 /</text><text x="615" y="68" text-anchor="middle" class="d-ts">Spam folder</text>
+      <line x1="106" y1="54" x2="122" y2="54" class="d-line" marker-end="url(#em-a3)"/><line x1="236" y1="54" x2="252" y2="54" class="d-line" marker-end="url(#em-a3)"/><line x1="366" y1="54" x2="382" y2="54" class="d-line" marker-end="url(#em-a3)"/><line x1="516" y1="54" x2="536" y2="54" class="d-bad" marker-end="url(#em-a3)"/>
+      <rect x="386" y="118" width="130" height="48" rx="10" class="d-soft"/><text x="451" y="140" text-anchor="middle" class="d-tb">Delivery router</text><text x="451" y="156" text-anchor="middle" class="d-ts">clean mail</text>
+      <line x1="451" y1="78" x2="451" y2="114" class="d-good" marker-end="url(#em-a3)"/>
+      <rect x="386" y="200" width="130" height="44" rx="10" class="d-box"/><text x="451" y="227" text-anchor="middle" class="d-tb">Filter rules</text>
+      <line x1="451" y1="166" x2="451" y2="196" class="d-line" marker-end="url(#em-a3)"/>
+      <rect x="540" y="196" width="150" height="56" rx="10" class="d-soft"/><text x="615" y="220" text-anchor="middle" class="d-tb">Mailbox store</text><text x="615" y="238" text-anchor="middle" class="d-ts">Bigtable, per user</text>
+      <line x1="516" y1="222" x2="536" y2="222" class="d-line" marker-end="url(#em-a3)"/>
+      <rect x="126" y="118" width="140" height="56" rx="10" class="d-box"/><text x="196" y="142" text-anchor="middle" class="d-tb">SHA-256 dedup</text><text x="196" y="160" text-anchor="middle" class="d-ts">object store</text>
+      <line x1="181" y1="78" x2="190" y2="114" class="d-line" marker-end="url(#em-a3)"/><text x="196" y="102" class="d-th">attachments</text>
+      <rect x="236" y="280" width="150" height="48" rx="10" class="d-soft"/><text x="311" y="302" text-anchor="middle" class="d-tb">Delivery log</text><text x="311" y="318" text-anchor="middle" class="d-ts">Kafka</text>
+      <path d="M400,166 C380,220 340,250 320,276" class="d-line" marker-end="url(#em-a3)"/><text x="336" y="220" text-anchor="end" class="d-th">commit log</text>
+      <rect x="20" y="370" width="140" height="48" rx="10" class="d-box"/><text x="90" y="392" text-anchor="middle" class="d-tb">Search indexer</text><text x="90" y="408" text-anchor="middle" class="d-ts">per-user shard</text>
+      <rect x="180" y="370" width="140" height="48" rx="10" class="d-box"/><text x="250" y="392" text-anchor="middle" class="d-tb">Push service</text><text x="250" y="408" text-anchor="middle" class="d-ts">APNs / FCM</text>
+      <rect x="340" y="370" width="140" height="48" rx="10" class="d-box"/><text x="410" y="392" text-anchor="middle" class="d-tb">Legal hold</text><text x="410" y="408" text-anchor="middle" class="d-ts">eDiscovery</text>
+      <line x1="280" y1="328" x2="110" y2="366" class="d-line" marker-end="url(#em-a3)"/><line x1="300" y1="328" x2="260" y2="366" class="d-line" marker-end="url(#em-a3)"/><line x1="330" y1="328" x2="400" y2="366" class="d-line" marker-end="url(#em-a3)"/>
+      <rect x="540" y="370" width="150" height="48" rx="10" class="d-box"/><text x="615" y="392" text-anchor="middle" class="d-tb">Web / mobile</text><text x="615" y="408" text-anchor="middle" class="d-ts">HTTPS / JMAP</text>
+      <rect x="540" y="290" width="150" height="44" rx="10" class="d-soft"/><text x="615" y="317" text-anchor="middle" class="d-tb">API gateway</text>
+      <line x1="615" y1="370" x2="615" y2="338" class="d-line" marker-end="url(#em-a3)"/>
+      <line x1="615" y1="290" x2="615" y2="256" class="d-line" marker-end="url(#em-a3)"/>
+      <path d="M540,318 C420,350 200,350 110,370" class="d-line d-dash" marker-end="url(#em-a3)"/><text x="430" y="352" class="d-ts">search</text>
+    </svg>
+    <figcaption>The handbook&rsquo;s architecture, redrawn. The synchronous path runs left to right along the top and down to the mailbox; everything expensive and not urgent (indexing, push, compliance) hangs off the delivery log.</figcaption>
+  </figure>
+  <h3>Write path: a message arrives</h3>
+  <ol class="steps">
+    <li><b>Connect.</b> A peer MTA looks up our MX record and connects to port 25 on one of the SMTP edge servers, behind a <a href="#blocks-traffic">load balancer</a>. The edge checks the connecting IP&rsquo;s reputation immediately; a known-bad IP gets 550 before it sends a byte of content.</li>
+    <li><b>Authenticate.</b> After <code>DATA</code>, the edge runs SPF, DKIM and DMARC (<a href="#email-service--ch8">chapter 8</a>).</li>
+    <li><b>Classify.</b> The message enters the spam cascade (<a href="#email-service--ch9">chapter 9</a>). Clear spam is rejected with 550 or routed to the Spam label.</li>
+    <li><b>Store attachments.</b> Attachments are hashed with SHA-256 and written once to the dedup object store; the message keeps only the hashes (<a href="#email-service--ch12">chapter 12</a>).</li>
+    <li><b>Route and filter.</b> The delivery router finds each recipient&rsquo;s mailbox shard and applies their filter rules (&ldquo;from boss@ &rarr; label Work, star it&rdquo;).</li>
+    <li><b>Write durably, then 250.</b> The router writes the row <code>user_id | inverted_ts | message_id</code> to the user&rsquo;s mailbox shard (replicated), appends a &ldquo;delivered&rdquo; event to the delivery log, and only then does the edge reply <b>250 OK</b>. Everything up to here fits in the 2 s budget.</li>
+  </ol>
+  <h3>Read path: a user opens the inbox</h3>
+  <ol class="steps">
+    <li>The app calls the API gateway over JMAP or REST.</li>
+    <li>The inbox is a <b>range scan</b> of the user&rsquo;s mailbox rows, newest first (inverted timestamp), reading only the headers and flags families.</li>
+    <li>A search goes to the user&rsquo;s own index shard (<a href="#email-service--ch10">chapter 10</a>).</li>
+    <li>An attachment download goes through a CDN with a <b>signed URL</b> (a link that only works for a short time and only for this file).</li>
+  </ol>
+  <h3>Async path: everything that can wait</h3>
+  <p>The delivery log separates the write path from expensive work. The search indexer, the push service (APNs for Apple, FCM for Android) and the legal-hold archiver each read the log on their own and at their own pace. If the indexer falls behind for a minute, mail still arrives on time; the message just becomes searchable a little later. See <a href="#blocks-async">queues and pub/sub</a>.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 380" role="img" aria-label="Sequence of the write path: peer MTA, SMTP edge, spam cascade, mailbox store, delivery log, indexer and push; the 250 OK is sent only after the durable write">
+      <defs><marker id="em-a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="60" y="24" text-anchor="middle" class="d-tb">Peer MTA</text><text x="180" y="24" text-anchor="middle" class="d-tb">SMTP edge</text><text x="300" y="24" text-anchor="middle" class="d-tb">Spam cascade</text><text x="420" y="24" text-anchor="middle" class="d-tb">Mailbox</text><text x="530" y="24" text-anchor="middle" class="d-tb">Delivery log</text><text x="640" y="24" text-anchor="middle" class="d-tb">Indexer/push</text>
+      <line x1="60" y1="34" x2="60" y2="370" class="d-line d-dash"/><line x1="180" y1="34" x2="180" y2="370" class="d-line d-dash"/><line x1="300" y1="34" x2="300" y2="370" class="d-line d-dash"/><line x1="420" y1="34" x2="420" y2="370" class="d-line d-dash"/><line x1="530" y1="34" x2="530" y2="370" class="d-line d-dash"/><line x1="640" y1="34" x2="640" y2="370" class="d-line d-dash"/>
+      <line x1="60" y1="60" x2="176" y2="60" class="d-line" marker-end="url(#em-a4)"/><text x="120" y="54" text-anchor="middle" class="d-ts">connect (IP rep)</text>
+      <line x1="60" y1="100" x2="176" y2="100" class="d-line" marker-end="url(#em-a4)"/><text x="120" y="94" text-anchor="middle" class="d-ts">MAIL, RCPT, DATA</text>
+      <line x1="180" y1="136" x2="296" y2="136" class="d-line" marker-end="url(#em-a4)"/><text x="240" y="130" text-anchor="middle" class="d-ts">auth + classify</text>
+      <line x1="300" y1="170" x2="184" y2="170" class="d-line" marker-end="url(#em-a4)"/><text x="240" y="164" text-anchor="middle" class="d-ts">clean</text>
+      <line x1="180" y1="206" x2="416" y2="206" class="d-hue" marker-end="url(#em-a4)"/><text x="300" y="200" text-anchor="middle" class="d-ts">write row (replicated)</text>
+      <line x1="420" y1="240" x2="526" y2="240" class="d-hue" marker-end="url(#em-a4)"/><text x="475" y="234" text-anchor="middle" class="d-ts">append event</text>
+      <line x1="420" y1="272" x2="184" y2="272" class="d-line" marker-end="url(#em-a4)"/><text x="300" y="266" text-anchor="middle" class="d-ts">committed</text>
+      <line x1="180" y1="306" x2="64" y2="306" class="d-good" marker-end="url(#em-a4)"/><text x="120" y="300" text-anchor="middle" class="d-th">250 OK</text>
+      <line x1="530" y1="330" x2="636" y2="330" class="d-line d-dash" marker-end="url(#em-a4)"/><text x="585" y="324" text-anchor="middle" class="d-ts">later, async</text>
+      <text x="586" y="356" text-anchor="middle" class="d-ts">index in &lt; 5 s; push</text>
+    </svg>
+    <figcaption>The order that keeps the &ldquo;no loss after 250 OK&rdquo; promise: classify, write durably, log, then reply. Indexing and push happen after the reply.</figcaption>
+  </figure>
+  <div class="note careful"><span class="k">The 250 OK rule</span><p>Never reply 250 before the message is on more than one machine. If the edge replied first and then crashed, the sender would delete its copy and the mail would be gone forever. The HLD Arena problem tests exactly this (FR-4: RPO = 0 after 250 OK).</p></div>
+</section>
+
+
+<section class="chapter" id="email-service--ch8" style="--hue:var(--c8)">
+  <div class="ch-head"><div class="ch-num">08</div><div class="ch-label">Deep dive</div><h2>SMTP ingress and checking who really sent it</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>SPF, DKIM and DMARC with real DNS records</li><li>Why forwarding breaks SPF but not DKIM</li><li>The 2024&ndash;2025 bulk-sender rules, MTA-STS, backscatter and one-click unsubscribe</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/gmail-scale-email/#spam-classifier-cascade">Read · HLD 8.44 Spam cascade, stage 2</a></div>
+  <p>Anyone can write &ldquo;From: your-bank.com&rdquo; on an email, the way anyone can write any return address on a paper envelope. Three DNS-based checks let a receiver tell real senders from fakes.</p>
+  <div class="story"><p>A letter claims to be from your bank. <b>SPF</b> is checking which post office it came from: the bank publishes a list of post offices allowed to send its letters. <b>DKIM</b> is a wax seal: the bank stamps each letter with a seal only it owns, and anyone can check the seal against the bank&rsquo;s public pattern. <b>DMARC</b> is the bank&rsquo;s instruction to every receiver: &ldquo;if a letter says it is from us but has neither a matching post office nor our seal, burn it.&rdquo;</p></div>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Example DNS TXT records a sending domain publishes (illustrative values).</p>
+    <div class="code"><pre><code>sender.example.                 TXT "v=spf1 ip4:203.0.113.0/24 include:_spf.esp.example -all"
+s1._domainkey.sender.example.   TXT "v=DKIM1; k=rsa; p=MIIBIjANBgkqh...IDAQAB"
+_dmarc.sender.example.          TXT "v=DMARC1; p=reject; rua=mailto:dmarc@sender.example"</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>v=spf1 ... -all</dt><dd>only these IPs may send for this domain; <code>-all</code> means &ldquo;everything else fails&rdquo;</dd>
+      <dt>s1._domainkey</dt><dd>the public key for selector <code>s1</code>; the message&rsquo;s <code>DKIM-Signature</code> header names the selector and domain</dd>
+      <dt>p=reject</dt><dd>DMARC policy: drop mail that fails alignment</dd>
+      <dt>rua=</dt><dd>where receivers send daily aggregate reports</dd>
+    </dl>
+    <p class="result"><b>So:</b> each check costs one cached DNS lookup and, for DKIM, one signature verification: microseconds of CPU, which is why it runs before any machine learning.</p>
+  </div>
+  <h3>Forwarding: why SPF breaks and DKIM survives</h3>
+  <p>SPF checks the <i>IP address that connected</i>. When a university forwards alumni mail, or a mailing list re-sends a post, the connecting IP is now the forwarder&rsquo;s, which is not in the original domain&rsquo;s SPF list, so SPF fails. DKIM signs the <i>content</i>; if the forwarder does not change the signed headers or body, the signature still verifies. The handbook&rsquo;s advice: rely on DKIM, and let DMARC pass on DKIM alignment alone.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 250" role="img" aria-label="A message from bank.example forwarded by uni.example reaches us: SPF fails because the connecting IP belongs to the forwarder; DKIM passes because the signed content is unchanged; DMARC passes on DKIM alignment">
+      <defs><marker id="em-a5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="40" width="160" height="64" rx="10" class="d-box"/><text x="100" y="66" text-anchor="middle" class="d-tb">bank.example</text><text x="100" y="86" text-anchor="middle" class="d-ts">IP 203.0.113.5, signs</text>
+      <rect x="270" y="40" width="160" height="64" rx="10" class="d-box"/><text x="350" y="66" text-anchor="middle" class="d-tb">uni.example</text><text x="350" y="86" text-anchor="middle" class="d-ts">forwarder, IP 198.51.100.9</text>
+      <rect x="520" y="40" width="160" height="64" rx="10" class="d-soft"/><text x="600" y="66" text-anchor="middle" class="d-tb">Our MX</text><text x="600" y="86" text-anchor="middle" class="d-ts">checks</text>
+      <line x1="180" y1="72" x2="266" y2="72" class="d-line" marker-end="url(#em-a5)"/><line x1="430" y1="72" x2="516" y2="72" class="d-line" marker-end="url(#em-a5)"/>
+      <rect x="20" y="140" width="210" height="90" rx="10" class="d-box"/><text x="125" y="164" text-anchor="middle" class="d-tb">SPF: FAIL</text><text x="125" y="186" text-anchor="middle" class="d-ts">198.51.100.9 is not in</text><text x="125" y="204" text-anchor="middle" class="d-ts">bank.example&#8217;s SPF list</text>
+      <rect x="245" y="140" width="210" height="90" rx="10" class="d-box"/><text x="350" y="164" text-anchor="middle" class="d-tb">DKIM: PASS</text><text x="350" y="186" text-anchor="middle" class="d-ts">body and signed headers</text><text x="350" y="204" text-anchor="middle" class="d-ts">unchanged, seal verifies</text>
+      <rect x="470" y="140" width="210" height="90" rx="10" class="d-soft"/><text x="575" y="164" text-anchor="middle" class="d-tb">DMARC: PASS</text><text x="575" y="186" text-anchor="middle" class="d-ts">DKIM domain aligns with</text><text x="575" y="204" text-anchor="middle" class="d-ts">From: bank.example</text>
+      <line x1="125" y1="140" x2="125" y2="132" class="d-bad"/><line x1="350" y1="140" x2="350" y2="132" class="d-good"/>
+    </svg>
+    <figcaption>Forwarding in one picture. DMARC needs only one of SPF or DKIM to pass <i>and align</i> with the visible From: domain, so DKIM carries forwarded mail through.</figcaption>
+  </figure>
+  <h3>The bulk-sender rules</h3>
+  <ul>
+    <li>Since <b>February 2024</b>, Google and Yahoo require SPF, DKIM and DMARC for bulk senders (5,000+ messages a day to their users), plus one-click unsubscribe.</li>
+    <li><b>Microsoft Outlook</b> enforced the same from <b>May 2025</b>.</li>
+    <li>Gmail moved to <b>rejecting</b> non-compliant traffic in <b>November 2025</b>.</li>
+    <li>A message that fails DMARC from a domain with <code>p=reject</code> is dropped with no further processing.</li>
+  </ul>
+  <h3>MTA-STS: stopping TLS stripping</h3>
+  <p>SMTP upgrades to TLS with <code>STARTTLS</code>, but the offer is sent in plain text, so an attacker in the middle can delete it and the two servers fall back to unencrypted mail. <b>MTA-STS</b> (RFC 8461) fixes this: the receiving domain publishes, over HTTPS, a policy saying &ldquo;always use TLS with a valid certificate&rdquo;. Compliant senders then refuse to send in clear text. <b>TLS-RPT</b> (RFC 8460) sends daily reports of TLS failures so operators notice misconfigurations.</p>
+  <h3>Backscatter and joe-jobs</h3>
+  <p>A spammer sends millions of messages with <i>your</i> address forged as the envelope sender (a <b>joe-job</b>). If receivers accept them and later bounce, the bounces flood your inbox: <b>backscatter</b>. Defences: publish DMARC <code>p=reject</code> so forgeries are refused; as a receiver, reject during the SMTP session (550) instead of accepting and bouncing; and never send a bounce to an envelope sender that failed authentication.</p>
+  <h3>One-click unsubscribe (RFC 8058)</h3>
+  <p>Bulk mail carries two headers: <code>List-Unsubscribe: &lt;https://sender.example/u/abc&gt;</code> and <code>List-Unsubscribe-Post: List-Unsubscribe=One-Click</code>. We show an &ldquo;Unsubscribe&rdquo; button and send an HTTP <b>POST</b> to that URL. Why POST and not GET? Anti-virus scanners and link previewers follow GET links automatically, which would unsubscribe people by accident. Google has required this for bulk senders since 2024.</p>
+</section>
+
+
+<section class="chapter" id="email-service--ch9" style="--hue:var(--c9)">
+  <div class="ch-head"><div class="ch-num">09</div><div class="ch-label">Deep dive</div><h2>The spam cascade: cheapest check first</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Five stages ordered by cost, not by accuracy</li><li>The funnel worked with numbers, and what it saves in GPUs</li><li>The feedback loop from &ldquo;Report spam&rdquo;</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/gmail-scale-email/#spam-classifier-cascade">Read · HLD 8.44 Spam classifier cascade</a></div>
+  <p>Gmail blocks more than 99.9% of spam, phishing and malware before it reaches the inbox. In 2019 Google said TensorFlow models were blocking an extra 100 million messages a day on top of its existing rule-based filters. But running a neural network on 3.5 million messages per second would be absurdly expensive. The trick is a <b>cascade</b>: a line of filters where each one is more expensive than the one before, and a message leaves the line as soon as one filter is sure.</p>
+  <div class="story"><p>Airport security. Most travellers just walk through the metal detector: cheap, fast, done. Only the ones who beep get the hand scanner. Only the few still in doubt get a full bag search. Nobody would hand-search every bag; you search only the ones the cheap checks could not clear.</p></div>
+  <ol class="steps">
+    <li><b>Stage 1: IP reputation.</b> Is the connecting IP on a blocklist (Spamhaus) or low in our own reputation data (the kind Google exposes to senders in Postmaster Tools)? If yes, reply 550 at once. This removes most spam volume at almost zero CPU cost, before the message body is even received.</li>
+    <li><b>Stage 2: authentication results.</b> SPF, DKIM, DMARC (<a href="#email-service--ch8">chapter 8</a>). Failing DMARC with <code>p=reject</code> means drop, no further work.</li>
+    <li><b>Stage 3: content ML.</b> A TensorFlow model scores the subject, body and embedded content. It catches what rules miss: image-only spam, hidden text, mail from newly registered domains. It runs only on the ~10% of traffic that passed stages 1&ndash;2.</li>
+    <li><b>Stage 4: link and hash lookup.</b> For the ambiguous band (~5%), check every URL against a reputation database and every attachment&rsquo;s SHA-256 against known-malware signatures. Microsoft&rsquo;s Safe Links goes further: it rewrites links and re-scans the target at click time.</li>
+    <li><b>Stage 5: user feedback.</b> &ldquo;Report spam&rdquo; and &ldquo;Not spam&rdquo; adjust that user&rsquo;s personal filter immediately; aggregated reports move the global reputation of a sender within minutes; the model is retrained daily.</li>
+  </ol>
+  <figure class="figure">
+    <svg viewBox="0 0 700 360" role="img" aria-label="Spam cascade funnel: 3.5 million messages per second enter; IP reputation rejects about 80 percent; authentication drops more; content ML scores about 350 thousand per second; the ambiguous 175 thousand per second get link and hash checks; user feedback retrains the model">
+      <defs><marker id="em-a6" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="40" y="20" width="420" height="44" rx="8" class="d-soft"/><text x="250" y="40" text-anchor="middle" class="d-tb">Inbound: 3.5 M msg/s</text><text x="250" y="56" text-anchor="middle" class="d-ts">cost per message: none yet</text>
+      <rect x="80" y="84" width="340" height="44" rx="8" class="d-box"/><text x="250" y="104" text-anchor="middle" class="d-tb">1 IP reputation &#8594; 700 K/s left</text><text x="250" y="120" text-anchor="middle" class="d-ts">~80% rejected 550, microseconds each</text>
+      <rect x="120" y="148" width="260" height="44" rx="8" class="d-box"/><text x="250" y="168" text-anchor="middle" class="d-tb">2 SPF/DKIM/DMARC &#8594; 350 K/s</text><text x="250" y="184" text-anchor="middle" class="d-ts">DNS cache + one signature check</text>
+      <rect x="160" y="212" width="180" height="44" rx="8" class="d-soft"/><text x="250" y="232" text-anchor="middle" class="d-tb">3 Content ML</text><text x="250" y="248" text-anchor="middle" class="d-ts">~10% of inbound</text>
+      <rect x="190" y="276" width="120" height="44" rx="8" class="d-box"/><text x="250" y="296" text-anchor="middle" class="d-tb">4 Link + hash</text><text x="250" y="312" text-anchor="middle" class="d-ts">~5% ambiguous</text>
+      <line x1="420" y1="106" x2="520" y2="106" class="d-bad" marker-end="url(#em-a6)"/><text x="528" y="110" class="d-ts">Reject 550</text>
+      <line x1="380" y1="170" x2="520" y2="170" class="d-bad" marker-end="url(#em-a6)"/><text x="528" y="174" class="d-ts">Drop (p=reject)</text>
+      <line x1="340" y1="234" x2="520" y2="234" class="d-good" marker-end="url(#em-a6)"/><text x="528" y="230" class="d-ts">Inbox (clean)</text><text x="528" y="248" class="d-ts">or Spam (sure)</text>
+      <line x1="310" y1="298" x2="520" y2="298" class="d-good" marker-end="url(#em-a6)"/><text x="528" y="302" class="d-ts">Inbox or Spam</text>
+      <rect x="40" y="320" width="620" height="32" rx="8" class="d-box"/><text x="350" y="341" text-anchor="middle" class="d-ts">5 User feedback: personal filter now, global reputation in minutes, retrain daily</text>
+      <path d="M40,336 C10,300 10,120 36,60" class="d-line d-dash" marker-end="url(#em-a6)"/>
+    </svg>
+    <figcaption>The funnel. Stage numbers follow the handbook; the per-stage drop at stage 2 is chosen so that ML sees ~10% of traffic, as the handbook states (assumed split).</figcaption>
+  </figure>
+  <h3>What the cascade saves, in numbers</h3>
+  <ol class="steps">
+    <li><b>Without a cascade.</b> Suppose one GPU scores ~20,000 messages a second with batching (assumed). Scoring everything: 3,500,000 &divide; 20,000 = <b>175 GPUs</b> busy at peak, plus headroom.</li>
+    <li><b>With the cascade.</b> ML sees ~10%: 350,000 &divide; 20,000 = <b>18 GPUs</b>. Ten times fewer, and the cheap stages cost almost nothing: an IP lookup in an in-memory table and a cached DNS answer.</li>
+    <li><b>Inside the 2 s budget.</b> Stages 1&ndash;2 take microseconds to a few milliseconds; ML inference is tens of milliseconds; a link lookup a few more. Even the slowest path finishes far below 2 s.</li>
+  </ol>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>The cascade as code: each stage either decides or passes the message on. Pseudocode written for these notes.</p>
+    <div class="code"><pre><code>def classify(msg, conn):
+    if ip_reputation.is_bad(conn.ip):              # stage 1: in-memory set
+        return REJECT_550
+    auth = check_spf_dkim_dmarc(msg, conn)         # stage 2: cached DNS + 1 signature
+    if auth.dmarc == "fail" and auth.policy == "reject":
+        return REJECT_550
+    score = content_model.score(msg)               # stage 3: ML, ~10% of traffic
+    if score &gt; 0.98:  return SPAM_FOLDER
+    if score &lt; 0.20:  return INBOX
+    if links.any_bad(msg.urls) or malware.any_hash(msg.attachment_hashes):
+        return SPAM_FOLDER                         # stage 4: ambiguous band only
+    return INBOX
+
+# stage 5, offline: user reports -&gt; personal filter now, global reputation in minutes,
+# labelled examples -&gt; daily retraining of content_model</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>return early</dt><dd>the whole point: a message stops at the first stage that is sure</dd>
+      <dt>0.98 / 0.20</dt><dd>illustrative thresholds. The band between them is &ldquo;ambiguous&rdquo; and pays for stage 4. Raising the spam threshold trades fewer false positives for more spam in the inbox</dd>
+      <dt>attachment_hashes</dt><dd>the same SHA-256 values used for dedup (<a href="#email-service--ch12">chapter 12</a>), reused for malware lookup</dd>
+    </dl>
+    <p class="result"><b>So:</b> size the system for the cascade, not for the model. Running ML on every message is the handbook&rsquo;s first common mistake.</p>
+  </div>
+  <div class="note careful"><span class="k">Precision beats recall here</span><p>The handbook asks for 99.9% precision: a false positive silently hides a job offer or a hospital result. That is why &ldquo;sure&rdquo; spam is often routed to the Spam label (where the user can still find it) rather than rejected, and why only the cheap, high-confidence stages (bad IP, DMARC reject) refuse mail outright.</p></div>
+</section>
+
+
+<section class="chapter" id="email-service--ch10" style="--hue:var(--c10)">
+  <div class="ch-head"><div class="ch-num">10</div><div class="ch-label">Deep dive</div><h2>Search: one small index per user</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why per-user shards solve privacy, quota and tail latency at once</li><li>What a user&rsquo;s index contains and how operators like <code>from:</code> work</li><li>Async indexing from the delivery log, the fleet size, and Proton&rsquo;s client-side alternative</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/gmail-scale-email/#per-user-sharded-search-index">Read · HLD 8.44 Per-user sharded search index</a></div>
+  <p>A web search engine builds one giant index and every query searches all of it. Email is the opposite: every query is about <i>one person&rsquo;s</i> mail and must never see anyone else&rsquo;s. So instead of one index for everyone, give each user their own small index.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 300" role="img" aria-label="Left: one global index shared by all users where every query relies on a user filter, and a bug leaks data. Right: per-user shards where each query goes to exactly one small index">
+      <defs><marker id="em-a7" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="170" y="22" text-anchor="middle" class="d-th">GLOBAL SHARED INDEX</text>
+      <text x="530" y="22" text-anchor="middle" class="d-th">PER-USER SHARDS</text>
+      <line x1="350" y1="10" x2="350" y2="290" class="d-line d-dash"/>
+      <rect x="40" y="36" width="90" height="34" rx="8" class="d-box"/><text x="85" y="58" text-anchor="middle" class="d-ts">Alice&#8217;s query</text>
+      <rect x="210" y="36" width="90" height="34" rx="8" class="d-box"/><text x="255" y="58" text-anchor="middle" class="d-ts">Bob&#8217;s query</text>
+      <rect x="40" y="110" width="260" height="70" rx="10" class="d-soft"/><text x="170" y="136" text-anchor="middle" class="d-tb">one index, all users</text><text x="170" y="156" text-anchor="middle" class="d-ts">every query must add</text><text x="170" y="172" text-anchor="middle" class="d-ts">WHERE user = me</text>
+      <line x1="85" y1="70" x2="120" y2="106" class="d-line" marker-end="url(#em-a7)"/><line x1="255" y1="70" x2="220" y2="106" class="d-line" marker-end="url(#em-a7)"/>
+      <rect x="40" y="206" width="260" height="70" rx="10" class="d-box"/><text x="170" y="230" text-anchor="middle" class="d-tb">risks</text><text x="170" y="250" text-anchor="middle" class="d-ts">one filter bug leaks mail;</text><text x="170" y="266" text-anchor="middle" class="d-ts">heavy users slow everyone</text>
+      <rect x="390" y="36" width="90" height="34" rx="8" class="d-box"/><text x="435" y="58" text-anchor="middle" class="d-ts">Alice&#8217;s query</text>
+      <rect x="580" y="36" width="90" height="34" rx="8" class="d-box"/><text x="625" y="58" text-anchor="middle" class="d-ts">Bob&#8217;s query</text>
+      <rect x="380" y="110" width="110" height="60" rx="10" class="d-soft"/><text x="435" y="136" text-anchor="middle" class="d-tb">Alice&#8217;s index</text><text x="435" y="154" text-anchor="middle" class="d-ts">~5 GB heavy user</text>
+      <rect x="570" y="110" width="110" height="60" rx="10" class="d-soft"/><text x="625" y="136" text-anchor="middle" class="d-tb">Bob&#8217;s index</text><text x="625" y="154" text-anchor="middle" class="d-ts">small</text>
+      <rect x="500" y="122" width="60" height="36" rx="8" class="d-box"/><text x="530" y="145" text-anchor="middle" class="d-ts">...</text>
+      <line x1="435" y1="70" x2="435" y2="106" class="d-good" marker-end="url(#em-a7)"/><line x1="625" y1="70" x2="625" y2="106" class="d-good" marker-end="url(#em-a7)"/>
+      <rect x="380" y="206" width="300" height="70" rx="10" class="d-box"/><text x="530" y="230" text-anchor="middle" class="d-tb">gains</text><text x="530" y="250" text-anchor="middle" class="d-ts">no cross-user leak is possible; p99</text><text x="530" y="266" text-anchor="middle" class="d-ts">bounded by one user&#8217;s worst segment</text>
+    </svg>
+    <figcaption>One decision, three wins: privacy, quota isolation and tail latency all point to per-user shards.</figcaption>
+  </figure>
+  <ol class="steps">
+    <li><b>Privacy.</b> A query can only open the caller&rsquo;s own index. A bug in query code cannot return someone else&rsquo;s mail, because their data is not in the index being searched.</li>
+    <li><b>Quota isolation.</b> A user with 2 million messages makes only their own searches slower.</li>
+    <li><b>Tail latency.</b> The worst case (p99) is bounded by the largest segment of one user, not by the size of the whole system.</li>
+  </ol>
+  <h3>Inside one user&rsquo;s index</h3>
+  <p>Each shard is a small <b>inverted index</b>: for every word, the list of message IDs containing it (a <b>posting list</b>). Text is <b>tokenized per locale</b>: detect the language, cut into words, reduce words to a stem (&ldquo;invoices&rdquo; &rarr; &ldquo;invoic&rdquo;), drop stopwords (&ldquo;the&rdquo;, &ldquo;and&rdquo;). Fields like sender, recipients, labels, dates and &ldquo;has attachment&rdquo; are indexed separately so operators work.</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>How the query <code>from:alice has:attachment invoice older_than:1y</code> becomes set operations on one user&rsquo;s index. Illustrative.</p>
+    <div class="code"><pre><code>index (user u1042):
+  term:invoic        -&gt; [m_12, m_85, m_91, m_377]
+  from:alice         -&gt; [m_12, m_40, m_91]
+  has:attachment     -&gt; [m_12, m_91, m_500]
+  date (sorted)      -&gt; m_12: 2024-11-02, m_91: 2026-12-04, ...
+
+query = term:invoic AND from:alice AND has:attachment AND date &lt; now-1y
+      = [m_12, m_85, m_91, m_377] &#8745; [m_12, m_40, m_91] &#8745; [m_12, m_91, m_500]
+      = [m_12, m_91]  -&gt;  date filter  -&gt;  [m_12]</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>posting list</dt><dd>sorted message IDs, so intersecting two lists is a single linear merge</dd>
+      <dt>operators</dt><dd><code>from:</code>, <code>to:</code>, <code>has:attachment</code>, <code>older_than:</code>, <code>label:</code> are just more indexed fields</dd>
+      <dt>&#8745;</dt><dd>set intersection: keep IDs present in every list</dd>
+    </dl>
+    <p class="result"><b>So:</b> a search over one user&rsquo;s decade of mail touches a few small lists, not the whole system.</p>
+  </div>
+  <h3>Indexing off the write path</h3>
+  <p>New messages are indexed from the Kafka delivery log, not during delivery. That keeps delivery fast, and lets the indexer batch writes (merging many new messages into an index segment at once is much cheaper than one at a time). Indexing lag is typically <b>under 5 seconds</b>; users rarely search for a message that arrived 3 seconds ago.</p>
+  <h3>How big is the search fleet?</h3>
+  <ol class="steps">
+    <li><b>Queries.</b> 5 M per second at peak, each to exactly one shard.</li>
+    <li><b>Per node (assumed).</b> If one search node answers ~2,000 single-user queries a second from memory and local SSD, then 5,000,000 &divide; 2,000 = <b>2,500 nodes</b>, plus replicas for failover.</li>
+    <li><b>Memory.</b> What must be fast is the hot working set: most users&rsquo; last 30 days fit in a few hundred MB of index or less. Older segments stay on disk and are loaded on demand, so the first search of an old year is slower than the rest.</li>
+  </ol>
+  <h3>The Proton alternative: search on the device</h3>
+  <p>Proton Mail encrypts mail so the server cannot read it, so the server cannot build an index. Instead, when the user turns search on, the app downloads every message, decrypts it with the user&rsquo;s OpenPGP key, re-encrypts it under a per-session AES-GCM key, and stores it in the browser&rsquo;s IndexedDB. Search then runs locally. It is noticeably slower than server-side search, and attachment content is not searchable. That is the price of zero-access encryption (<a href="#email-service--ch14">chapter 14</a>).</p>
+</section>
+
+
+<section class="chapter" id="email-service--ch11" style="--hue:var(--c11)">
+  <div class="ch-head"><div class="ch-num">11</div><div class="ch-label">Deep dive</div><h2>Threading: grouping replies into conversations</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The headers that link a reply to its parent</li><li>Jamie Zawinski&rsquo;s jwz algorithm, and the subject-line fallback</li><li>The three constraints that stop unrelated &ldquo;Lunch?&rdquo; mails merging</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/gmail-scale-email/#threading-with-the-jwz-algorithm">Read · HLD 8.44 Threading with the jwz algorithm</a></div>
+  <p>Threading looks easy until you meet real mail: clients that strip headers, mailing lists that rewrite subjects, and people who reply to the wrong message.</p>
+  <div class="story"><p>A family tree. Every person (message) has a unique name (Message-ID). A child&rsquo;s birth certificate names its parent (In-Reply-To) and its whole line of ancestors (References). Build the tree from the certificates. For the few people with no certificate, guess by surname (the subject), but only if they live in the same town (share a participant) and were born recently (within 30 days).</p></div>
+  <h3>The primary signal: RFC 5322 headers</h3>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>The headers of a reply that link it into a thread.</p>
+    <div class="code"><pre><code>Message-ID:  &lt;c3@mail.bob.example&gt;
+In-Reply-To: &lt;b2@mail.alice.example&gt;
+References:  &lt;a1@mail.carol.example&gt; &lt;b2@mail.alice.example&gt;
+Subject:     Re: [team-list] Lunch on Friday?</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>Message-ID</dt><dd>globally unique name of this message</dd>
+      <dt>In-Reply-To</dt><dd>the immediate parent</dd>
+      <dt>References</dt><dd>the full ancestor chain, oldest first</dd>
+      <dt>[team-list], Re:</dt><dd>prefixes added by lists and clients; stripped before comparing subjects</dd>
+    </dl>
+    <p class="result"><b>So:</b> when headers are present, threading is exact: look up any referenced Message-ID and join its thread.</p>
+  </div>
+  <p>The canonical method is <b>jwz threading</b>, from Netscape Mail (1997): build a forest (a set of trees) from the References chains, then group the orphans (messages whose parents are unknown) by normalized subject within a recency window. It is still the foundation of Gmail&rsquo;s conversation view.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 330" role="img" aria-label="Threading decision: if the message has References or In-Reply-To, look up the parent Message-ID; found means attach to that thread, not found means a new thread; without headers, normalize the subject and attach only if same subject, a shared participant and within 30 days">
+      <defs><marker id="em-a8" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="270" y="14" width="160" height="38" rx="10" class="d-box"/><text x="350" y="38" text-anchor="middle" class="d-tb">Incoming message</text>
+      <rect x="250" y="76" width="200" height="46" rx="10" class="d-soft"/><text x="350" y="96" text-anchor="middle" class="d-tb">Has References or</text><text x="350" y="113" text-anchor="middle" class="d-tb">In-Reply-To?</text>
+      <line x1="350" y1="52" x2="350" y2="72" class="d-line" marker-end="url(#em-a8)"/>
+      <rect x="30" y="150" width="200" height="46" rx="10" class="d-box"/><text x="130" y="170" text-anchor="middle" class="d-tb">Look up parent</text><text x="130" y="187" text-anchor="middle" class="d-ts">Message-ID in thread table</text>
+      <rect x="470" y="150" width="200" height="46" rx="10" class="d-box"/><text x="570" y="170" text-anchor="middle" class="d-tb">Normalize subject</text><text x="570" y="187" text-anchor="middle" class="d-ts">strip Re: Fwd: [list-tag]</text>
+      <line x1="250" y1="99" x2="150" y2="146" class="d-good" marker-end="url(#em-a8)"/><text x="178" y="118" class="d-th">yes</text>
+      <line x1="450" y1="99" x2="550" y2="146" class="d-line" marker-end="url(#em-a8)"/><text x="508" y="118" class="d-th">no</text>
+      <rect x="440" y="222" width="260" height="56" rx="10" class="d-soft"/><text x="570" y="242" text-anchor="middle" class="d-tb">Same subject + shared</text><text x="570" y="260" text-anchor="middle" class="d-tb">participant + within 30 days?</text>
+      <line x1="570" y1="196" x2="570" y2="218" class="d-line" marker-end="url(#em-a8)"/>
+      <rect x="40" y="280" width="180" height="40" rx="10" class="d-soft"/><text x="130" y="305" text-anchor="middle" class="d-tb">Attach to thread</text>
+      <rect x="260" y="280" width="160" height="40" rx="10" class="d-box"/><text x="340" y="305" text-anchor="middle" class="d-tb">Create new thread</text>
+      <line x1="110" y1="196" x2="110" y2="276" class="d-good" marker-end="url(#em-a8)"/><text x="70" y="240" class="d-th">found</text>
+      <line x1="170" y1="196" x2="300" y2="276" class="d-line" marker-end="url(#em-a8)"/><text x="232" y="230" class="d-th">not found</text>
+      <path d="M470,262 C380,250 260,270 222,292" class="d-good" marker-end="url(#em-a8)"/><text x="380" y="248" class="d-th">yes</text>
+      <path d="M570,278 L570,312 L424,306" class="d-line" marker-end="url(#em-a8)"/><text x="580" y="300" class="d-th">no</text>
+    </svg>
+    <figcaption>Headers first; subject only as a narrow, time-bounded fallback for clients that stripped References.</figcaption>
+  </figure>
+  <h3>The subject-line fallback and its constraints</h3>
+  <p>Older mobile clients and some Outlook versions drop <code>References</code>. Then we normalize the subject and cluster by sender plus normalized subject. Without limits this <b>false-merges</b>: every &ldquo;Lunch?&rdquo; from every colleague over five years becomes one giant thread. The handbook&rsquo;s three constraints: same normalized subject, <b>at least one shared participant</b>, and a <b>30-day window</b>.</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Assigns a thread on delivery. Pseudocode written for these notes.</p>
+    <div class="code"><pre><code>PREFIX = re.compile(r"^\s*((re|fwd?|aw|sv)\s*:\s*|\[[^\]]+\]\s*)+", re.I)
+
+def normalize(subject):
+    return PREFIX.sub("", subject).strip().lower()     # "Re: [team] Lunch?" -&gt; "lunch?"
+
+def assign_thread(user, msg):
+    for parent_id in reversed(msg.references + [msg.in_reply_to]):
+        t = msgid_to_thread.get(user, parent_id)       # (user_id, message_id) -&gt; thread_id
+        if t: return t
+    if not msg.references and not msg.in_reply_to:
+        for t in threads.recent(user, subject_norm=normalize(msg.subject), days=30):
+            if t.participants &amp; msg.participants:        # at least one shared person
+                return t.id
+    return threads.create(user, msg)</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>reversed(...)</dt><dd>try the nearest ancestor first, then older ones; any hit joins that thread</dd>
+      <dt>msgid_to_thread</dt><dd>a lookup table keyed per user, so a forged Message-ID cannot pull mail into someone else&rsquo;s thread</dd>
+      <dt>headers present but parent unknown</dt><dd>start a new thread (the handbook&rsquo;s flow); a later message may reveal the link</dd>
+      <dt>participants &amp;</dt><dd>set intersection of From/To/Cc addresses</dd>
+    </dl>
+    <p class="result"><b>So:</b> headers give exact threads; the fallback rescues mobile replies but can still occasionally merge two unrelated &ldquo;Lunch?&rdquo; mails between the same people within a month.</p>
+  </div>
+</section>
+
+
+<section class="chapter" id="email-service--ch12" style="--hue:var(--c12)">
+  <div class="ch-head"><div class="ch-num">12</div><div class="ch-label">Deep dive</div><h2>Attachments: store each file once, then move it to cheaper disks</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Content-addressed dedup with SHA-256 and reference counts</li><li>The crash problem, and Mail.Ru&rsquo;s magic-number fix</li><li>Hot, warm and cold tiers; plus the handbook&rsquo;s exercise, solved</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/gmail-scale-email/#content-addressed-attachment-dedup">Read · HLD 8.44 Content-addressed attachment dedup</a></div>
+  <p>Attachments are 85% of mailbox storage. The same newsletter PDF sent to 10 million people should be stored once, not 10 million times.</p>
+  <h3>The mechanism</h3>
+  <ol class="steps">
+    <li>On upload (or on inbound delivery), compute the <b>SHA-256</b> of the file&rsquo;s bytes.</li>
+    <li>If that hash already exists in the object store, increase its <b>reference count</b> and return the existing ID. Do not store the bytes again.</li>
+    <li>If not, store the bytes under the hash, with count 1.</li>
+    <li>The message row stores only the hash, not the bytes.</li>
+    <li>When a message is deleted, decrease the count. At zero, the blob can be removed, carefully.</li>
+  </ol>
+  <figure class="figure">
+    <svg viewBox="0 0 700 330" role="img" aria-label="Three messages in different mailboxes reference one blob by SHA-256 with ref count 3; the blob moves from hot SSD under 90 days to warm HDD up to one year to cold archive; reads of cold blobs promote them back to warm">
+      <defs><marker id="em-a9" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="20" width="170" height="44" rx="8" class="d-box"/><text x="105" y="40" text-anchor="middle" class="d-tb">Alice: m_12</text><text x="105" y="56" text-anchor="middle" class="d-tm">sha256:9f2c...</text>
+      <rect x="20" y="76" width="170" height="44" rx="8" class="d-box"/><text x="105" y="96" text-anchor="middle" class="d-tb">Bob: m_40</text><text x="105" y="112" text-anchor="middle" class="d-tm">sha256:9f2c...</text>
+      <rect x="20" y="132" width="170" height="44" rx="8" class="d-box"/><text x="105" y="152" text-anchor="middle" class="d-tb">Carol: m_77</text><text x="105" y="168" text-anchor="middle" class="d-tm">sha256:9f2c...</text>
+      <rect x="270" y="62" width="200" height="72" rx="10" class="d-soft"/><text x="370" y="86" text-anchor="middle" class="d-tb">blob 9f2c... (5 MB)</text><text x="370" y="106" text-anchor="middle" class="d-ts">ref_count = 3</text><text x="370" y="122" text-anchor="middle" class="d-ts">magic_sum = M1+M2+M3</text>
+      <line x1="190" y1="42" x2="266" y2="84" class="d-line" marker-end="url(#em-a9)"/><line x1="190" y1="98" x2="266" y2="98" class="d-line" marker-end="url(#em-a9)"/><line x1="190" y1="154" x2="266" y2="114" class="d-line" marker-end="url(#em-a9)"/>
+      <text x="500" y="90" class="d-ts">3 messages, 1 copy:</text><text x="500" y="108" class="d-ts">5 MB stored, not 15 MB</text>
+      <text x="20" y="222" class="d-th">LIFECYCLE AFTER DEDUP</text>
+      <rect x="20" y="236" width="190" height="64" rx="10" class="d-soft"/><text x="115" y="260" text-anchor="middle" class="d-tb">Hot: SSD</text><text x="115" y="280" text-anchor="middle" class="d-ts">first 90 days</text>
+      <rect x="255" y="236" width="190" height="64" rx="10" class="d-box"/><text x="350" y="260" text-anchor="middle" class="d-tb">Warm: HDD</text><text x="350" y="280" text-anchor="middle" class="d-ts">90 days to 1 year</text>
+      <rect x="490" y="236" width="190" height="64" rx="10" class="d-box"/><text x="585" y="260" text-anchor="middle" class="d-tb">Cold: archive</text><text x="585" y="280" text-anchor="middle" class="d-ts">older than 1 year</text>
+      <line x1="210" y1="260" x2="251" y2="260" class="d-line" marker-end="url(#em-a9)"/><line x1="445" y1="260" x2="486" y2="260" class="d-line" marker-end="url(#em-a9)"/>
+      <path d="M585,300 C585,326 350,326 350,304" class="d-hue d-dash" marker-end="url(#em-a9)"/><text x="470" y="322" text-anchor="middle" class="d-ts">read of a cold blob: async promote to warm</text>
+    </svg>
+    <figcaption>Dedup first, then tiering. The message rows hold only hashes, so moving a blob between tiers never touches a mailbox.</figcaption>
+  </figure>
+  <h3>The crash problem and the magic number</h3>
+  <p>A crash between &ldquo;delete the message&rdquo; and &ldquo;decrement the counter&rdquo; leaves the count wrong. Too high and the blob is never deleted (a storage leak). Too low and the blob is deleted while a message still points at it (data loss, the worse outcome). Mail.Ru&rsquo;s fix: alongside the count, keep a second number that must also return to zero.</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Reference counting with a magic-number check and quarantine. Pseudocode written for these notes, after the Mail.Ru technique cited by the handbook.</p>
+    <div class="code"><pre><code>def add_reference(blob, message):
+    m = random_64bit()
+    message.blob_refs[blob.hash] = m          # stored with the message
+    blob.ref_count += 1
+    blob.magic_sum += m                       # both in one atomic update of the blob row
+
+def remove_reference(blob, message):
+    m = message.blob_refs.pop(blob.hash)
+    blob.ref_count -= 1
+    blob.magic_sum -= m
+    if blob.ref_count == 0:
+        if blob.magic_sum == 0:
+            schedule_delete(blob, after=hours(24))   # still re-checked before deleting
+        else:
+            quarantine(blob)                          # counts disagree: a race or crash happened
+
+def reconciler():                                     # background, runs after the delay
+    for blob in due_for_delete_or_quarantined():
+        if blob.ref_count == 0 and blob.magic_sum == 0 and no_live_refs(blob):
+            physically_delete(blob)</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>random m per reference</dt><dd>a lost or doubled decrement leaves a non-zero sum, which a plain counter cannot reveal</dd>
+      <dt>quarantine</dt><dd>keep the bytes, flag for a human-free re-check later. Never delete on doubt</dd>
+      <dt>24-hour delay</dt><dd>a new message carrying the same file can arrive and push the count back to 1, saving the blob</dd>
+    </dl>
+    <p class="result"><b>So:</b> no blob is deleted while referenced; the price is that some dead blobs live up to a day longer than needed.</p>
+  </div>
+  <h3>Results, and when it is worth it</h3>
+  <p>Mail.Ru went from 50 PB to 32 PB, a 36% saving. At Gmail&rsquo;s exabyte scale that is petabytes of disks. The handbook&rsquo;s rule of thumb: the reference-counting complexity is worth it above about 1 PB.</p>
+  <h3>Tiered lifecycle</h3>
+  <p>After dedup, blobs follow a lifecycle: hot SSD for the first 90 days, warm HDD from 90 days to a year, cold archive after that. Bigtable&rsquo;s tiered storage (announced October 2025) automates this demotion behind a single interface. Reading a cold blob triggers an asynchronous promotion back to warm, so the second read is fast.</p>
+  <h3>Exercise: dedup reference-count consistency</h3>
+  <p>A message referencing attachment <code>sha256:abc</code> is deleted. The deletion service decrements the count from 1 to 0 and is about to delete the blob when it crashes. Meanwhile a new message arrives referencing the same hash. Design a protocol that prevents both data loss (blob deleted while referenced) and storage leaks (blob never deleted).</p>
+  <details class="q"><summary>Hint</summary><div><p>Decrement, but do not delete immediately. What second signal could confirm that zero really means zero? What happens if the new message&rsquo;s increment races with the decrement?</p></div></details>
+  <details class="q"><summary>Solution</summary><div>
+    <ol class="steps">
+      <li>On upload, generate a random magic number M for each message-to-attachment reference; add 1 to the count and M to the blob&rsquo;s magic sum.</li>
+      <li>On delete, subtract M and decrement the count.</li>
+      <li>When the count reaches zero, check the magic sum. Zero too: truly unreferenced, schedule deletion. Not zero: a race happened; quarantine with a timestamp.</li>
+      <li>A background reconciler re-checks scheduled and quarantined blobs after a delay (say 24 hours) and deletes only if the count is still zero.</li>
+    </ol>
+    <p>In the crash scenario, the new message&rsquo;s increment pushes the count back to 1 before the reconciler runs, so the blob survives. Trade-off accepted: quarantined blobs use storage for up to 24 hours longer than needed, but nothing is lost.</p>
+  </div></details>
+</section>
+
+
+<section class="chapter" id="email-service--ch13" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">13</div><div class="ch-label">Real world</div><h2>Real world: Gmail on Bigtable, Exchange Online, and two outages</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Gmail on Bigtable and Colossus</li><li>The December 2020 quota outage and the August 2020 metadata overload</li><li>Microsoft&rsquo;s alternative: database availability groups and safety copies</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/gmail-scale-email/#real-world-example">Read · HLD 8.44 Real-World Example</a></div>
+  <h3>Gmail on Bigtable and Colossus</h3>
+  <p>Gmail runs on <b>Bigtable</b>, the wide-column store Google published at OSDI 2006. The paper describes it as a sparse, distributed, persistent, multi-dimensional sorted map built for petabytes on thousands of commodity servers. For Gmail the row key is <code>user_id + inverted_timestamp + message_id</code>, with column families for headers, body and flags, so a range scan returns the inbox newest-first (<a href="#email-service--ch6">chapter 6</a>). Under Bigtable sits <b>Colossus</b>, Google&rsquo;s distributed file system, which separates a metadata plane (Curator) from data servers (&ldquo;D&rdquo; file servers) so each can scale on its own. Bigtable&rsquo;s tiered storage now moves cold rows from SSD to infrequent-access storage automatically.</p>
+  <h3>December 2020: when a quota system expected zero</h3>
+  <ol class="steps">
+    <li>During a migration, an <b>obsolete quota-management system</b> was left running. It reported the User ID service&rsquo;s usage as <b>zero</b>.</li>
+    <li>After a grace period expired, the automated quota system <b>reduced the service&rsquo;s quota</b> to match.</li>
+    <li>With no quota, the service&rsquo;s Paxos leader could not write. Authentication lookups returned 5xx errors, so users could not sign in to Gmail and other services for about <b>45 minutes</b>.</li>
+    <li>Engineers found the root cause by 04:08 PT and recovered by 04:33.</li>
+  </ol>
+  <p><b>Lesson:</b> automation that can shrink a critical service must have a floor and a human check. The handbook&rsquo;s mitigation: quota changes above a threshold need human approval; never auto-reduce below a floor.</p>
+  <h3>August 2020: an overloaded metadata service</h3>
+  <p>An overloaded metadata service inside Google&rsquo;s internal blob store cascaded into Gmail and Drive being unavailable. Mitigation: <b>circuit breakers</b> on metadata lookups, and serving the inbox from cached headers even while blob metadata is degraded (<a href="#email-service--ch14">chapter 14</a>).</p>
+  <h3>Exchange Online&rsquo;s approach</h3>
+  <ul>
+    <li>Every mailbox database is replicated to <b>at least three copies</b> in geographically separate datacenters, inside a <b>Database Availability Group (DAG)</b>. The common setup is three copies in three datacenters; territories with only two datacenters (Australia, Japan) have fewer.</li>
+    <li>On-premises Exchange Server DAGs scale to up to <b>16 Mailbox servers</b> per group.</li>
+    <li>A <b>lagged copy</b> keeps the database 7 days behind, to recover from logical corruption (a bug that writes bad data everywhere at once, which normal replicas would copy instantly).</li>
+    <li><b>Shadow Redundancy</b> keeps an in-transit copy of each message until the next hop confirms receipt.</li>
+    <li><b>Safety Net</b> keeps copies after delivery so they can be resubmitted automatically after a failover.</li>
+  </ul>
+  <div class="note key"><span class="k">Same promise, two styles</span><p>Gmail leans on a replicated storage layer (Bigtable over Colossus). Exchange leans on explicit mailbox database copies plus transport-level safety copies. Both exist to keep the promise of &ldquo;no loss after 250 OK&rdquo;.</p></div>
+</section>
+
+
+<section class="chapter" id="email-service--ch14" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">14</div><div class="ch-label">Operations</div><h2>Scaling, failures, and who can read the mail</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What breaks first at 10&times;, 100&times; and 1000&times; load</li><li>Surviving a degraded metadata service</li><li>The trust model: cloud access vs zero-access, Smart Compose, legal hold</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/gmail-scale-email/#scaling-and-failure-modes">Read · HLD 8.44 Scaling and Failure Modes</a></div>
+  <div class="tbl"><table>
+    <tr><th>Load</th><th>What breaks first</th><th>Mitigation</th></tr>
+    <tr><td>10&times; (35 M msg/s)</td><td>The spam cascade: content ML is GPU-bound and does not scale linearly</td><td>Tighter IP-reputation thresholds so fewer messages reach ML; distil the model into a cheaper one; add GPUs horizontally behind a queue</td></tr>
+    <tr><td>100&times; (350 M msg/s)</td><td>The Kafka delivery log saturates</td><td>Partition by user hash rather than conversation; regional Kafka clusters, replicating across regions only for compliance; move indexing to a dedicated streaming pipeline (Flink)</td></tr>
+    <tr><td>1000&times;</td><td>Central processing itself</td><td>Edge-first: SMTP ingress, spam classification and even mailbox writes happen in regional edge clusters; a global layer handles cross-region delivery and dedup reconciliation</td></tr>
+  </table></div>
+  <h3>Failure modes</h3>
+  <ul>
+    <li><b>Quota system bug</b> (December 2020, <a href="#email-service--ch13">chapter 13</a>): human approval above a threshold, never auto-reduce below a floor.</li>
+    <li><b>Metadata overload</b> (August 2020): circuit breakers on metadata lookups; keep showing the inbox from cached headers.</li>
+    <li><b>Search indexer behind</b>: mail still arrives; it becomes searchable later. Show &ldquo;recent messages may not appear in search yet&rdquo; rather than failing.</li>
+    <li><b>Spam model bad deploy</b>: canary the model on a small slice, compare spam rates, keep the previous model hot for instant rollback.</li>
+  </ul>
+  <figure class="figure">
+    <svg viewBox="0 0 700 260" role="img" aria-label="When blob metadata is degraded, a circuit breaker opens; the inbox is served from cached headers, and attachment links show as temporarily unavailable instead of failing the whole page">
+      <defs><marker id="em-a10" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="96" width="120" height="56" rx="10" class="d-box"/><text x="80" y="120" text-anchor="middle" class="d-tb">Inbox request</text><text x="80" y="138" text-anchor="middle" class="d-ts">from the app</text>
+      <rect x="180" y="96" width="140" height="56" rx="10" class="d-soft"/><text x="250" y="120" text-anchor="middle" class="d-tb">Mail API</text><text x="250" y="138" text-anchor="middle" class="d-ts">with breaker</text>
+      <line x1="140" y1="124" x2="176" y2="124" class="d-line" marker-end="url(#em-a10)"/>
+      <rect x="380" y="20" width="160" height="56" rx="10" class="d-box"/><text x="460" y="44" text-anchor="middle" class="d-tb">Blob metadata</text><text x="460" y="62" text-anchor="middle" class="d-ts">overloaded</text>
+      <line x1="320" y1="108" x2="376" y2="56" class="d-bad d-dash" marker-end="url(#em-a10)"/><text x="300" y="70" class="d-th">breaker OPEN</text>
+      <rect x="380" y="100" width="160" height="56" rx="10" class="d-soft"/><text x="460" y="124" text-anchor="middle" class="d-tb">Cached headers</text><text x="460" y="142" text-anchor="middle" class="d-ts">subject, sender, snippet</text>
+      <line x1="320" y1="126" x2="376" y2="126" class="d-good" marker-end="url(#em-a10)"/>
+      <rect x="380" y="180" width="160" height="56" rx="10" class="d-box"/><text x="460" y="204" text-anchor="middle" class="d-tb">Mailbox rows</text><text x="460" y="222" text-anchor="middle" class="d-ts">still readable</text>
+      <line x1="320" y1="140" x2="376" y2="200" class="d-good" marker-end="url(#em-a10)"/>
+      <rect x="570" y="96" width="120" height="56" rx="10" class="d-box"/><text x="630" y="116" text-anchor="middle" class="d-tb">Inbox shown</text><text x="630" y="134" text-anchor="middle" class="d-ts">attachments:</text><text x="630" y="148" text-anchor="middle" class="d-ts">&#8220;try again soon&#8221;</text>
+      <line x1="540" y1="128" x2="566" y2="128" class="d-line" marker-end="url(#em-a10)"/>
+    </svg>
+    <figcaption>Graceful degradation. A circuit breaker stops the API from hammering a sick dependency; the inbox still renders from data that does not need it.</figcaption>
+  </figure>
+  <h3>The trust model: the biggest decision of all</h3>
+  <div class="compare">
+    <div><h4>Cloud trust (Gmail)</h4><p>The server can read plaintext.</p><ul><li>Server-side search</li><li>Spam ML on content</li><li>Smart Compose</li></ul><p>Cost: the provider can see your mail.</p></div>
+    <div><h4>Zero access (Proton Mail)</h4><p>Only the user&rsquo;s keys decrypt.</p><ul><li>Search on the device, slower, no attachments</li><li>Spam judged from metadata only</li><li>No server-side AI features</li></ul><p>Cost: features and speed.</p></div>
+  </div>
+  <p>The handbook calls this a product decision, not a pure engineering one. Each side is defensible.</p>
+  <h3>Smart Compose without leaking other users&rsquo; mail</h3>
+  <p>The model is trained on aggregated, anonymized data with <b>differential privacy</b> guarantees (mathematical noise that stops any one person&rsquo;s text from being memorised). At inference time it runs server-side on the current user&rsquo;s draft only; no other user&rsquo;s content enters the session. The published model is a hybrid bag-of-words plus RNN language model aiming for about 100 ms per keystroke.</p>
+  <h3>Legal hold</h3>
+  <p>A compliance consumer on the delivery log copies messages into an immutable legal-hold store. A user deleting a message removes it from the mailbox, not from the hold store. Hold policies are set per organisation by its admin, with configurable retention windows.</p>
+</section>
+
+
+<section class="chapter" id="email-service--ch15" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">15</div><div class="ch-label">Trade-offs</div><h2>Trade-offs and common mistakes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The handbook&rsquo;s seven trade-offs, with what each choice gives up</li><li>Six classic mistakes</li><li>Six takeaways to remember</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/gmail-scale-email/#trade-offs">Read · HLD 8.44 Trade-offs</a></div>
+  <div class="tbl"><table>
+    <tr><th>Decision</th><th>Our choice</th><th>Why</th><th>What we give up</th><th>Alternative</th></tr>
+    <tr><td>Message store</td><td>Bigtable (wide-column)</td><td>Scales per-user range reads; native tiered storage</td><td>No SQL joins or ad-hoc queries</td><td>Row store + change data capture</td></tr>
+    <tr><td>Search index</td><td>Per-user shard</td><td>Privacy, quota isolation, tail-latency bound</td><td>Billions of tiny shards to operate</td><td>Global shared index</td></tr>
+    <tr><td>Spam timing</td><td>Pre-delivery, real time</td><td>The user never sees bad mail; the 2 s budget is achievable</td><td>Spam checks sit on the write path</td><td>Deliver, scan later and hide</td></tr>
+    <tr><td>Threading</td><td>Headers + constrained subject fallback</td><td>Exact when headers exist; rescues mobile replies</td><td>Rare false merges</td><td>Subject-line only</td></tr>
+    <tr><td>Attachments</td><td>Content-addressed dedup</td><td>36% saving at 50 PB</td><td>Reference counting and its crash cases</td><td>One copy per message</td></tr>
+    <tr><td>Trust model</td><td>Server-side plaintext</td><td>Search, Smart Compose, spam ML</td><td>Provider can read mail</td><td>Zero-access end-to-end (Proton)</td></tr>
+    <tr><td>Client protocol</td><td>IMAP and JMAP, JMAP preferred</td><td>JMAP batches cut mobile round trips; IMAP for compatibility</td><td>Two protocols to maintain</td><td>IMAP only</td></tr>
+  </table></div>
+  <h3>Common mistakes</h3>
+  <div class="note careful"><span class="k">1. Running content ML on every message</span><p>At 3.5 M messages/s, GPU inference on all of them is economically impossible. The cascade makes ML see only 5&ndash;10%. Size for the cascade, not the model.</p></div>
+  <div class="note careful"><span class="k">2. A global search index</span><p>One query bug can leak data across users. Per-user shards remove that whole class of bug and bound tail latency.</p></div>
+  <div class="note careful"><span class="k">3. Ignoring SPF breakage on forwarding</span><p>SPF checks the connecting IP, which changes on every forward. Rely on DKIM and let DMARC pass on DKIM alignment alone.</p></div>
+  <div class="note careful"><span class="k">4. Unconstrained subject threading</span><p>Merges every &ldquo;Lunch?&rdquo; ever sent. Require same normalized subject + a shared participant + a 30-day window.</p></div>
+  <div class="note careful"><span class="k">5. Storing attachments per message</span><p>A 5 MB newsletter to 10 M recipients costs 50 TB; with SHA-256 dedup it costs 5 MB plus metadata. Worth the complexity above ~1 PB.</p></div>
+  <div class="note careful"><span class="k">6. Deleting deduplicated blobs without guards</span><p>A crash between deleting the message and decrementing the count can delete a blob that is still referenced. Use the magic-number technique or quarantine-before-delete.</p></div>
+  <div class="note key"><span class="k">Key takeaways</span><ul><li><b>Email is a storage problem.</b> Inbound at 3.5 M msg/s is tractable; the ~15 EB footprint shapes everything.</li><li><b>Spam filtering is a cascade, not a model.</b> Cheap signals clear 90%+ of the volume.</li><li><b>Per-user search shards</b> win on privacy, isolation and tail latency at once.</li><li><b>Content-addressed dedup is essential at exabyte scale</b>: 36% of 50 PB is 18 PB freed.</li><li><b>The trust model is a product decision.</b> Neither side is wrong.</li><li><b>Threading is an RFC with an escape hatch.</b> Headers first, constrained subject fallback.</li></ul></div>
+</section>
+
+
+<section class="chapter" id="email-service--ch16" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">16</div><div class="ch-label">HLD Arena</div><h2>Solve it on HLD Arena: HLD-248, the inbound queue, spam filter and thread inbox</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The HLD-248 spec in plain words: four FRs, scale, SLO, budget, three load waves</li><li>Our design with the Arena whiteboard pieces: queue-first inbound, a quorum NoSQL mailbox store, a write-through Redis inbox</li><li>Sizing for every sample case and the marketing blast, a p99 budget under 55 ms, availability maths and a cost table under $6,200/month</li><li>Chaos survival, FR mapping and a design write-up you can paste</li></ul></div>
+  <div class="arena">
+    <span class="k">HLD Arena · HLD-248 · Medium · 1,000 points</span>
+    <p><b>Scalable Email Inbound Queue, Spam Filter &amp; Thread Inbox</b> (category: Messaging &amp; Queues). <a href="https://www.hldarena.com/problems/distributed-email-inbox-delivery">Open the problem</a>.</p>
+    <p><b>Our solution &mdash; written for these notes, not HLD Arena&rsquo;s official editorial.</b> The editorial is paid and we have not read it. Every number that is not from the public spec is marked as an assumption.</p>
+  </div>
+
+  <h3>a) The spec, restated plainly</h3>
+  <p><b>Summary.</b> Design the receiving half of a Gmail or Fastmail-style service: accept inbound mail, keep big MIME attachments out of the metadata path (in object storage), classify spam and check DKIM asynchronously, and serve folder views instantly. This is chapters 7&ndash;12 shrunk to one region and a fixed budget.</p>
+  <div class="tbl"><table>
+    <tr><th>Item</th><th>Spec</th><th>Plain meaning</th></tr>
+    <tr><td>FR-1</td><td><code>POST /v1/inbound/messages</code> validates SPF/DKIM, offloads large MIME attachments to object storage, and enqueues spam classification</td><td>The SMTP edge hands us a message: check the sender, park big files in the blob store, put the message on a durable queue</td></tr>
+    <tr><td>FR-2</td><td><code>GET /v1/mailboxes/{mailbox_id}/threads</code> returns paginated inbox/label thread summaries and unread counts in &lt; 50 ms</td><td>The inbox list, fast</td></tr>
+    <tr><td>FR-3</td><td><code>PATCH /v1/mailboxes/{mailbox_id}/threads/{thread_id}</code> updates read/archive/label flags and refreshes cached unread counters</td><td>Mark read, archive, label; the unread badge must change at once</td></tr>
+    <tr><td>FR-4</td><td>Never lose accepted inbound mail (RPO = 0 after 250 OK) when a primary mailbox metadata shard crashes</td><td>The 250 OK rule of <a href="#email-service--ch7">chapter 7</a>, tested by crashing a database shard</td></tr>
+    <tr><td>Consistency</td><td>Read-after-write on mark-as-read / archive; durable queued delivery for inbound SMTP receipts</td><td>After I click &ldquo;read&rdquo;, my next refresh shows it read. Inbound mail may take a moment to appear, but once accepted it is never lost</td></tr>
+    <tr><td>Scale: steady</td><td>35,000 inbox read RPS / 7,500 inbound and flag write RPS</td><td>A normal workday</td></tr>
+    <tr><td>Scale: top-of-hour wave</td><td>90,000 read RPS / 21,000 inbound write RPS (111,000 total, ~2.6&times;)</td><td>Marketing newsletters scheduled for :00, and people opening them</td></tr>
+    <tr><td>Active working set</td><td>30 GB of hot first-page thread lists and unread label counters</td><td>Fits in a modest cache cluster</td></tr>
+    <tr><td>Durability gate</td><td>Zero lost accepted messages + blob/metadata separation</td><td>Bytes and metadata live apart</td></tr>
+    <tr><td>SLO</td><td>p99 &le; 55 ms, availability &ge; 99.6%</td><td>Case 1 allows p99 110 ms</td></tr>
+    <tr><td>Budget</td><td>&le; $6,200 per month</td><td>Audited by sample case 3</td></tr>
+    <tr><td>Waves (60 s run)</td><td>W1 0&ndash;20 s workday sync and inbound; W2 20&ndash;40 s top-of-hour blast (111k RPS, burst skew); W3 40&ndash;60 s primary mailbox shard crash</td><td>The three phases</td></tr>
+    <tr><td>Hints (public)</td><td>Absorb read skew with caching or autoscaling, not static peak compute; invalidate or write-through the cache so readers never see stale <code>mailbox_id</code> records; hash-partition the durable store on salted <code>mailbox_id</code> with Multi-AZ failover replicas</td><td>We use all three</td></tr>
+    <tr><td>Companies / related (as listed)</td><td>Google; HLD-221, HLD-216, HLD-236</td><td></td></tr>
+  </table></div>
+
+  <h3>b) The test cases</h3>
+  <p>7 test cases: 3 public samples and 4 hidden ones that run on Submit.</p>
+  <div class="tbl"><table>
+    <tr><th>Case</th><th>Read RPS</th><th>Write RPS</th><th>Key skew</th><th>Chaos fault</th><th>Pass criteria</th></tr>
+    <tr><td>1 &middot; Smoke &amp; API contract (20 s)</td><td>2,000</td><td>400</td><td>Uniform (low)</td><td>None</td><td>p99 &le; 110 ms; &ge; 99.6%; valid Client &rarr; Compute &rarr; Storage topology</td></tr>
+    <tr><td>2 &middot; Baseline steady state (20 s)</td><td>35,000</td><td>7,500</td><td>Normal production skew</td><td>None</td><td>p99 &le; 55 ms; &ge; 99.6%</td></tr>
+    <tr><td>3 &middot; Monthly budget gate (20 s)</td><td>35,000</td><td>7,500</td><td>Baseline provisioned cost</td><td>None (cost audit)</td><td>p99 &le; 55 ms; &ge; 99.6%; cluster + egress &le; $6,200/month</td></tr>
+    <tr><td>4&ndash;7 &middot; hidden (<i>inferred</i> from the waves)</td><td>35,000 &rarr; 90,000</td><td>7,500 &rarr; 21,000</td><td>Burst skew: a newsletter wave hitting many mailboxes at :00, heavy mailboxes hotter than others</td><td>Primary mailbox metadata shard crash (wave 3); likely a full 3-wave run; possibly the budget at peak</td><td>p99 &le; 55 ms; &ge; 99.6% throughout</td></tr>
+  </table></div>
+  <p>What makes it interesting: the write side can be <i>buffered</i> (inbound mail may be delivered a few seconds late) but the read side cannot (90,000 inbox views a second must be answered in milliseconds), and the budget is tight enough that static peak-sized compute everywhere does not fit.</p>
+
+  <h4>How the submission is graded</h4>
+  <p>HLD Arena&rsquo;s <a href="https://www.hldarena.com/rules">rules page</a> says grading is deterministic (a compiler plus a discrete-event simulator) and splits the 1,000 points of a Medium problem 60 / 40:</p>
+  <div class="tbl"><table>
+    <tr><th>Part</th><th>Item</th><th>Share</th><th>Points (Medium)</th><th>What earns it on this problem</th></tr>
+    <tr><td rowspan="5">A: write-up (60%)</td><td>A1 FR coverage</td><td>22.5%</td><td>225</td><td>Explain FR-1 to FR-4 end to end, including edge cases (retries, crashes)</td></tr>
+    <tr><td>A2 plain-English explanation</td><td>10.5%</td><td>105</td><td>Full sentences saying which box acts and why; no keyword lists</td></tr>
+    <tr><td>A3 data model, keys, partitioning</td><td>10.5%</td><td>105</td><td>Partition key <code>mailbox_id</code>, salting, <code>msg_id</code>, Kafka keys</td></tr>
+    <tr><td>A4 consistency and failure handling</td><td>9%</td><td>90</td><td>Read-after-write via quorum + write-through cache; RPO 0 via <code>acks=all</code></td></tr>
+    <tr><td>A5 diagram &harr; write-up alignment and sizing</td><td>7.5%</td><td>75</td><td>Every drawn box explained with tier and count; nothing mentioned that is not drawn</td></tr>
+    <tr><td rowspan="5">B: simulation (40%)</td><td>B1 latency SLO (p50/p99)</td><td>11%</td><td>110</td><td>p99 &le; 55 ms across waves</td></tr>
+    <tr><td>B2 throughput and burst goodput</td><td>11%</td><td>110</td><td>Wave 2 at 111,000 RPS</td></tr>
+    <tr><td>B3 resilience and availability</td><td>9%</td><td>90</td><td>Wave 3 shard crash, &ge; 99.6%</td></tr>
+    <tr><td>B4 cost efficiency</td><td>6%</td><td>60</td><td>Under $6,200, without waste</td></tr>
+    <tr><td>B5 topology clarity</td><td>3%</td><td>30</td><td>No unused boxes</td></tr>
+  </table></div>
+  <p>Failing verdicts, checked in order: <code>INVALID_TOPOLOGY</code> (no connected client &rarr; compute &rarr; storage path, or an unwired box), <code>WA_FUNCTIONAL</code> (write-up missing an FR or too thin), <code>WA_CONSISTENCY</code> (for example no cache invalidation on read-after-write, exactly what FR-3 tests), <code>TLE_LATENCY_SLO</code>, <code>AVAILABILITY_BREACH</code> and <code>MLE_OVER_BUDGET</code>. Hint 1 here is auto-visible and free; revealing the opt-in Hint 2 costs 5% of max marks (50 points). Because the simulator enforces a strict 1:1 match between the drawing and the text, our write-up in section h states a tier and count for every box.</p>
+
+  <h3>c) Our solution: components and how they connect</h3>
+  <p><b>Assumed traffic split</b> (the spec gives totals only): writes are 60% inbound and 40% flag PATCHes at baseline, so 4,500 inbound + 3,000 PATCH per second; in the blast, the extra writes are newsletters: 18,000 inbound + 3,000 PATCH.</p>
+  <div class="tbl"><table>
+    <tr><th>Arena piece</th><th>Our use</th></tr>
+    <tr><td><b>Client</b></td><td>Two kinds: our SMTP edge servers (calling FR-1 after the SMTP conversation) and the web/phone apps (FR-2, FR-3). Apps send <code>If-None-Match</code> with the last inbox state, so unchanged inboxes get a tiny 304</td></tr>
+    <tr><td><b>DNS</b></td><td>Small, 1 anycast node: regional entry point</td></tr>
+    <tr><td><b>Load Balancer</b></td><td>Medium &times; 2, L7 across 3 AZs; routes <code>/v1/inbound/*</code> and <code>/v1/mailboxes/*</code> to separate fleets (a <b>bulkhead</b>: a newsletter flood cannot starve inbox reads)</td></tr>
+    <tr><td><b>Service</b> &middot; Inbound API (Medium &times; 6)</td><td>SPF/DKIM/DMARC with a local DNS cache; assigns <code>msg_id</code>; PUTs parts over 1 MB to the Object Store by SHA-256; produces the envelope + inline body to Kafka with <code>acks=all</code>; replies 250 only after the ack</td></tr>
+    <tr><td><b>Queue / Stream</b></td><td>Kafka, Medium tier, 3 brokers (one per AZ), RF 3 (2 replicas), <code>min.insync.replicas=2</code>, 6 h retention. Topics <code>inbound-priority</code> and <code>inbound-bulk</code> (bulk = has <code>List-Unsubscribe</code> / known bulk sender), 12 partitions each (24 in total), keyed by <code>mailbox_id</code></td></tr>
+    <tr><td><b>Service</b> &middot; Delivery workers (Small &times; 6)</td><td>Consume priority first, bulk with spare capacity. Run the spam model, thread the message (<a href="#email-service--ch11">chapter 11</a>), write the NoSQL rows, update the Redis inbox, pack bodies into object-store segments; commit Kafka offsets only after all of that</td></tr>
+    <tr><td><b>NoSQL / KV</b></td><td>Cassandra-compatible store, Medium tier, 2 shards &times; (1 + 2 replicas) = 6 nodes (2 per AZ), RF 3 with one replica per AZ, <code>LOCAL_QUORUM</code> reads and writes. Partitioned by <code>mailbox_id</code>, salted for huge shared mailboxes</td></tr>
+    <tr><td><b>Cache</b></td><td>Redis cluster, Medium tier, 3 nodes of 13 GB (39 GB for the 30 GB working set) + 1 replica each: per mailbox a sorted set of thread IDs per label, a hash per thread summary, a hash of unread counts per label. All keys of a mailbox share a hash tag, so one Lua script updates them atomically</td></tr>
+    <tr><td><b>Service</b> &middot; Mailbox API (Medium &times; 9)</td><td>FR-2 from Redis (Cassandra on miss); FR-3 writes Cassandra at quorum, then updates Redis in one Lua script before replying</td></tr>
+    <tr><td><b>Object Store</b></td><td>Small &times; 1. Content-addressed attachments over 1 MB; message bodies packed into ~64 MB segment objects by the workers</td></tr>
+    <tr><td><b>Lock / Consensus</b></td><td>etcd (Small &times; 3): a cache <b>epoch</b> per Redis shard, bumped on failover, plus config</td></tr>
+    <tr><td><b>Not used</b></td><td>Edge CDN (responses are private and per user), API Gateway (path routing on the load balancer and token checks in the services save ~$240/month at Arena prices), SQL DB, Search Index (out of scope)</td></tr>
+  </table></div>
+  <figure class="figure">
+    <svg viewBox="0 0 700 470" role="img" aria-label="HLD-248 topology: SMTP edge and apps as clients, DNS, load balancer splitting to Inbound API and Mailbox API; Inbound API writes large attachments to the object store and envelopes to Kafka; delivery workers consume Kafka, write the Cassandra-style NoSQL store and Redis, and pack bodies to the object store; Mailbox API reads Redis and NoSQL; etcd holds cache epochs">
+      <defs><marker id="em-a11" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="14" y="40" width="110" height="46" rx="10" class="d-box"/><text x="69" y="60" text-anchor="middle" class="d-tb">Client</text><text x="69" y="77" text-anchor="middle" class="d-ts">SMTP edge</text>
+      <rect x="14" y="300" width="110" height="46" rx="10" class="d-box"/><text x="69" y="320" text-anchor="middle" class="d-tb">Client</text><text x="69" y="337" text-anchor="middle" class="d-ts">web / phone</text>
+      <rect x="14" y="170" width="110" height="40" rx="10" class="d-box"/><text x="69" y="195" text-anchor="middle" class="d-tb">DNS</text>
+      <rect x="150" y="160" width="110" height="60" rx="10" class="d-box"/><text x="205" y="186" text-anchor="middle" class="d-tb">Load</text><text x="205" y="204" text-anchor="middle" class="d-tb">Balancer</text>
+      <line x1="124" y1="70" x2="170" y2="156" class="d-line" marker-end="url(#em-a11)"/><line x1="124" y1="316" x2="170" y2="224" class="d-line" marker-end="url(#em-a11)"/>
+      <rect x="290" y="40" width="130" height="56" rx="10" class="d-soft"/><text x="355" y="62" text-anchor="middle" class="d-tb">Inbound API</text><text x="355" y="80" text-anchor="middle" class="d-ts">6 nodes, SPF/DKIM</text>
+      <rect x="290" y="300" width="130" height="56" rx="10" class="d-soft"/><text x="355" y="322" text-anchor="middle" class="d-tb">Mailbox API</text><text x="355" y="340" text-anchor="middle" class="d-ts">9 nodes</text>
+      <line x1="260" y1="178" x2="300" y2="100" class="d-line" marker-end="url(#em-a11)"/><line x1="260" y1="204" x2="300" y2="296" class="d-line" marker-end="url(#em-a11)"/>
+      <rect x="450" y="20" width="110" height="46" rx="10" class="d-box"/><text x="505" y="40" text-anchor="middle" class="d-tb">Object Store</text><text x="505" y="57" text-anchor="middle" class="d-ts">blobs, packs</text>
+      <line x1="420" y1="56" x2="446" y2="46" class="d-line" marker-end="url(#em-a11)"/><text x="396" y="34" class="d-th">&gt;1 MB</text>
+      <rect x="450" y="96" width="120" height="56" rx="10" class="d-soft"/><text x="510" y="118" text-anchor="middle" class="d-tb">Queue / Stream</text><text x="510" y="136" text-anchor="middle" class="d-ts">Kafka RF 3</text>
+      <line x1="420" y1="84" x2="446" y2="112" class="d-hue" marker-end="url(#em-a11)"/><text x="384" y="124" class="d-th">acks=all</text>
+      <rect x="590" y="96" width="100" height="56" rx="10" class="d-soft"/><text x="640" y="118" text-anchor="middle" class="d-tb">Delivery</text><text x="640" y="136" text-anchor="middle" class="d-ts">workers (6)</text>
+      <line x1="570" y1="124" x2="586" y2="124" class="d-line" marker-end="url(#em-a11)"/>
+      <path d="M640,96 L640,56 L564,48" class="d-line d-dash" marker-end="url(#em-a11)"/><text x="646" y="80" class="d-ts">packs</text>
+      <rect x="560" y="210" width="130" height="60" rx="10" class="d-box"/><text x="625" y="232" text-anchor="middle" class="d-tb">Cache</text><text x="625" y="250" text-anchor="middle" class="d-ts">Redis 3 &#215; 2</text>
+      <rect x="450" y="390" width="200" height="60" rx="10" class="d-soft"/><text x="550" y="414" text-anchor="middle" class="d-tb">NoSQL / KV</text><text x="550" y="432" text-anchor="middle" class="d-ts">6 nodes, RF 3, LOCAL_QUORUM</text>
+      <line x1="640" y1="152" x2="630" y2="206" class="d-line" marker-end="url(#em-a11)"/>
+      <path d="M676,152 C700,250 690,360 640,386" class="d-hue" marker-end="url(#em-a11)"/><text x="664" y="330" class="d-th">rows</text>
+      <line x1="420" y1="318" x2="556" y2="252" class="d-line" marker-end="url(#em-a11)"/><text x="470" y="276" class="d-th">1 read</text>
+      <line x1="400" y1="356" x2="476" y2="386" class="d-line d-dash" marker-end="url(#em-a11)"/><text x="360" y="384" class="d-th">2 miss / PATCH</text>
+      <rect x="150" y="390" width="140" height="56" rx="10" class="d-box"/><text x="220" y="412" text-anchor="middle" class="d-tb">Lock / Consensus</text><text x="220" y="430" text-anchor="middle" class="d-ts">etcd: cache epochs</text>
+      <line x1="290" y1="404" x2="320" y2="360" class="d-line d-dash" marker-end="url(#em-a11)"/>
+    </svg>
+    <figcaption>Our HLD-248 topology. Inbound is queue-first (durable at the 250); reads are cache-first; the NoSQL store is leaderless with quorum replicas, so losing one node stops nothing.</figcaption>
+  </figure>
+  <h4>Why a quorum NoSQL store and not primary/standby SQL shards?</h4>
+  <p>With primary/standby SQL shards, a primary crash means a failover gap (typically tens of seconds on managed databases). Every PATCH for that shard&rsquo;s mailboxes fails or waits during the gap: 3,000 &divide; 4 shards &times; 20 s = 15,000 failed requests out of a wave of 850,000 is 1.8%, which breaks the 99.6% target. A Cassandra-style store with replication factor 3 and quorum (2 of 3) reads and writes has no single primary: when one node dies, every key still has 2 live replicas, writes still reach a quorum, and because reads and writes both use 2 of 3 (2 + 2 &gt; 3), a read always overlaps the latest write, which gives us read-after-write (see <a href="#key-value-store">Design a key-value store</a>). The hint&rsquo;s &ldquo;Multi-AZ failover replicas&rdquo; becomes &ldquo;one replica per AZ&rdquo;.</p>
+  <div class="note key"><span class="k">Why provisioned NoSQL nodes?</span><p>We want known per-node capacity for the crash wave: 6 provisioned nodes at ~53% load at baseline leave room when one dies. Arena&rsquo;s price list also offers an on-demand KV store at 0.55&times; the unit price, a lever we keep in reserve (section g). On a real cloud, per-request billing at ~55 B writes a month (21,000/s &times; 2.6 M s) would be far more expensive than provisioned nodes.</p></div>
+  <h4>The schema (our design)</h4>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Message rows, the per-label thread list, thread state and the Message-ID lookup, all partitioned by <code>mailbox_id</code> (CQL).</p>
+    <div class="code"><pre><code>CREATE TABLE messages (
+  mailbox_id uuid, month int,                 -- 202612: bounds partition size
+  msg_id timeuuid, thread_id timeuuid,
+  from_addr text, subject text, snippet text,
+  body_ref text,                              -- pack object + offset + length
+  blob_refs map&lt;text, bigint&gt;,                -- sha256 -&gt; magic number
+  PRIMARY KEY ((mailbox_id, month), msg_id)
+) WITH CLUSTERING ORDER BY (msg_id DESC);
+
+CREATE TABLE threads_by_label (
+  mailbox_id uuid, label text, salt tinyint,  -- salt = 0, or 0..7 for huge mailboxes
+  last_ts timestamp, thread_id timeuuid,
+  subject text, snippet text, senders text, unread boolean,
+  PRIMARY KEY ((mailbox_id, label, salt), last_ts, thread_id)
+) WITH CLUSTERING ORDER BY (last_ts DESC, thread_id ASC);
+
+CREATE TABLE threads (
+  mailbox_id uuid, thread_id timeuuid,
+  labels set&lt;text&gt;, unread boolean, last_ts timestamp, subject_norm text,
+  PRIMARY KEY (mailbox_id, thread_id)
+);
+
+CREATE TABLE msgid_to_thread (
+  mailbox_id uuid, rfc_msgid_hash blob, thread_id timeuuid, msg_id timeuuid,
+  PRIMARY KEY ((mailbox_id, rfc_msgid_hash))
+);</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>(mailbox_id, month)</dt><dd>one mailbox&rsquo;s messages are split by month so no partition grows forever</dd>
+      <dt>threads_by_label</dt><dd>the inbox page is one partition read, newest first; a new reply deletes the old row and inserts a new one in a single-partition batch</dd>
+      <dt>salt</dt><dd>the hint&rsquo;s &ldquo;salted mailbox_id&rdquo;: a huge shared mailbox (support@) spreads its INBOX over 8 partitions on different nodes; its first page merges 8 small reads (and is cached anyway)</dd>
+      <dt>msgid_to_thread</dt><dd>threading lookup (<a href="#email-service--ch11">chapter 11</a>), and dedup: an SMTP retry of the same message hits the same row</dd>
+    </dl>
+    <p class="result"><b>So:</b> every FR touches one mailbox&rsquo;s partitions only; no cross-node transactions.</p>
+  </div>
+  <h4>Inbound (FR-1, FR-4)</h4>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>The inbound handler. Pseudocode written for these notes.</p>
+    <div class="code"><pre><code>def post_inbound(req):
+    auth = check_spf_dkim_dmarc(req)                  # local DNS cache, one RSA verify
+    if auth.dmarc_fail and auth.policy == "reject":
+        return smtp(550)
+    msg_id = new_timeuuid()                           # fixed before enqueue: replays are idempotent
+    parts = []
+    for p in mime_parts(req.body):
+        if p.size &gt; 1_000_000:
+            h = sha256(p.bytes)
+            object_store.put_if_absent(f"att/{h}", p.bytes)   # content-addressed, dedup
+            parts.append({"ref": h, "size": p.size})
+        else:
+            parts.append({"inline": compress(p.bytes)})
+    topic = "inbound-bulk" if is_bulk(req.headers) else "inbound-priority"
+    kafka.produce(topic, key=req.mailbox_id,
+                  value=envelope(msg_id, auth, req.headers, parts),
+                  acks="all").wait()                  # on 2+ brokers in 2+ AZs
+    return smtp(250, msg_id)                          # only now: RPO = 0</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>check before enqueue</dt><dd>SPF/DKIM are cheap and synchronous (FR-1); the expensive content model runs later in the workers (&ldquo;enqueues spam classification&rdquo;)</dd>
+      <dt>put_if_absent by hash</dt><dd>a retried request or the same attachment in many messages writes once</dd>
+      <dt>key = mailbox_id</dt><dd>one mailbox&rsquo;s mail lands on one partition in order, so its deliveries are processed one at a time (no races in threading)</dd>
+      <dt>acks=all, min ISR 2</dt><dd>the 250 means the message is on at least two machines in two AZs, independent of any mailbox shard</dd>
+    </dl>
+    <p class="result"><b>So:</b> a mailbox-shard crash cannot lose accepted mail: it sits in Kafka until a worker has written it to a quorum and only then commits the offset.</p>
+  </div>
+  <h4>Inbox reads (FR-2) and flag updates (FR-3)</h4>
+  <ol class="steps">
+    <li><b>Read.</b> The Mailbox API runs one Lua script on the mailbox&rsquo;s Redis shard: top 25 thread IDs from <code>e7:{mb}:L:INBOX</code>, their summary hashes, and the unread count from <code>e7:{mb}:U</code>. One round trip. If the client&rsquo;s state tag matches, reply 304 with no body.</li>
+    <li><b>Miss.</b> Read <code>threads_by_label</code> at <code>LOCAL_QUORUM</code> (latest data guaranteed), fill Redis with a single-flight lock so a burst of refreshes triggers one database read.</li>
+    <li><b>PATCH.</b> Write the thread&rsquo;s flags and label rows to Cassandra at <code>LOCAL_QUORUM</code>, then run the flag script below, then reply 200. The next read sees the change whether it hits Redis (updated) or Cassandra (quorum overlap): read-after-write.</li>
+    <li><b>Delivery.</b> A worker writes the message, thread and label rows at quorum, then a Lua script adds the thread to the label sets, updates its summary and adds 1 to unread counts, idempotently (it checks the <code>msg_id</code> is not already applied).</li>
+  </ol>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Flips a thread&rsquo;s unread flag and fixes unread counters atomically and idempotently (Redis Lua, our design).</p>
+    <div class="code"><pre><code>-- KEYS[1] = e7:{mb}:T:&lt;thread&gt;   KEYS[2] = e7:{mb}:U   ARGV[1] = "0" (read) or "1" (unread)
+if redis.call('EXISTS', KEYS[1]) == 0 then return 'MISS' end   -- API loads it from Cassandra, retries
+local was = tonumber(redis.call('HGET', KEYS[1], 'unread'))
+local now = tonumber(ARGV[1])
+if was == now then return 'NOOP' end                 -- a retry or a second device: no double count
+redis.call('HSET', KEYS[1], 'unread', now)
+for label in string.gmatch(redis.call('HGET', KEYS[1], 'labels'), '[^,]+') do
+  redis.call('HINCRBY', KEYS[2], label, now - was)    -- -1 when read, +1 when unread
+end
+return 'OK'</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>{mb} hash tag</dt><dd>all keys of one mailbox live on one Redis shard, so a script can touch several of them atomically</dd>
+      <dt>e7 prefix</dt><dd>the shard&rsquo;s cache epoch from etcd; after a Redis failover the epoch becomes e8 and every old key is treated as a miss</dd>
+      <dt>NOOP</dt><dd>counters change only when the flag really flips, so retries never drift the badge</dd>
+    </dl>
+    <p class="result"><b>So:</b> the hint&rsquo;s &ldquo;write-through so readers never see stale records&rdquo;, with a periodic reconciler that recomputes counts from Cassandra as a safety net.</p>
+  </div>
+
+  <h3>d) Sizing for every case and the peak</h3>
+  <div class="tbl"><table>
+    <tr><th>Assumption</th><th>Value</th></tr>
+    <tr><td>Inbound API node (4 vCPU)</td><td>~6,000 messages/s (parsing, one DKIM verify, cached DNS, Kafka produce; network-bound)</td></tr>
+    <tr><td>Mailbox API node (4 vCPU)</td><td>~15,000 requests/s (one Redis script per read; quorum write + script per PATCH)</td></tr>
+    <tr><td>Delivery worker (2 vCPU)</td><td>~1,200 messages/s (CPU spam model, ~3 row mutations, one script)</td></tr>
+    <tr><td>NoSQL node (4 vCPU, NVMe)</td><td>~20,000 replica mutations/s; a delivery costs ~3 mutations, a PATCH ~2.5, each written to 3 replicas</td></tr>
+    <tr><td>Redis shard</td><td>~50,000 script calls/s, 13 GB</td></tr>
+    <tr><td>Cache hit rate</td><td>95% (the 30 GB working set fits); misses = older pages, cold mailboxes</td></tr>
+    <tr><td>Kafka record</td><td>~8 KB average (headers + compressed inline body)</td></tr>
+  </table></div>
+  <div class="tbl"><table>
+    <tr><th>Quantity</th><th>Case 1 (2,000 R / 400 W)</th><th>Cases 2&ndash;3 (35,000 R / 7,500 W)</th><th>Wave 2 peak (90,000 R / 21,000 W)</th></tr>
+    <tr><td>Mailbox API (reads + PATCH)</td><td>2,160 &divide; 15,000 = 0.14 node-eq</td><td>38,000 &divide; 15,000 = 2.5 node-eq (28% of 9)</td><td>93,000 &divide; 15,000 = 6.2 node-eq (69% of 9)</td></tr>
+    <tr><td>Inbound API</td><td>240 &divide; 6,000 = 0.04</td><td>4,500 &divide; 6,000 = 0.75 (13% of 6)</td><td>18,000 &divide; 6,000 = 3.0 (50% of 6)</td></tr>
+    <tr><td>Delivery workers</td><td>0.2 node-eq</td><td>4,500 &divide; 1,200 = 3.75 (63% of 6)</td><td>capped at 6 &times; 1,200 = 7,200/s; the rest waits in Kafka</td></tr>
+    <tr><td>NoSQL replica mutations / node</td><td>(240&times;3 + 160&times;2.5)&times;3 &divide; 6 = 560 (3%)</td><td>(4,500&times;3 + 3,000&times;2.5)&times;3 &divide; 6 = 10,500 (53%)</td><td>(7,200&times;3 + 3,000&times;2.5)&times;3 &divide; 6 = 14,550 (73%)</td></tr>
+    <tr><td>NoSQL reads (misses, quorum = 2 replicas)</td><td>~200/s</td><td>35,000 &times; 5% &times; 2 = 3,500/s</td><td>90,000 &times; 5% &times; 2 = 9,000/s</td></tr>
+    <tr><td>Redis script calls / shard</td><td>~900</td><td>(35,000 + 7,500) &divide; 3 = 14,200 (28%)</td><td>(90,000 + 7,200 + 3,000) &divide; 3 = 33,400 (67%)</td></tr>
+    <tr><td>Kafka inbound</td><td>2 MB/s</td><td>4,500 &times; 8 KB = 36 MB/s</td><td>18,000 &times; 8 KB = 144 MB/s; &times; RF 3 = 144 MB/s of disk writes per broker</td></tr>
+  </table></div>
+  <p><b>The blast is buffered, not served at full speed.</b> In wave 2, inbound arrives at 18,000/s but workers deliver at most 7,200/s. Over 20 s the backlog grows by (18,000 &minus; 7,200) &times; 20 = <b>216,000 messages</b>. When inbound drops back to 4,500/s, workers have 7,200 &minus; 4,500 = 2,700/s spare, so the backlog clears in 216,000 &divide; 2,700 = <b>80 s</b>. Because workers drain <code>inbound-priority</code> first, personal mail stays seconds-fresh; only newsletters arrive up to ~2 minutes late. Kafka holds 6 hours, so even a much longer blast is safe. This is how we follow the hint (&ldquo;do not over-provision static peak compute&rdquo;) on the write side; the read side is pre-provisioned because 20 seconds is too short for autoscaling, and top-of-hour waves are predictable enough for scheduled scale-out in real life.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 300" role="img" aria-label="Chart of wave 2: inbound rate jumps from 4,500 to 18,000 per second between 20 and 40 seconds while delivery runs at 7,200 per second; the Kafka backlog rises to 216,000 at 40 seconds and drains to zero by 120 seconds">
+      <defs><marker id="em-a12" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <line x1="60" y1="250" x2="680" y2="250" class="d-line" marker-end="url(#em-a12)"/><line x1="60" y1="250" x2="60" y2="20" class="d-line" marker-end="url(#em-a12)"/>
+      <text x="670" y="292" text-anchor="end" class="d-ts">time (s)</text>
+      <text x="60" y="268" text-anchor="middle" class="d-tm">0</text><text x="160" y="268" text-anchor="middle" class="d-tm">20</text><text x="260" y="268" text-anchor="middle" class="d-tm">40</text><text x="460" y="268" text-anchor="middle" class="d-tm">80</text><text x="660" y="268" text-anchor="middle" class="d-tm">120</text>
+      <path d="M60,214 L160,214 L160,70 L260,70 L260,214 L670,214" class="d-hue"/>
+      <text x="170" y="62" class="d-th">inbound 18,000/s</text>
+      <path d="M60,212 L160,212 L160,183 L660,183 L660,212 L670,212" class="d-good d-dash"/>
+      <text x="380" y="176" class="d-ts">delivery 7,200/s (max)</text>
+      <text x="64" y="206" class="d-ts">4,500/s</text>
+      <path d="M160,250 L260,120 L660,250" class="d-bad"/>
+      <text x="270" y="116" class="d-tb">backlog 216,000</text>
+      <text x="420" y="160" class="d-ts">drains at 2,700/s spare</text>
+    </svg>
+    <figcaption>Wave 2 on the write side (rates and backlog drawn to different scales). The queue turns a 20-second spike into an 80-second drain; the API never slows down.</figcaption>
+  </figure>
+  <p><b>Storage note.</b> At baseline, 4,500 messages/s &times; ~400 B of compressed metadata = 1.8 MB/s, ~155 GB a day, &times; 3 replicas = ~470 GB a day. Six 937 GB NVMe nodes at ~60% usable hold about a week, so the hot store keeps ~7 days and older metadata moves to per-mailbox monthly files in the object store (the hot/warm/cold idea of <a href="#email-service--ch12">chapter 12</a>). Long-term storage growth is a separate storage budget; the Arena audits cluster and egress cost.</p>
+
+  <h3>e) p99 latency budget and availability</h3>
+  <p>Assumption: the Arena measures latency inside the topology, excluding the public internet.</p>
+  <div class="tbl"><table>
+    <tr><th>Hop (p99)</th><th>GET (cache hit)</th><th>GET (miss)</th><th>PATCH</th><th>POST inbound</th></tr>
+    <tr><td>Load balancer</td><td>2 ms</td><td>2 ms</td><td>2 ms</td><td>2 ms</td></tr>
+    <tr><td>Service compute (parse, auth; DKIM for inbound)</td><td>2 ms</td><td>2 ms</td><td>2 ms</td><td>4 ms</td></tr>
+    <tr><td>Redis script</td><td>3 ms</td><td>2 ms (miss)</td><td>3 ms</td><td>2 ms (DNS cache miss)</td></tr>
+    <tr><td>NoSQL quorum read / write (cross-AZ)</td><td>&ndash;</td><td>10 ms + 2 ms refill</td><td>8 ms</td><td>&ndash;</td></tr>
+    <tr><td>Kafka produce, acks=all (cross-AZ)</td><td>&ndash;</td><td>&ndash;</td><td>&ndash;</td><td>12 ms</td></tr>
+    <tr><td>Queueing / GC margin</td><td>10 ms</td><td>10 ms</td><td>10 ms</td><td>10 ms</td></tr>
+    <tr><td><b>Total p99</b></td><td><b>17 ms</b></td><td><b>28 ms</b></td><td><b>25 ms</b></td><td><b>30 ms</b></td></tr>
+    <tr><td>Target</td><td colspan="4">&le; 55 ms in cases 2&ndash;7 (110 ms in case 1): met on every path</td></tr>
+  </table></div>
+  <p><b>The attachment exception.</b> An inbound message with a part over 1 MB adds an object-store PUT (~40 ms p99, assumed), so ~70 ms. That is ~1% of inbound (45/s, assumed), which is 45 &divide; 42,500 &asymp; 0.1% of all requests at baseline and 0.04% at peak, well inside the 1% of requests the p99 ignores.</p>
+  <p><b>Availability.</b> Read path in series (assumed component figures): load balancer 99.99% &times; Mailbox API fleet 99.99% &times; Redis with Cassandra fallback 99.99% &times; quorum NoSQL 99.99% &asymp; <b>99.96%</b>. Inbound: load balancer &times; Inbound API &times; Kafka (RF 3, min ISR 2) &asymp; 99.97%. Both &ge; 99.6%.</p>
+
+  <h3>f) Surviving each fault, and covering each FR</h3>
+  <h4>Wave 3: primary mailbox shard crash</h4>
+  <p>Wave 3 at baseline carries (35,000 + 7,500) &times; 20 s = 850,000 requests; 0.4% of that is <b>3,400 allowed failures</b>. We handle every reading of &ldquo;mailbox shard&rdquo;:</p>
+  <ol class="steps">
+    <li><b>A NoSQL node dies.</b> Every key it held still has 2 live replicas in the other AZs, so <code>LOCAL_QUORUM</code> reads and writes keep succeeding. Requests already in flight to the dead node would time out until gossip marks it down (~2 s): about 800 requests/s for 2 s = 1,600 failures (0.19%) if we did nothing. We do something: the driver uses <b>speculative execution</b> for idempotent statements (our upserts are), sending a second copy to another replica after 15 ms. Failures &asymp; 0; those requests take ~40 ms, still under 55.</li>
+    <li><b>Hints and repair.</b> Coordinators store <b>hinted handoffs</b> for the dead replica and replay them when it returns; a later repair fixes anything missed. Nothing acknowledged is lost: each ack meant 2 replicas had it (RPO 0).</li>
+    <li><b>Delivery keeps going.</b> Workers write at quorum as usual. If write latency climbs, they reduce concurrency automatically; Kafka simply holds more for a few seconds. Accepted mail is never at risk because offsets are committed only after the quorum write.</li>
+    <li><b>If the crashed &ldquo;shard&rdquo; is a Redis primary.</b> The Mailbox API sees connection errors and falls back to Cassandra in the same request (28 ms path); a circuit breaker stops it trying the dead node. Redis promotes the replica in seconds; because Redis replication is asynchronous, the replica may miss the last few updates, so the API bumps that shard&rsquo;s epoch in etcd and old keys become misses, refilled from quorum reads. Extra NoSQL load: 35,000 &divide; 3 = 11,700 reads/s &times; 2 replicas = 23,400/s across 6 nodes, ~3,900 each: absorbed.</li>
+    <li><b>If it is a Kafka broker.</b> Partition leadership moves to an in-sync replica in a few seconds; the idempotent producer retries; requests in that window are slow, not failed. ~1,500/s &times; 2 s = 3,000 slow requests = 0.35% of the wave, under the 1% that p99 ignores.</li>
+  </ol>
+  <div class="tbl"><table>
+    <tr><th>Other fault</th><th>What happens</th></tr>
+    <tr><td>Wave 2 blast (burst skew)</td><td>Reads: 95% Redis hits, 304s for unchanged inboxes, single-flight on misses. Writes: queue absorbs, priority mail first, bulk drains in ~80 s</td></tr>
+    <tr><td>Hot shared mailbox</td><td>Its label partitions are salted over 8 partitions; its first page is cached; its Kafka partition is busy but other mailboxes on that partition are delayed only by seconds</td></tr>
+    <tr><td>AZ lost</td><td>NoSQL keeps 2 of 3 replicas (still a quorum); Kafka keeps 2 of 3 (min ISR met); 6 of 9 Mailbox API nodes give 90,000 req/s, enough for baseline with large headroom</td></tr>
+    <tr><td>Object store slow</td><td>Only the ~1% of inbound with big attachments slows; workers buffer bodies until packs can be written</td></tr>
+    <tr><td>SMTP retry of an accepted message</td><td><code>msgid_to_thread</code> already holds its RFC Message-ID: the worker drops the duplicate</td></tr>
+  </table></div>
+  <h4>FR mapping</h4>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>How it is satisfied</th></tr>
+    <tr><td>FR-1 <code>POST /v1/inbound/messages</code></td><td>Synchronous SPF/DKIM/DMARC (cached DNS); parts &gt; 1 MB PUT by SHA-256 to the Object Store; envelope + inline body to Kafka with <code>acks=all</code>; spam model and threading run asynchronously in delivery workers</td></tr>
+    <tr><td>FR-2 <code>GET .../threads</code></td><td>One Redis script returns 25 summaries + unread counts (~17 ms p99); 304 for unchanged state; quorum read of <code>threads_by_label</code> on miss (~28 ms); cursor pagination on <code>(last_ts, thread_id)</code></td></tr>
+    <tr><td>FR-3 <code>PATCH .../threads/{thread_id}</code></td><td>Quorum write to Cassandra, then an idempotent Lua script updates the summary and unread counters before the reply: read-after-write; epoch bump after cache failover; reconciler as a safety net</td></tr>
+    <tr><td>FR-4 RPO = 0 after 250 OK</td><td>250 only after Kafka has the message on 2+ brokers; offsets committed only after quorum writes; RF 3 leaderless store survives a node crash with no failover gap; idempotent replays by <code>msg_id</code></td></tr>
+  </table></div>
+
+  <h3>g) Cost: under $6,200 a month, with HLD Arena&rsquo;s own price list</h3>
+  <p>HLD Arena computes cost deterministically from the boxes you draw: <b>Total = &Sigma;(component cost) + network egress</b>, using its published <a href="https://www.hldarena.com/rules">rules page</a> price schedule (Small / Medium / Large unit price per box, plus scaling formulas). Going over the cap is the verdict <code>MLE_OVER_BUDGET</code>. The only assumptions below are the <b>tier chosen for each box</b> and the <b>average RPS</b> used for egress; the formulas are Arena&rsquo;s.</p>
+  <div class="tbl"><table>
+    <tr><th>Box</th><th>Tier and count (tier = our assumption)</th><th>Arena formula</th><th>Monthly</th></tr>
+    <tr><td>Client &times; 2</td><td>external</td><td>free</td><td>$0</td></tr>
+    <tr><td>DNS</td><td>Small, 1 anycast node</td><td>$25 flat</td><td>$25</td></tr>
+    <tr><td>Load Balancer</td><td>Medium &times; 2</td><td>$80 &times; 2</td><td>$160</td></tr>
+    <tr><td>Service: Inbound API</td><td>Medium &times; 6</td><td>$95 &times; 6</td><td>$570</td></tr>
+    <tr><td>Service: Mailbox API</td><td>Medium &times; 9</td><td>$95 &times; 9</td><td>$855</td></tr>
+    <tr><td>Service: Delivery workers</td><td>Small &times; 6</td><td>$45 &times; 6</td><td>$270</td></tr>
+    <tr><td>Queue / Stream</td><td>Medium, 3 brokers, 24 partitions, 2 replicas (RF 3)</td><td>$135 &times; max(3, &lceil;24/8&rceil; = 3) &times; (1 + min(2, 2))</td><td>$1,215</td></tr>
+    <tr><td>Cache</td><td>Medium &times; 3 nodes of 13 GB (39 GB), 1 replica each</td><td>($145 &times; 3 + (39 &minus; 8&times;3) GB &times; $3) &times; (1 + 1) = (435 + 45) &times; 2</td><td>$960</td></tr>
+    <tr><td>NoSQL / KV</td><td>Medium, 2 shards &times; (1 + 2 replicas) = 6 nodes</td><td>$210 &times; 2 &times; 3 &times; 1</td><td>$1,260</td></tr>
+    <tr><td>Object Store</td><td>Small &times; 1 (45 PUT/s plus segment packs)</td><td>$35 &times; 1</td><td>$35</td></tr>
+    <tr><td>Lock / Consensus</td><td>Small &times; 3</td><td>$55 &times; 3</td><td>$165</td></tr>
+    <tr><td>Subtotal</td><td></td><td></td><td>$5,515</td></tr>
+    <tr><td>Multi-AZ</td><td>boxes with redundancy 1.05&times;; the single Object Store instance counts as standalone Multi-AZ 1.30&times;; DNS counted single-AZ (assumed)</td><td>($5,515 &minus; $25 &minus; $35) &times; 1.05 + $35 &times; 1.30 + $25</td><td>$5,798</td></tr>
+    <tr><td>Egress</td><td>average goodput 42,500 RPS (assumed = the baseline; waves 2&ndash;3 are short), no CDN</td><td>4.25 &times; $55 per 10K RPS</td><td>$234</td></tr>
+    <tr><td><b>Total</b></td><td></td><td></td><td><b>$6,032</b> (headroom $168)</td></tr>
+  </table></div>
+  <ul>
+    <li><b>Partitions cost money here.</b> The queue formula bills <code>max(instances, &lceil;partitions/8&rceil;)</code>. With 48 partitions per topic (96 in total) the queue alone would be $135 &times; 12 &times; 3 = $4,860 and the design would fail the budget. 12 partitions per topic (24 in total) still give 4 partitions per delivery worker, which is all the parallelism we need.</li>
+    <li><b>Replicas are not optional.</b> Cutting the NoSQL store to 0 replicas would save $840 but turn the wave-3 crash into lost writes (FR-4) and an <code>AVAILABILITY_BREACH</code>; cutting the cache replica saves $480 but makes every Redis failure a full miss storm.</li>
+    <li><b>Levers if the cap were tighter</b> (Arena price list): auto-scale the Mailbox API from 6 nodes (+25% burst pool: $95 &times; 6 &times; 1.25 = $713 instead of $855, and 7.5 nodes of capacity = 112,500 req/s at peak); a Small queue tier ($540 instead of $1,215) if its throughput covers 144 MB/s; or an on-demand KV store (0.55&times; unit: $693 instead of $1,260), at the price of less predictable capacity during the crash wave.</li>
+    <li><b>Why no API Gateway or CDN:</b> path routing on the load balancer gives the bulkhead; a Medium gateway pair would add $115 &times; 2 &times; 1.05 &asymp; $242. An Edge CDN would cut egress to $32 per 10K RPS but adds at least $75 and cannot cache private inboxes.</li>
+    <li><b>Real-cloud note (outside the Arena formula):</b> on an actual cloud bill, response size drives egress, so the 304 replies matter a lot (a full 1.5 KB page on every read would be ~138 TB a month); object-store PUT requests and cross-AZ replication traffic are billed too.</li>
+  </ul>
+
+  <h3>h) Design write-up (ready to paste)</h3>
+  <pre><code>### Architecture
+Client (SMTP edge servers call FR-1; web and phone apps call FR-2 and FR-3 with an
+If-None-Match state tag) -&gt; DNS (small, 1 anycast node) -&gt; Load Balancer (medium x2,
+L7 across 3 AZs, path routing keeps inbound and inbox traffic in separate fleets).
+Service "Inbound API" (medium x6) checks SPF/DKIM/DMARC with a DNS cache, assigns
+msg_id, PUTs MIME parts over 1 MB by SHA-256 to the Object Store (small x1), and
+produces the envelope to Queue / Stream (Kafka, medium, 3 brokers, RF 3 = 2 replicas,
+min.insync.replicas=2, acks=all, 6 h retention; topics inbound-priority and inbound-bulk,
+12 partitions each, key mailbox_id). Service "Delivery workers" (small x6) consume
+priority first, run the spam model and jwz threading, write NoSQL / KV (Cassandra-
+compatible, medium, 2 shards x (1 + 2 replicas) = 6 nodes, one replica per AZ,
+LOCAL_QUORUM, partition key mailbox_id, salted for huge shared mailboxes), update the
+Cache (Redis, medium, 3 nodes x 13 GB + 1 replica each, keys hash-tagged per mailbox)
+with an idempotent Lua script, pack bodies into Object Store segments, and commit Kafka
+offsets last. Service "Mailbox API" (medium x9) serves FR-2 and FR-3. Lock / Consensus
+(etcd, small x3) holds the cache epoch of each Redis shard. No CDN (private data), no
+API Gateway (saves cost), no SQL DB.
+
+### FR-1 POST /v1/inbound/messages
+Validate SPF/DKIM/DMARC synchronously (550 on DMARC reject). Offload large MIME parts
+to the Object Store (content-addressed, put-if-absent). Produce envelope + inline body
+to Kafka with acks=all; spam classification and threading run async in workers.
+
+### FR-2 GET /v1/mailboxes/{mailbox_id}/threads
+One Redis Lua call returns top-25 thread summaries + unread counts (~17 ms p99); 304 when
+unchanged; on miss, LOCAL_QUORUM read of threads_by_label (~28 ms) with single-flight
+refill. Cursor pagination on (last_ts, thread_id).
+
+### FR-3 PATCH /v1/mailboxes/{mailbox_id}/threads/{thread_id}
+LOCAL_QUORUM write of flags/labels, then idempotent Lua script updates the cached summary
+and unread counters before replying =&gt; read-after-write (quorum overlap on misses).
+Redis failover bumps the shard epoch so possibly stale keys are refilled.
+
+### FR-4 RPO = 0 after 250 OK on a mailbox shard crash
+250 only after Kafka acks on 2+ brokers. Offsets committed only after quorum writes.
+Leaderless RF 3 store: one node down still leaves a quorum (no failover gap);
+speculative retries for idempotent statements; hinted handoff + repair. Replays are
+idempotent by msg_id and RFC Message-ID.
+
+### Sizing
+Baseline 35k R / 7.5k W (4.5k inbound + 3k PATCH assumed): Mailbox API 2.5 of 9 nodes,
+Inbound 0.75 of 6, workers 3.75 of 6, NoSQL 53% per node, Redis 28% per shard.
+Peak 90k R / 21k W: Mailbox API 69%, Inbound 50%, NoSQL 73% with delivery capped at
+7.2k/s; backlog 216k drains in ~80 s, priority mail first.
+
+### Latency and availability
+p99: GET hit 17 ms, GET miss 28 ms, PATCH 25 ms, inbound 30 ms (SLO 55 ms).
+Availability ~99.96% read path, ~99.97% inbound (target 99.6%).
+
+### Cost (HLD Arena price list)
+DNS small 25; LB medium x2 160; Inbound API medium x6 570; Mailbox API medium x9 855;
+workers small x6 270; queue medium 135 x max(3, ceil(24/8)) x 3 = 1,215; cache medium
+(145 x 3 + 15 GB x $3) x 2 = 960; NoSQL medium 210 x 2 shards x 3 = 1,260; object store
+small 35; lock small x3 165. Subtotal 5,515; Multi-AZ 1.05x (object store 1.30x
+standalone) =&gt; 5,798; egress 4.25 x $55 = 234 (42.5k avg RPS). Total ~$6,032/month, under the $6,200 cap.</code></pre>
+</section>
+
+
+<section class="chapter" id="email-service--ch17" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">17</div><div class="ch-label">Interview</div><h2>Interview playbook</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>A 45-minute plan</li><li>What to draw first</li><li>Twelve follow-ups with model answers, including all six from the handbook</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/gmail-scale-email/#follow-up-questions">Read · HLD 8.44 Follow-up Questions</a></div>
+  <div class="tbl"><table>
+    <tr><th>Minutes</th><th>What you do</th><th>What you say or draw</th></tr>
+    <tr><td>0&ndash;5</td><td>Clarify</td><td>Trust model (can the server read mail?), search scope, protocols, spam before or after delivery, attachment limit, threading</td></tr>
+    <tr><td>5&ndash;10</td><td>Estimate</td><td>3.5 M msg/s peak, 175 GB/s, ~15 EB (85% attachments, 36% dedup), 208 K avg / 5 M peak searches/s, 50 : 1 reads</td></tr>
+    <tr><td>10&ndash;15</td><td>API + data</td><td>SMTP outside; send/list/search/PATCH labels/upload inside; row key <code>user_id | inverted_ts | message_id</code></td></tr>
+    <tr><td>15&ndash;25</td><td>Architecture</td><td>Edge &rarr; auth &rarr; cascade &rarr; router &rarr; mailbox; delivery log &rarr; indexer, push, legal hold; 250 OK only after durable write</td></tr>
+    <tr><td>25&ndash;38</td><td>Deep dives (pick 2&ndash;3)</td><td>Spam cascade with numbers; per-user search shards; jwz threading; SHA-256 dedup with magic numbers</td></tr>
+    <tr><td>38&ndash;45</td><td>Trade-offs and failures</td><td>Trust model; quota outage lesson; circuit breakers; 10&times;/100&times; bottlenecks</td></tr>
+  </table></div>
+  <div class="note interview"><span class="k">What to draw first</span><p>A horizontal pipeline across the top: Peer MTA &rarr; SMTP edge &rarr; SPF/DKIM/DMARC &rarr; spam cascade &rarr; delivery router &rarr; mailbox store. Write &ldquo;250 OK here&rdquo; after the mailbox write. Then a second line below for the delivery log with three consumers (indexer, push, legal hold), and the client on the right reading the mailbox and its own search shard. Say the summary sentence: &ldquo;email is a storage problem wearing a messaging costume.&rdquo;</p></div>
+  <h3>Follow-up questions</h3>
+  <details class="q"><summary>1. How does Smart Compose work without leaking other users&rsquo; mail?</summary><div><p>Training uses aggregated, anonymized data with differential privacy. Inference runs server-side on the current user&rsquo;s draft only. The published model is a hybrid bag-of-words + RNN language model targeting ~100 ms per keystroke.</p></div></details>
+  <details class="q"><summary>2. A user deletes a message under legal hold. What happens?</summary><div><p>A compliance consumer on the delivery log has already copied it into an immutable hold store. The user&rsquo;s delete removes it from the mailbox only. Policies and retention windows are set per organisation by the admin.</p></div></details>
+  <details class="q"><summary>3. What changes with zero-access encryption (the Proton model)?</summary><div><p>No server-side search: the client downloads, decrypts and re-encrypts messages under a per-session AES-GCM key in IndexedDB, and searches locally. Slower, no attachment search, and no server-side AI features such as Smart Compose. Spam filtering relies on metadata and sender reputation.</p></div></details>
+  <details class="q"><summary>4. How do you prevent backscatter from joe-jobs?</summary><div><p>Senders publish DMARC <code>p=reject</code> so forgeries are refused. As a receiver, reject during the SMTP session instead of accepting and bouncing, and never send a bounce (DSN/NDR) to an envelope sender that failed authentication.</p></div></details>
+  <details class="q"><summary>5. Design one-click unsubscribe (RFC 8058).</summary><div><p>Bulk senders include <code>List-Unsubscribe</code> and <code>List-Unsubscribe-Post</code>. We render a button and send an HTTP POST, never GET, so scanners and previewers that follow links cannot unsubscribe users by accident. Required by Google for bulk senders since 2024.</p></div></details>
+  <details class="q"><summary>6. How does MTA-STS stop STARTTLS stripping?</summary><div><p>The receiving domain publishes an HTTPS-hosted policy (RFC 8461) requiring TLS with a trusted certificate. Compliant senders refuse to fall back to clear text, so an attacker cannot delete the STARTTLS offer. TLS-RPT (RFC 8460) reports failures to operators.</p></div></details>
+  <details class="q"><summary>7. One message is sent to 10 million of our users. What does the write path do?</summary><div><p>Classify once (the content is identical). Store the attachment once by hash with a reference count of 10 M. Then fan out 10 M small mailbox row writes through the delivery log, partitioned by user, at a controlled rate; bulk mail can be a few minutes late without anyone noticing. Never block the SMTP session on 10 M writes: accept into a durable queue first.</p></div></details>
+  <details class="q"><summary>8. Why a wide-column store and not PostgreSQL for messages?</summary><div><p>The access pattern is &ldquo;newest N rows for one user&rdquo; over petabytes with a huge write rate. A sorted wide-column store serves that with one range scan per user and splits ranges across thousands of servers automatically, with tiered storage built in. PostgreSQL is still used for the small, transactional thread table.</p></div></details>
+  <details class="q"><summary>9. How do unread counts stay correct?</summary><div><p>Keep them as derived counters updated in the same step as the flag (an atomic script that only changes the count when the flag actually flips), and recompute from the source of truth periodically. Never increment blindly on retries. See the Lua script in <a href="#email-service--ch16">chapter 16</a>.</p></div></details>
+  <details class="q"><summary>10. How does mail send reliably to other providers?</summary><div><p>The send API writes the message to a durable outbound queue (idempotency key), signs it with DKIM, looks up the recipient&rsquo;s MX, and delivers over STARTTLS (honouring their MTA-STS). On 4xx it retries with exponential backoff for up to several days; on 5xx it bounces to the user. Separate IP pools for bulk and personal mail protect reputation.</p></div></details>
+  <details class="q"><summary>11. How do you honour a GDPR erasure request with deduplicated attachments?</summary><div><p>Delete the user&rsquo;s mailbox rows and index shard; decrement each attachment&rsquo;s reference count; physically delete a blob only when it reaches zero (with the magic-number check). Blobs still referenced by other users remain, because they are those users&rsquo; mail too.</p></div></details>
+  <details class="q"><summary>12. The spam model starts flagging a big bank&rsquo;s statements as spam. What do you do?</summary><div><p>Roll back to the previous model (kept hot for exactly this), using the canary metrics that caught the jump in spam rate for authenticated senders. Then add an allow signal for DMARC-aligned senders with good reputation so a model regression cannot override strong authentication on its own, and release &ldquo;Not spam&rdquo; corrections to affected users.</p></div></details>
+</section>
+
+
+<section class="chapter" id="email-service--timeline" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">A</div><div class="ch-label">Appendix</div><h2>Sources, part by part</h2></div>
+  <p>Every source used for this page, section by section, with where each part is covered. This lesson has no videos.</p>
+  <div class="vtools"><span>1 case study · 1 practice problem · 0 videos</span></div>
+  <div class="vids">
+  <details class="vdet" style="--hue:var(--c9)">
+    <summary><span class="vnum">1</span><span class="vtitle"><b>8.44 Design an Email Service at Gmail Scale (1.8B Users, 300B Messages/Day)</b><small>HLD Handbook · case study · CC BY-SA 4.0 · reading</small></span></summary>
+    <div class="vbody">
+      <p>A global email service for 1.8 billion users: SMTP ingress with SPF/DKIM/DMARC, a cost-ordered spam cascade, a Bigtable-style mailbox keyed by user and inverted time, per-user search shards, RFC 5322 / jwz threading, content-addressed attachment dedup and tiered storage, with Gmail, Exchange Online and two Google outages as real-world material.</p>
+      <p class="vk">Key takeaways</p>
+      <ul><li>Email is a storage problem wearing a messaging costume</li><li>Spam filtering is a cascade ordered by cost</li><li>Per-user search shards: privacy, isolation, tail latency</li><li>Dedup is essential at exabyte scale; guard deletes</li><li>The trust model is a product decision</li></ul>
+      <div class="tbl"><table><tr><th>Section</th><th>What it covers</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/gmail-scale-email/#learning-objectives">Learning Objectives</a></td><td>Ingress + cascade, per-user search, jwz, tiering + dedup, trust models, capacity</td><td><a href="#email-service--ch1">Ch 1</a>&ndash;<a href="#email-service--ch14">14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/gmail-scale-email/#intuition">Intuition</a></td><td>Adversarial flood, storage cliff, search expectation</td><td><a href="#email-service--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/gmail-scale-email/#clarifying-questions">Clarifying Questions</a></td><td>Trust model, attachment search, protocols, spam SLA, 25 MB limit, threading</td><td><a href="#email-service--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/gmail-scale-email/#functional-requirements">Functional / Non-Functional Requirements</a></td><td>Six FRs; 3.5 M msg/s, 5 M QPS, 200 ms / 2 s, 99.99/99.9%, 11 nines, 15 EB</td><td><a href="#email-service--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/gmail-scale-email/#capacity-estimation">Capacity Estimation</a></td><td>Nine-row table; 50 : 1 reads; spam ratio; hot/warm/cold</td><td><a href="#email-service--ch4">Ch 4</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/gmail-scale-email/#api-design">API Design</a></td><td>send (idempotent), list, search, PATCH labels, upload</td><td><a href="#email-service--ch5">Ch 5</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/gmail-scale-email/#data-model">Data Model</a></td><td>Row key, attachment store, threads table, search index, ER diagram</td><td><a href="#email-service--ch6">Ch 6</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/gmail-scale-email/#high-level-architecture">High-Level Architecture</a></td><td>Diagram; write, read and async paths</td><td><a href="#email-service--ch7">Ch 7</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/gmail-scale-email/#spam-classifier-cascade">Spam classifier cascade</a></td><td>Five stages, 2024&ndash;2025 sender rules, TensorFlow, Safe Links, feedback; cascade diagram</td><td><a href="#email-service--ch8">Ch 8</a>, <a href="#email-service--ch9">Ch 9</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/gmail-scale-email/#per-user-sharded-search-index">Per-user sharded search index</a></td><td>Three wins, index structure, async indexing, Proton, scale</td><td><a href="#email-service--ch10">Ch 10</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/gmail-scale-email/#threading-with-the-jwz-algorithm">Threading with the jwz algorithm</a></td><td>Headers, jwz, subject fallback, constraints; flow diagram</td><td><a href="#email-service--ch11">Ch 11</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/gmail-scale-email/#content-addressed-attachment-dedup">Content-addressed attachment dedup</a></td><td>SHA-256, ref counts, magic number, 50 &rarr; 32 PB, lifecycle</td><td><a href="#email-service--ch12">Ch 12</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/gmail-scale-email/#real-world-example">Real-World Example</a></td><td>Bigtable + Colossus, December 2020 outage, Exchange Online DAGs</td><td><a href="#email-service--ch13">Ch 13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/gmail-scale-email/#trade-offs">Trade-offs</a></td><td>Seven-row table; trust model as the meta-decision</td><td><a href="#email-service--ch15">Ch 15</a>, <a href="#email-service--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/gmail-scale-email/#scaling-and-failure-modes">Scaling and Failure Modes</a></td><td>10&times;/100&times;/1000&times;; quota bug; metadata overload</td><td><a href="#email-service--ch14">Ch 14</a>, <a href="#email-service--ch13">Ch 13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/gmail-scale-email/#common-pitfalls">Common Pitfalls</a></td><td>Six warnings</td><td><a href="#email-service--ch15">Ch 15</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/gmail-scale-email/#follow-up-questions">Follow-up Questions</a></td><td>Smart Compose, legal hold, Proton, backscatter, RFC 8058, MTA-STS</td><td><a href="#email-service--ch17">Ch 17</a>, <a href="#email-service--ch8">Ch 8</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/gmail-scale-email/#exercise">Exercise</a></td><td>Dedup reference-count consistency</td><td><a href="#email-service--ch12">Ch 12</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/gmail-scale-email/#key-takeaways">Key Takeaways</a></td><td>Six takeaways</td><td><a href="#email-service--ch15">Ch 15</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/gmail-scale-email/#flashcards">Flashcards</a></td><td>Ten flashcards</td><td><a href="#email-service--quiz">Appendix C</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/gmail-scale-email/#further-reading">Further Reading / References</a></td><td>Primary sources</td><td><a href="#email-service--refs">Appendix D</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+  <details class="vdet" style="--hue:var(--c4)">
+    <summary><span class="vnum">2</span><span class="vtitle"><b>HLD-248 Scalable Email Inbound Queue, Spam Filter &amp; Thread Inbox</b><small>HLD Arena · Medium · Messaging &amp; Queues · 1,000 points · practice problem</small></span></summary>
+    <div class="vbody">
+      <p>Design a Gmail/Fastmail-style inbound reception and mailbox storage pipeline that separates MIME blobs from per-user thread metadata, runs spam/DKIM classification asynchronously, and serves instant inbox views. Solved in <a href="#email-service--ch16">chapter 16</a> with our own design (not the paid editorial).</p>
+      <p class="vk">Spec items</p>
+      <div class="tbl"><table><tr><th>Item</th><th>Content</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/distributed-email-inbox-delivery">Summary</a></td><td>Inbound queue, spam filter, thread inbox; blob/metadata separation</td><td><a href="#email-service--ch16">Ch 16 a</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/distributed-email-inbox-delivery">Consistency</a></td><td>Read-after-write on flags; durable queued delivery</td><td><a href="#email-service--ch16">Ch 16 c, f</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/distributed-email-inbox-delivery">Companies</a></td><td>Google</td><td><a href="#email-service--ch16">Ch 16 a</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/distributed-email-inbox-delivery">FR-1 to FR-4</a></td><td>Inbound POST, thread list GET, flag PATCH, RPO 0 after 250 OK</td><td><a href="#email-service--ch16">Ch 16 c, f</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/distributed-email-inbox-delivery">Sample cases 1&ndash;3</a></td><td>Smoke 2,000 R / 400 W (p99 110 ms); baseline 35,000 R / 7,500 W (p99 55 ms); budget gate &le; $6,200/month; all &ge; 99.6%</td><td><a href="#email-service--ch16">Ch 16 b, d, e, g</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/distributed-email-inbox-delivery">Scale, SLO, budget</a></td><td>35k/7.5k steady, 90k/21k wave, 30 GB working set, durability gate, p99 55 ms, $6,200</td><td><a href="#email-service--ch16">Ch 16 a, d, g</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/distributed-email-inbox-delivery">Waves and hidden cases 4&ndash;7</a></td><td>Workday sync, 111k marketing blast, primary mailbox shard crash</td><td><a href="#email-service--ch16">Ch 16 b, d, f</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/distributed-email-inbox-delivery">Hints</a></td><td>Cache/autoscale instead of static peak; invalidate or write-through; salted mailbox_id with Multi-AZ replicas</td><td><a href="#email-service--ch16">Ch 16 c, d</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/distributed-email-inbox-delivery">Related</a></td><td>HLD-221, HLD-216, HLD-236</td><td><a href="#email-service--ch16">Ch 16 a</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/rules">Rules page</a></td><td>60/40 rubric (A1&ndash;A5, B1&ndash;B5), verdict codes, hint penalty, cost formula</td><td><a href="#email-service--ch16">Ch 16 b, g</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+  </div>
+</section>
+
+
+<section class="chapter" id="email-service--words" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">B</div><div class="ch-label">Appendix</div><h2>Word list</h2></div>
+  <dl class="glossary">
+    <dt>250 OK</dt><dd>SMTP &ldquo;accepted&rdquo;: responsibility passes to the receiver.</dd>
+    <dt>Backscatter</dt><dd>Bounces sent to a forged sender address.</dd>
+    <dt>Bigtable</dt><dd>Google&rsquo;s sorted, distributed wide-column store (OSDI 2006).</dd>
+    <dt>Bulkhead</dt><dd>Separate resources for separate traffic so one flood cannot sink the rest.</dd>
+    <dt>Cascade</dt><dd>A chain of filters ordered by cost; each can decide and stop.</dd>
+    <dt>Circuit breaker</dt><dd>Stops calls to a failing dependency for a while and uses a fallback.</dd>
+    <dt>Colossus</dt><dd>Google&rsquo;s distributed file system under Bigtable.</dd>
+    <dt>Content addressing</dt><dd>Naming data by the hash of its bytes.</dd>
+    <dt>DAG</dt><dd>Exchange Database Availability Group: replicated mailbox database copies.</dd>
+    <dt>DKIM</dt><dd>A domain&rsquo;s signature over headers and body, checked with a DNS public key.</dd>
+    <dt>DMARC</dt><dd>Domain policy tying SPF/DKIM to the From: domain and saying what to do on failure.</dd>
+    <dt>Envelope sender</dt><dd>The SMTP <code>MAIL FROM</code> address, used for SPF and bounces.</dd>
+    <dt>Hinted handoff</dt><dd>A coordinator keeps writes for a dead replica and replays them later.</dd>
+    <dt>IMAP / IDLE</dt><dd>Classic mail-reading protocol / its push-style wait command.</dd>
+    <dt>Inverted index</dt><dd>Word &rarr; list of messages containing it.</dd>
+    <dt>Inverted timestamp</dt><dd><code>MAX &minus; time</code>, so newest sorts first.</dd>
+    <dt>JMAP</dt><dd>JSON-over-HTTPS mail protocol with batched calls and back-references.</dd>
+    <dt>jwz threading</dt><dd>Zawinski&rsquo;s algorithm: References forest plus subject grouping for orphans.</dd>
+    <dt>Lagged copy</dt><dd>A replica kept deliberately days behind, to recover from logical corruption.</dd>
+    <dt>Legal hold</dt><dd>An immutable copy kept for compliance, unaffected by user deletes.</dd>
+    <dt>Magic number</dt><dd>Random value per reference whose sum must also reach zero before a blob is deleted.</dd>
+    <dt>MTA</dt><dd>Mail Transfer Agent: a server that sends or receives SMTP.</dd>
+    <dt>MTA-STS</dt><dd>Policy that forces TLS between mail servers (RFC 8461).</dd>
+    <dt>MX record</dt><dd>DNS entry naming a domain&rsquo;s mail servers.</dd>
+    <dt>Posting list</dt><dd>The sorted list of message IDs for one indexed term.</dd>
+    <dt>Quorum</dt><dd>A majority of replicas (2 of 3); reads and writes at quorum always overlap.</dd>
+    <dt>Reference count</dt><dd>How many messages point at a stored blob.</dd>
+    <dt>RPO</dt><dd>Recovery point objective: acknowledged data you may lose (here zero).</dd>
+    <dt>Safety Net / Shadow Redundancy</dt><dd>Exchange&rsquo;s post-delivery and in-transit safety copies.</dd>
+    <dt>Signed URL</dt><dd>A time-limited link to one private object.</dd>
+    <dt>Single-flight</dt><dd>Merging identical concurrent cache misses into one backend read.</dd>
+    <dt>SPF</dt><dd>DNS list of IPs allowed to send for a domain.</dd>
+    <dt>Speculative execution</dt><dd>Sending a duplicate request to another replica if the first is slow.</dd>
+    <dt>Tiered storage</dt><dd>Hot SSD, warm HDD, cold archive by age.</dd>
+    <dt>TLS-RPT</dt><dd>Daily reports of TLS failures between mail servers (RFC 8460).</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="email-service--quiz" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">C</div><div class="ch-label">Appendix</div><h2>Check yourself</h2></div>
+  <details class="q"><summary>Why is email at scale mainly a storage problem rather than a messaging problem?</summary><div><p>Attachments are 85% of mailbox storage, and 1.8 B users with 15 GB quotas put the total in the exabyte range (~15 EB). Inbound at 3.5 M msg/s scales horizontally; storage cost and tiering dominate the design.</p></div></details>
+  <details class="q"><summary>In what order do the spam cascade&rsquo;s stages run, and why that order?</summary><div><p>IP reputation, SPF/DKIM/DMARC, content ML, link and hash lookup, then user feedback. Ordered by cost, cheapest first: the cheap stages remove 90%+ of spam before the expensive model runs.</p></div></details>
+  <details class="q"><summary>Why per-user search shards instead of a global index?</summary><div><p>Privacy (a query bug cannot leak another user&rsquo;s data), quota isolation (one heavy user cannot slow others) and tail latency (p99 bounded by one user&rsquo;s worst segment).</p></div></details>
+  <details class="q"><summary>How does content-addressed attachment dedup work?</summary><div><p>Hash the file with SHA-256. If the hash exists, increment its reference count and reuse it; otherwise store it. The message stores only the hash. Deletes decrement; at zero (with guards) the blob is removed.</p></div></details>
+  <details class="q"><summary>What is the jwz algorithm&rsquo;s primary signal, and its fallback?</summary><div><p>Primary: RFC 5322 References and In-Reply-To headers. Fallback: normalized subject (strip Re:, Fwd:, list tags), limited to a shared participant and a 30-day window.</p></div></details>
+  <details class="q"><summary>Why does SPF break on forwarding while DKIM survives?</summary><div><p>SPF checks the connecting IP, which becomes the forwarder&rsquo;s. DKIM signs the content, which an unmodified forward leaves intact.</p></div></details>
+  <details class="q"><summary>What caused the December 2020 Gmail outage?</summary><div><p>An obsolete quota system reported the User ID service&rsquo;s usage as zero; after a grace period the quota was reduced, the Paxos leader could not write, and authentication returned 5xx for about 45 minutes.</p></div></details>
+  <details class="q"><summary>How does JMAP improve on IMAP for phones?</summary><div><p>It batches many method calls into one HTTPS request with back-references and resyncs from a state string, instead of chains of commands over long-lived per-folder TCP connections that drain the battery.</p></div></details>
+  <details class="q"><summary>What does the cloud-trust model give, and what does zero-access give up?</summary><div><p>Cloud trust enables server-side search, Smart Compose and content spam ML. Zero access keeps the provider blind, so search is client-side (slower, no attachments) and server AI features are impossible.</p></div></details>
+  <details class="q"><summary>Explain Mail.Ru&rsquo;s magic-number technique.</summary><div><p>Each message-attachment reference adds a random number to the blob&rsquo;s sum; deleting subtracts it. When the count hits zero, delete only if the sum is also zero; otherwise quarantine and let a reconciler re-check later.</p></div></details>
+  <details class="q"><summary>Work it: one 5 MB PDF to 10 million users, with and without dedup.</summary><div><p>Without: 5 MB &times; 10,000,000 = 50,000,000 MB = 50 TB. With: 5 MB plus 10 M small references.</p></div></details>
+  <details class="q"><summary>In HLD-248, why does a mailbox-shard crash not lose accepted mail?</summary><div><p>The 250 is sent only after Kafka has the message on at least two brokers (<code>acks=all</code>, min ISR 2), and workers commit offsets only after quorum writes to the NoSQL store. The store itself keeps 2 of 3 replicas when a node dies.</p></div></details>
+  <details class="q"><summary>In HLD-248, how big is the wave-2 backlog and how long does it take to clear?</summary><div><p>(18,000 &minus; 7,200) &times; 20 s = 216,000 messages; with 2,700/s spare afterwards it clears in 80 s. Priority mail is drained first, so only newsletters are late.</p></div></details>
+  <details class="q"><summary>In HLD-248, how is read-after-write kept for &ldquo;mark as read&rdquo;?</summary><div><p>The PATCH writes at quorum, then an atomic Lua script updates the cached summary and counters before replying. Reads hit the updated cache, or on a miss read at quorum, which overlaps the write. After a Redis failover the epoch is bumped so possibly stale keys are refilled.</p></div></details>
+</section>
+
+
+<section class="chapter" id="email-service--refs" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">D</div><div class="ch-label">Appendix</div><h2>References</h2></div>
+  <ol class="refs">
+    <li><a href="https://hld.handbook.academy/curriculum/case-studies/gmail-scale-email/">8.44 Design an Email Service at Gmail Scale</a><small>HLD Handbook · case study (CC BY-SA 4.0) · source of chapters 1&ndash;15, 17</small></li>
+    <li><a href="https://www.hldarena.com/problems/distributed-email-inbox-delivery">HLD-248 Scalable Email Inbound Queue, Spam Filter &amp; Thread Inbox</a><small>HLD Arena · practice problem · chapter 16</small></li>
+    <li><a href="https://www.hldarena.com/rules">Evaluation Rules, Marks Distribution &amp; Costing Price</a><small>HLD Arena rules page · rubric, verdicts and the cost formula used in chapter 16</small></li>
+    <li><a href="https://research.google/pubs/bigtable-a-distributed-storage-system-for-structured-data/">Bigtable: A Distributed Storage System for Structured Data</a><small>Chang et al., OSDI 2006 · cited by the handbook</small></li>
+    <li><a href="https://cloud.google.com/blog/products/storage-data-transfer/a-peek-behind-colossus-googles-file-system">A peek behind Colossus, Google&rsquo;s file system</a><small>Google Cloud Blog, 2021 · cited by the handbook</small></li>
+    <li><a href="https://cloud.google.com/blog/products/databases/introducing-bigtable-tiered-storage">Introducing Bigtable tiered storage</a><small>Google Cloud Blog, 2025 · cited by the handbook</small></li>
+    <li><a href="http://highscalability.com/blog/2017/1/2/efficient-storage-how-we-went-down-from-50-pb-to-32-pb.html">Efficient storage: how we went down from 50 PB to 32 PB</a><small>Mail.Ru via High Scalability, 2017 · cited by the handbook</small></li>
+    <li><a href="https://workspace.google.com/blog/product-announcements/ridding-gmail-of-100-million-more-spam-messages-with-tensorflow">Ridding Gmail of 100 million more spam messages with TensorFlow</a><small>Google Workspace Blog, 2019 · cited by the handbook</small></li>
+    <li><a href="https://www.theverge.com/2019/2/6/18213453/gmail-tensorflow-machine-learning-spam-100-million">Gmail is now blocking 100 million extra spam messages every day with AI</a><small>The Verge, 2019 · cited by the handbook</small></li>
+    <li><a href="https://support.google.com/a/answer/81126">Email sender guidelines</a><small>Google Workspace Admin Help · cited by the handbook</small></li>
+    <li><a href="https://techcommunity.microsoft.com/blog/microsoftdefenderforoffice365blog/strengthening-email-ecosystem-outlook%E2%80%99s-new-requirements-for-high%E2%80%90volume-senders/4399730">Outlook&rsquo;s new requirements for high-volume senders</a><small>Microsoft, 2025 · cited by the handbook</small></li>
+    <li><a href="https://support.google.com/a/answer/14668346">Postmaster Tools dashboards</a><small>Google · cited by the handbook</small></li>
+    <li><a href="https://learn.microsoft.com/microsoft-365/security/office-365-security/safe-links-about">Safe Links overview</a><small>Microsoft Defender for Office 365 · cited by the handbook</small></li>
+    <li><a href="https://proton.me/blog/engineering-message-content-search">Behind the scenes of Proton Mail&rsquo;s message content search</a><small>Proton, 2022 · cited by the handbook</small></li>
+    <li><a href="https://web.archive.org/web/20260906130932/https://www.jwz.org/doc/threading.html">message threading (jwz algorithm)</a><small>Jamie Zawinski · cited by the handbook</small></li>
+    <li><a href="https://developer.nylas.com/docs/v3/agent-accounts/email-threading/">Email threading for agents</a><small>Nylas Developer Docs · cited by the handbook</small></li>
+    <li><a href="https://www.rfc-editor.org/rfc/rfc5322">RFC 5322 Internet Message Format</a><small>IETF · cited by the handbook</small></li>
+    <li><a href="https://www.rfc-editor.org/rfc/rfc2177">RFC 2177 IMAP4 IDLE</a><small>IETF · cited by the handbook</small></li>
+    <li><a href="https://www.rfc-editor.org/rfc/rfc8620">RFC 8620 JMAP</a><small>IETF · cited by the handbook</small></li>
+    <li><a href="https://www.fastmail.com/blog/jmap-new-email-open-standard/">We&rsquo;re making email more modern with JMAP</a><small>Fastmail, 2019 · cited by the handbook</small></li>
+    <li><a href="https://www.rfc-editor.org/rfc/rfc8058">RFC 8058 One-Click unsubscribe</a><small>IETF · cited by the handbook</small></li>
+    <li><a href="https://www.rfc-editor.org/rfc/rfc8461">RFC 8461 MTA-STS</a><small>IETF · cited by the handbook</small></li>
+    <li><a href="https://www.rfc-editor.org/rfc/rfc8460">RFC 8460 SMTP TLS Reporting</a><small>IETF · cited by the handbook</small></li>
+    <li><a href="https://research.google/blog/smart-compose-using-neural-networks-to-help-write-emails/">Smart Compose: Using Neural Networks to Help Write Emails</a><small>Google Research, 2018 · cited by the handbook</small></li>
+    <li><a href="https://www.theregister.com/2020/12/21/gmail_outage_cause/">Gmail December 2020 outage cause</a><small>The Register, 2020 · cited by the handbook</small></li>
+    <li><a href="https://www.theregister.com/2020/08/25/gmail_outage_root_cause/">Metadata overload crashed Gmail and Drive (August 2020)</a><small>The Register, 2020 · cited by the handbook</small></li>
+    <li><a href="https://learn.microsoft.com/en-us/compliance/assurance/assurance-exchange-data-resiliency/">Exchange Online Data Resiliency</a><small>Microsoft · cited by the handbook</small></li>
+    <li><a href="https://learn.microsoft.com/en-us/exchange/high-availability/database-availability-groups/database-availability-groups">Database availability groups (Exchange)</a><small>Microsoft · cited by the handbook</small></li>
+    <li><a href="https://support.google.com/mail/answer/9312312">How your Google storage works</a><small>Google Support · cited by the handbook</small></li>
+    <li><a href="https://www.statista.com/statistics/432390/active-gmail-users/">Gmail active users worldwide</a><small>Statista, 2024 · cited by the handbook</small></li>
+    <li><a href="https://www.statista.com/statistics/456500/daily-number-of-e-mails-worldwide/">Daily number of e-mails worldwide</a><small>Radicati via Statista, 2024 · cited by the handbook</small></li>
+  </ol>
+</section>
+<p class="origin">Notes made from the HLD Handbook case study 8.44 (CC BY-SA 4.0) and the HLD Arena problem HLD-248, written for complete beginners. The HLD Arena solution is our own, not the official editorial. All credit for the original material goes to its authors.</p>
+</main>
+</html>

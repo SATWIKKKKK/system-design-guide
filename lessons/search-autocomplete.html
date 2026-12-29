@@ -1,0 +1,1293 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Design search autocomplete</title>
+<!-- Loaded into ../index.html. Adapted from https://coderraj07.github.io/system-design-notes/search/search-autocomplete.html by coderraj07, CC BY-SA 4.0 -->
+<main>
+
+
+<section class="chapter" id="search-autocomplete--ch1" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">01</div><div class="ch-label">The problem</div><h2>What autocomplete does, and why it is hard</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What a typeahead box does on every keystroke</li><li>Why the naive &ldquo;one database query per keystroke&rdquo; collapses</li><li>The one idea that unlocks the whole design: rank at build time, not at query time</li><li>The 100 ms budget and how it is split</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/search-autocomplete/#intuition">Read · HLD 8.9 Intuition</a></div>
+
+  <p><b>Autocomplete</b> (also called <b>typeahead</b> or <b>search suggestions</b>) is the dropdown under a search box. Every time you press a key, the page sends what you have typed so far, the <b>prefix</b>, to a server. The server answers with about ten likely full searches, best first. You pick one, or keep typing.</p>
+  <p>It looks small. It is not. Three things make it hard:</p>
+  <ul>
+    <li><b>It fires on every keystroke.</b> One search of five letters can cause five requests. The handbook estimates the suggestion service sees 5 to 10 times the traffic of search itself.</li>
+    <li><b>It must feel instant.</b> If suggestions arrive after you have typed two more letters, they are useless. The whole trip, from key press to the list on screen, has about <b>100 ms</b>. The backend gets <b>under 50 ms</b> of that.</li>
+    <li><b>It must stay fresh and clean.</b> When news breaks, people expect the new name to appear within minutes. And a suggestion is the company &ldquo;saying&rdquo; something: an offensive or defamatory suggestion is a legal problem.</li>
+  </ul>
+
+  <div class="story"><p>Picture a librarian who is asked for books on &ldquo;quant&hellip;&rdquo; and, before you finish the word, slides over a card with the ten most popular titles. She is not searching the catalogue live. Last night she sorted everything by popularity and wrote one card for every possible beginning of a title. Your request is just &ldquo;find the card&rdquo;. For today&rsquo;s surprise hit book, she keeps a small whiteboard labelled &ldquo;trending today&rdquo;, and she mixes it with the card before handing it over. The cards are our <b>prebuilt index</b>; the whiteboard is our <b>trending overlay</b>.</p></div>
+
+  <h3>Why the obvious design fails</h3>
+  <p>The first idea everyone has is a table of past searches and a query like this:</p>
+  <div class="term">
+    <p class="does"><span class="tag">Naive</span>Find the ten most frequent past searches that start with &ldquo;app&rdquo;.</p>
+    <div class="code"><pre><code>SELECT query FROM searches
+WHERE query LIKE 'app%'
+ORDER BY frequency DESC
+LIMIT 10;</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts"><dt>LIKE 'app%'</dt><dd>every row whose text starts with &ldquo;app&rdquo;: for short prefixes that is thousands or millions of rows</dd><dt>ORDER BY frequency</dt><dd>sorts all those rows on every request</dd></dl>
+    <p class="result">Fine for 10 users. At 500,000 requests per second, every request scans and sorts thousands of rows, and the database melts.</p>
+  </div>
+  <div class="note key"><span class="k">The one idea to remember</span><p>Move all the ranking to <b>build time</b>. Prepare, ahead of time, the top ten answers for every prefix. Then answering a request is just walking to the right spot and copying ten items out. No sorting while the user waits.</p></div>
+
+  <h3>Where the 100 ms goes</h3>
+  <p>The handbook gives two numbers: about 100 ms end to end, and under 50 ms for the backend. The rest is network both ways and the browser drawing the list. The split of the remaining 50 ms below is only an illustration.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 170" role="img" aria-label="A 100 millisecond bar split into network up, backend, network down and render">
+      <text x="20" y="24" class="d-th">ONE KEYSTROKE, KEY DOWN TO LIST ON SCREEN</text>
+      <rect x="20" y="40" width="128" height="46" rx="8" class="d-box"/><text x="84" y="60" text-anchor="middle" class="d-tb">Network up</text><text x="84" y="78" text-anchor="middle" class="d-ts">~20 ms (illustr.)</text>
+      <rect x="148" y="40" width="320" height="46" rx="8" class="d-soft"/><text x="308" y="60" text-anchor="middle" class="d-tb">Backend: CDN / LB / service</text><text x="308" y="78" text-anchor="middle" class="d-ts">under 50 ms (source)</text>
+      <rect x="468" y="40" width="128" height="46" rx="8" class="d-box"/><text x="532" y="60" text-anchor="middle" class="d-tb">Network down</text><text x="532" y="78" text-anchor="middle" class="d-ts">~20 ms (illustr.)</text>
+      <rect x="596" y="40" width="64" height="46" rx="8" class="d-box"/><text x="628" y="60" text-anchor="middle" class="d-tb">Draw</text><text x="628" y="78" text-anchor="middle" class="d-ts">~10</text>
+      <line x1="20" y1="108" x2="660" y2="108" class="d-line"/>
+      <line x1="20" y1="100" x2="20" y2="116" class="d-line"/><line x1="660" y1="100" x2="660" y2="116" class="d-line"/>
+      <text x="20" y="134" class="d-tm">0 ms</text><text x="660" y="134" text-anchor="end" class="d-tm">100 ms (source)</text>
+      <text x="340" y="156" text-anchor="middle" class="d-ts">A precomputed lookup takes well under 1 ms, so almost all of the backend budget is spare for merging and rescoring.</text>
+    </svg>
+    <figcaption>The 100 ms total and the 50 ms backend share come from the handbook. The other splits are illustrative.</figcaption>
+  </figure>
+  <div class="note interview"><span class="k">Interview angle</span><p>Open with: &ldquo;Autocomplete is extremely read-heavy and latency-critical, so I will precompute the top answers per prefix, serve them from memory and from a CDN, and keep freshness with a small streaming overlay.&rdquo; That one sentence shows you know where the design is going.</p></div>
+</section>
+
+
+<section class="chapter" id="search-autocomplete--ch2" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">02</div><div class="ch-label">Vocabulary</div><h2>Words you need first</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The handful of terms the rest of the lesson uses</li><li>Links to the foundations lessons for each building block</li></ul></div>
+  <p>Skim this list now and come back when a word feels fuzzy. Building blocks link to the foundations lessons.</p>
+  <dl class="glossary">
+    <dt>Prefix</dt><dd>The letters typed so far: &ldquo;l&rdquo;, &ldquo;le&rdquo;, &ldquo;leb&rdquo;.</dd>
+    <dt>Completion / suggestion</dt><dd>A full past search that starts with the prefix, such as &ldquo;lebron james&rdquo;.</dd>
+    <dt>Top-K</dt><dd>The K best items by score. Here K is usually 10 (sometimes 5 on mobile).</dd>
+    <dt>QPS / RPS</dt><dd>Queries (requests) per second. See <a href="#numbers-and-estimation">Numbers, latency and estimation</a>.</dd>
+    <dt>p50 / p99 latency</dt><dd>Half of requests are faster than p50; 99% are faster than p99. The p99 is what slow users feel. See <a href="#numbers-and-estimation">Numbers, latency and estimation</a>.</dd>
+    <dt>Trie</dt><dd>A tree where each step down is one letter. All words with the same beginning share the same path. Pronounced &ldquo;try&rdquo;.</dd>
+    <dt>Radix trie</dt><dd>A trie that squeezes chains of one-child nodes into a single node, to save memory.</dd>
+    <dt>FST</dt><dd>Finite-state transducer: a compact, read-only cousin of a trie that also shares common endings.</dd>
+    <dt>Cache</dt><dd>A fast copy of answers kept close to the reader. See <a href="#blocks-traffic">Building blocks 1: traffic and caching</a>.</dd>
+    <dt>CDN (edge cache)</dt><dd>Servers in many cities that keep copies of responses near users. See <a href="#blocks-traffic">Building blocks 1</a>.</dd>
+    <dt>Load balancer</dt><dd>Spreads requests across many identical servers. See <a href="#blocks-traffic">Building blocks 1</a>.</dd>
+    <dt>Sharding</dt><dd>Splitting data across machines, here by prefix range or by locale. See <a href="#blocks-data">Building blocks 2: storing data</a>.</dd>
+    <dt>Replication</dt><dd>Keeping copies of the same data on several machines. See <a href="#blocks-data">Building blocks 2</a>.</dd>
+    <dt>Eventual consistency</dt><dd>Readers may see slightly old data for a while; it catches up. See <a href="#blocks-data">Building blocks 2</a>.</dd>
+    <dt>Queue / stream (Kafka)</dt><dd>A durable log of events that many readers consume at their own pace. See <a href="#blocks-async">Building blocks 3: async, real-time and files</a>.</dd>
+    <dt>Stream processor (Flink)</dt><dd>A program that reads a stream continuously and computes counts per time window.</dd>
+    <dt>Batch job (Spark)</dt><dd>A program that processes a big pile of stored data in one go, here once a night.</dd>
+    <dt>Lambda architecture</dt><dd>A slow, complete batch layer plus a fast, partial streaming layer, merged at read time.</dd>
+    <dt>Locale</dt><dd>Language plus region, such as <code>en</code>, <code>de</code>, <code>ja</code>. Each locale gets its own index.</dd>
+    <dt>Debounce</dt><dd>The browser waits a short pause after the last keystroke before sending a request.</dd>
+    <dt>Rate limiting</dt><dd>Capping requests per user or IP. See <a href="#blocks-async">Building blocks 3</a> and <a href="#rate-limiter">Design a rate limiter</a>.</dd>
+    <dt>Autocomplete poisoning</dt><dd>Bots searching the same phrase over and over to push it into everyone&rsquo;s suggestions.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="search-autocomplete--ch3" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">03</div><div class="ch-label">Requirements</div><h2>What we must build (and what we will not)</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The six clarifying questions and the answers we assume</li><li>Functional and non-functional requirements from the handbook</li><li>The extra requirements of the HLD Arena version (an e-commerce catalogue)</li><li>What is out of scope</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/search-autocomplete/#requirements">Read · HLD 8.9 Requirements</a></div>
+
+  <p>In an interview, spend the first five minutes asking questions. Each answer changes the design. Here are the questions the handbook asks and the answers it assumes:</p>
+  <div class="tbl"><table>
+    <tr><th>Question</th><th>Assumed answer</th><th>Why it matters</th></tr>
+    <tr><td>What scale?</td><td>Google scale: 8.5 billion searches a day; suggestions fire on every keystroke (5&ndash;10&times; search), so <b>500K&ndash;1M QPS</b> globally</td><td>Decides memory-only serving and a CDN tier</td></tr>
+    <tr><td>Latency target?</td><td>100 ms end to end; backend under 50 ms</td><td>Rules out query-time sorting and slow hops</td></tr>
+    <tr><td>Personalized or generic?</td><td>Both. Generic by default (cacheable at the CDN); personalized re-ranks the generic top-K with history and location</td><td>Keeps the cache useful</td></tr>
+    <tr><td>How fresh?</td><td>Breaking-news terms within <b>5 minutes</b>; a daily rebuild alone is not enough</td><td>Forces a streaming layer</td></tr>
+    <tr><td>Languages?</td><td>130+ locales, including Chinese, Japanese and Korean, which need dictionary-based word splitting</td><td>Per-locale indexes and tokenizers</td></tr>
+    <tr><td>Filter offensive suggestions?</td><td>Yes: policy classifiers plus manual blocklists. A German court case (Bettina Wulff v. Google, 2013) created a duty to remove defamatory suggestions once notified</td><td>Filtering at build time and serve time</td></tr>
+  </table></div>
+
+  <h3>Functional requirements (what it does)</h3>
+  <ol>
+    <li>Return the <b>top 10</b> ranked completions for any prefix.</li>
+    <li>Support <b>fuzzy matching</b>: when exact prefix matches are thin, fall back to spelling correction.</li>
+    <li>Show <b>trending</b> queries within 5 minutes of a spike.</li>
+    <li><b>Personalize</b> using the user&rsquo;s search history and location.</li>
+    <li><b>Filter</b> policy-violating suggestions (violence, hate, defamation) before serving.</li>
+  </ol>
+
+  <h3>Non-functional requirements (how well)</h3>
+  <div class="tbl"><table>
+    <tr><th>Quality</th><th>Target</th></tr>
+    <tr><td>Load</td><td>500K&ndash;1M QPS globally; about 10K QPS per serving node</td></tr>
+    <tr><td>Latency</td><td>Backend p50 &lt; 10 ms, p99 &lt; 50 ms; 100 ms end to end</td></tr>
+    <tr><td>Availability</td><td>99.99% on the read path. Degraded mode: if the trending overlay is down, serve the stale trie</td></tr>
+    <tr><td>Consistency</td><td>Eventual. Up to 5 minutes stale is fine; 24 hours stale is not</td></tr>
+    <tr><td>Corpus</td><td>500M&ndash;1B unique query strings across all locales</td></tr>
+  </table></div>
+
+  <h3>The HLD Arena flavour: a product catalogue</h3>
+  <p>HLD Arena&rsquo;s problem HLD-202 is the same idea for an online shop. Suggestions come from product titles and SKUs (stock-keeping unit codes), not only past searches. It adds three things the handbook does not stress: shop staff <b>edit the catalogue</b> (a write API that must be durable), staff can <b>revoke or change a prefix entry</b> with a bounded delay, and the read path must <b>survive a slow database</b> without timing out. We solve it fully in <a href="#search-autocomplete--ch15">chapter 15</a>.</p>
+
+  <h3>Out of scope</h3>
+  <ul>
+    <li>The search results page itself (that is <a href="#search-engine">web search</a>: inverted indexes and ranking documents).</li>
+    <li>Recommending products without any typed prefix (see <a href="#recommendation-system">recommendation systems</a>).</li>
+    <li>Ads inside suggestions, voice input, and image search.</li>
+  </ul>
+  <div class="note tip"><span class="k">Say it out loud</span><p>&ldquo;I will treat suggestions as eventually consistent with a five-minute freshness goal, and availability as more important than perfect freshness: if anything behind the index fails, we still serve yesterday&rsquo;s suggestions.&rdquo; That frames every later choice.</p></div>
+</section>
+
+
+<section class="chapter" id="search-autocomplete--ch4" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">04</div><div class="ch-label">Estimates</div><h2>Back-of-the-envelope numbers, worked</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>QPS from searches per day, with a peak factor</li><li>Memory for a trie and for an FST</li><li>Bandwidth, CDN cache size, overlay size and fleet size</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/search-autocomplete/#capacity-estimation">Read · HLD 8.9 Capacity Estimation</a></div>
+  <p>Every line below shows the arithmetic. Numbers marked <b>(source)</b> come from the handbook; <b>(ours)</b> are assumptions we add and label. If the estimation method is new to you, read <a href="#numbers-and-estimation">Numbers, latency and estimation</a> first.</p>
+
+  <h3>Traffic</h3>
+  <ol class="steps">
+    <li><b>Searches per second.</b> 8.5 billion searches a day (source) &divide; 86,400 seconds in a day = 98,380, so about <b>99K searches/s</b>.</li>
+    <li><b>Suggestion requests per second.</b> Each search causes about 5 suggestion requests after debouncing (source): 99K &times; 5 = 495K, so about <b>500K QPS sustained</b>.</li>
+    <li><b>Peak.</b> Busy hours run about 3&times; the average (source): 500K &times; 3 = <b>1.5M QPS peak</b>.</li>
+    <li><b>Writes.</b> The &ldquo;writes&rdquo; are search events going into the pipeline, not into the serving index. Reads outnumber them by <b>1,000 : 1 or more</b> (source). That ratio is why caching pays off so well.</li>
+  </ol>
+
+  <h3>Memory for the index</h3>
+  <ol class="steps">
+    <li><b>Raw text.</b> 1 billion unique queries (source) &times; 20 characters average (source) = 20 billion bytes = <b>20 GB</b>.</li>
+    <li><b>Plain trie with top-10 per node.</b> Node pointers plus a 10-entry array at each node roughly double the size: <b>30&ndash;40 GB</b> (source).</li>
+    <li><b>Radix trie.</b> Collapsing single-child chains cuts node count by 50&ndash;70%, bringing it to <b>15&ndash;25 GB per shard</b> (source).</li>
+    <li><b>FST.</b> Sharing endings too, an FST is 20&ndash;40% of raw text: 20 GB &times; 0.2 = 4 GB up to 20 GB &times; 0.4 = 8 GB, so <b>4&ndash;8 GB</b> (source).</li>
+  </ol>
+
+  <h3>Bandwidth, caches and fleet</h3>
+  <ol class="steps">
+    <li><b>Egress before the CDN.</b> 1 KB per response (source) &times; 500K QPS = 500 MB/s, which is 4 Gbit/s. Over a day: 500 MB/s &times; 86,400 = about <b>43 TB/day</b> (ours, derived).</li>
+    <li><b>CDN key space.</b> Every prefix up to 4 letters in a 26-letter alphabet: 26<sup>4</sup> = <b>456,976</b> keys per locale (source). At 1 KB each that is about 457 MB per locale (ours) &mdash; tiny for a CDN.</li>
+    <li><b>Trending overlay.</b> Top 1 million trending queries &times; ~100 bytes = <b>100 MB per locale</b> (source). Even across 130 locales, 130 &times; 100 MB = 13 GB (ours, worst case) fits one Redis cluster.</li>
+    <li><b>Serving fleet.</b> If the CDN absorbs 80% of requests, the origin sees 20% of 1.5M peak = 300K QPS. At 10K QPS per node (source), 300K &divide; 10K = 30 nodes of pure compute. Add replicas per region and per prefix shard, plus headroom, and you reach the handbook&rsquo;s <b>50&ndash;150 nodes globally</b>. Example (ours): 3 regions &times; 5 shards &times; 3 replicas = 45 nodes minimum.</li>
+    <li><b>Cluster memory.</b> 50 nodes &times; 30 GB = <b>1.5 TB</b> (source), normal for commodity servers.</li>
+    <li><b>Query-log storage per year</b> (ours). 8.5B events/day &times; ~100 bytes per log record = 850 GB/day; &times; 365 = about <b>310 TB/year</b> raw, before compression. This lives in cheap object storage, not on serving nodes.</li>
+  </ol>
+  <div class="tbl"><table>
+    <tr><th>Metric</th><th>Value</th><th>How</th></tr>
+    <tr><td>Searches/day</td><td>8.5B</td><td>Published aggregate (source)</td></tr>
+    <tr><td>Autocomplete QPS (sustained)</td><td>~500K</td><td>8.5B &divide; 86,400 &times; 5</td></tr>
+    <tr><td>Peak QPS</td><td>~1.5M</td><td>3&times; sustained</td></tr>
+    <tr><td>Unique query strings</td><td>~1B</td><td>Deduplicated across locales</td></tr>
+    <tr><td>Average query length</td><td>20 chars</td><td>Industry average</td></tr>
+    <tr><td>Raw corpus</td><td>20 GB</td><td>1B &times; 20 bytes</td></tr>
+    <tr><td>Trie memory, top-10</td><td>30&ndash;40 GB</td><td>~2&times; raw</td></tr>
+    <tr><td>FST memory</td><td>4&ndash;8 GB</td><td>20&ndash;40% of raw</td></tr>
+    <tr><td>CDN hit rate, short prefixes</td><td>95%+</td><td>One-letter prefixes alone are 20&ndash;30% of volume</td></tr>
+    <tr><td>Trending overlay</td><td>~100 MB</td><td>Top 1M &times; 100 bytes, per locale</td></tr>
+  </table></div>
+  <div class="note careful"><span class="k">Careful</span><p>Two CDN numbers appear in the handbook and they measure different things. The <b>hit rate for short prefixes</b> is 95%+ (those keys are hot). The share of <b>all</b> traffic offloaded is 20&ndash;30%, because long prefixes are too varied to cache well. The fleet estimate above assumes a higher 80% offload, which needs prefix caching up to 3&ndash;4 letters. State which one you assume.</p></div>
+</section>
+
+
+<section class="chapter" id="search-autocomplete--ch5" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">05</div><div class="ch-label">API</div><h2>API design</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The one public endpoint and its cache headers</li><li>Internal trending and admin endpoints</li><li>Why there is no pagination, and where rate limiting lives</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/search-autocomplete/#api-and-data-model">Read · HLD 8.9 API and Data Model</a></div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Public</span>Get the top 10 suggestions for what the user has typed.</p>
+    <div class="code"><pre><code>GET /v1/autocomplete?q=leb&amp;locale=en&amp;limit=10
+X-User-ID: u123            <span class="c"># optional: only for personalization</span>
+
+200 OK
+Cache-Control: public, max-age=60     <span class="c"># non-personalized</span>
+{
+  "suggestions": [
+    {"text": "lebron james",  "score": 0.98},
+    {"text": "lebanese food", "score": 0.87}
+  ],
+  "corrected_prefix": null
+}</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>q</dt><dd>the prefix typed so far</dd>
+      <dt>locale</dt><dd>language and region; picks which index to read</dd>
+      <dt>limit</dt><dd>how many suggestions (10 desktop, often 5 on mobile)</dd>
+      <dt>X-User-ID</dt><dd>if present, the response is re-ranked for this user and must not be shared</dd>
+      <dt>Cache-Control: public, max-age=60</dt><dd>any CDN may keep this answer for 60 seconds</dd>
+      <dt>corrected_prefix</dt><dd>set when spelling correction kicked in, e.g. <code>"lebron"</code> for <code>q=lbro</code></dd>
+    </dl>
+    <p class="result">Personalized answers instead carry <code>Cache-Control: private, no-cache</code> so no shared cache stores them. Errors: <code>429</code> rate limited, <code>503</code> service degraded.</p>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Internal</span>See what is trending right now (for monitoring dashboards, not users).</p>
+    <div class="code"><pre><code>GET /v1/autocomplete/trending?locale=en&amp;limit=20
+200 OK
+{ "trending": [ {"text": "quantum leap", "count_1m": 4500}, ... ] }</code></pre><button class="copy" type="button">Copy</button></div>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Admin</span>The policy team removes one suggestion from the index.</p>
+    <div class="code"><pre><code>DELETE /v1/autocomplete/suggestions/{suggestion_id}
+204 No Content</code></pre><button class="copy" type="button">Copy</button></div>
+    <p class="result">This adds the text to the blocklist, which is checked at serve time immediately and at the next build. Cached copies at the CDN are purged (see <a href="#search-autocomplete--ch13">chapter 13</a>).</p>
+  </div>
+
+  <ul>
+    <li><b>No pagination.</b> Autocomplete always returns a fixed top-K. Nobody scrolls to page 2 of suggestions.</li>
+    <li><b>Rate limiting</b> per IP and per user at the gateway, plus <b>debouncing</b> in the client (50&ndash;200 ms pause before sending).</li>
+    <li><b>Cache key</b> is <code>(prefix, locale)</code> for generic requests. Personalized requests skip the CDN.</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="search-autocomplete--ch6" style="--hue:var(--c6)">
+  <div class="ch-head"><div class="ch-num">06</div><div class="ch-label">Data model</div><h2>Data model: three stores, three jobs</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The immutable trie snapshot, rebuilt nightly</li><li>The trending overlay in Redis sorted sets</li><li>Per-user features in Redis hashes</li><li>How the data is split across machines</li></ul></div>
+  <p>There is no single &ldquo;autocomplete database&rdquo;. Each kind of data lives where its access pattern is cheapest.</p>
+
+  <div class="term">
+    <p class="does"><span class="tag">Snapshot</span>The batch pipeline&rsquo;s output: for every prefix, its top 10. Stored as a serialized trie or FST file and memory-mapped into each serving process.</p>
+    <div class="code"><pre><code>-- Logical view (HLD Handbook, CC BY-SA 4.0). Physically one binary file per shard.
+trie_snapshot (
+  prefix     varchar,     -- implicit in the trie structure (the path)
+  top_k      text[10],    -- precomputed completions, best first
+  score      float[10],   -- matching scores
+  locale     varchar(5),  -- partition key for sharding
+  build_id   bigint       -- version, for atomic swap
+)</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>prefix</dt><dd>not stored as a column: it is the path of letters from the root to a node</dd>
+      <dt>top_k / score</dt><dd>the ten answers and their scores, already sorted, so serving copies them out</dd>
+      <dt>locale</dt><dd>each language has its own trie; requests never mix locales</dd>
+      <dt>build_id</dt><dd>which nightly build this is; lets the fleet switch versions all at once and roll back</dd>
+    </dl>
+    <p class="result">Why a file and not a database? Reads are 1,000&times; writes and the data only changes once a day. A read-only file in memory has no locks, no network hop and no query planner. <b>Memory-mapping</b> (mmap) lets the operating system page it in, and lets a new version load beside the old one.</p>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Overlay</span>What is trending in the last minutes, per locale, in a Redis sorted set.</p>
+    <div class="code"><pre><code>ZADD trending:en 4500 "lebron james" 3200 "lebanese food"
+ZREVRANGE trending:en 0 49 WITHSCORES      <span class="c"># top 50 by count</span></code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>trending:en</dt><dd>one key per locale</dd>
+      <dt>member / score</dt><dd>the query text / its count in the current window</dd>
+    </dl>
+    <p class="result">The handbook queries this with <code>ZRANGE &hellip; BYLEX</code> (lexicographic range, O(log N + M)). Senior detail: Redis only orders by text correctly when all members have the <b>same</b> score, so in practice you keep one lexical set (all scores 0) to find members that start with the prefix, and read their counts from the counting set. See <a href="#search-autocomplete--ch9">chapter 9</a>.</p>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Features</span>Small per-user facts for re-ranking, expiring after 30 days.</p>
+    <div class="code"><pre><code>HSET user_features:u123 recent_queries "lebron,lakers,nba" geohash "9q8yy"
+EXPIRE user_features:u123 2592000     <span class="c"># 30 days</span></code></pre><button class="copy" type="button">Copy</button></div>
+    <p class="result">Storage grows with users &times; a small vector, not users &times; index size. One shared index plus tiny per-user hints is the trick that makes personalization affordable.</p>
+  </div>
+
+  <h3>How the data is split</h3>
+  <p><b>Sharding</b> (see <a href="#blocks-data">Building blocks 2</a>): the trie is split by <b>locale</b> first, then by <b>prefix range</b> (a&ndash;d, e&ndash;h, &hellip;). A routing layer reads the first 1&ndash;2 characters and sends the request to the shard holding that range. Each shard holds the full trie for its range in memory and is <b>replicated</b> for capacity and failover. The trending overlay is one Redis cluster sharded by locale.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 250" role="img" aria-label="A router sends prefixes to shards by first letters; each shard has three replicas">
+      <defs><marker id="ac-a6" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="95" width="130" height="60" rx="10" class="d-soft"/><text x="85" y="120" text-anchor="middle" class="d-tb">Router</text><text x="85" y="140" text-anchor="middle" class="d-ts">first 1&ndash;2 letters</text>
+      <text x="85" y="80" text-anchor="middle" class="d-tm">q=leb, en</text>
+      <line x1="150" y1="115" x2="246" y2="45" class="d-line" marker-end="url(#ac-a6)"/>
+      <line x1="150" y1="125" x2="246" y2="125" class="d-hue" marker-end="url(#ac-a6)"/>
+      <line x1="150" y1="135" x2="246" y2="205" class="d-line" marker-end="url(#ac-a6)"/>
+      <rect x="250" y="20" width="150" height="50" rx="10" class="d-box"/><text x="325" y="42" text-anchor="middle" class="d-tb">en shard a&ndash;h</text><text x="325" y="60" text-anchor="middle" class="d-ts">~20 GB radix trie</text>
+      <rect x="250" y="100" width="150" height="50" rx="10" class="d-soft"/><text x="325" y="122" text-anchor="middle" class="d-tb">en shard i&ndash;p</text><text x="325" y="140" text-anchor="middle" class="d-ts">holds &ldquo;leb&hellip;&rdquo;</text>
+      <rect x="250" y="180" width="150" height="50" rx="10" class="d-box"/><text x="325" y="202" text-anchor="middle" class="d-tb">en shard q&ndash;z</text><text x="325" y="220" text-anchor="middle" class="d-ts">~20 GB radix trie</text>
+      <g>
+        <rect x="440" y="100" width="70" height="50" rx="8" class="d-box"/><text x="475" y="130" text-anchor="middle" class="d-t">copy 1</text>
+        <rect x="520" y="100" width="70" height="50" rx="8" class="d-box"/><text x="555" y="130" text-anchor="middle" class="d-t">copy 2</text>
+        <rect x="600" y="100" width="70" height="50" rx="8" class="d-box"/><text x="635" y="130" text-anchor="middle" class="d-t">copy 3</text>
+      </g>
+      <line x1="400" y1="125" x2="436" y2="125" class="d-line" marker-end="url(#ac-a6)"/>
+      <text x="555" y="85" text-anchor="middle" class="d-th">REPLICAS (load-balanced)</text>
+      <text x="555" y="178" text-anchor="middle" class="d-ts">same file, same build_id</text>
+      <text x="555" y="196" text-anchor="middle" class="d-ts">any copy can answer</text>
+    </svg>
+    <figcaption>Split by locale, then by prefix range; replicate each shard. Ranges are illustrative: in practice they are sized by traffic, since &ldquo;s&rdquo; gets far more queries than &ldquo;x&rdquo;.</figcaption>
+  </figure>
+  <div class="note careful"><span class="k">Hot ranges</span><p>Letter ranges are not equal. More English words start with &ldquo;s&rdquo; than with &ldquo;x&rdquo;, &ldquo;y&rdquo; and &ldquo;z&rdquo; together. Choose split points by measured traffic and size, not alphabet position, and add replicas to busy shards. Many teams skip prefix sharding entirely while one locale&rsquo;s trie fits in a node&rsquo;s memory, and simply replicate the whole thing.</p></div>
+</section>
+
+
+<section class="chapter" id="search-autocomplete--ch7" style="--hue:var(--c7)">
+  <div class="ch-head"><div class="ch-num">07</div><div class="ch-label">Architecture</div><h2>The big picture and the life of a request</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Every box in the design and why it is there</li><li>The read path, step by step, with a sequence diagram</li><li>The write path (search events) and the nightly async path</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/search-autocomplete/#high-level-architecture">Read · HLD 8.9 High-Level Architecture</a></div>
+
+  <p>The design has a <b>serving side</b> (answer keystrokes fast) and two <b>feeding sides</b> (keep the answers good). The serving side never waits on the feeding sides.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 460" role="img" aria-label="Autocomplete architecture: client, CDN, load balancer, typeahead service with four stores; offline and streaming pipelines feed the trie and the overlay">
+      <defs><marker id="ac-a7" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="40" width="90" height="50" rx="10" class="d-box"/><text x="55" y="62" text-anchor="middle" class="d-tb">Client</text><text x="55" y="80" text-anchor="middle" class="d-ts">keystroke</text>
+      <rect x="125" y="40" width="105" height="50" rx="10" class="d-box"/><text x="177" y="62" text-anchor="middle" class="d-tb">Edge CDN</text><text x="177" y="80" text-anchor="middle" class="d-ts">TTL 60 s</text>
+      <rect x="255" y="40" width="90" height="50" rx="10" class="d-box"/><text x="300" y="62" text-anchor="middle" class="d-tb">L7 LB</text><text x="300" y="80" text-anchor="middle" class="d-ts">routes</text>
+      <rect x="370" y="10" width="140" height="176" rx="12" class="d-soft"/><text x="440" y="80" text-anchor="middle" class="d-tb">Typeahead</text><text x="440" y="98" text-anchor="middle" class="d-tb">service</text><text x="440" y="120" text-anchor="middle" class="d-ts">stateless</text><text x="440" y="136" text-anchor="middle" class="d-ts">trie in memory</text>
+      <line x1="100" y1="65" x2="121" y2="65" class="d-line" marker-end="url(#ac-a7)"/>
+      <line x1="230" y1="65" x2="251" y2="65" class="d-line" marker-end="url(#ac-a7)"/><text x="241" y="34" text-anchor="middle" class="d-ts">miss</text>
+      <line x1="345" y1="65" x2="366" y2="65" class="d-line" marker-end="url(#ac-a7)"/>
+      <rect x="530" y="10" width="150" height="38" rx="8" class="d-box"/><text x="605" y="34" text-anchor="middle" class="d-t">Redis user features</text>
+      <rect x="530" y="56" width="150" height="38" rx="8" class="d-box"/><text x="605" y="80" text-anchor="middle" class="d-t">SymSpell (if &lt; 3)</text>
+      <rect x="530" y="102" width="150" height="38" rx="8" class="d-box"/><text x="605" y="126" text-anchor="middle" class="d-t">Trending (Redis)</text>
+      <rect x="530" y="148" width="150" height="38" rx="8" class="d-soft"/><text x="605" y="172" text-anchor="middle" class="d-t">Immutable trie (mmap)</text>
+      <line x1="510" y1="29" x2="526" y2="29" class="d-line" marker-end="url(#ac-a7)"/>
+      <line x1="510" y1="75" x2="526" y2="75" class="d-line d-dash" marker-end="url(#ac-a7)"/>
+      <line x1="510" y1="121" x2="526" y2="121" class="d-line" marker-end="url(#ac-a7)"/>
+      <line x1="510" y1="167" x2="526" y2="167" class="d-hue" marker-end="url(#ac-a7)"/>
+      <rect x="30" y="225" width="660" height="100" rx="12" class="d-box d-dash"/>
+      <text x="42" y="243" class="d-th">OFFLINE PIPELINE · NIGHTLY</text>
+      <rect x="45" y="252" width="120" height="52" rx="8" class="d-box"/><text x="105" y="274" text-anchor="middle" class="d-tb">Query logs</text><text x="105" y="292" text-anchor="middle" class="d-ts">S3 / HDFS</text>
+      <rect x="190" y="252" width="130" height="52" rx="8" class="d-box"/><text x="255" y="274" text-anchor="middle" class="d-tb">Spark batch</text><text x="255" y="292" text-anchor="middle" class="d-ts">dedupe + count</text>
+      <rect x="345" y="252" width="135" height="52" rx="8" class="d-box"/><text x="412" y="274" text-anchor="middle" class="d-tb">Build trie/FST</text><text x="412" y="292" text-anchor="middle" class="d-ts">sorted keys</text>
+      <rect x="505" y="252" width="150" height="52" rx="8" class="d-box"/><text x="580" y="274" text-anchor="middle" class="d-tb">Atomic deploy</text><text x="580" y="292" text-anchor="middle" class="d-ts">canary, symlink swap</text>
+      <line x1="165" y1="278" x2="186" y2="278" class="d-line" marker-end="url(#ac-a7)"/>
+      <line x1="320" y1="278" x2="341" y2="278" class="d-line" marker-end="url(#ac-a7)"/>
+      <line x1="480" y1="278" x2="501" y2="278" class="d-line" marker-end="url(#ac-a7)"/>
+      <line x1="570" y1="252" x2="570" y2="190" class="d-hue" marker-end="url(#ac-a7)"/>
+      <rect x="30" y="345" width="620" height="100" rx="12" class="d-box d-dash"/>
+      <text x="42" y="363" class="d-th">STREAMING PIPELINE · PER MINUTE</text>
+      <rect x="45" y="372" width="140" height="52" rx="8" class="d-box"/><text x="115" y="394" text-anchor="middle" class="d-tb">Kafka</text><text x="115" y="412" text-anchor="middle" class="d-ts">search events</text>
+      <rect x="215" y="372" width="180" height="52" rx="8" class="d-box"/><text x="305" y="394" text-anchor="middle" class="d-tb">Flink</text><text x="305" y="412" text-anchor="middle" class="d-ts">1-min windows + velocity</text>
+      <line x1="185" y1="398" x2="211" y2="398" class="d-line" marker-end="url(#ac-a7)"/>
+      <polyline points="395,398 692,398 692,121 684,121" class="d-line" marker-end="url(#ac-a7)"/>
+      <polyline points="20,90 20,398 41,398" class="d-line d-dash" marker-end="url(#ac-a7)"/>
+      <text x="26" y="339" class="d-ts">search log</text>
+      <line x1="115" y1="372" x2="115" y2="308" class="d-line d-dash" marker-end="url(#ac-a7)"/>
+      <text x="122" y="339" class="d-ts">archive</text>
+    </svg>
+    <figcaption>Redrawn from the handbook&rsquo;s architecture. Solid hue arrows show the main lookup. The CDN absorbs popular prefixes; the service merges the immutable trie with the streaming overlay; the two pipelines feed those two stores.</figcaption>
+  </figure>
+
+  <div class="tbl"><table>
+    <tr><th>Box</th><th>Job</th><th>Foundations</th></tr>
+    <tr><td>Edge CDN (Cloudflare / CloudFront)</td><td>Caches generic answers per (prefix, locale) for 60&ndash;300 s near the user</td><td><a href="#blocks-traffic">CDNs</a></td></tr>
+    <tr><td>L7 load balancer</td><td>Spreads requests over service copies; can route by prefix shard</td><td><a href="#blocks-traffic">Load balancers</a></td></tr>
+    <tr><td>Typeahead service</td><td>Stateless code; holds the trie file in memory; merges, rescores, returns top 10</td><td>&mdash;</td></tr>
+    <tr><td>Immutable trie</td><td>Read-only file with top-K per node, swapped nightly</td><td><a href="#search-autocomplete--ch8">Chapter 8</a></td></tr>
+    <tr><td>Redis trending overlay</td><td>Counts of recent searches, refreshed every minute</td><td><a href="#blocks-traffic">Caching</a></td></tr>
+    <tr><td>Redis user features</td><td>Recent queries and location for personalization</td><td>&mdash;</td></tr>
+    <tr><td>SymSpell</td><td>Spelling correction when exact matches are fewer than 3</td><td><a href="#search-autocomplete--ch10">Chapter 10</a></td></tr>
+    <tr><td>Kafka + Flink</td><td>Search events &rarr; per-minute trending counts</td><td><a href="#blocks-async">Queues and streams</a></td></tr>
+    <tr><td>S3 + Spark</td><td>Full query history &rarr; nightly rebuild</td><td><a href="#blocks-async">Blob storage</a></td></tr>
+  </table></div>
+
+  <h3>Read path: one keystroke</h3>
+  <ol class="steps">
+    <li>The browser waits for a short pause (debounce), then sends <code>GET /v1/autocomplete?q=leb&amp;locale=en</code>.</li>
+    <li>The <b>CDN</b> checks its cache for <code>(leb, en)</code>. On a hit it answers at once; the request never reaches our servers.</li>
+    <li>On a miss, the <b>load balancer</b> forwards it to a typeahead service copy that holds the right shard.</li>
+    <li>The service walks the trie: root &rarr; l &rarr; e &rarr; b, and copies out the stored <b>top 50</b> (more than 10, so re-ranking has room).</li>
+    <li>It fetches <b>trending candidates</b> for the prefix from Redis, and merges them with the trie list by weighted score.</li>
+    <li>If the request carries a user ID, it reads the user&rsquo;s features and <b>rescores</b> the 50.</li>
+    <li>If fewer than 3 results exist, it calls <b>SymSpell</b> to correct the prefix and walks the trie again.</li>
+    <li>It drops anything on the <b>blocklist</b>, keeps the top 10, sets <code>Cache-Control</code>, and returns. The CDN stores generic answers.</li>
+  </ol>
+  <figure class="figure">
+    <svg viewBox="0 0 700 410" role="img" aria-label="Sequence diagram of the read path from client to CDN to service, trie, Redis and SymSpell">
+      <defs><marker id="ac-a7b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="15" y="10" width="90" height="34" rx="8" class="d-box"/><text x="60" y="32" text-anchor="middle" class="d-tb">Client</text>
+      <rect x="125" y="10" width="90" height="34" rx="8" class="d-box"/><text x="170" y="32" text-anchor="middle" class="d-tb">CDN</text>
+      <rect x="235" y="10" width="100" height="34" rx="8" class="d-soft"/><text x="285" y="32" text-anchor="middle" class="d-tb">Service</text>
+      <rect x="355" y="10" width="90" height="34" rx="8" class="d-box"/><text x="400" y="32" text-anchor="middle" class="d-tb">Trie</text>
+      <rect x="465" y="10" width="90" height="34" rx="8" class="d-box"/><text x="510" y="32" text-anchor="middle" class="d-tb">Redis</text>
+      <rect x="575" y="10" width="100" height="34" rx="8" class="d-box"/><text x="625" y="32" text-anchor="middle" class="d-tb">SymSpell</text>
+      <line x1="60" y1="44" x2="60" y2="400" class="d-line d-dash"/><line x1="170" y1="44" x2="170" y2="400" class="d-line d-dash"/><line x1="285" y1="44" x2="285" y2="400" class="d-line d-dash"/><line x1="400" y1="44" x2="400" y2="400" class="d-line d-dash"/><line x1="510" y1="44" x2="510" y2="400" class="d-line d-dash"/><line x1="625" y1="44" x2="625" y2="400" class="d-line d-dash"/>
+      <line x1="60" y1="75" x2="166" y2="75" class="d-hue" marker-end="url(#ac-a7b)"/><text x="115" y="68" text-anchor="middle" class="d-tm">GET q=leb</text>
+      <line x1="170" y1="102" x2="64" y2="102" class="d-line d-dash" marker-end="url(#ac-a7b)"/><text x="115" y="96" text-anchor="middle" class="d-ts">hit: cached JSON</text>
+      <text x="290" y="124" class="d-th">ON A CACHE MISS:</text>
+      <line x1="170" y1="140" x2="281" y2="140" class="d-hue" marker-end="url(#ac-a7b)"/><text x="227" y="134" text-anchor="middle" class="d-tm">forward</text>
+      <line x1="285" y1="168" x2="396" y2="168" class="d-line" marker-end="url(#ac-a7b)"/><text x="342" y="162" text-anchor="middle" class="d-tm">walk l-e-b</text>
+      <line x1="400" y1="194" x2="289" y2="194" class="d-line d-dash" marker-end="url(#ac-a7b)"/><text x="342" y="188" text-anchor="middle" class="d-ts">top-50, ~0.1 ms</text>
+      <line x1="285" y1="222" x2="506" y2="222" class="d-line" marker-end="url(#ac-a7b)"/><text x="450" y="216" text-anchor="middle" class="d-tm">trending for &ldquo;leb&rdquo;</text>
+      <line x1="510" y1="248" x2="289" y2="248" class="d-line d-dash" marker-end="url(#ac-a7b)"/><text x="450" y="242" text-anchor="middle" class="d-ts">candidates, ~1 ms</text>
+      <rect x="291" y="262" width="150" height="30" rx="6" class="d-soft"/><text x="366" y="282" text-anchor="middle" class="d-ts">merge + rescore + filter</text>
+      <line x1="285" y1="314" x2="621" y2="314" class="d-line d-dash" marker-end="url(#ac-a7b)"/><text x="520" y="308" text-anchor="middle" class="d-ts">only if fewer than 3 results</text>
+      <line x1="285" y1="346" x2="174" y2="346" class="d-hue" marker-end="url(#ac-a7b)"/><text x="227" y="340" text-anchor="middle" class="d-tm">top-10</text>
+      <line x1="170" y1="378" x2="64" y2="378" class="d-hue" marker-end="url(#ac-a7b)"/><text x="115" y="372" text-anchor="middle" class="d-tm">200 + cache</text>
+    </svg>
+    <figcaption>The read path. The trie and overlay timings are typical orders of magnitude, not measurements; the handbook&rsquo;s exercise budgets 0.1 ms per trie walk.</figcaption>
+  </figure>
+
+  <h3>Write path: a search happens</h3>
+  <ol class="steps">
+    <li>When a user actually submits a search, the app logs an event <code>{query, user_id, locale, timestamp}</code>.</li>
+    <li>The event goes to a <b>Kafka</b> topic, partitioned by a hash of the query so all counts for one query land together.</li>
+    <li>A <b>Flink</b> job groups events into 1-minute <b>tumbling windows</b> (back-to-back, non-overlapping minutes), counts per <code>(query, locale)</code>, checks the counts come from many real users, and writes to the Redis overlay.</li>
+    <li>Separately, raw events are archived to S3 for the nightly rebuild.</li>
+  </ol>
+  <h3>Async path: every night</h3>
+  <p>A Spark job reads the full log, deduplicates, drops rare queries, filters policy violations, builds a new immutable trie and ships it to every node. Each node loads the new file beside the old one and switches with an atomic <b>symlink swap</b>. The old version serves until the new one is fully loaded, so there is zero downtime. Details in <a href="#search-autocomplete--ch9">chapter 9</a>.</p>
+</section>
+
+
+<section class="chapter" id="search-autocomplete--ch8" style="--hue:var(--c8)">
+  <div class="ch-head"><div class="ch-num">08</div><div class="ch-label">Deep dive 1</div><h2>Tries with precomputed top-K, memory maths and FSTs</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>How a trie answers a prefix query in O(prefix length)</li><li>Building the top-K arrays bottom-up, in code</li><li>Radix tries and FSTs, with the real compression numbers</li><li>When to pick a trie, when an FST, and how to shard</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/search-autocomplete/#deep-dives">Read · HLD 8.9 Deep dive 1</a></div>
+
+  <p><b>The problem.</b> Serving 500K QPS with p99 under 50 ms needs an in-memory structure that answers &ldquo;what starts with this?&rdquo; with no sorting. A database query is too slow. A hash map is fast but cannot answer prefix questions: it only finds exact keys.</p>
+  <h3>A trie, in plain words</h3>
+  <p>A <b>trie</b> is a tree of letters. From the root, each edge adds one letter. The node you reach after &ldquo;l&rdquo;, &ldquo;e&rdquo;, &ldquo;b&rdquo; represents the prefix &ldquo;leb&rdquo;, and everything below it starts with &ldquo;leb&rdquo;. Finding that node costs one step per letter: 5&ndash;20 pointer hops for a typical prefix.</p>
+  <p>The trick: each node also stores its own <b>top-K list</b>, the K most popular completions anywhere below it, already sorted. So the answer for &ldquo;leb&rdquo; is just <code>node.top_k</code>. No comparisons happen while the user waits.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 330" role="img" aria-label="A trie from root through l, le, leb, lea, leg and lebr, each node with a top-K list">
+      <defs><marker id="ac-a8" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="280" y="10" width="120" height="36" rx="8" class="d-box"/><text x="340" y="33" text-anchor="middle" class="d-tb">(root)</text>
+      <rect x="215" y="72" width="250" height="40" rx="8" class="d-box"/><text x="340" y="90" text-anchor="middle" class="d-tb">l</text><text x="340" y="106" text-anchor="middle" class="d-ts">topK: lebron, leather, legacy&hellip;</text>
+      <rect x="200" y="138" width="280" height="40" rx="8" class="d-box"/><text x="340" y="156" text-anchor="middle" class="d-tb">le</text><text x="340" y="172" text-anchor="middle" class="d-ts">topK: lebron james, leather jacket&hellip;</text>
+      <rect x="10" y="212" width="215" height="44" rx="8" class="d-soft"/><text x="117" y="231" text-anchor="middle" class="d-tb">leb</text><text x="117" y="248" text-anchor="middle" class="d-ts">lebron james, lebanese food&hellip;</text>
+      <rect x="235" y="212" width="210" height="44" rx="8" class="d-box"/><text x="340" y="231" text-anchor="middle" class="d-tb">lea</text><text x="340" y="248" text-anchor="middle" class="d-ts">leather jacket, leash&hellip;</text>
+      <rect x="455" y="212" width="215" height="44" rx="8" class="d-box"/><text x="562" y="231" text-anchor="middle" class="d-tb">leg</text><text x="562" y="248" text-anchor="middle" class="d-ts">legend of zelda, legacy&hellip;</text>
+      <rect x="10" y="280" width="215" height="44" rx="8" class="d-box"/><text x="117" y="299" text-anchor="middle" class="d-tb">lebr</text><text x="117" y="316" text-anchor="middle" class="d-ts">lebron james, lebron shoes&hellip;</text>
+      <line x1="340" y1="46" x2="340" y2="68" class="d-hue" marker-end="url(#ac-a8)"/>
+      <line x1="340" y1="112" x2="340" y2="134" class="d-hue" marker-end="url(#ac-a8)"/>
+      <line x1="290" y1="178" x2="150" y2="208" class="d-hue" marker-end="url(#ac-a8)"/>
+      <line x1="340" y1="178" x2="340" y2="208" class="d-line" marker-end="url(#ac-a8)"/>
+      <line x1="390" y1="178" x2="530" y2="208" class="d-line" marker-end="url(#ac-a8)"/>
+      <line x1="117" y1="256" x2="117" y2="276" class="d-line" marker-end="url(#ac-a8)"/>
+      <text x="245" y="300" class="d-th">QUERY &ldquo;leb&rdquo; = 3 HOPS, 0 SORTS</text>
+    </svg>
+    <figcaption>Redrawn from the handbook. A query for &ldquo;leb&rdquo; walks three nodes (highlighted path) and returns the stored list.</figcaption>
+  </figure>
+
+  <div class="term">
+    <p class="does"><span class="tag">Build</span>Insert every query with its count, then fill each node&rsquo;s top-K from its children, bottom-up. This runs offline, once per build.</p>
+    <div class="code"><pre><code>import heapq
+
+K = 10
+class Node:
+    __slots__ = ("kids", "count", "top")
+    def __init__(self):
+        self.kids, self.count, self.top = {}, 0, []
+
+def insert(root, query, count):
+    node = root
+    for ch in query:
+        node = node.kids.setdefault(ch, Node())
+    node.count = count                     <span class="c"># a full query ends here</span>
+
+def fill_top_k(node, path=""):
+    cands = [(node.count, path)] if node.count else []
+    for ch, kid in node.kids.items():
+        fill_top_k(kid, path + ch)
+        cands.extend(kid.top)              <span class="c"># each child already holds its best K</span>
+    node.top = heapq.nlargest(K, cands)    <span class="c"># sorted once, at build time</span>
+
+def suggest(root, prefix):
+    node = root
+    for ch in prefix:                      <span class="c"># O(len(prefix)) hops</span>
+        node = node.kids.get(ch)
+        if node is None:
+            return []
+    return [q for _, q in node.top]        <span class="c"># no sorting at query time</span></code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>insert</dt><dd>walks or creates one node per letter and stores the count at the last node</dd>
+      <dt>fill_top_k</dt><dd>post-order: a node&rsquo;s best K is the best K among itself and its children&rsquo;s lists, so it never looks at the whole subtree</dd>
+      <dt>heapq.nlargest(K, &hellip;)</dt><dd>keeps the K highest counts; cheap because each child sends at most K</dd>
+      <dt>suggest</dt><dd>the serving function: a pointer walk plus a copy</dd>
+    </dl>
+    <p class="result">Updating one query&rsquo;s count later means fixing the top-K lists on its whole path: O(depth) work per update. That is why the index is rebuilt in batch and fresh items come from a separate overlay.</p>
+  </div>
+
+  <h3>Memory maths</h3>
+  <p>1 billion queries &times; 20 characters = 20 GB of raw text. Storing K = 10 completions at each node as 20-byte references, plus node overhead, roughly doubles that to <b>30&ndash;40 GB</b>. A <b>radix trie</b> (Patricia trie) merges chains where each node has a single child: the path &ldquo;l&rarr;e&rarr;b&rarr;r&rarr;o&rarr;n&rdquo; under a lonely branch becomes one node labelled &ldquo;lebron&rdquo;. That typically removes 50&ndash;70% of nodes, landing at <b>15&ndash;25 GB per shard</b>.</p>
+
+  <h3>FSTs: share the endings too</h3>
+  <p>A trie shares <b>beginnings</b>: &ldquo;cat&rdquo; and &ldquo;cats&rdquo; share &ldquo;cat&rdquo;. But &ldquo;cats&rdquo; and &ldquo;bats&rdquo; still each store their own &ldquo;ats&rdquo;. A <b>finite-state transducer</b> (FST) is a graph where both shared beginnings and shared endings are stored once. It can also carry a value (like a score) along its edges, which is the &ldquo;transducer&rdquo; part.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 230" role="img" aria-label="Trie needs eight nodes for cat, cats, bat, bats; an FST needs four">
+      <defs><marker id="ac-a8b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="165" y="22" text-anchor="middle" class="d-th">TRIE: 8 NODES</text>
+      <circle cx="30" cy="115" r="14" class="d-box"/>
+      <circle cx="90" cy="70" r="14" class="d-box"/><circle cx="150" cy="70" r="14" class="d-box"/><circle cx="210" cy="70" r="14" class="d-soft"/><circle cx="270" cy="70" r="14" class="d-soft"/>
+      <circle cx="90" cy="160" r="14" class="d-box"/><circle cx="150" cy="160" r="14" class="d-box"/><circle cx="210" cy="160" r="14" class="d-soft"/><circle cx="270" cy="160" r="14" class="d-soft"/>
+      <line x1="42" y1="107" x2="76" y2="78" class="d-line" marker-end="url(#ac-a8b)"/><text x="52" y="84" class="d-tm">c</text>
+      <line x1="42" y1="123" x2="76" y2="152" class="d-line" marker-end="url(#ac-a8b)"/><text x="52" y="152" class="d-tm">b</text>
+      <line x1="104" y1="70" x2="134" y2="70" class="d-line" marker-end="url(#ac-a8b)"/><text x="119" y="62" text-anchor="middle" class="d-tm">a</text>
+      <line x1="164" y1="70" x2="194" y2="70" class="d-line" marker-end="url(#ac-a8b)"/><text x="179" y="62" text-anchor="middle" class="d-tm">t</text>
+      <line x1="224" y1="70" x2="254" y2="70" class="d-line" marker-end="url(#ac-a8b)"/><text x="239" y="62" text-anchor="middle" class="d-tm">s</text>
+      <line x1="104" y1="160" x2="134" y2="160" class="d-line" marker-end="url(#ac-a8b)"/><text x="119" y="152" text-anchor="middle" class="d-tm">a</text>
+      <line x1="164" y1="160" x2="194" y2="160" class="d-line" marker-end="url(#ac-a8b)"/><text x="179" y="152" text-anchor="middle" class="d-tm">t</text>
+      <line x1="224" y1="160" x2="254" y2="160" class="d-line" marker-end="url(#ac-a8b)"/><text x="239" y="152" text-anchor="middle" class="d-tm">s</text>
+      <text x="165" y="205" text-anchor="middle" class="d-ts">&ldquo;ats&rdquo; stored twice</text>
+      <line x1="335" y1="30" x2="335" y2="215" class="d-line d-dash"/>
+      <text x="510" y="22" text-anchor="middle" class="d-th">FST: 4 STATES</text>
+      <circle cx="380" cy="115" r="14" class="d-box"/>
+      <circle cx="460" cy="115" r="14" class="d-box"/><circle cx="540" cy="115" r="14" class="d-box"/><circle cx="610" cy="115" r="14" class="d-soft"/><circle cx="660" cy="115" r="12" class="d-soft"/>
+      <path d="M392,106 Q420,70 448,106" class="d-line" marker-end="url(#ac-a8b)"/><text x="420" y="78" text-anchor="middle" class="d-tm">c</text>
+      <path d="M392,124 Q420,160 448,124" class="d-line" marker-end="url(#ac-a8b)"/><text x="420" y="162" text-anchor="middle" class="d-tm">b</text>
+      <line x1="474" y1="115" x2="524" y2="115" class="d-line" marker-end="url(#ac-a8b)"/><text x="499" y="107" text-anchor="middle" class="d-tm">a</text>
+      <line x1="554" y1="115" x2="594" y2="115" class="d-line" marker-end="url(#ac-a8b)"/><text x="574" y="107" text-anchor="middle" class="d-tm">t</text>
+      <line x1="624" y1="115" x2="646" y2="115" class="d-line" marker-end="url(#ac-a8b)"/><text x="635" y="107" text-anchor="middle" class="d-tm">s</text>
+      <text x="520" y="205" text-anchor="middle" class="d-ts">beginnings and endings shared; filled = accepting</text>
+    </svg>
+    <figcaption>Words {cat, cats, bat, bats}. The trie needs 8 nodes below the root; the minimal automaton needs 4 states after the start. Real FSTs over billions of keys share long common endings like &ldquo;.com/index.html&rdquo;.</figcaption>
+  </figure>
+  <p>The handbook quotes measured results from Andrew Gallant&rsquo;s (BurntSushi) Rust <code>fst</code> library:</p>
+  <div class="tbl"><table>
+    <tr><th>Data set</th><th>Raw sorted keys</th><th>FST size</th><th>Ratio</th></tr>
+    <tr><td>16M Wikipedia titles</td><td>384 MB</td><td>157 MB</td><td>41%</td></tr>
+    <tr><td>1.65B Common Crawl URLs</td><td>134 GB</td><td>27 GB</td><td>20%</td></tr>
+  </table></div>
+  <p>Building that 1.65B-key FST from pre-sorted input took about 82 minutes on one machine. <b>Elasticsearch&rsquo;s completion suggester</b> keeps one FST per Lucene <b>segment</b> (an immutable chunk of an index); it measured 0.72 ms median latency on 2.1M Wikipedia titles. Because each shard keeps its own FSTs, it scales horizontally.</p>
+
+  <div class="compare">
+    <div style="--hue:var(--c8)"><h4>Radix trie</h4><ul><li>Pick when one shard&rsquo;s corpus fits in memory (under ~30 GB)</li><li>Can be patched in place for faster updates</li><li>Larger, pointer-heavy</li></ul></div>
+    <div style="--hue:var(--c9)"><h4>FST</h4><ul><li>Pick when the corpus is bigger than memory, or for the smallest mmap&rsquo;d footprint</li><li><b>Immutable</b>: needs sorted input and a full rebuild or a new segment (Lucene style)</li><li>Fits a nightly-rebuild design perfectly</li></ul></div>
+  </div>
+  <p><b>Sharding the index.</b> Split by prefix range across N nodes; a routing layer maps the first 1&ndash;2 characters to a shard. At 50 nodes &times; 30 GB the cluster holds 1.5 TB, well within commodity budgets.</p>
+  <div class="note interview"><span class="k">Interview angle</span><p>If asked &ldquo;why not a hash map of prefix &rarr; list?&rdquo;: that works and is simple, but it stores every prefix of every query separately (&ldquo;l&rdquo;, &ldquo;le&rdquo;, &ldquo;leb&rdquo;&hellip;), multiplying memory by the average length. A trie stores shared beginnings once. For a small catalogue (millions of keys), a prefix hash map in Redis is a perfectly good answer &mdash; we use one for the cache tier in <a href="#search-autocomplete--ch15">chapter 15</a>.</p></div>
+</section>
+
+
+<section class="chapter" id="search-autocomplete--ch9" style="--hue:var(--c9)">
+  <div class="ch-head"><div class="ch-num">09</div><div class="ch-label">Deep dive 2</div><h2>The nightly batch pipeline and the streaming trending overlay</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The seven stages that turn raw logs into a deployable trie</li><li>Why we count sessions, not events</li><li>The per-minute streaming overlay and its velocity check</li><li>Merging the two at query time; zero-downtime deploys</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/search-autocomplete/#deep-dives">Read · HLD 8.9 Deep dive 2</a></div>
+
+  <h3>Batch: seven stages</h3>
+  <figure class="figure">
+    <svg viewBox="0 0 690 250" role="img" aria-label="Seven-stage nightly pipeline: raw logs, dedupe, threshold, policy, sort, build, canary and roll out">
+      <defs><marker id="ac-a9" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="20" width="150" height="70" rx="10" class="d-box"/><text x="85" y="44" text-anchor="middle" class="d-tb">1 Ingest</text><text x="85" y="62" text-anchor="middle" class="d-ts">raw logs in S3,</text><text x="85" y="78" text-anchor="middle" class="d-ts">by date + locale</text>
+      <rect x="185" y="20" width="150" height="70" rx="10" class="d-box"/><text x="260" y="44" text-anchor="middle" class="d-tb">2 Dedupe</text><text x="260" y="62" text-anchor="middle" class="d-ts">count unique sessions,</text><text x="260" y="78" text-anchor="middle" class="d-ts">resist bots</text>
+      <rect x="360" y="20" width="150" height="70" rx="10" class="d-box"/><text x="435" y="44" text-anchor="middle" class="d-tb">3 Threshold</text><text x="435" y="62" text-anchor="middle" class="d-ts">drop &lt; 5 sessions</text><text x="435" y="78" text-anchor="middle" class="d-ts">in 30 days</text>
+      <rect x="535" y="20" width="145" height="70" rx="10" class="d-box"/><text x="607" y="44" text-anchor="middle" class="d-tb">4 Policy</text><text x="607" y="62" text-anchor="middle" class="d-ts">classifiers +</text><text x="607" y="78" text-anchor="middle" class="d-ts">manual blocklist</text>
+      <line x1="160" y1="55" x2="181" y2="55" class="d-line" marker-end="url(#ac-a9)"/>
+      <line x1="335" y1="55" x2="356" y2="55" class="d-line" marker-end="url(#ac-a9)"/>
+      <line x1="510" y1="55" x2="531" y2="55" class="d-line" marker-end="url(#ac-a9)"/>
+      <polyline points="607,90 607,120 85,120 85,146" class="d-line" marker-end="url(#ac-a9)"/>
+      <rect x="10" y="150" width="150" height="70" rx="10" class="d-box"/><text x="85" y="174" text-anchor="middle" class="d-tb">5 Sort</text><text x="85" y="192" text-anchor="middle" class="d-ts">lexicographic,</text><text x="85" y="208" text-anchor="middle" class="d-ts">per locale</text>
+      <rect x="185" y="150" width="150" height="70" rx="10" class="d-soft"/><text x="260" y="174" text-anchor="middle" class="d-tb">6 Build</text><text x="260" y="192" text-anchor="middle" class="d-ts">trie / FST, ~82 min</text><text x="260" y="208" text-anchor="middle" class="d-ts">for 1.65B keys</text>
+      <rect x="360" y="150" width="150" height="70" rx="10" class="d-box"/><text x="435" y="174" text-anchor="middle" class="d-tb">7a Canary</text><text x="435" y="192" text-anchor="middle" class="d-ts">one node: latency +</text><text x="435" y="208" text-anchor="middle" class="d-ts">quality checks</text>
+      <rect x="535" y="150" width="145" height="70" rx="10" class="d-box"/><text x="607" y="174" text-anchor="middle" class="d-tb">7b Roll out</text><text x="607" y="192" text-anchor="middle" class="d-ts">whole fleet,</text><text x="607" y="208" text-anchor="middle" class="d-ts">symlink swap</text>
+      <line x1="160" y1="185" x2="181" y2="185" class="d-line" marker-end="url(#ac-a9)"/>
+      <line x1="335" y1="185" x2="356" y2="185" class="d-line" marker-end="url(#ac-a9)"/>
+      <line x1="510" y1="185" x2="531" y2="185" class="d-line" marker-end="url(#ac-a9)"/>
+      <text x="345" y="242" text-anchor="middle" class="d-ts">Threshold alone cuts the corpus by 80&ndash;90%; policy filtering runs before the build, so bad entries never enter the index.</text>
+    </svg>
+    <figcaption>The nightly batch pipeline, redrawn from the handbook.</figcaption>
+  </figure>
+  <ol class="steps">
+    <li><b>Ingest.</b> Logs land in S3/HDFS partitioned by date and locale. Each record: <code>{query, user_id, locale, timestamp, clicked_result_id}</code>.</li>
+    <li><b>Deduplicate.</b> Group by <code>(query, locale)</code> and count <b>unique sessions</b>, not raw events. One bot repeating a query a million times is still one session.</li>
+    <li><b>Frequency threshold.</b> Drop queries seen in fewer than ~5 unique sessions in 30 days. This removes long-tail noise (and most private one-off searches) and shrinks the corpus by 80&ndash;90%.</li>
+    <li><b>Policy filter.</b> Automated classifiers (violence, hate, sexual, elections, health) check every candidate; violators are dropped; the trust-and-safety team&rsquo;s manual blocklist is merged in.</li>
+    <li><b>Sort.</b> Lexicographic sort per locale. FST builders require sorted input.</li>
+    <li><b>Build.</b> Stream sorted keys into the builder. Reference point: 82 minutes for 1.65B pre-sorted URLs on one machine.</li>
+    <li><b>Deploy.</b> Upload the file to each node, <b>canary</b> one node (check latency and suggestion quality), then roll to the fleet with an atomic symlink swap.</li>
+  </ol>
+  <div class="term">
+    <p class="does"><span class="tag">Deploy</span>Switch a node to the new build in one atomic step, and roll back the same way.</p>
+    <div class="code"><pre><code><span class="c"># new file sits next to the old one</span>
+/srv/trie/en-build-20261204.fst
+/srv/trie/en-build-20261205.fst
+/srv/trie/current -&gt; en-build-20261204.fst
+
+<span class="c"># atomic switch: create a temp link, then rename it over "current"</span>
+ln -s en-build-20261205.fst /srv/trie/current.tmp
+mv -T /srv/trie/current.tmp /srv/trie/current
+<span class="c"># the service notices (inotify or a reload signal), mmaps the new file,
+# finishes in-flight requests on the old one, then unmaps it</span></code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts"><dt>ln -s &hellip; current.tmp</dt><dd>prepares a new pointer without touching the live one</dd><dt>mv -T</dt><dd>a rename is atomic on one file system: readers see either the old link or the new one, never nothing</dd></dl>
+    <p class="result">If the build fails, nothing is swapped and yesterday&rsquo;s file keeps serving. Rolling back is the same two commands pointing at the older file.</p>
+  </div>
+
+  <h3>Streaming: the speed layer</h3>
+  <p>The batch runs once a day; news breaks every minute. A <b>Flink</b> job reads the Kafka search-events topic in <b>1-minute tumbling windows</b>, counts per <code>(query, locale)</code>, applies a <b>velocity check</b>, and writes to Redis. The velocity check demands that a rising query comes from at least N unique sessions <em>and</em> M unique IP addresses, so a single botnet cannot push it.</p>
+  <div class="term">
+    <p class="does"><span class="tag">Stream job</span>Pseudocode of the per-minute trending aggregator.</p>
+    <div class="code"><pre><code>events = kafka.read("search-events")            <span class="c"># {query, user_id, session, ip, locale, ts}</span>
+for window in tumbling(events, size="1m", key=(e.query, e.locale)):
+    sessions = distinct(window, "session")
+    ips      = distinct(window, "ip")
+    if sessions &lt; N_MIN_SESSIONS or ips &lt; M_MIN_IPS:
+        continue                                 <span class="c"># velocity check: looks like a campaign</span>
+    if blocklist.contains(window.query) or classifier.flags(window.query):
+        continue                                 <span class="c"># policy filter on the fast path too</span>
+    score = decay(previous_score(window.key)) + sessions
+    redis.zadd(f"trending:{window.locale}", {window.query: score})
+    redis.zadd(f"trending_lex:{window.locale}", {window.query: 0})
+redis.zremrangebyrank(f"trending:{locale}", 0, -1_000_001)   <span class="c"># keep the top 1M</span></code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>tumbling(&hellip;, "1m")</dt><dd>back-to-back one-minute buckets; each event counts once</dd>
+      <dt>distinct sessions / IPs</dt><dd>counts real people, not repeated requests</dd>
+      <dt>decay(&hellip;)</dt><dd>older minutes count less, so yesterday&rsquo;s spike fades (our addition; any exponential decay works)</dd>
+      <dt>trending_lex</dt><dd>a second set where every score is 0, so it is ordered purely by text for prefix lookups</dd>
+    </dl>
+  </div>
+  <div class="term">
+    <p class="does"><span class="tag">Read</span>Find trending queries starting with &ldquo;leb&rdquo;, then their scores.</p>
+    <div class="code"><pre><code>ZRANGE trending_lex:en "[leb" "[leb\xff" BYLEX LIMIT 0 50
+ZMSCORE trending:en "lebron james" "lebanon news" ...</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts"><dt>"[leb"</dt><dd>inclusive start of the text range</dd><dt>"[leb\xff"</dt><dd>a byte higher than any normal next letter, so the range covers everything starting with &ldquo;leb&rdquo;</dd><dt>BYLEX</dt><dd>order by text, O(log N + M); the handbook notes the older <code>ZRANGEBYLEX</code> is deprecated since Redis 6.2</dd></dl>
+  </div>
+
+  <h3>Merging the two layers</h3>
+  <p>At query time the service takes the trie&rsquo;s top 50 and the overlay&rsquo;s candidates and does a <b>score-weighted union</b>: normalize both scores, multiply by weights, add up when a query is in both, and keep the best. The theory behind merging several ranked lists efficiently is Fagin&rsquo;s <b>Threshold Algorithm</b>: you can stop reading the lists once no unseen item could beat your current K-th best.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 200" role="img" aria-label="Lambda architecture: batch layer and speed layer both feed a merge at query time">
+      <defs><marker id="ac-a9b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="25" width="200" height="60" rx="10" class="d-box"/><text x="120" y="50" text-anchor="middle" class="d-tb">Batch layer</text><text x="120" y="70" text-anchor="middle" class="d-ts">complete, up to 24 h old</text>
+      <rect x="20" y="115" width="200" height="60" rx="10" class="d-box"/><text x="120" y="140" text-anchor="middle" class="d-tb">Speed layer</text><text x="120" y="160" text-anchor="middle" class="d-ts">partial, ~1 min old</text>
+      <line x1="220" y1="55" x2="296" y2="90" class="d-line" marker-end="url(#ac-a9b)"/>
+      <line x1="220" y1="145" x2="296" y2="110" class="d-line" marker-end="url(#ac-a9b)"/>
+      <rect x="300" y="70" width="170" height="60" rx="10" class="d-soft"/><text x="385" y="95" text-anchor="middle" class="d-tb">Merge at read</text><text x="385" y="115" text-anchor="middle" class="d-ts">weighted union</text>
+      <line x1="470" y1="100" x2="526" y2="100" class="d-hue" marker-end="url(#ac-a9b)"/>
+      <rect x="530" y="70" width="130" height="60" rx="10" class="d-box"/><text x="595" y="95" text-anchor="middle" class="d-tb">Top 10</text><text x="595" y="115" text-anchor="middle" class="d-ts">to the user</text>
+      <text x="340" y="190" text-anchor="middle" class="d-ts">The trie answers more than 99% of queries; the overlay covers the under-1% that are trending.</text>
+    </svg>
+    <figcaption>The lambda architecture: precompute for speed, stream for freshness, merge when reading.</figcaption>
+  </figure>
+  <div class="note key"><span class="k">The biggest trade-off</span><p><b>Precompute vs. freshness.</b> A fully precomputed trie is microseconds fast but up to 24 hours stale. A fully real-time system (query the log per keystroke) cannot meet 50 ms. The hybrid gets both. Google, YouTube and LinkedIn use variants of this pattern, per the handbook.</p></div>
+</section>
+
+
+<section class="chapter" id="search-autocomplete--ch10" style="--hue:var(--c10)">
+  <div class="ch-head"><div class="ch-num">10</div><div class="ch-label">Deep dive 3</div><h2>Ranking, personalization and spellcheck</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Personalization as a cheap rescorer over the generic top 50</li><li>The five ranking signals and their weights</li><li>SymSpell: spelling correction in 0.033 ms with a hash map</li><li>The handbook exercise: a fuzzy fallback for &ldquo;lbro&rdquo;</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/search-autocomplete/#deep-dives">Read · HLD 8.9 Deep dive 3</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/search-autocomplete/#exercise">Read · HLD 8.9 Exercise</a></div>
+
+  <h3>Personalization: rescore, do not rebuild</h3>
+  <p>Building a separate trie per user would cost users &times; index size: impossible. Instead the service takes the <b>generic top 50</b> and a small <b>rescorer</b> reorders them with per-user hints:</p>
+  <ul>
+    <li><b>Recent queries this session</b>: boost completions the user searched before, fading with time (exponential decay).</li>
+    <li><b>Location</b>: for &ldquo;sush&rdquo;, a user in Tokyo sees Japanese restaurants near them; a user in New York sees different ones.</li>
+    <li><b>Long-term interests</b>: topics from history (sports, cooking, tech).</li>
+    <li><b>Optional ML model</b>: a small pointwise ranker (logistic regression or gradient-boosted trees) scoring each of the 50. It must finish in <b>under 20 ms</b>.</li>
+  </ul>
+  <p>Storage is O(generic index + one small feature vector per user). The generic answer stays CDN-cacheable; the rescorer runs only for signed-in requests. The ceiling: the rescorer can only reorder what is in the generic top 50.</p>
+  <div class="tbl"><table>
+    <tr><th>Signal</th><th>Weight</th><th>Source</th></tr>
+    <tr><td>Global frequency</td><td>0.4</td><td>Immutable trie score</td></tr>
+    <tr><td>Trending velocity</td><td>0.25</td><td>Redis overlay</td></tr>
+    <tr><td>User recency</td><td>0.2</td><td>User features hash</td></tr>
+    <tr><td>Geo relevance</td><td>0.1</td><td>Geohash match</td></tr>
+    <tr><td>Spellcheck penalty</td><td>&minus;0.05</td><td>Edit distance &gt; 0</td></tr>
+  </table></div>
+  <div class="term">
+    <p class="does"><span class="tag">Rescore</span>Combine the five signals for one candidate. Each signal is first normalized to 0&ndash;1.</p>
+    <div class="code"><pre><code>W = {"freq": 0.40, "trend": 0.25, "recency": 0.20, "geo": 0.10, "typo": -0.05}
+
+def score(c, user):
+    s  = W["freq"]    * c.freq_norm                      <span class="c"># from the trie</span>
+    s += W["trend"]   * c.trend_norm                     <span class="c"># from Redis, 0 if absent</span>
+    s += W["recency"] * user.recency_boost(c.text)       <span class="c"># 0 for anonymous users</span>
+    s += W["geo"]     * (1.0 if c.geohash5 == user.geohash5 else 0.0)
+    s += W["typo"]    * (1.0 if c.edit_distance &gt; 0 else 0.0)
+    return s
+
+top10 = sorted(candidates, key=lambda c: score(c, user), reverse=True)[:10]</code></pre><button class="copy" type="button">Copy</button></div>
+    <p class="result">Worked example: &ldquo;lebron james&rdquo; with freq 0.9, trend 0.6, recency 1.0 (searched yesterday), same geohash, no typo: 0.36 + 0.15 + 0.20 + 0.10 = <b>0.81</b>. &ldquo;lebanese food&rdquo; with freq 0.8, no trend, no history, same geohash: 0.32 + 0.10 = <b>0.42</b>. Sorting 50 items is trivial; this is the only sort on the request path.</p>
+  </div>
+
+  <h3>Spellcheck fallback with SymSpell</h3>
+  <p>When the exact prefix returns <b>fewer than 3</b> results, the service tries spelling correction. <b>Edit distance</b> is how many single-letter insertions, deletions or substitutions turn one word into another (&ldquo;aple&rdquo; &rarr; &ldquo;apple&rdquo; is 1). The classic approach generates every possible edit of the query, which explodes with alphabet size and length. <b>SymSpell</b> uses only <b>deletions</b>, on both sides:</p>
+  <ol class="steps">
+    <li>Offline, for every dictionary term, generate all variants with up to <i>d</i> letters deleted, and store <code>variant &rarr; term</code> in a hash map. &ldquo;apple&rdquo; gives &ldquo;pple&rdquo;, &ldquo;aple&rdquo;, &ldquo;appe&rdquo;, &ldquo;appl&rdquo;&hellip;</li>
+    <li>At query time, generate the deletion variants of the typed word, and look each one up.</li>
+    <li>Filter the matches by true edit distance and rank by frequency.</li>
+  </ol>
+  <figure class="figure">
+    <svg viewBox="0 0 680 220" role="img" aria-label="SymSpell: dictionary term and query both generate delete variants that meet in a hash map">
+      <defs><marker id="ac-a10" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="15" y="20" width="160" height="50" rx="10" class="d-box"/><text x="95" y="42" text-anchor="middle" class="d-tb">Dictionary term</text><text x="95" y="60" text-anchor="middle" class="d-tm">apple</text>
+      <rect x="205" y="20" width="190" height="50" rx="10" class="d-box"/><text x="300" y="42" text-anchor="middle" class="d-tb">Delete variants</text><text x="300" y="60" text-anchor="middle" class="d-tm">aple appl appe pple</text>
+      <rect x="15" y="140" width="160" height="50" rx="10" class="d-box"/><text x="95" y="162" text-anchor="middle" class="d-tb">Query (typo)</text><text x="95" y="180" text-anchor="middle" class="d-tm">aple</text>
+      <rect x="205" y="140" width="190" height="50" rx="10" class="d-box"/><text x="300" y="162" text-anchor="middle" class="d-tb">Query deletes</text><text x="300" y="180" text-anchor="middle" class="d-tm">aple ple ale ape apl</text>
+      <line x1="175" y1="45" x2="201" y2="45" class="d-line" marker-end="url(#ac-a10)"/>
+      <line x1="175" y1="165" x2="201" y2="165" class="d-line" marker-end="url(#ac-a10)"/>
+      <rect x="425" y="80" width="120" height="60" rx="10" class="d-soft"/><text x="485" y="105" text-anchor="middle" class="d-tb">Hash map</text><text x="485" y="125" text-anchor="middle" class="d-ts">variant &rarr; term</text>
+      <line x1="395" y1="55" x2="421" y2="95" class="d-line" marker-end="url(#ac-a10)"/>
+      <line x1="395" y1="155" x2="421" y2="125" class="d-hue" marker-end="url(#ac-a10)"/>
+      <rect x="565" y="80" width="105" height="60" rx="10" class="d-box"/><text x="617" y="105" text-anchor="middle" class="d-tb">apple</text><text x="617" y="125" text-anchor="middle" class="d-ts">distance 1</text>
+      <line x1="545" y1="110" x2="561" y2="110" class="d-line" marker-end="url(#ac-a10)"/>
+      <text x="340" y="212" text-anchor="middle" class="d-ts">&ldquo;aple&rdquo; itself is a stored delete-variant of &ldquo;apple&rdquo;, so one hash probe finds it.</text>
+    </svg>
+    <figcaption>Redrawn from the handbook. Candidate generation drops from O(alphabet &times; length<sup>d</sup>) edits to a handful of hash probes.</figcaption>
+  </figure>
+  <div class="term">
+    <p class="does"><span class="tag">SymSpell idea</span>Generate deletion variants up to distance <code>d</code>.</p>
+    <div class="code"><pre><code>def deletes(word, d=2):
+    out, frontier = {word}, {word}
+    for _ in range(d):
+        frontier = {w[:i] + w[i+1:] for w in frontier for i in range(len(w))}
+        out |= frontier
+    return out
+
+index = {}                                  <span class="c"># built offline</span>
+for term in dictionary:
+    for v in deletes(term):
+        index.setdefault(v, set()).add(term)
+
+def correct(query):
+    cands = set().union(*(index.get(v, set()) for v in deletes(query)))
+    return sorted(cands, key=lambda t: (edit_distance(query, t), -freq[t]))</code></pre><button class="copy" type="button">Copy</button></div>
+    <p class="result">SymSpell&rsquo;s README reports 0.033 ms per lookup at edit distance 2; a SeekStorm benchmark measured it about 1,870&times; faster than a BK-tree at distance 3. Memory is the price: every term&rsquo;s variants are stored.</p>
+  </div>
+
+  <h3>Exercise from the handbook: &ldquo;lbro&rdquo;</h3>
+  <p>A user types <code>lbro</code> (meaning &ldquo;lebron&rdquo;). Design the fallback within the 50 ms budget, decide how many queries should use it, and how to measure it.</p>
+  <ol class="steps">
+    <li>The service walks the trie for <code>lbro</code>: 0 results.</li>
+    <li>0 &lt; 3, so it calls SymSpell. The query&rsquo;s deletions (<code>bro</code>, <code>lro</code>, <code>lbo</code>, <code>lbr</code>&hellip;) hit the map; best match: <code>lebron</code> (edit distance 2).</li>
+    <li>It walks the trie for the corrected prefix and returns the top 10 with <code>"corrected_prefix": "lebron"</code>, shown as &ldquo;showing results for: lebron&rdquo;.</li>
+    <li><b>How many run it?</b> Roughly 5&ndash;10% of queries have fewer than 3 exact results. Cost: 0.033&ndash;0.18 ms each.</li>
+    <li><b>Budget:</b> trie walk 0.1 ms + SymSpell 0.033 ms + second walk 0.1 ms + rescore 1&ndash;2 ms = <b>under 5 ms</b>.</li>
+    <li><b>Quality:</b> build (typo, intended) pairs from click logs and compute <b>NDCG@10</b> (a score for how high the right answer appears in the top 10) with and without the fallback; then A/B test suggestion click-through rate online.</li>
+  </ol>
+</section>
+
+
+<section class="chapter" id="search-autocomplete--ch11" style="--hue:var(--c11)">
+  <div class="ch-head"><div class="ch-num">11</div><div class="ch-label">Deep dive 4</div><h2>Caching layers and the client</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The cache tiers from the browser to Redis</li><li>Why generic answers are cacheable and personal ones are not</li><li>Debouncing, with code, and mobile differences</li></ul></div>
+  <p>Autocomplete is read-heavy by 1,000 : 1, so caching pays off more here than almost anywhere. There are four tiers, each catching what the one before it missed (see <a href="#blocks-traffic">caching strategies</a>):</p>
+  <div class="tbl"><table>
+    <tr><th>Tier</th><th>What it holds</th><th>Freshness</th></tr>
+    <tr><td>Browser / app</td><td>Answers for prefixes this user just typed; prefetched top-100 for their recent queries (mobile)</td><td>Seconds to minutes</td></tr>
+    <tr><td>Edge CDN</td><td>Generic answers per <code>(prefix, locale)</code>, mostly short prefixes</td><td>TTL 60&ndash;300 s</td></tr>
+    <tr><td>Service memory</td><td>The whole trie, mmap&rsquo;d</td><td>Rebuilt nightly</td></tr>
+    <tr><td>Redis</td><td>Trending overlay, user features</td><td>Updated every minute</td></tr>
+  </table></div>
+  <p>The CDN shifts 20&ndash;30% of all traffic off the origin. The cost is staleness: during breaking news the CDN keeps serving the old list until its TTL runs out. A 60-second TTL keeps that under the 5-minute freshness goal. A trick from the handbook&rsquo;s 1,000&times; scaling plan: precompute JSON for <b>every</b> prefix up to 4 letters (26<sup>4</sup> = 456,976 keys per locale) and push it to the CDN, so the origin serves only long prefixes and personalized requests.</p>
+
+  <h3>Debouncing</h3>
+  <p>Without a pause, typing &ldquo;lebron&rdquo; fires six requests. With a <b>debounce</b>, the browser starts a timer on each key, resets it on the next key, and sends only when the timer expires. Too short (0 ms) floods the backend; too long (500 ms) feels sluggish. Production systems use <b>50&ndash;200 ms</b>, adapting to typing speed; mobile uses 200&ndash;300 ms because people type slower on phones.</p>
+  <div class="term">
+    <p class="does"><span class="tag">Client</span>A debounced suggestion box that also drops out-of-order responses.</p>
+    <div class="code"><pre><code>let timer, latest = 0;
+input.addEventListener("input", () =&gt; {
+  clearTimeout(timer);
+  timer = setTimeout(async () =&gt; {
+    const q = input.value.trim();
+    if (!q) return;
+    const id = ++latest;
+    const res = await fetch(`/v1/autocomplete?q=${encodeURIComponent(q)}&amp;locale=en`);
+    if (id !== latest) return;          // a newer keystroke already won
+    render((await res.json()).suggestions);
+  }, isMobile ? 250 : 120);
+});</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts"><dt>clearTimeout / setTimeout</dt><dd>the debounce: only the last pause sends</dd><dt>latest</dt><dd>if an older, slower response arrives after a newer one, it is ignored, so the list never jumps backwards</dd><dt>encodeURIComponent</dt><dd>makes spaces and symbols safe in the URL</dd></dl>
+  </div>
+  <h3>Mobile is different</h3>
+  <ul>
+    <li>Show <b>5</b> suggestions instead of 10 (small screen); boost shorter completions that fit on one line.</li>
+    <li>Debounce longer (300 ms vs 50 ms on desktop).</li>
+    <li>On app launch, <b>prefetch</b> the top 100 suggestions for the user&rsquo;s recent queries and filter them locally, like Twitter&rsquo;s typeahead.js &ldquo;Bloodhound&rdquo; component.</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="search-autocomplete--ch12" style="--hue:var(--c12)">
+  <div class="ch-head"><div class="ch-num">12</div><div class="ch-label">Real world</div><h2>LinkedIn Cleo: typeahead for 150M+ members in ~20 ms</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>A different design: an inverted index on short prefixes plus a Bloom filter</li><li>How out-of-order matching works</li><li>Why a 4-character cap was a feature, not a limit</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/search-autocomplete/#real-world-example">Read · HLD 8.9 Real-World Example</a></div>
+  <p>LinkedIn&rsquo;s open-source <b>Cleo</b> library (2012) powered generic typeahead (companies, groups, skills) and network-aware typeahead (your 1st and 2nd-degree connections, re-ranked with &ldquo;People You May Know&rdquo; scores), at about <b>20 ms average</b> for 150M+ members. Each partition kept four structures:</p>
+  <ol class="steps">
+    <li><b>Inverted index</b> keyed on short prefixes (at most 4 characters). An <b>inverted index</b> maps a word (here a prefix) to the list of documents containing it. Short keys keep each list small enough to sit in the CPU&rsquo;s L3 cache.</li>
+    <li><b>Bloom filter</b>, 8 bytes (64 bits) per document. A <b>Bloom filter</b> is a tiny bit pattern that can say &ldquo;definitely not&rdquo; or &ldquo;maybe&rdquo;. Candidates whose filter lacks any bit of the query&rsquo;s filter are dropped. About 10% false positives, which the next step catches. (Bloom filters are taught in depth in <a href="#web-crawler">the web crawler lesson</a>.)</li>
+    <li><b>Forward index</b>: the document&rsquo;s actual words, to confirm the match and reject Bloom false positives.</li>
+    <li><b>External scores</b>: popularity and PYMK relevance for ranking.</li>
+  </ol>
+  <p>A query for <code>john san fran</code> reads the list for <code>john</code>, Bloom-filters it, confirms via the forward index, scores, and merges top-K across partitions. Because the index is per <b>token</b>, not per phrase, it also matches &ldquo;San Francisco, John Doe&rdquo;: words can come in any order.</p>
+  <p>LinkedIn later retired Cleo to <code>LinkedInAttic</code> and replaced it with <code>typeahead-rest</code> (created Q1 2014), a Rest.li middle tier federating member, company, group and skill backends. LinkedIn now reports more than 1.3 billion members in more than 200 countries and regions.</p>
+  <div class="note key"><span class="k">What non-experts miss</span><p>The 4-character cap was deliberate. Shorter prefixes give smaller lists that fit in CPU cache, so the scan is limited by memory speed, not by computation. When the data is small enough, a fast linear scan beats a clever structure.</p></div>
+  <div class="compare">
+    <div style="--hue:var(--c8)"><h4>Trie with top-K (Google-style)</h4><p>Best for one huge set of past queries, prefix order matters, popularity known ahead.</p></div>
+    <div style="--hue:var(--c12)"><h4>Inverted index + Bloom (Cleo)</h4><p>Best for entities (people, companies) with words in any order and per-viewer scores like &ldquo;is this my connection?&rdquo;.</p></div>
+  </div>
+</section>
+
+
+<section class="chapter" id="search-autocomplete--ch13" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">13</div><div class="ch-label">Operations</div><h2>Scaling, failure modes, abuse and languages</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What changes at 10&times;, 100&times; and 1,000&times; load</li><li>How each failure degrades gracefully instead of breaking</li><li>Autocomplete poisoning, takedowns and privacy</li><li>CJK, right-to-left scripts and Unicode normalization</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/search-autocomplete/#scaling-and-failure-modes">Read · HLD 8.9 Scaling and Failure Modes</a></div>
+
+  <h3>Scaling step by step</h3>
+  <div class="tbl"><table>
+    <tr><th>Load</th><th>What breaks first</th><th>Fix</th></tr>
+    <tr><td>10&times; (5M QPS)</td><td>Origin fleet and the Redis overlay</td><td>The CDN absorbs most of the extra generic traffic; add trie shards and replicas horizontally; expand the Redis cluster</td></tr>
+    <tr><td>100&times; (50M QPS)</td><td>Memory per node; stream throughput</td><td>FST becomes mandatory; CDN caching for every prefix up to 3 letters; more Kafka partitions and Flink parallelism</td></tr>
+    <tr><td>1,000&times; (500M QPS)</td><td>The origin-centred design itself</td><td>Rewrite to <b>CDN-first</b>: precomputed JSON for all prefixes up to 4 letters (456K keys per locale) lives at the edge; origin serves only long-tail and personalized; the trie becomes an origin fallback</td></tr>
+  </table></div>
+
+  <h3>Failure modes and graceful degradation</h3>
+  <figure class="figure">
+    <svg viewBox="0 0 680 260" role="img" aria-label="Degradation ladder: full service, overlay down, rescorer down, build failed, origin down served by CDN">
+      <defs><marker id="ac-a13" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="20" y="22" class="d-th">EACH STEP DOWN LOSES QUALITY, NEVER AVAILABILITY</text>
+      <rect x="20" y="35" width="640" height="36" rx="8" class="d-soft"/><text x="34" y="58" class="d-tb">Healthy</text><text x="200" y="58" class="d-ts">trie + overlay + personal rescoring + spellcheck</text>
+      <rect x="50" y="79" width="610" height="36" rx="8" class="d-box"/><text x="64" y="102" class="d-tb">Overlay down</text><text x="230" y="102" class="d-ts">trie only: up to 24 h stale, still useful; alert if overlay stale &gt; 10 min</text>
+      <rect x="80" y="123" width="580" height="36" rx="8" class="d-box"/><text x="94" y="146" class="d-tb">Features down</text><text x="260" y="146" class="d-ts">generic ranking for everyone (and it becomes CDN-cacheable)</text>
+      <rect x="110" y="167" width="550" height="36" rx="8" class="d-box"/><text x="124" y="190" class="d-tb">Build failed</text><text x="290" y="190" class="d-ts">keep yesterday&rsquo;s trie; alert if build age &gt; 36 h</text>
+      <rect x="140" y="211" width="520" height="36" rx="8" class="d-box"/><text x="154" y="234" class="d-tb">Origin down</text><text x="320" y="234" class="d-ts">CDN serves stale short prefixes; long ones fail fast</text>
+      <line x1="30" y1="73" x2="30" y2="235" class="d-hue" marker-end="url(#ac-a13)"/>
+    </svg>
+    <figcaption>The first three rungs come from the handbook; &ldquo;features down&rdquo; and &ldquo;origin down&rdquo; are our additions using the same idea.</figcaption>
+  </figure>
+  <ul>
+    <li><b>Redis trending overlay down.</b> Serve from the immutable trie alone. Suggestions are up to 24 hours stale but work. Alert when the overlay is more than 10 minutes stale.</li>
+    <li><b>Nightly build fails.</b> Keep serving the previous trie; the symlink still points at it. Alert when the live build is older than 36 hours.</li>
+    <li><b>A serving node dies</b> (ours). The load balancer&rsquo;s health check removes it within seconds; replicas of the same shard absorb its traffic. A new node boots by mmapping the current file from local disk or object storage.</li>
+    <li><b>A region is lost</b> (ours). DNS or anycast steers users to the next region; that region must have spare capacity (plan for N+1 regions).</li>
+    <li><b>Kafka or Flink lag</b> (ours). Trending gets late; the trie is unaffected. Monitor consumer lag in minutes against the 5-minute freshness goal.</li>
+  </ul>
+
+  <h3>Autocomplete poisoning and takedowns</h3>
+  <p><b>Poisoning</b> is a coordinated campaign of bots searching a phrase to push it into everyone&rsquo;s suggestions, often to defame someone. In the <b>Bettina Wulff</b> case (2012&ndash;2013), Germany&rsquo;s Federal Court ruled Google must remove defamatory autocomplete suggestions once notified. Defences in depth:</p>
+  <ol class="steps">
+    <li><b>Count sessions, not events</b> in the batch pipeline, and apply a <b>velocity check</b> (N unique sessions from M unique IPs) in the stream. Most automated campaigns stop here.</li>
+    <li><b>Policy classifiers</b> on every candidate at build time and in the stream.</li>
+    <li><b>Manual blocklist</b> checked at build time (excluded from the trie) <em>and</em> at query time (filtered from results), so a takedown is effective immediately without waiting for a rebuild.</li>
+    <li>A user-facing <b>&ldquo;report this suggestion&rdquo;</b> tool feeding a review queue. Legal takedowns (court orders, DMCA) are removed within 24 hours. Purge the affected prefixes from the CDN.</li>
+    <li><b>Rate limiting</b> per IP and per user at the gateway (see <a href="#rate-limiter">Design a rate limiter</a>).</li>
+  </ol>
+  <div class="note careful"><span class="k">Privacy</span><p>Suggestions come from other people&rsquo;s searches. The frequency threshold (at least ~5 unique sessions in 30 days) also stops one person&rsquo;s private search (a name, an address) from being suggested to strangers. Personal history is used only to re-rank that same user&rsquo;s results.</p></div>
+
+  <h3>Many languages</h3>
+  <ul>
+    <li><b>Unicode NFC.</b> The same visible letter can be stored as different byte sequences (&ldquo;&eacute;&rdquo; as one code point, or &ldquo;e&rdquo; plus an accent). Normalize keys and queries to NFC at both index and query time, or lookups miss.</li>
+    <li><b>Chinese, Japanese, Thai</b> have no spaces between words. A character trie built from raw text gives Chinese users zero suggestions. Use a dictionary-based segmenter per locale (jieba for Chinese, kuromoji for Japanese) and index tokens.</li>
+    <li><b>Transliteration.</b> Keep parallel paths (Pinyin to Hanzi), so typing <code>beij</code> matches a Chinese query.</li>
+    <li><b>Arabic and Hebrew.</b> Store and match byte-wise in logical order; the client renders right-to-left with the Unicode BiDi algorithm.</li>
+    <li><b>New locale rollout.</b> Bootstrap with translated global queries plus local seed data (businesses, celebrities, news); run the batch per locale from day one; the overlay fills as people search; compare suggestion click-through with the global baseline.</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="search-autocomplete--ch14" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">14</div><div class="ch-label">Trade-offs</div><h2>Trade-offs and common mistakes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Each design choice, what it buys and what it costs</li><li>The five mistakes the handbook warns about</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/search-autocomplete/#trade-offs">Read · HLD 8.9 Trade-offs</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/search-autocomplete/#common-pitfalls">Read · HLD 8.9 Common Pitfalls</a></div>
+  <div class="tbl"><table>
+    <tr><th>Choice</th><th>Why</th><th>What we give up</th><th>Alternative / when</th></tr>
+    <tr><td>Trie with top-K per node (core serving)</td><td>O(prefix) lookup, no query-time sort</td><td>20&ndash;40 GB for 100M queries; O(depth) cost per update</td><td>Prefix hash map for small corpora</td></tr>
+    <tr><td>Lucene-style FST (daily rebuild format)</td><td>20&ndash;40% of raw size via suffix sharing</td><td>Immutable; needs sorted input; complex build</td><td>Radix trie if it fits and you need in-place updates</td></tr>
+    <tr><td>Redis <code>ZRANGE &hellip; BYLEX</code> (trending layer)</td><td>O(log N + M), simple updates, easy sharding</td><td>No natural popularity order; more memory per entry</td><td>Fine as the main index only for small corpora</td></tr>
+    <tr><td>Not using the Elasticsearch completion suggester on the main path</td><td>In-process trie has lower p99</td><td>Built-in fuzzy and horizontal scaling</td><td>Use ES when the search UI already runs on ES; watch JVM GC pauses</td></tr>
+    <tr><td>Snapshot + streaming overlay (lambda)</td><td>Fresh in minutes with a simple core</td><td>Two code paths and merge logic</td><td>Batch only if freshness can be a day</td></tr>
+    <tr><td>Edge CDN for top prefixes (tier-1 cache)</td><td>Moves 20&ndash;30% of load off origin</td><td>Stale during breaking news until TTL ends</td><td>Shorter TTL plus explicit purge</td></tr>
+    <tr><td>ML re-ranker on generic top 50 (personalized path)</td><td>Adapts to user and query; model is swappable</td><td>Adds a 10&ndash;20 ms hop; can only reorder the top 50</td><td>Hand-tuned weights first</td></tr>
+  </table></div>
+
+  <h3>Common mistakes</h3>
+  <div class="note careful"><span class="k">Full-text search as typeahead</span><p>A <code>match_phrase_prefix</code> query expands to every term starting with the prefix and scores each one. Elastic&rsquo;s own benchmark: the completion suggester is about 6&times; faster (0.72 ms vs 4.41 ms) on the same data. Use a dedicated completion index.</p></div>
+  <div class="note careful"><span class="k">Sorting at query time</span><p>Storing all completions and sorting per request: at 500K QPS with 1,000 candidates per prefix, all CPU goes to comparisons (O(M log M) each). Precompute top-K; serving becomes a copy.</p></div>
+  <div class="note careful"><span class="k">Spellcheck on every keystroke</span><p>Fast, but pointless for the 90&ndash;95% of queries that already have enough exact results. Gate on &ldquo;fewer than 3 results&rdquo; and debounce at the client.</p></div>
+  <div class="note careful"><span class="k">Ignoring CJK tokenization</span><p>A character trie from raw text yields nothing for Chinese users. Use per-locale dictionary tokenizers and NFC normalization.</p></div>
+  <div class="note careful"><span class="k">Ignoring poisoning</span><p>Coordinated bots can push defamatory phrases into the top-K, and courts have held providers responsible once notified. Velocity thresholds, classifiers, blocklists and a report tool are part of the design, not extras.</p></div>
+</section>
+
+
+<section class="chapter" id="search-autocomplete--ch15" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">15</div><div class="ch-label">Practice</div><h2>Solve it on HLD Arena: HLD-202</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The HLD-202 spec in plain words</li><li>All three sample cases, the waves and what the hidden ones probably add</li><li>A complete solution: components, sizing for every case and the 119K spike, latency against the 40 ms SLO, availability maths, chaos handling, FR mapping, and a cost table under $4,200/month</li><li>A ready-to-paste write-up</li></ul></div>
+  <div class="arena">
+    <span class="k">HLD Arena · HLD-202 · Medium · 1,000 points</span>
+    <p><b>Product Catalog &amp; Autocomplete Typeahead Search.</b> Category: Search &amp; Indexing. Relevant practice for Google and LinkedIn. <a href="https://www.hldarena.com/problems/typeahead-autocomplete">Open the problem</a>.</p>
+    <ul>
+      <li><b>Scale:</b> baseline 40,000 keystroke read RPS / 1,500 catalogue update RPS; holiday peak 115,000 read / 4,000 update RPS (119,000 total); hot working set 30 GB (prefix trie + top SKU metadata); extreme skew on short 1&ndash;3 character prefixes.</li>
+      <li><b>SLO:</b> p99 &le; 40 ms and availability &ge; 99.5%. <b>Budget cap:</b> $4,200 per month (cluster + egress).</li>
+      <li><b>Tests:</b> 3 sample + 4 hidden cases (#4&ndash;#7), 7 in total. Each run has three 20-second waves: normal storefront keystrokes (0&ndash;20 s), a holiday deal spike at 119K RPS (20&ndash;40 s), and an index storage brownout (40&ndash;60 s).</li>
+    </ul>
+    <p><b>Our solution &mdash; written for these notes, not HLD Arena&rsquo;s official editorial.</b></p>
+  </div>
+
+  <h3>a) The spec, plainly</h3>
+  <p><b>Summary.</b> Build the backend for an online shop&rsquo;s search box: prefix suggestions and SKU lookup on every keystroke, staying under a strict 40 ms p99 during holiday sales.</p>
+  <p><b>Consistency model.</b> Suggestions may lag the catalogue by up to <b>30 seconds</b> (eventual). Catalogue edits must be <b>durable</b>: once acknowledged, never lost.</p>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>What it says</th><th>In plain words</th></tr>
+    <tr><td>FR-1</td><td><code>GET /suggest?q={prefix}</code> returns top-10 ranked completions for every keystroke</td><td>The hot read path</td></tr>
+    <tr><td>FR-2</td><td><code>POST /catalog/items</code> updates product title, rank weight or inventory visibility</td><td>Staff edits; must persist, then show up in suggestions within 30 s</td></tr>
+    <tr><td>FR-3</td><td><code>PATCH</code> &amp; <code>DELETE /suggest/{prefix}</code> update, revoke or delete prefix entries with bounded TTL or explicit cache/index invalidation</td><td>Manual overrides (pin, demote, remove) that reach every cache in bounded time</td></tr>
+    <tr><td>FR-4</td><td>Isolate slow storage brownouts so keystroke autocomplete never cascades into timeouts</td><td>If the database gets slow, typing must still feel instant</td></tr>
+  </table></div>
+  <p><b>The numbers that drive the design.</b> 40 ms is the tightest SLO in this topic, and it must hold during the brownout. Updates are not rare: 1,500 of 41,500 requests a second (3.6%) are writes, so a write that waits for a slow database would set the p99 on its own. Peak traffic is 119,000 &divide; 41,500 &asymp; 2.9&times; baseline, and the bill must stay under $4,200 a month.</p>
+  <p><b>Hints.</b> Hint 1 is shown automatically: traffic jumps ~2.9&times; to 119K RPS, so absorb the skewed reads with caching, a CDN or autoscaling rather than paying for peak servers all month. Hint 2 is hidden until opened; its theme is protecting storage from hot prefixes and partitioning the durable store with failover replicas. The rules say revealing an opt-in hint costs 5% of the maximum marks, 50 of 1,000 points here. Our design already covers it (CDN request coalescing, jittered TTLs, a hash-partitioned SQL store with a synchronous standby per shard), so there is no need to open it.</p>
+
+  <h3>b) Test cases</h3>
+  <div class="tbl"><table>
+    <tr><th>Case</th><th>Read RPS</th><th>Write RPS</th><th>Key skew</th><th>Chaos fault</th><th>Pass criteria</th></tr>
+    <tr><td>1 Smoke &amp; API contract (20 s)</td><td>2,000</td><td>150</td><td>Uniform (low skew)</td><td>None (healthy cluster)</td><td>p99 &le; 80 ms; availability &ge; 99.5%; valid Client &rarr; Compute &rarr; Storage topology</td></tr>
+    <tr><td>2 Baseline steady-state load (20 s)</td><td>40,000</td><td>1,500</td><td>Normal production skew</td><td>None (healthy cluster)</td><td>p99 &le; 40 ms; availability &ge; 99.5%</td></tr>
+    <tr><td>3 Monthly cloud budget gate (20 s)</td><td>40,000</td><td>1,500</td><td>Baseline provisioned cost</td><td>None (cost audit)</td><td>p99 &le; 40 ms; availability &ge; 99.5%; estimated cluster + egress cost &le; $4,200/month</td></tr>
+  </table></div>
+  <p><b>Hidden cases #4&ndash;#7.</b> The spec names the waves but not the contents of each hidden case. Our plan, <b>inferred</b> (not confirmed):</p>
+  <div class="tbl"><table>
+    <tr><th>Wave (from the spec)</th><th>Load</th><th>Likely hidden case</th><th>What must hold</th></tr>
+    <tr><td>Wave 1: normal storefront keystrokes, 0&ndash;20 s</td><td>~40,000 R / 1,500 W</td><td>#4: baseline with production skew</td><td>p99 &le; 40 ms, &ge; 99.5%</td></tr>
+    <tr><td>Wave 2: holiday deal spike, 20&ndash;40 s</td><td>~115,000 R / 4,000 W, extreme short-prefix skew</td><td>#5: burst + skew; tests the CDN and Suggest headroom</td><td>Same SLO during the spike</td></tr>
+    <tr><td>Wave 3: index storage brownout, 40&ndash;60 s</td><td>Probably baseline-level; storage slow (FR-4)</td><td>#6: slow durable store / index storage</td><td>No timeouts; p99 still &le; 40 ms</td></tr>
+    <tr><td>All three back to back, 0&ndash;60 s</td><td>Mixed</td><td>#7: full run, likely with the budget check</td><td>SLO + $4,200 cap together</td></tr>
+  </table></div>
+
+  <h3>c) Our solution: components</h3>
+  <p>Two key moves, one per direction:</p>
+  <ul>
+    <li><b>The read path never touches storage.</b> Every Suggest node keeps the whole 30 GB index (prefix trie with top-10 per node, plus SKU metadata) in memory, and keeps it fresh from a change stream. That satisfies FR-1&rsquo;s latency and FR-4&rsquo;s isolation together.</li>
+    <li><b>The write path waits only for a durable log, not for the database.</b> A catalogue edit is appended to a <b>Queue / Stream</b> replicated on 3 brokers in 3 AZs and acknowledged once 2 have it on disk. Suggest nodes read the same stream; a separate applier copies it into the SQL DB. A slow database therefore slows only the applier, never a request.</li>
+  </ul>
+  <figure class="figure">
+    <svg viewBox="0 0 700 420" role="img" aria-label="HLD-202 topology: client, DNS, CDN, load balancer with path routing, suggest and catalog services, queue stream, object store and a sharded SQL database fed by an applier">
+      <defs><marker id="ac-a15" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="60" width="95" height="40" rx="8" class="d-box"/><text x="57" y="85" text-anchor="middle" class="d-tb">DNS</text>
+      <rect x="10" y="150" width="95" height="50" rx="8" class="d-box"/><text x="57" y="180" text-anchor="middle" class="d-tb">Client</text>
+      <line x1="57" y1="150" x2="57" y2="104" class="d-line d-dash" marker-end="url(#ac-a15)"/>
+      <rect x="125" y="150" width="95" height="50" rx="8" class="d-box"/><text x="172" y="171" text-anchor="middle" class="d-tb">Edge CDN</text><text x="172" y="189" text-anchor="middle" class="d-ts">TTL 20&ndash;25 s</text>
+      <rect x="240" y="150" width="130" height="50" rx="8" class="d-box"/><text x="305" y="171" text-anchor="middle" class="d-tb">Load Balancer</text><text x="305" y="189" text-anchor="middle" class="d-ts">L7 path routing</text>
+      <line x1="105" y1="175" x2="121" y2="175" class="d-hue" marker-end="url(#ac-a15)"/>
+      <line x1="220" y1="175" x2="236" y2="175" class="d-hue" marker-end="url(#ac-a15)"/>
+      <rect x="425" y="60" width="170" height="64" rx="10" class="d-soft"/><text x="510" y="84" text-anchor="middle" class="d-tb">Suggest Service ×6</text><text x="510" y="106" text-anchor="middle" class="d-ts">whole 30 GB index in RAM</text>
+      <rect x="425" y="260" width="170" height="56" rx="10" class="d-box"/><text x="510" y="282" text-anchor="middle" class="d-tb">Catalog Service ×2</text><text x="510" y="302" text-anchor="middle" class="d-ts">append, ack 2 of 3</text>
+      <line x1="370" y1="165" x2="421" y2="112" class="d-hue" marker-end="url(#ac-a15)"/>
+      <line x1="370" y1="185" x2="421" y2="282" class="d-line" marker-end="url(#ac-a15)"/>
+      <text x="404" y="156" class="d-ts">reads</text><text x="404" y="236" class="d-ts">writes</text>
+      <rect x="615" y="150" width="80" height="50" rx="8" class="d-box"/><text x="655" y="171" text-anchor="middle" class="d-t">Object</text><text x="655" y="188" text-anchor="middle" class="d-t">Store</text>
+      <rect x="615" y="260" width="80" height="60" rx="8" class="d-box"/><text x="655" y="280" text-anchor="middle" class="d-t">Queue /</text><text x="655" y="296" text-anchor="middle" class="d-t">Stream</text><text x="655" y="312" text-anchor="middle" class="d-ts">RF 3</text>
+      <rect x="425" y="356" width="170" height="50" rx="8" class="d-box"/><text x="510" y="377" text-anchor="middle" class="d-tb">SQL DB · 2 shards</text><text x="510" y="396" text-anchor="middle" class="d-ts">primary + sync standby</text>
+      <line x1="595" y1="288" x2="611" y2="288" class="d-line" marker-end="url(#ac-a15)"/>
+      <line x1="640" y1="260" x2="582" y2="128" class="d-hue" marker-end="url(#ac-a15)"/>
+      <text x="606" y="222" text-anchor="end" class="d-ts">changes</text>
+      <line x1="615" y1="165" x2="599" y2="122" class="d-line d-dash" marker-end="url(#ac-a15)"/>
+      <polyline points="655,320 655,381 599,381" class="d-line" marker-end="url(#ac-a15)"/>
+      <text x="662" y="352" class="d-ts">apply</text>
+      <text x="20" y="250" class="d-th">3 AZs</text>
+      <text x="20" y="270" class="d-th">NO STORAGE ON</text>
+      <text x="20" y="290" class="d-th">THE READ PATH</text>
+      <text x="20" y="312" class="d-ts">writes wait only for the log;</text>
+      <text x="20" y="328" class="d-ts">dashed = snapshot boot</text>
+    </svg>
+    <figcaption>Our HLD-202 topology. The hue path is a keystroke. A catalogue edit is acknowledged once the replicated stream has it; every Suggest node applies it to its in-memory index within seconds, and an applier copies it into the sharded SQL DB.</figcaption>
+  </figure>
+  <div class="tbl"><table>
+    <tr><th>Arena component</th><th>Role in our design</th></tr>
+    <tr><td>Client</td><td>Browser/app with 120 ms debounce and out-of-order guard</td></tr>
+    <tr><td>DNS</td><td>Resolves to the CDN / nearest region</td></tr>
+    <tr><td>Edge CDN</td><td>Caches <code>GET /suggest</code> per prefix + locale with a jittered TTL of 20&ndash;25 s; collapses concurrent misses for the same prefix into one origin request (request coalescing); purge API for FR-3</td></tr>
+    <tr><td>Load Balancer</td><td>L7, health checks every 5 s, 3 AZs; routes <code>/suggest</code> and <code>/catalog</code> to <b>separate</b> pools (the bulkhead the API Gateway gave us before, without its extra hop and cost)</td></tr>
+    <tr><td>Service: Suggest</td><td>Stateless code; whole 30 GB index in memory on a 64 GB node; consumes the change stream; in-process fuzzy fallback (SymSpell over product words); never calls storage</td></tr>
+    <tr><td>Service: Catalog</td><td>Auth and validation for writes; appends events to the stream with an idempotency key</td></tr>
+    <tr><td>Queue / Stream</td><td>Kafka topic <code>catalog-changes</code>, 8 partitions keyed by SKU, replication factor 3, <code>acks=all</code>, <code>min.insync.replicas=2</code>, log compaction (keeps the latest event per SKU)</td></tr>
+    <tr><td>SQL DB</td><td>Postgres, 2 shards by <code>hash(sku)</code> (overrides by <code>hash(prefix)</code>), each a primary + synchronous standby in another AZ; the queryable copy for staff tools and rebuilds, fed by an applier</td></tr>
+    <tr><td>Object Store</td><td>Index snapshots (every 15 min) with the stream offset, so a new node boots in minutes, not hours</td></tr>
+    <tr><td>Cache, Search Index, API Gateway</td><td>Dropped for this problem: the in-memory index is faster than Redis, SKU lookup is a hash map in the same index, and all three cost money and latency (see g)</td></tr>
+    <tr><td>Lock / Consensus</td><td>Not needed: the snapshot job uses a database advisory lock; no other coordination</td></tr>
+  </table></div>
+  <p>If your whiteboard needs the index as its own box, draw it as a replicated Cache next to the Suggest Service; the maths below assumes it lives in the Service&rsquo;s memory (no network hop).</p>
+  <div class="term">
+    <p class="does"><span class="tag">Write path</span>A catalogue edit, durable in the log first, applied everywhere else from the log (compare the <b>transactional outbox</b> in <a href="#message-queue">Design a message queue</a>: there the database commits first; here the log does, so a slow database cannot slow the request).</p>
+    <div class="code"><pre><code># Catalog Service: POST /catalog/items
+event = {"op": "upsert", "sku": "SKU-123", "title": "iPhone 16 case",
+         "rank_weight": 0.8, "visible": True,
+         "version": now_ms_with_node_id(),
+         "idem_key": request.headers["Idempotency-Key"]}
+producer.send("catalog-changes", key="SKU-123", value=event)  # acks=all
+producer.flush()           # returns once 2 of 3 brokers have it on disk
+return 200                 # durable now
+
+# Applier (its own consumer group): keeps SQL as the queryable copy
+INSERT INTO products (sku, title, rank_weight, visible, version)
+VALUES (%(sku)s, %(title)s, %(rank_weight)s, %(visible)s, %(version)s)
+ON CONFLICT (sku) DO UPDATE
+  SET title = EXCLUDED.title, rank_weight = EXCLUDED.rank_weight,
+      visible = EXCLUDED.visible, version = EXCLUDED.version
+  WHERE products.version &lt; EXCLUDED.version;</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts"><dt>key = sku</dt><dd>all edits to one SKU land in one partition, so every consumer sees them in order</dd><dt>acks=all, min.insync.replicas=2</dt><dd>the broker answers only when two copies in different AZs have the event: losing one broker loses nothing</dd><dt>version</dt><dd>Suggest nodes and the applier ignore events older than what they hold, so replays and duplicates are harmless (idempotent); last writer wins, which is fine for titles and weights</dd><dt>compaction</dt><dd>the topic keeps the latest event per SKU, so it can rebuild an index even without SQL</dd></dl>
+  </div>
+
+  <h3>d) Sizing per test case and the peak wave</h3>
+  <p>Assumptions (all ours, labelled <b>assumed</b> unless marked spec):</p>
+  <ul>
+    <li><b>A1 (assumed):</b> one large Suggest node (about 8 vCPU / 64 GB) serves <b>10,000 rps</b> of in-memory lookups plus JSON (the handbook&rsquo;s per-node figure); at 60% we plan <b>6,000 usable</b>.</li>
+    <li><b>A2 (spec):</b> the hot index is 30 GB. On a 64 GB node it leaves room for the runtime and for in-place patches; a full rebuild boots a fresh node from a snapshot instead of holding two copies.</li>
+    <li><b>A3 (assumed):</b> CDN hit rate: 30% for uniform keys (case 1), <b>60%</b> under production skew, <b>75%</b> under the holiday spike&rsquo;s extreme short-prefix skew. All 1&ndash;3 character prefixes together are only 36 + 36<sup>2</sup> + 36<sup>3</sup> = 47,988 keys per locale, so every one of them stays cached at the edge.</li>
+    <li><b>A4 (assumed):</b> one Catalog node appends 5,000 events/s (3,000 usable); one Postgres shard primary handles ~5,000 simple upserts/s (3,000 usable).</li>
+  </ul>
+  <div class="tbl"><table>
+    <tr><th>Item</th><th>Case 1 (2,000 r / 150 w)</th><th>Cases 2&ndash;3, wave 1 (40,000 r / 1,500 w)</th><th>Wave 2 (115,000 r / 4,000 w)</th></tr>
+    <tr><td>Origin reads</td><td>2,000 &times; 70% = 1,400</td><td>40,000 &times; 40% = <b>16,000</b></td><td>115,000 &times; 25% = <b>28,750</b></td></tr>
+    <tr><td>Suggest nodes (6 run, 2 per AZ)</td><td>1,400 &divide; 6,000 &rarr; 1 needed; 233 each</td><td>16,000 &divide; 6,000 = 2.7 &rarr; 3, +1 spare = 4 needed; 2,667 each (27% of max)</td><td>28,750 &divide; 6,000 = 4.8 &rarr; 5 needed; 4,792 each (48% of max) ✓</td></tr>
+    <tr><td>Catalog nodes (2 run)</td><td>75 each</td><td>750 each</td><td>2,000 each (under 3,000) ✓</td></tr>
+    <tr><td>Stream</td><td>150 msg/s</td><td>1,500 msg/s &times; ~1 KB = 1.5 MB/s</td><td>4,000 msg/s = 4 MB/s on 8 partitions: easy</td></tr>
+    <tr><td>SQL (2 shards, via applier)</td><td>75 upserts/s per shard</td><td>750 per shard (25% of usable)</td><td>2,000 per shard (67%); if it lags, the stream buffers it</td></tr>
+    <tr><td>Apply cost on each Suggest node</td><td colspan="3">~200 small operations per change (top-K patch on ~20 trie nodes &times; 10 entries): at 4,000 changes/s that is 800K ops/s, well under one of 8 cores</td></tr>
+  </table></div>
+  <p><b>Why 6 nodes and not autoscaling to peak.</b> A new Suggest node must load a 30 GB snapshot before it can serve, which takes minutes; the spike lasts 20 seconds. So the peak must fit in what is already running. Six nodes carry 28,750 origin rps at 48% of their maximum. If a whole AZ were lost at peak (not one of the waves), 4 nodes would run at 72%.</p>
+  <p><b>Freshness budget.</b> The 30 s bound covers two delays in a row: stream lag to the Suggest nodes (target &le; 5 s) plus the CDN TTL. That is why the TTL is 20&ndash;25 s, not 30 s: 5 + 25 = 30 s at worst. The random 20&ndash;25 s jitter keeps thousands of hot prefixes from expiring at the same moment and stampeding the origin.</p>
+  <div class="note key"><span class="k">Hot keys</span><p>Under extreme skew, a sharded cache melts on the shard holding &ldquo;iph&rdquo;. We avoid that because every Suggest node holds the <b>whole</b> index: a hot prefix is just a hot memory address on every node. The CDN also coalesces concurrent misses for the same key, which is the &ldquo;singleflight&rdquo; idea done at the edge.</p></div>
+
+  <h3>e) Latency budget and availability</h3>
+  <div class="tbl"><table>
+    <tr><th>Hop</th><th>p99 budget (assumed)</th><th>Notes</th></tr>
+    <tr><td>Client &rarr; Edge (warm TLS)</td><td>10 ms</td><td>Nearby PoP</td></tr>
+    <tr><td>CDN lookup</td><td>2 ms</td><td>A hit returns here: <b>12 ms</b></td></tr>
+    <tr><td>Edge &rarr; Load Balancer &rarr; back (origin round trip)</td><td>15 ms</td><td>Same region</td></tr>
+    <tr><td>Load Balancer</td><td>1 ms</td><td>No API Gateway hop</td></tr>
+    <tr><td>Suggest service</td><td>3 ms</td><td>Trie walk ~0.1 ms + override merge + JSON</td></tr>
+    <tr><td>In-process fuzzy fallback</td><td>&le; 2 ms</td><td>Only when fewer than 3 results; no network call</td></tr>
+    <tr><td><b>Total, CDN miss (worst read)</b></td><td><b>33 ms</b></td><td>&le; 40 ms ✓ (7 ms spare)</td></tr>
+    <tr><td><b>Write</b>: 10 + 2 + 15 + 1 + validate 2 + stream append (acks=all) 5</td><td><b>35 ms</b></td><td>&le; 40 ms ✓, healthy or brownout</td></tr>
+  </table></div>
+  <p><b>Which path is the p99?</b> At baseline, 24,000 of 41,500 requests (58%) are CDN hits at 12 ms, 16,000 (39%) are origin reads at 31&ndash;33 ms, and 1,500 (3.6%) are writes at 35 ms. Writes are more than 1% of traffic, so the p99 is the write path: 35 ms &le; 40 ✓.</p>
+  <p class="note careful"><span class="k">Why the old design no longer fits</span>An API Gateway hop (2 ms) and a networked Redis/Search fallback (5 ms) would push the miss path to 33 + 7 = 40 ms: fine for case 1&rsquo;s 80 ms, but with zero room under the 40 ms SLO, so we dropped both. And a database-first write (10 + 2 + 15 + 1 + 2 + SQL commit with sync standby 8 = 38 ms) passes only while the database is healthy. In a brownout where SQL is 5&times; slower (assumed), that write takes 70 ms, and since writes are 3.6% of requests, p99 fails. Failing those writes fast with 503 is no better: 3.6% errors breaks the 99.5% availability target. Log-first fixes both, <i>if</i> the stream is not the store that browns out (assumed; it is a separate cluster).</p>
+  <p><b>Availability, read path.</b> Serial parts multiply; parallel copies multiply their <em>failure</em> chances. Assumed: DNS, CDN and LB each 99.99%; 6 Suggest nodes at 99.5% each, needing 4 at baseline: losing 3 at once is about C(6,3) &times; 0.005<sup>3</sup> = 0.00025%, so the pool is ~99.9997%. SQL, the stream and the Object Store are not in the read chain. Total &asymp; 0.9999<sup>3</sup> &times; 0.999997 &asymp; <b>99.97%</b> &ge; 99.5%.</p>
+  <p><b>Write path.</b> LB 99.99% &times; 2 Catalog nodes (1 &minus; 0.005<sup>2</sup> &asymp; 99.998%) &times; stream needing 2 of 3 brokers (3p<sup>2</sup>(1&minus;p) + p<sup>3</sup> with p = 0.99 &asymp; 99.97%) &asymp; <b>99.96%</b>. For scale: 99.5% allows 0.005 &times; 30 days &times; 1,440 min = <b>216 minutes</b> of failure a month, or 0.5% &times; 41,500 &times; 20 = <b>4,150 failed requests</b> in one 20-second wave.</p>
+
+  <h3>f) Chaos faults and FR coverage</h3>
+  <p><b>Wave 3: index storage brownout (FR-4)</b>, step by step:</p>
+  <ol class="steps">
+    <li>Postgres (and the snapshot store) get slow, say 5 ms → 50 ms or worse. Reads are unaffected: no read touches storage.</li>
+    <li>Writes are unaffected too: the Catalog Service waits only for the stream (35 ms). Nothing times out, so nothing fails.</li>
+    <li>The applier slows down and SQL falls behind the stream. The stream simply holds the backlog (it keeps days of data); the applier catches up after the brownout. Its own connection pool, timeouts and circuit breaker keep it from hammering a sick database.</li>
+    <li>Suggestions stay fresh, because Suggest nodes read the stream directly, not SQL. A freshness alarm fires only if stream lag passes 5 s.</li>
+    <li>If the Object Store is the slow one, only a node that is booting is affected: it loads its snapshot slowly (or replays the compacted topic), while the other five carry the load.</li>
+  </ol>
+  <ul>
+    <li><b>Suggest node dies:</b> LB health checks drop it within ~10 s; five nodes carry 16,000 rps at baseline (3,200 each) or 28,750 at peak (5,750 each, 58% of max). A replacement loads the latest snapshot and replays the stream from the saved offset.</li>
+    <li><b>AZ lost:</b> 4 nodes in 2 AZs carry the peak at 72%. Each SQL shard&rsquo;s standby in another AZ is promoted automatically; the applier pauses meanwhile, which no request notices.</li>
+    <li><b>Kafka broker lost:</b> RF 3 with 2 in-sync copies keeps every partition writable; producers retry.</li>
+    <li><b>CDN purge fails:</b> the 25 s maximum TTL bounds the staleness anyway.</li>
+  </ul>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>How it is satisfied</th></tr>
+    <tr><td>FR-1 GET /suggest</td><td>CDN (jittered 20&ndash;25 s TTL, coalescing) &rarr; LB &rarr; Suggest Service reads top-10 from the in-memory trie, merges manual overrides; in-process fuzzy fallback only when results &lt; 3. p99 33 ms on a miss, 12 ms on a hit.</td></tr>
+    <tr><td>FR-2 POST /catalog/items</td><td>Catalog Service appends a versioned event to the replicated stream (durable once 2 of 3 brokers ack), returns in 35 ms; every Suggest node applies it within seconds; the applier upserts it into the sharded SQL DB. Visible in suggestions in &le; 5 s + CDN TTL &le; 30 s.</td></tr>
+    <tr><td>FR-3 PATCH/DELETE /suggest/{prefix}</td><td>An override event (pin, demote, remove) goes through the same stream to all nodes and into <code>prefix_overrides</code>; explicit CDN purge for the prefix; the 25 s max TTL bounds staleness even if the purge is lost</td></tr>
+    <tr><td>FR-4 brownout isolation</td><td>No storage on the read path; writes wait only for the log; reads and writes in separate pools behind L7 routing; the applier absorbs the slowness with timeouts, a breaker and a backlog</td></tr>
+  </table></div>
+
+  <h3>g) Cost table: fitting under $4,200 a month</h3>
+  <p>HLD Arena publishes its cost model on its <a href="https://www.hldarena.com/rules">rules page</a>: <b>total = sum of component costs + network egress</b>. Each box has a small / medium / large unit price; databases multiply by shards &times; (1 + replicas); a queue by max(instances, partitions &divide; 8) &times; (1 + replicas, at most 2); multi-AZ with redundancy multiplies by 1.05; egress is $32 per 10K average goodput RPS behind an Edge CDN. Per-tier capacity is not published, so our <b>tier choices are assumptions</b> (medium &asymp; 4 vCPU, large &asymp; 8 vCPU with enough RAM for the 30 GB index), and so is the egress load: we use the 60-second run average, (41,500 + 119,000 + 41,500) &divide; 3 &asymp; 67,300 RPS.</p>
+  <div class="tbl"><table>
+    <tr><th>Box (tier, assumed)</th><th>Arena formula</th><th>Per month</th></tr>
+    <tr><td>DNS (small)</td><td>$25 flat</td><td>$25</td></tr>
+    <tr><td>Edge CDN (medium)</td><td>$160 &times; 1</td><td>$160</td></tr>
+    <tr><td>Load Balancer (medium &times; 2)</td><td>$80 &times; 2</td><td>$160</td></tr>
+    <tr><td>Suggest Service (large &times; 6)</td><td>$195 &times; 6</td><td>$1,170</td></tr>
+    <tr><td>Catalog Service (medium &times; 2)</td><td>$95 &times; 2</td><td>$190</td></tr>
+    <tr><td>Queue / Stream (small, 8 partitions, 2 replicas)</td><td>$60 &times; max(1, 8 &divide; 8) &times; (1 + 2)</td><td>$180</td></tr>
+    <tr><td>SQL DB (medium, 2 shards, 1 sync standby each)</td><td>$245 &times; 2 &times; (1 + 1)</td><td>$980</td></tr>
+    <tr><td>Object Store (small)</td><td>$35 &times; 1</td><td>$35</td></tr>
+    <tr><td><b>Components</b></td><td>sum &times; 1.05 (multi-AZ with redundancy)</td><td>$2,900 &times; 1.05 = <b>$3,045</b></td></tr>
+    <tr><td>Egress (with Edge CDN)</td><td>67,300 &divide; 10,000 &times; $32</td><td>$215</td></tr>
+    <tr><td><b>Total</b></td><td></td><td><b>$3,260</b> &le; $4,200 ✓ ($940 spare)</td></tr>
+  </table></div>
+  <ul>
+    <li><b>The CDN is what makes the budget work.</b> Without it, the 119K spike would need 119,000 &divide; 6,000 &asymp; 20 large Suggest nodes, $3,900 on their own, and egress would be priced at $55 instead of $32 per 10K RPS.</li>
+    <li><b>Dropped on purpose:</b> a Cache (the in-memory index is faster), a Search Index (SKU lookup is a hash map in the index; fuzzy matching is an in-process SymSpell dictionary) and the API Gateway (the LB&rsquo;s path routing gives the read/write bulkhead). At small tier with one replica they would add $130 + $220 + $100 = $450 before the multiplier, plus 2&ndash;7 ms per request.</li>
+    <li><b>Memory is the big line.</b> 30 GB of index on every Suggest node is the price of having no storage on the read path. If the index grew past what one node holds, shard it by prefix range across node groups and add a thin router, accepting one more hop.</li>
+    <li><b>SQL could be one medium primary + standby</b> ($490 instead of $980) if the write rate allowed it; at 4,000 updates/s in the spike, two shards give the headroom and follow the hint&rsquo;s advice to partition the durable store.</li>
+    <li>The rules give 6% of the marks (60 of 1,000) to cost efficiency, so the $940 spare is worth keeping rather than spending.</li>
+  </ul>
+
+  <h3>h) Ready-to-paste write-up</h3>
+  <pre><code>### Architecture
+Client (120 ms debounce) -&gt; DNS -&gt; Edge CDN (caches GET /suggest per prefix+locale, jittered
+TTL 20-25 s, request coalescing) -&gt; Load Balancer (L7, 3 AZs, path routing to two pools)
+-&gt; Suggest Service x6 (2 per AZ, 64 GB nodes; whole 30 GB index = trie with precomputed
+top-10 + SKU metadata, held in memory) | Catalog Service x2.
+Queue/Stream: Kafka catalog-changes (8 partitions keyed by SKU, RF3, acks=all, min ISR 2,
+compacted) -- the durable write log. Applier -&gt; SQL DB (Postgres, 2 shards by hash(sku),
+each primary + sync standby in another AZ). Object Store: index snapshots + stream offset
+every 15 min. No Cache, Search Index or API Gateway (budget and latency).
+
+### FR-1 GET /suggest?q={prefix}
+Served from memory: walk trie O(len(prefix)), copy precomputed top-10, apply overrides.
+If fewer than 3 results, in-process fuzzy lookup (SymSpell), no network call.
+p99: CDN hit 12 ms, miss 10+2+15+1+3(+2) = 33 ms &lt;= 40 ms.
+
+### FR-2 POST /catalog/items
+Catalog Service appends a versioned event to Kafka; 200 once 2 of 3 brokers ack (durable).
+p99 35 ms. Every Suggest node consumes and patches its top-K along the title's prefix path
+(version check makes replays harmless). Applier upserts into SQL (WHERE version &lt; new).
+Freshness: stream lag &lt;= 5 s + CDN TTL &lt;= 25 s = within the 30 s bound.
+
+### FR-3 PATCH / DELETE /suggest/{prefix}
+Override event (pin/demote/remove) through the same stream -&gt; all nodes + prefix_overrides.
+Explicit CDN purge for the prefix; max TTL 25 s bounds staleness if a purge is missed.
+
+### FR-4 Storage brownout isolation
+Reads never touch storage. Writes wait only for the log, not SQL (a DB-first write would be
+~70 ms with SQL 5x slower, on 3.6% of requests: fails p99). Reads and writes in separate
+pools. The applier has its own pool, timeouts and a breaker; the stream holds the backlog
+and SQL catches up after the brownout. Suggestions stay fresh from the stream.
+
+### Sizing (assumed: 6,000 usable rps per Suggest node, CDN hit 30% uniform /
+### 60% normal / 75% holiday)
+Case 1 (2,000r+150w): 1,400 origin rps. Cases 2-3 / wave 1 (40,000r+1,500w): 16,000 origin
+rps -&gt; 2,667/node. Wave 2 (115,000r+4,000w): 28,750 origin rps -&gt; 4,792/node (48%); nodes
+need minutes to load 30 GB, so peak capacity is pre-provisioned. Writes 4,000/s -&gt; 2 Catalog
+nodes, 2,000 upserts/s per SQL shard.
+Availability: read ~99.97%, write ~99.96% (&gt;= 99.5%).
+
+### Cost (HLD Arena rules formula; tiers assumed) -- $3,260/mo &lt;= $4,200
+DNS $25; Edge CDN medium $160; LB 2 x medium $160; Suggest 6 x large $1,170;
+Catalog 2 x medium $190; Kafka small, 8 partitions, 2 replicas $180;
+SQL medium 2 shards x (1 + 1 standby) $980; Object Store small $35.
+Components $2,900 x 1.05 multi-AZ = $3,045. Egress with CDN: 67,300 avg RPS / 10k x $32 = $215.</code></pre>
+</section>
+
+
+<section class="chapter" id="search-autocomplete--ch16" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">16</div><div class="ch-label">Interview</div><h2>Interview playbook</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>A minute-by-minute plan for 45 minutes</li><li>What to draw first</li><li>Twelve likely follow-ups with model answers</li></ul></div>
+  <p>For the general method, see <a href="#how-to-approach">How to approach a design question</a>.</p>
+  <div class="tbl"><table>
+    <tr><th>Minutes</th><th>Do</th><th>Say</th></tr>
+    <tr><td>0&ndash;5</td><td>Clarify</td><td>Scale, latency, personalization, freshness, languages, filtering</td></tr>
+    <tr><td>5&ndash;10</td><td>Estimate</td><td>99K searches/s &times; 5 = 500K QPS, peak 1.5M; 20 GB raw &rarr; 30&ndash;40 GB trie; 1,000 : 1 read/write</td></tr>
+    <tr><td>10&ndash;15</td><td>API + data</td><td>One GET with Cache-Control; trie snapshot, Redis overlay, user features</td></tr>
+    <tr><td>15&ndash;25</td><td>Architecture</td><td>Client &rarr; CDN &rarr; LB &rarr; service with mmap&rsquo;d trie; then batch and streaming pipelines</td></tr>
+    <tr><td>25&ndash;38</td><td>Deep dives</td><td>Top-K per node; lambda overlay and merge; spellcheck gating; personalization as rescoring</td></tr>
+    <tr><td>38&ndash;45</td><td>Failures + trade-offs</td><td>Degradation ladder; poisoning; precompute vs freshness</td></tr>
+  </table></div>
+  <div class="note tip"><span class="k">Draw first</span><p>Draw the serving line left to right (Client, CDN, LB, Typeahead service, Trie) and write &ldquo;top-K precomputed&rdquo; on the trie. Only then add the two pipelines underneath. The interviewer sees the hot path is fast before you talk about freshness.</p></div>
+
+  <h3>Likely follow-ups</h3>
+  <details class="q"><summary>How do you handle CJK and right-to-left scripts?</summary><div><p>NFC-normalize keys and queries. For Chinese and Japanese, segment with dictionary tokenizers (jieba, kuromoji) and index tokens; keep transliteration paths (Pinyin &rarr; Hanzi). For Arabic and Hebrew, store and match in logical order; the client renders RTL with the BiDi algorithm.</p></div></details>
+  <details class="q"><summary>How would you add LLM or semantic suggestions?</summary><div><p>As a rescorer over the generic top 50, not a replacement for the prefix trie. Compute embedding similarity between the partial query and candidates with a distilled model or precomputed embeddings, union the semantic top 10 with the frequency top 10 and re-rank. Inference must stay under ~20 ms.</p></div></details>
+  <details class="q"><summary>A lawyer asks you to remove a defamatory suggestion. What happens?</summary><div><p>Add it to the manual blocklist, which is checked at query time (effective immediately) and build time (gone from the next trie); purge the affected prefixes from the CDN. Legal takedowns within 24 hours; the Bettina Wulff ruling makes this a duty once notified.</p></div></details>
+  <details class="q"><summary>How do you launch in a new country?</summary><div><p>Bootstrap with translated global queries plus local seed data; run the batch per locale from day one; let the overlay fill organically; track suggestion click-through against the global baseline.</p></div></details>
+  <details class="q"><summary>What changes on mobile?</summary><div><p>Five suggestions, longer debounce (300 ms vs 50 ms desktop), boost short completions, and prefetch the top 100 for recent queries at app launch to filter locally.</p></div></details>
+  <details class="q"><summary>How do you pick the debounce interval?</summary><div><p>0 ms floods the backend, 500 ms feels sluggish. Use 50&ndash;200 ms adaptive: reset the timer on each keystroke and fire when it expires; 200&ndash;300 ms on mobile.</p></div></details>
+  <details class="q"><summary>Why not just use Elasticsearch?</summary><div><p>A <code>match_phrase_prefix</code> query is ~6&times; slower than a completion suggester (4.41 vs 0.72 ms in Elastic&rsquo;s benchmark). The completion suggester itself is fine if you already run ES, but an in-process trie has lower p99 and no JVM GC pauses on the hot path.</p></div></details>
+  <details class="q"><summary>A celebrity&rsquo;s name suddenly trends. Walk me through how it appears.</summary><div><p>Search events hit Kafka; Flink&rsquo;s next 1-minute window counts them, the velocity check passes (many sessions and IPs), Redis gets the entry; the next uncached request merges it in. CDN copies expire within 60 s. Total: about 1&ndash;3 minutes, within the 5-minute goal.</p></div></details>
+  <details class="q"><summary>The serving fleet just restarted. How fast is it back?</summary><div><p>The trie file is on local disk or object storage and is memory-mapped: the process starts immediately and pages are loaded on first touch. Warm it by touching hot prefixes before taking traffic, and keep the CDN serving meanwhile.</p></div></details>
+  <details class="q"><summary>How do you measure suggestion quality?</summary><div><p>Offline: NDCG@10 or mean reciprocal rank on logged (prefix, chosen query) pairs. Online: suggestion click-through rate and keystrokes saved per search, A/B tested. Canary each nightly build against these before rollout.</p></div></details>
+  <details class="q"><summary>Why count unique sessions instead of searches?</summary><div><p>It resists bot amplification (one script repeating a query is one session) and, with a minimum threshold, keeps one person&rsquo;s private search out of public suggestions.</p></div></details>
+  <details class="q"><summary>Can you update the trie in place instead of rebuilding nightly?</summary><div><p>For a radix trie, yes, at O(depth &times; K) per update, with locking or copy-on-write. FSTs are immutable, so you add small new segments and merge them later (the Lucene approach). At Google scale the batch-plus-overlay split is simpler and safer; for a small catalogue (HLD-202) in-place patching from a stream is the better fit.</p></div></details>
+</section>
+
+
+<section class="chapter" id="search-autocomplete--timeline" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">A</div><div class="ch-label">Appendix</div><h2>Sources, part by part</h2></div>
+  <p>Every source used for this page, section by section, with where each part is covered here.</p>
+  <div class="vtools"><span>1 reading · 1 practice problem</span></div>
+  <div class="vids">
+
+  <details class="vdet" style="--hue:var(--c3)">
+    <summary><span class="vnum">1</span><span class="vtitle"><b>8.9 Design Search Autocomplete (Typeahead Suggestions)</b><small>HLD Handbook · case study · CC BY-SA 4.0</small></span></summary>
+    <div class="vbody">
+      <p>A Google-scale typeahead: tries with top-K per node, FST compression, a lambda pipeline (nightly Spark rebuild plus per-minute Flink overlay in Redis), CDN caching of short prefixes, SymSpell spellcheck, personalization as rescoring, poisoning defences, LinkedIn Cleo as a real-world contrast.</p>
+      <p class="vk">Key takeaways</p>
+      <ul><li>Precompute top-K at build time; never sort at query time</li><li>Lambda architecture resolves precompute vs. freshness</li><li>FSTs shrink billion-key corpora to 20&ndash;40% of raw size</li><li>Spellcheck is a gated fallback (fewer than 3 results)</li><li>Edge CDN offloads 20&ndash;30% with a 60 s TTL; reads outnumber writes 1,000 : 1</li><li>Poisoning is a legal liability (Bettina Wulff ruling)</li></ul>
+      <div class="tbl"><table><tr><th>Section</th><th>What it covers</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/search-autocomplete/">TL;DR, Learning Objectives</a></td><td>8.5B searches/day, 100 ms budget, top-K precompute, lambda hybrid; six objectives</td><td><a href="#search-autocomplete--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/search-autocomplete/#intuition">Intuition</a></td><td>Librarian cards and whiteboard; naive SQL LIKE collapse</td><td><a href="#search-autocomplete--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/search-autocomplete/#requirements">Requirements</a></td><td>Six clarifying questions, five FRs, NFRs</td><td><a href="#search-autocomplete--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/search-autocomplete/#capacity-estimation">Capacity Estimation</a></td><td>QPS, corpus, trie/FST memory, CDN, overlay, bandwidth, fleet</td><td><a href="#search-autocomplete--ch4">Ch 4</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/search-autocomplete/#api-and-data-model">API and Data Model</a></td><td>GET autocomplete, trending, admin DELETE; trie snapshot, Redis ZSET, user hash; sharding</td><td><a href="#search-autocomplete--ch5">Ch 5</a>, <a href="#search-autocomplete--ch6">Ch 6</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/search-autocomplete/#high-level-architecture">High-Level Architecture</a></td><td>Diagram; write, read and async paths</td><td><a href="#search-autocomplete--ch7">Ch 7</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/search-autocomplete/#deep-dives">Deep dive 1</a></td><td>Trie with top-K, memory math, radix, FST numbers, sharding, trie vs FST</td><td><a href="#search-autocomplete--ch8">Ch 8</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/search-autocomplete/#deep-dives">Deep dive 2</a></td><td>Seven-stage batch pipeline; streaming overlay with velocity check; merge</td><td><a href="#search-autocomplete--ch9">Ch 9</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/search-autocomplete/#deep-dives">Deep dive 3</a></td><td>Personalization rescorer, SymSpell, ranking signal weights</td><td><a href="#search-autocomplete--ch10">Ch 10</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/search-autocomplete/#real-world-example">Real-World Example</a></td><td>LinkedIn Cleo: four structures, typeahead-rest</td><td><a href="#search-autocomplete--ch12">Ch 12</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/search-autocomplete/#trade-offs">Trade-offs</a></td><td>Seven approaches; precompute vs freshness</td><td><a href="#search-autocomplete--ch14">Ch 14</a>, <a href="#search-autocomplete--ch9">Ch 9</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/search-autocomplete/#scaling-and-failure-modes">Scaling and Failure Modes</a></td><td>10&times;/100&times;/1,000&times;; overlay down, build failure, poisoning</td><td><a href="#search-autocomplete--ch13">Ch 13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/search-autocomplete/#common-pitfalls">Common Pitfalls</a></td><td>Full-text as typeahead, query-time sort, always-on spellcheck, CJK, poisoning</td><td><a href="#search-autocomplete--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/search-autocomplete/#follow-up-questions">Follow-up Questions</a></td><td>Multilingual, LLM, removal, new locale, mobile, debounce</td><td><a href="#search-autocomplete--ch16">Ch 16</a>, <a href="#search-autocomplete--ch11">Ch 11</a>, <a href="#search-autocomplete--ch13">Ch 13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/search-autocomplete/#exercise">Exercise</a></td><td>Fuzzy fallback for &ldquo;lbro&rdquo;</td><td><a href="#search-autocomplete--ch10">Ch 10</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/search-autocomplete/#key-takeaways">Key Takeaways, Further Reading</a></td><td>Six takeaways; eight readings</td><td>This appendix, <a href="#search-autocomplete--refs">D</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/search-autocomplete/#flashcards">Flashcards</a></td><td>Ten flashcards</td><td><a href="#search-autocomplete--quiz">C</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+
+  <details class="vdet" style="--hue:var(--c5)">
+    <summary><span class="vnum">2</span><span class="vtitle"><b>HLD-202 Product Catalog &amp; Autocomplete Typeahead Search</b><small>HLD Arena · Medium · Search &amp; Indexing · 1,000 points · practice problem</small></span></summary>
+    <div class="vbody">
+      <p>An e-commerce prefix autocomplete and SKU lookup backend under sub-40 ms budgets during holiday sales. Solved in <a href="#search-autocomplete--ch15">chapter 15</a> with our own design; HLD Arena&rsquo;s paid editorial was not used.</p>
+      <p class="vk">Spec items</p>
+      <div class="tbl"><table><tr><th>Item</th><th>Value</th><th>Where on this page</th></tr>
+        <tr><td>Consistency</td><td>Index freshness &lt; 30 s; catalogue updates durable</td><td><a href="#search-autocomplete--ch15">Ch 15 a</a></td></tr>
+        <tr><td>Companies</td><td>Google, LinkedIn</td><td><a href="#search-autocomplete--ch15">Ch 15 a</a></td></tr>
+        <tr><td>FR-1 &hellip; FR-4</td><td>Suggest GET, catalogue POST, prefix PATCH/DELETE, brownout isolation</td><td><a href="#search-autocomplete--ch15">Ch 15 a, f</a></td></tr>
+        <tr><td>Scale specs</td><td>Baseline 40,000 r / 1,500 w rps; peak 115,000 / 4,000; 30 GB hot index; extreme short-prefix skew</td><td><a href="#search-autocomplete--ch15">Ch 15 a, d</a></td></tr>
+        <tr><td>SLO, budget, hints</td><td>p99 &le; 40 ms, &ge; 99.5%; $4,200/month cap; 2 hints (1 auto-visible)</td><td><a href="#search-autocomplete--ch15">Ch 15 a, e, g</a></td></tr>
+        <tr><td>Case 1</td><td>2,000 r / 150 w rps, uniform, no chaos, p99 &le; 80 ms, &ge; 99.5%</td><td><a href="#search-autocomplete--ch15">Ch 15 b, d, e</a></td></tr>
+        <tr><td>Case 2</td><td>40,000 r / 1,500 w rps, production skew, no chaos, p99 &le; 40 ms, &ge; 99.5%</td><td><a href="#search-autocomplete--ch15">Ch 15 b, d, e</a></td></tr>
+        <tr><td>Case 3</td><td>Same load, cost audit, p99 &le; 40 ms, &ge; 99.5%, cost &le; $4,200/month</td><td><a href="#search-autocomplete--ch15">Ch 15 b, g</a></td></tr>
+        <tr><td>Waves and hidden cases</td><td>Keystrokes, holiday spike (119K rps), index storage brownout; 4 hidden (#4&ndash;#7), 7 in total; mapping inferred</td><td><a href="#search-autocomplete--ch15">Ch 15 b, f</a></td></tr>
+        <tr><td>Related problems</td><td>HLD-224 top-K trending; HLD-417 cloud data warehouse; HLD-409 web search inverted index</td><td><a href="#ad-click-aggregation">Ad-click &amp; top-K</a>, <a href="#search-engine">Web search engine</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+  </div>
+</section>
+
+
+<section class="chapter" id="search-autocomplete--words" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">B</div><div class="ch-label">Appendix</div><h2>Word list</h2></div>
+  <dl class="glossary">
+    <dt>Atomic swap</dt><dd>Switching from old to new in one indivisible step (here a symlink rename).</dd>
+    <dt>Bloom filter</dt><dd>A compact bit array that answers &ldquo;definitely not&rdquo; or &ldquo;maybe&rdquo;.</dd>
+    <dt>Bulkhead</dt><dd>Separating resources (pools, services) so one slow part cannot drain the others.</dd>
+    <dt>Circuit breaker</dt><dd>Stops calling a failing dependency for a while and fails fast instead.</dd>
+    <dt>Debounce</dt><dd>Waiting for a pause in typing before sending a request.</dd>
+    <dt>Edit distance</dt><dd>Number of single-letter changes between two words.</dd>
+    <dt>FST</dt><dd>Finite-state transducer: an immutable graph sharing prefixes and suffixes, with values on edges.</dd>
+    <dt>Inverted index</dt><dd>Map from a word or prefix to the list of documents containing it.</dd>
+    <dt>Lambda architecture</dt><dd>Batch layer for completeness plus speed layer for freshness, merged at read time.</dd>
+    <dt>mmap</dt><dd>Mapping a file into memory so the OS loads pages on demand.</dd>
+    <dt>NDCG@10</dt><dd>A score of how well the right answers are ranked within the top 10.</dd>
+    <dt>NFC</dt><dd>A standard Unicode form so the same text always has the same bytes.</dd>
+    <dt>Outbox (transactional)</dt><dd>Writing an event row in the same transaction as the data, then publishing it.</dd>
+    <dt>Overlay</dt><dd>A small fresh layer merged on top of a big stale one.</dd>
+    <dt>Poisoning</dt><dd>Bots inflating a phrase so it appears as a suggestion.</dd>
+    <dt>Radix trie</dt><dd>A trie with single-child chains merged into one node.</dd>
+    <dt>Rescorer</dt><dd>A cheap step that reorders a short candidate list with extra signals.</dd>
+    <dt>Segment (Lucene)</dt><dd>An immutable chunk of a search index; new data goes into new segments.</dd>
+    <dt>SymSpell</dt><dd>Spelling correction using precomputed deletion variants in a hash map.</dd>
+    <dt>Top-K</dt><dd>The K highest-scoring items.</dd>
+    <dt>Trie</dt><dd>A tree where each edge is one letter; shared beginnings share a path.</dd>
+    <dt>Tumbling window</dt><dd>Fixed, back-to-back, non-overlapping time buckets.</dd>
+    <dt>Velocity check</dt><dd>Requiring many distinct sessions and IPs before a rising query counts.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="search-autocomplete--quiz" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">C</div><div class="ch-label">Appendix</div><h2>Check yourself</h2></div>
+  <details class="q"><summary>What is the end-to-end latency budget, and how much does the backend get?</summary><div><p>About 100 ms from keystroke to rendered list; the backend gets under 50 ms after network and rendering.</p></div></details>
+  <details class="q"><summary>Why precompute top-K at each trie node?</summary><div><p>Sorting M candidates costs O(M log M) per request; at 500K QPS with M = 1,000 the CPU is all comparisons. Precomputed, a lookup is O(prefix length) with no sorting.</p></div></details>
+  <details class="q"><summary>Work out sustained and peak QPS from 8.5B searches/day.</summary><div><p>8.5B &divide; 86,400 &asymp; 99K searches/s; &times; 5 requests per search &asymp; 500K QPS; &times; 3 peak &asymp; 1.5M QPS.</p></div></details>
+  <details class="q"><summary>How does an FST get to 20&ndash;40% of raw size?</summary><div><p>It shares both prefixes (like a trie) and suffixes (unlike a trie), so keys with common endings share states. Example: 1.65B URLs, 134 GB raw &rarr; 27 GB.</p></div></details>
+  <details class="q"><summary>Describe the lambda pattern for autocomplete freshness.</summary><div><p>An immutable daily trie (batch-rebuilt) answers more than 99% of queries; a streaming overlay (Kafka &rarr; Flink 1-minute windows &rarr; Redis) surfaces trending within minutes; both are merged at query time.</p></div></details>
+  <details class="q"><summary>When should spellcheck run?</summary><div><p>Only when the exact prefix returns fewer than ~3 results, roughly 5&ndash;10% of queries.</p></div></details>
+  <details class="q"><summary>What is SymSpell&rsquo;s trick?</summary><div><p>Only deletion variants are generated, for dictionary terms offline and for the query online; matching becomes hash-map lookups (0.033 ms per lookup at distance 2).</p></div></details>
+  <details class="q"><summary>What did the Bettina Wulff case change?</summary><div><p>Germany&rsquo;s Federal Court (2013) held Google must remove defamatory suggestions once notified, so systems run classifiers and blocklists at build and query time.</p></div></details>
+  <details class="q"><summary>What role does the CDN play, and what does it cost?</summary><div><p>It caches generic responses for short prefixes for 60&ndash;300 s, offloading 20&ndash;30% of traffic. Cost: staleness during breaking news until the TTL ends.</p></div></details>
+  <details class="q"><summary>How did LinkedIn Cleo reach ~20 ms?</summary><div><p>Per partition: inverted index on prefixes up to 4 characters (fits L3 cache), 64-bit Bloom filter per document (~10% false positives), forward index to confirm, external scores to rank.</p></div></details>
+  <details class="q"><summary>Why is the read:write ratio (1,000 : 1) important?</summary><div><p>It makes multi-tier caching (CDN, in-memory index, Redis) extremely effective; writes feed pipelines asynchronously and never block reads.</p></div></details>
+  <details class="q"><summary>In HLD-202, how does the design survive a slow database?</summary><div><p>No storage on the read path (every node holds the whole 30 GB index in memory, fed by a change stream), and writes wait only for a replicated log, not the database. A separate applier copies the log into SQL with its own timeouts and breaker; when SQL is slow, the log holds the backlog and no request times out.</p></div></details>
+  <details class="q"><summary>Why must Redis BYLEX ranges use a set where all scores are equal?</summary><div><p>Lexicographic ordering in a sorted set is only defined among members with the same score; with mixed scores the range result is unreliable. Keep a lex set (score 0) for prefix lookups and a separate set for counts.</p></div></details>
+</section>
+
+
+<section class="chapter" id="search-autocomplete--refs" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">D</div><div class="ch-label">Appendix</div><h2>References</h2></div>
+  <ol class="refs">
+    <li><a href="https://hld.handbook.academy/curriculum/case-studies/search-autocomplete/">8.9 Design Search Autocomplete (Typeahead Suggestions)</a><small>HLD Handbook · case study · CC BY-SA 4.0 · main source</small></li>
+    <li><a href="https://github.com/handbook-academy/engineering-handbook">handbook-academy/engineering-handbook</a><small>GitHub · source text of the handbook (CC BY-SA 4.0)</small></li>
+    <li><a href="https://www.hldarena.com/problems/typeahead-autocomplete">HLD-202 Product Catalog &amp; Autocomplete Typeahead Search</a><small>HLD Arena · practice problem spec</small></li>
+    <li><a href="https://support.google.com/websearch/answer/7368877?hl=en">How Google autocomplete predictions work</a><small>Google Search Help · cited by 8.9</small></li>
+    <li><a href="https://www.elastic.co/blog/you-complete-me/">You Complete Me</a><small>Alexander Reelsen, Elastic blog, 2013 · completion suggester benchmarks · cited by 8.9</small></li>
+    <li><a href="https://www.elastic.co/docs/reference/elasticsearch/mapping-reference/completion">Elasticsearch completion field type</a><small>Elastic docs · cited by 8.9</small></li>
+    <li><a href="https://burntsushi.net/transducers/">Index 1,600,000,000 Keys with Automata and Rust</a><small>Andrew Gallant, 2015 · FST numbers · cited by 8.9</small></li>
+    <li><a href="https://github.com/donnemartin/system-design-primer">System Design Primer</a><small>Donne Martin · typeahead notes · cited by 8.9</small></li>
+    <li><a href="https://tianpan.co/notes/179-designing-typeahead-search-or-autocomplete">Designing typeahead search or autocomplete</a><small>Tianpan / Puncsky · snapshot + overlay pattern · cited by 8.9</small></li>
+    <li><a href="https://web.archive.org/web/20260217114030/https://engineering.linkedin.com/open-source/cleo-open-source-technology-behind-linkedins-typeahead-search">Cleo: the open source technology behind LinkedIn&rsquo;s typeahead search</a><small>LinkedIn Engineering, 2012 (archived) · cited by 8.9</small></li>
+    <li><a href="https://engineering.linkedin.com/blog/2018/03/search-federation-architecture-at-linkedin">Search Federation Architecture at LinkedIn</a><small>LinkedIn Engineering, 2018 · cited by 8.9</small></li>
+    <li><a href="https://about.linkedin.com/">About LinkedIn</a><small>LinkedIn · member count · cited by 8.9</small></li>
+    <li><a href="https://arxiv.org/abs/cs/0204046">Optimal Aggregation Algorithms for Middleware</a><small>Fagin, Lotem, Naor · Threshold Algorithm · cited by 8.9</small></li>
+    <li><a href="https://github.com/wolfgarbe/SymSpell">SymSpell</a><small>Wolf Garbe · GitHub · cited by 8.9</small></li>
+    <li><a href="https://seekstorm.com/blog/symspell-vs-bk-tree/">SymSpell vs. BK-tree</a><small>SeekStorm, 2017 · cited by 8.9</small></li>
+    <li><a href="https://redis.io/docs/latest/commands/zrangebylex/">Redis ZRANGEBYLEX</a><small>Redis docs · deprecated since 6.2 in favour of ZRANGE &hellip; BYLEX · cited by 8.9</small></li>
+    <li><a href="https://www.dw.com/en/german-federal-court-raps-google-on-the-knuckles-over-autocomplete-function/a-16813363">German federal court raps Google over autocomplete</a><small>Deutsche Welle, 2013 · cited by 8.9</small></li>
+    <li><a href="https://www.aiaaic.org/aiaaic-repository/ai-algorithmic-and-automation-incidents/google-autocomplete-conflates-bettina-wulff-with-prostitute">AIAAIC case file: Google Autocomplete and Bettina Wulff</a><small>AIAAIC · cited by 8.9</small></li>
+    <li><a href="http://unicode.org/unicode/faq/normalization.html">Unicode FAQ: Normalization</a><small>Unicode.org · cited by 8.9</small></li>
+    <li><a href="https://github.com/fxsjy/jieba">jieba</a><small>Chinese word segmentation · cited by 8.9</small></li>
+    <li><a href="https://github.com/twitter/typeahead.js">typeahead.js</a><small>Twitter · Bloodhound prefetching · cited by 8.9</small></li>
+    <li><a href="https://colorlib.com/wp/search-engine-statistics/">Search engine statistics</a><small>Colorlib · 8.5B searches/day aggregate · cited by 8.9</small></li>
+  </ol>
+</section>
+<p class="origin">Notes made from the HLD Handbook case study 8.9 (CC BY-SA 4.0) and the HLD Arena problem HLD-202 spec, written for complete beginners. The Arena solution is our own. All credit for the original material goes to its authors.</p>
+</main>
+</html>

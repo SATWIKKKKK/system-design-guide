@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>System design guide</title>
+<meta name="claude:search" content="A system design interview course in one page: 50 full lessons from basics to URL shorteners, chat, payments, Uber, Netflix and ChatGPT, each with a short summary, diagrams, code and worked practice problems. Track progress, search every chapter, drill interview questions, look up words and estimate load. Panery-style look: off-white ground, lime and mint panels, Geist type.">
+<meta name="description" content="50 system design lessons with short summaries, diagrams, worked problems, question drills and an estimator.">
+<link rel="preload" href="fonts/Geist-Variable.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+<script>document.documentElement.classList.add("js");try{const t=localStorage.getItem("sdg-theme");if(t)document.documentElement.dataset.theme=t}catch{}</script>
+</head>
+<body>
+<a class="skiplink" href="#view" id="skip">Skip to content</a>
+<div class="top">
+<a class="brand" href="#home">System design guide</a>
+<nav aria-label="Main"><a href="#home">Lessons</a><a href="#problems">Problems</a><a href="#practice">Practice</a><a href="#words">Word list</a><a href="#estimate">Estimator</a></nav>
+<button id="find" aria-haspopup="dialog">Search <kbd>/</kbd></button>
+<button id="theme" class="icon" aria-label="Switch light or dark theme"><svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="9" cy="9" r="7.2"/><path d="M9 1.8v14.4a7.2 7.2 0 0 0 0-14.4z" fill="currentColor"/></svg></button>
+</div>
+<main id="view" tabindex="-1" style="outline:0"><div class="band"><p id="boot">Loading the guide…</p><noscript><p>This guide needs JavaScript. The original notes are at <a href="https://coderraj07.github.io/system-design-notes/">coderraj07.github.io/system-design-notes</a>.</p></noscript></div></main>
+<footer class="foot-site">
+<p>Adapted from <a href="https://coderraj07.github.io/system-design-notes/index.html">System Design Notes</a> by <a href="https://github.com/coderraj07/system-design-notes">coderraj07</a>, which builds on <a href="https://hld.handbook.academy/curriculum/case-studies/">The HLD Handbook</a>. Practice problems are from <a href="https://www.hldarena.com/problemset">HLD Arena</a>; the worked solutions come from the notes and are not HLD Arena's official editorials.</p>
+<p>Changes: new design, a new short summary on every lesson, search, question drills, a merged word list and an estimator. Shared under <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a>, the same license as the source. Not endorsed by any of the authors above.</p>
+</footer>
+<dialog id="box" aria-label="Search the guide"><form method="dialog"><input id="q" type="search" placeholder="Search lessons, chapters and words" aria-label="Search" autocomplete="off"><button>Close</button></form><div id="hits"></div></dialog>
+<script src="app.js"></script>
+</body>
+</html>

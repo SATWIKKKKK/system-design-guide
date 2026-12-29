@@ -1,0 +1,1312 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Design a URL shortener (bit.ly)</title>
+<!-- Loaded into ../index.html. Adapted from https://coderraj07.github.io/system-design-notes/core/url-shortener.html by coderraj07, CC BY-SA 4.0 -->
+<main>
+
+
+<section class="chapter" id="url-shortener--ch1" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">01</div><div class="ch-label">The problem</div><h2>What a URL shortener does, and why it is hard</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What the product does and who uses it</li><li>The three things that make it hard at scale</li><li>The one idea that unlocks the whole design</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/url-shortener/#intuition">Read · HLD 8.0 Intuition</a></div>
+
+  <p>A <b>URL</b> is a web address, like <code>https://shop.example.com/products/shoes?color=red&amp;size=42&amp;utm_source=newsletter</code>. Long addresses are hard to type, ugly on a poster, and too long for a text message or a tweet.</p>
+  <p>A <b>URL shortener</b> (bit.ly, TinyURL, Twitter&rsquo;s t.co) takes that long address and gives you a short one, like <code>https://sho.rt/dX3kq8</code>. The part after the slash, <code>dX3kq8</code>, is the <b>short code</b>. When someone opens the short link, the shortener looks up the code, finds the long address, and tells the browser &ldquo;go there instead&rdquo;. That instruction is an HTTP <b>redirect</b>.</p>
+  <p>Who uses it? Marketers who print links on posters and want to count clicks. People who share links in chat. Companies that want branded links (<code>yourbrnd.co/sale</code>). And, sadly, spammers who want to hide where a link really goes.</p>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 230" role="img" aria-label="A browser asks the shortener for a short code, gets a redirect, then goes to the long URL">
+      <defs><marker id="us-a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="80" width="140" height="60" rx="12" class="d-box"/><text x="90" y="106" text-anchor="middle" class="d-tb">Browser</text><text x="90" y="126" text-anchor="middle" class="d-ts">user clicks a link</text>
+      <rect x="270" y="20" width="160" height="70" rx="12" class="d-soft"/><text x="350" y="48" text-anchor="middle" class="d-tb">Shortener</text><text x="350" y="70" text-anchor="middle" class="d-tm">dX3kq8 → long URL</text>
+      <rect x="500" y="140" width="160" height="70" rx="12" class="d-box"/><text x="580" y="168" text-anchor="middle" class="d-tb">Real website</text><text x="580" y="190" text-anchor="middle" class="d-ts">shop.example.com</text>
+      <line x1="160" y1="95" x2="266" y2="52" class="d-hue" marker-end="url(#us-a1)"/><text x="140" y="46" class="d-th">1 GET /dX3kq8</text>
+      <line x1="270" y1="80" x2="164" y2="118" class="d-line" marker-end="url(#us-a1)"/><text x="225" y="126" class="d-tm">2 302 Location: long URL</text>
+      <line x1="160" y1="132" x2="496" y2="172" class="d-hue" marker-end="url(#us-a1)"/><text x="300" y="176" class="d-th">3 GET the long URL</text>
+    </svg>
+    <figcaption>The shortener never serves the real page. It only answers &ldquo;go over there&rdquo;. Step 2 is the whole product, and it must be fast.</figcaption>
+  </figure>
+
+  <div class="story"><p>Picture the coat-check counter at a concert. A guest hands you a coat (the long URL) and you hand back a numbered ticket (the short code). Later they come back with the ticket and you fetch the coat (the redirect). Easy with ten guests. Now imagine 100 guests drop coats per minute but 10,000 come back for theirs per minute. You need runners, a well-sorted rack and a front-desk rail for the most-asked-for coats. You cannot pause to think up a ticket number, so you pre-tear a roll of numbered tickets. And your boss wants to know which coats are fetched most, but counting must never slow the handoff, so you jot tally marks on a notepad and add them up later.</p></div>
+
+  <h3>Why it is hard at scale</h3>
+  <p>The handbook frames the target as <b>10 million new links a day</b> and <b>1 billion clicks a day</b>. A naive design (one Postgres table, one server, counting clicks inside the redirect) works for 10 users. At this size it breaks in three places:</p>
+  <ol class="steps">
+    <li><b>Reads swamp the database.</b> Clicks outnumber creations 100 to 1. One database cannot answer 100,000 lookups per second at the peak.</li>
+    <li><b>Writes wait on a global counter.</b> If every new link asks one central counter for the next number, that counter becomes a queue everyone waits in.</li>
+    <li><b>Counting clicks slows clicks.</b> Writing an analytics row inside the redirect can double its latency.</li>
+  </ol>
+  <div class="note key"><span class="k">The one insight</span><p>Treat the read path as a <b>CDN and caching problem</b>, not a database problem. A mapping from code to URL almost never changes after it is created, so you can copy it into fast memory at every layer. In the handbook&rsquo;s words, it is a read-heavy caching problem dressed up as a storage problem.</p></div>
+  <p>Mapping the story to the design: the coat rack is the database (DynamoDB), the runners are the cache (Redis), the pre-torn tickets are batch-allocated IDs, and the notepad is a Kafka buffer. You will meet each of these in the next chapters.</p>
+</section>
+
+
+<section class="chapter" id="url-shortener--ch2" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">02</div><div class="ch-label">Vocabulary</div><h2>Words you need first</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Every building block this design uses, in one or two plain sentences</li><li>Links to the foundations lessons that teach each one properly</li></ul></div>
+  <p>Read this list once. Each word is explained again when it first matters. If one is new, follow the link to the foundations lesson.</p>
+  <dl class="glossary">
+    <dt>QPS / RPS</dt><dd>Queries (or requests) per second: how many requests arrive each second. See <a href="#numbers-and-estimation">Numbers, latency and estimation</a>.</dd>
+    <dt>p50 / p99 latency</dt><dd>Sort all request times. p50 is the middle one; p99 is the one slower than 99% of the rest. &ldquo;p99 &lt; 50 ms&rdquo; means 99 of every 100 requests finish within 50 ms.</dd>
+    <dt>Availability</dt><dd>The share of time the system answers correctly. 99.99% (&ldquo;four nines&rdquo;) allows about 4.3 minutes of downtime a month.</dd>
+    <dt>Load balancer</dt><dd>A traffic cop that spreads incoming requests across many identical servers. See <a href="#blocks-traffic">Building blocks 1</a>.</dd>
+    <dt>API gateway</dt><dd>The front door for an API: checks who you are, applies rate limits, routes to the right service. See <a href="#api-gateway">Design an API gateway</a>.</dd>
+    <dt>CDN</dt><dd>Content delivery network: hundreds of servers (points of presence, &ldquo;POPs&rdquo;) close to users that keep copies of responses. See <a href="#blocks-traffic">Building blocks 1</a>.</dd>
+    <dt>Cache</dt><dd>A small, fast store (usually memory) that keeps copies of data you read often. A <b>hit</b> means found; a <b>miss</b> means you go to the slow store. See <a href="#blocks-traffic">Building blocks 1</a> and <a href="#distributed-cache">Design a distributed cache</a>.</dd>
+    <dt>TTL</dt><dd>Time to live: how long a cached copy or a record stays valid before it expires.</dd>
+    <dt>Key-value store</dt><dd>A database that stores values under a key and fetches by exact key very fast (DynamoDB, Cassandra, Redis). See <a href="#blocks-data">Building blocks 2</a> and <a href="#key-value-store">Design a key-value store</a>.</dd>
+    <dt>Partition / shard</dt><dd>One slice of a big table. The <b>partition key</b> decides which slice a row lives in. See <a href="#blocks-data">Building blocks 2</a>.</dd>
+    <dt>Replication</dt><dd>Keeping copies of the same data on several machines or regions, so one failure does not lose it. See <a href="#blocks-data">Building blocks 2</a>.</dd>
+    <dt>Queue / stream (Kafka)</dt><dd>A durable log where producers append events and consumers read them later, at their own speed. See <a href="#blocks-async">Building blocks 3</a> and <a href="#message-queue">Design a message queue</a>.</dd>
+    <dt>Idempotency key</dt><dd>A unique id the client sends with a request so that retrying it does not do the work twice. See <a href="#blocks-async">Building blocks 3</a>.</dd>
+    <dt>Rate limit</dt><dd>A cap on how many requests one user or IP may send in a time window. See <a href="#rate-limiter">Design a distributed rate limiter</a>.</dd>
+    <dt>Base62</dt><dd>Writing a number using 62 symbols: 0&ndash;9, a&ndash;z, A&ndash;Z. All are safe in a URL.</dd>
+    <dt>HTTP 301 / 302</dt><dd>Redirect status codes. 301 means &ldquo;moved permanently&rdquo; (browsers may remember it). 302 means &ldquo;found elsewhere, for now&rdquo; (browsers ask again next time).</dd>
+    <dt>Eventual consistency</dt><dd>A write reaches every copy after a short delay (here 1&ndash;5 s), not instantly. See <a href="#blocks-data">Building blocks 2</a>.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="url-shortener--ch3" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">03</div><div class="ch-label">Scope</div><h2>Requirements: what we build and what we skip</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The clarifying questions to ask first, with the handbook&rsquo;s assumed answers</li><li>Functional and non-functional requirements</li><li>How the HLD Arena spec differs</li><li>What is out of scope</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/url-shortener/#requirements">Read · HLD 8.0 Requirements</a></div>
+
+  <p>In an interview you never start drawing boxes. You first ask questions, because the answers change the design. See <a href="#how-to-approach">How to approach a design question</a> for the full method.</p>
+  <h3>Clarifying questions</h3>
+  <div class="tbl"><table>
+    <tr><th>Question</th><th>Assumed answer</th><th>Why it matters</th></tr>
+    <tr><td>Logged-in users only, or anonymous too?</td><td>Both. Anonymous: 10 creates per minute. Registered: 10,000 per day.</td><td>Anonymous creation invites abuse, so it needs strict <a href="#rate-limiter">rate limits</a>.</td></tr>
+    <tr><td>Click analytics?</td><td>Yes: count per link, by country, referrer, browser. Dashboards may lag by minutes.</td><td>Analytics can be async. That frees the redirect from waiting.</td></tr>
+    <tr><td>Custom aliases (<code>sho.rt/my-brand</code>)?</td><td>Yes, for paid users. Must be globally unique.</td><td>Needs a <b>conditional write</b> (&ldquo;only insert if nobody has it&rdquo;).</td></tr>
+    <tr><td>Multi-region?</td><td>Yes. Reads active in 3 regions; writes go to the nearest region and replicate asynchronously.</td><td>Brings replication lag (1&ndash;5 s) into the picture.</td></tr>
+    <tr><td>SLA target?</td><td>99.99% read, 99.9% write, p99 redirect &lt; 50 ms worldwide.</td><td>Sets how much caching and redundancy we need.</td></tr>
+    <tr><td>Link expiry?</td><td>Optional TTL; default permanent. Expired links return <code>410 Gone</code>.</td><td>Expiry must be checked on reads and on cached copies.</td></tr>
+  </table></div>
+
+  <h3>Functional requirements (what it does)</h3>
+  <ul>
+    <li><b>Create</b> a short URL from a long URL and return the short code.</li>
+    <li><b>Redirect</b> <code>GET /{short_code}</code> to the original URL (HTTP 302).</li>
+    <li>Support optional <b>custom aliases</b>, enforcing uniqueness.</li>
+    <li><b>Record clicks</b> for analytics: country, referrer, user agent (browser).</li>
+    <li><b>Delete</b> links, and optional <b>TTL-based expiry</b>.</li>
+    <li><b>Block or warn</b> on malicious destinations (phishing, malware).</li>
+  </ul>
+  <h3>Non-functional requirements (how well it does it)</h3>
+  <div class="tbl"><table>
+    <tr><th>Quality</th><th>Target</th></tr>
+    <tr><td>Load</td><td>10M writes/day (~115 QPS average, ~350 peak); 1B reads/day (~11,500 QPS average, ~100K peak)</td></tr>
+    <tr><td>Latency</td><td>Redirect p50 &lt; 10 ms, p99 &lt; 50 ms, worldwide</td></tr>
+    <tr><td>Availability</td><td>99.99% on reads, 99.9% on writes</td></tr>
+    <tr><td>Consistency</td><td>Eventual across regions (1&ndash;5 s lag); <b>strong</b> for custom-alias uniqueness</td></tr>
+    <tr><td>Durability</td><td>Once published, a mapping never changes or disappears unless explicitly deleted</td></tr>
+  </table></div>
+  <div class="note tip"><span class="k">Why reads and writes get different targets</span><p>A failed click is visible to every visitor of a link, maybe millions of people. A failed create hurts one person who can retry. So reads get four nines, writes three.</p></div>
+
+  <h3>What HLD Arena&rsquo;s HLD-201 adds</h3>
+  <p>The Arena problem is a smaller, sharper version. Its four functional requirements: <b>FR-1</b> <code>POST /shorten</code> persists a unique 7-character code; <b>FR-2</b> <code>GET /{short_code}</code> redirects (301/302) with minimal latency; <b>FR-3</b> <code>PATCH</code> and <code>DELETE</code> let owners change the destination or revoke the code <i>and expire cached redirects</i>; <b>FR-4</b> active links stay resolvable during single-node hardware faults at &ge; 99.5% availability. It also stresses a &ldquo;tight monthly cloud budget&rdquo;. Note FR-3: the handbook&rsquo;s mappings are immutable, but Arena lets owners <i>edit</i> them, which makes cache invalidation a real concern. We handle that in <a href="#url-shortener--ch14">Chapter 14</a>.</p>
+
+  <h3>Out of scope</h3>
+  <ul>
+    <li>Rendering the destination page (we only redirect).</li>
+    <li>Billing and payment flows for paid plans (we only check the plan).</li>
+    <li>A full analytics product (we produce counts; dashboards are someone else&rsquo;s UI).</li>
+    <li>Link-in-bio pages, custom domains and premium analytics are follow-ups, covered in <a href="#url-shortener--ch15">Chapter 15</a>.</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="url-shortener--ch4" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">04</div><div class="ch-label">Numbers</div><h2>Back-of-the-envelope estimates</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>QPS for reads and writes, average and peak</li><li>Storage over five years, with replication</li><li>Bandwidth and cache size</li><li>How many codes 7 characters give you</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/url-shortener/#capacity-estimation">Read · HLD 8.0 Capacity Estimation</a></div>
+
+  <p>Estimates tell you which parts need special care. Round freely; you want the right order of magnitude, not exact numbers. A day has 86,400 seconds; round to 100,000 when doing it in your head. (The method is taught in <a href="#numbers-and-estimation">Numbers, latency and estimation</a>.)</p>
+
+  <h3>Requests per second</h3>
+  <ol class="steps">
+    <li><b>Average writes:</b> 10,000,000 creates &divide; 86,400 s = <b>~115 writes/s</b>.</li>
+    <li><b>Peak writes:</b> traffic is not flat; assume a peak 3&times; the average: 115 &times; 3 = <b>~350 writes/s</b>.</li>
+    <li><b>Average reads:</b> 1,000,000,000 clicks &divide; 86,400 s = <b>~11,574 reads/s</b> (call it 11,500).</li>
+    <li><b>Peak reads:</b> clicks are much burstier (a viral tweet, a TV ad). The handbook uses a burst factor of about 8.6: 11,574 &times; 8.6 &asymp; <b>100,000 reads/s</b>.</li>
+    <li><b>Read:write ratio:</b> 1B &divide; 10M = <b>100:1</b>. This one ratio drives every decision.</li>
+  </ol>
+
+  <h3>Storage</h3>
+  <div class="tbl"><table>
+    <tr><th>Metric</th><th>Value</th><th>Worked out</th></tr>
+    <tr><td>Records after 5 years</td><td>18.25 billion</td><td>10M/day &times; 365 &times; 5</td></tr>
+    <tr><td>Size per record</td><td>~500 B</td><td>short code (8 B) + long URL (~300 B) + metadata (~192 B)</td></tr>
+    <tr><td>Raw storage</td><td>~9.1 TB</td><td>18.25B &times; 500 B = 9.125 TB</td></tr>
+    <tr><td>Replicated (3 copies &times; 3 regions)</td><td>~82 TB</td><td>9.1 TB &times; 3 &times; 3</td></tr>
+    <tr><td>Hot cache memory</td><td>~9 GB</td><td>top 0.1% of keys = 18M keys &times; 500 B</td></tr>
+  </table></div>
+  <p>82 TB sounds big, but it is small for a managed key-value store. Storage is not the hard part. Reads are.</p>
+
+  <h3>Bandwidth and cache</h3>
+  <ul>
+    <li><b>Egress:</b> a redirect response is tiny (headers + 302), about 1 KB. 100,000 req/s &times; 1 KB = <b>~100 MB/s</b> at peak.</li>
+    <li><b>Cache hit-rate target: 95%+.</b> At 100K peak QPS, a 95% hit rate leaves 100,000 &times; 0.05 = <b>5,000 reads/s</b> for the database. That is easily within DynamoDB&rsquo;s capacity.</li>
+  </ul>
+
+  <h3>How long do 7 characters last?</h3>
+  <p>Each character has 62 choices. Seven characters give 62<sup>7</sup> = <b>3,521,614,606,208</b> codes, about 3.52 trillion. At 10M new links a day: 3.52 &times; 10<sup>12</sup> &divide; 10<sup>7</sup> = 352,161 days &divide; 365 &asymp; <b>965 years</b>. With 6 characters: 62<sup>6</sup> = 56.8 billion codes, which run out after 5,680 days &asymp; <b>15.6 years</b>. One extra character buys centuries.</p>
+  <div class="note interview"><span class="k">Say this in the interview</span><p>&ldquo;Reads are 100&times; writes and peak at 100K/s, so I will design the read path first and cache aggressively. Writes are only 350/s at peak, so the create path is easy. Storage is about 9 TB raw over five years: not a concern.&rdquo;</p></div>
+</section>
+
+
+<section class="chapter" id="url-shortener--ch5" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">05</div><div class="ch-label">Interface</div><h2>API design</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The four endpoints, with request and response examples</li><li>Why creates carry an idempotency key</li><li>Why 302 (or 301 with a short cache) and never a bare 301</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/url-shortener/#api-design">Read · HLD 8.0 API Design</a></div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Create</span>Make a new short link. Optional custom alias and expiry date.</p>
+    <div class="code"><pre><code>POST /v1/urls
+Authorization: Bearer &lt;token&gt;
+Idempotency-Key: 6f1c2a9e-3b7d-4c55-9a0e-1f2d3c4b5a69
+Content-Type: application/json
+
+{ "long_url": "https://shop.example.com/products/shoes?color=red",
+  "custom_alias": "my-brand",
+  "expires_at": "2027-01-01T00:00:00Z" }
+
+201 Created
+{ "short_code": "dX3kq8",
+  "short_url": "https://sho.rt/dX3kq8",
+  "created_at": "2026-12-05T10:00:00Z" }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>Authorization</dt><dd>who is creating. Optional for anonymous users, who get a tighter rate limit</dd>
+      <dt>Idempotency-Key</dt><dd>a random id the client picks. If the network drops and the client retries, the server sees the same key and returns the first result instead of creating a second link. See <a href="#blocks-async">idempotency</a></dd>
+      <dt>custom_alias</dt><dd>optional vanity code; uniqueness is enforced with a conditional write</dd>
+      <dt>expires_at</dt><dd>optional; after this time the link returns 410</dd>
+    </dl>
+    <p class="result"><b>Errors:</b> <code>409</code> alias already taken, <code>429</code> rate limited, <code>400</code> invalid URL.</p>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Redirect</span>The hot path. The browser follows the <code>Location</code> header.</p>
+    <div class="code"><pre><code>GET /dX3kq8
+
+302 Found
+Location: https://shop.example.com/products/shoes?color=red
+Cache-Control: private, max-age=0</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>302 Found</dt><dd>&ldquo;the thing is over there, for now&rdquo;. The browser asks us again on the next click</dd>
+      <dt>private, max-age=0</dt><dd>no shared cache may store it, and the browser must not reuse it. Every click reaches us, so every click is counted</dd>
+    </dl>
+    <p class="result"><b>Other answers:</b> <code>404</code> no such code, <code>410 Gone</code> expired.</p>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Stats and delete</span>Read analytics for one link, or remove it.</p>
+    <div class="code"><pre><code>GET /v1/urls/dX3kq8/stats
+200 OK
+{ "clicks": 42000, "by_country": { "IN": 21000, "US": 9000 },
+  "by_day": [ { "day": "2026-12-04", "clicks": 3100 } ] }
+
+DELETE /v1/urls/dX3kq8
+204 No Content</code></pre><button class="copy" type="button">Copy</button></div>
+    <p class="result"><b>So:</b> stats come from the analytics store, never from the redirect path. Delete must also remove cached copies (Chapter 11).</p>
+  </div>
+
+  <h3>301 or 302? The most-asked detail</h3>
+  <p>Both codes redirect. The difference is <b>caching</b>. Under RFC 7231 &sect;6.4.2, a 301 is cacheable by default, so a browser may remember it more or less forever and never ask you again. That kills click counting (repeat visitors are invisible) and makes revoking a bad link nearly impossible until each browser forgets on its own schedule.</p>
+  <div class="compare">
+    <div><h4>302 + <code>max-age=0</code></h4><p>Every click hits the server. Exact analytics, instant revocation. Costs one round trip per click and no intermediary caching. <b>Default for analytics shorteners.</b></p></div>
+    <div><h4>301 + short cache (Bitly)</h4><p>The handbook&rsquo;s probe of <code>bit.ly</code> shows <code>HTTP/2 301</code> with <code>Cache-Control: private, max-age=90</code>. Browsers reuse it for up to 90 s, so analytics and revocation can lag by about 90 s per client.</p></div>
+    <div><h4>Bare 301 (no short cache)</h4><p>Cached indefinitely. Click counts decay, revocation fails. <b>Never do this.</b></p></div>
+  </div>
+  <div class="note careful"><span class="k">Common mistake</span><p>Saying &ldquo;301 because it is permanent and SEO-friendly&rdquo; without mentioning caching. The interviewer wants you to connect the status code to analytics and revocation.</p></div>
+</section>
+
+
+<section class="chapter" id="url-shortener--ch6" style="--hue:var(--c6)">
+  <div class="ch-head"><div class="ch-num">06</div><div class="ch-label">Storage</div><h2>Data model: two stores for two jobs</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The mapping table and why it lives in a key-value store</li><li>The click-events table and why it lives in a column store</li><li>Partition keys, hot partitions and the 3,000 RCU limit</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/url-shortener/#data-model">Read · HLD 8.0 Data Model</a></div>
+
+  <p>There are two very different kinds of data. <b>Mappings</b> are looked up one at a time by exact key, billions of times. <b>Click events</b> are written in huge volumes and read in bulk (&ldquo;clicks per country last month&rdquo;). One database cannot be great at both, so we use two.</p>
+
+  <div class="term">
+    <p class="does"><span class="tag">Schema</span>The mapping table (DynamoDB Global Table) and the analytics table (ClickHouse). Adapted from the HLD Handbook, CC BY-SA 4.0.</p>
+    <div class="code"><pre><code>-- Primary store: DynamoDB Global Table
+-- Partition key: short_code (hash-distributed). No secondary indexes on the hot path.
+table url_mappings (
+  short_code     String   -- partition key, 7-char base62
+  long_url       String   -- the destination
+  owner_id       String   -- null for anonymous creates
+  created_at     Number   -- epoch ms
+  expires_at     Number   -- null, or epoch ms
+  safety_status  String   -- "clean" | "warn" | "blocked"
+)
+
+-- Analytics store: ClickHouse. Partitioned by month, ordered by (short_code, event_time)
+CREATE TABLE click_events (
+  event_time     DateTime,
+  short_code     String,
+  country        FixedString(2),
+  referrer_host  String,
+  ua_family      LowCardinality(String)
+) ENGINE = MergeTree
+PARTITION BY toYYYYMM(event_time)
+ORDER BY (short_code, event_time);</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>short_code as partition key</dt><dd>every lookup is &ldquo;give me the row for this code&rdquo;, so the code is the key. Codes look random, so rows spread evenly over partitions</dd>
+      <dt>safety_status</dt><dd>stored in the row so the redirect can enforce warnings with zero extra lookups (Chapter 11)</dd>
+      <dt>no secondary index</dt><dd>&ldquo;list my links&rdquo; is rare; it can use a separate index off the hot path</dd>
+      <dt>PARTITION BY month</dt><dd>old months can be dropped or archived as whole chunks</dd>
+      <dt>ORDER BY (short_code, event_time)</dt><dd>all clicks for one code sit next to each other on disk, sorted by time</dd>
+      <dt>LowCardinality</dt><dd>a ClickHouse trick for columns with few distinct values (browser families): stored as small numbers</dd>
+    </dl>
+    <p class="result"><b>So:</b> a redirect is one key lookup; a dashboard query is one contiguous scan.</p>
+  </div>
+
+  <h3>Why DynamoDB (a key-value store) for mappings</h3>
+  <ul>
+    <li><b>Single-digit millisecond point reads.</b> Exactly our access pattern: get by key.</li>
+    <li><b>Global Tables</b> give managed multi-region replication, so we do not run our own.</li>
+    <li><b>No joins needed.</b> A mapping is one self-contained row.</li>
+    <li>The catch: each partition serves at most <b>3,000 read capacity units (RCU) and 1,000 write capacity units (WCU)</b> per second. Uniform random-looking codes spread load evenly, so this is fine, except for one viral code (all its reads hit one partition). That is why caching matters so much.</li>
+  </ul>
+  <h3>Why ClickHouse (a column store) for clicks</h3>
+  <p>ClickHouse keeps a <b>sparse primary index</b>: one index entry per block of rows, not per row. Because rows are sorted by <code>(short_code, event_time)</code>, &ldquo;last 30 days of clicks for this code&rdquo; becomes one contiguous range read. It is built for big batch inserts and big scans, not single-row writes, which is why we feed it through Kafka (Chapter 10).</p>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 300" role="img" aria-label="Short codes are hashed onto four partitions, each partition is replicated in three regions">
+      <defs><marker id="us-a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="80" y="24" text-anchor="middle" class="d-th">SHORT CODES</text>
+      <rect x="20" y="40" width="120" height="34" rx="8" class="d-box"/><text x="80" y="62" text-anchor="middle" class="d-tm">dX3kq8</text>
+      <rect x="20" y="84" width="120" height="34" rx="8" class="d-box"/><text x="80" y="106" text-anchor="middle" class="d-tm">4c93</text>
+      <rect x="20" y="128" width="120" height="34" rx="8" class="d-box"/><text x="80" y="150" text-anchor="middle" class="d-tm">my-brand</text>
+      <rect x="20" y="172" width="120" height="34" rx="8" class="d-box"/><text x="80" y="194" text-anchor="middle" class="d-tm">Zq81Lm0</text>
+      <rect x="185" y="90" width="110" height="64" rx="12" class="d-soft"/><text x="240" y="118" text-anchor="middle" class="d-tb">hash(key)</text><text x="240" y="138" text-anchor="middle" class="d-ts">picks partition</text>
+      <line x1="140" y1="57" x2="182" y2="105" class="d-line" marker-end="url(#us-a2)"/>
+      <line x1="140" y1="101" x2="182" y2="115" class="d-line" marker-end="url(#us-a2)"/>
+      <line x1="140" y1="145" x2="182" y2="130" class="d-line" marker-end="url(#us-a2)"/>
+      <line x1="140" y1="189" x2="182" y2="142" class="d-line" marker-end="url(#us-a2)"/>
+      <text x="380" y="24" text-anchor="middle" class="d-th">PARTITIONS</text>
+      <rect x="330" y="40" width="100" height="34" rx="8" class="d-box"/><text x="380" y="62" text-anchor="middle" class="d-t">P1</text>
+      <rect x="330" y="84" width="100" height="34" rx="8" class="d-box"/><text x="380" y="106" text-anchor="middle" class="d-t">P2</text>
+      <rect x="330" y="128" width="100" height="34" rx="8" class="d-box"/><text x="380" y="150" text-anchor="middle" class="d-t">P3</text>
+      <rect x="330" y="172" width="100" height="34" rx="8" class="d-box"/><text x="380" y="194" text-anchor="middle" class="d-t">P4</text>
+      <line x1="295" y1="110" x2="327" y2="60" class="d-line" marker-end="url(#us-a2)"/>
+      <line x1="295" y1="118" x2="327" y2="102" class="d-line" marker-end="url(#us-a2)"/>
+      <line x1="295" y1="128" x2="327" y2="144" class="d-line" marker-end="url(#us-a2)"/>
+      <line x1="295" y1="138" x2="327" y2="186" class="d-line" marker-end="url(#us-a2)"/>
+      <text x="580" y="24" text-anchor="middle" class="d-th">EACH PARTITION, 3 REGIONS</text>
+      <rect x="470" y="50" width="220" height="50" rx="10" class="d-soft"/><text x="580" y="72" text-anchor="middle" class="d-tb">us-east</text><text x="580" y="90" text-anchor="middle" class="d-ts">3 replicas</text>
+      <rect x="470" y="112" width="220" height="50" rx="10" class="d-soft"/><text x="580" y="134" text-anchor="middle" class="d-tb">eu-west</text><text x="580" y="152" text-anchor="middle" class="d-ts">3 replicas</text>
+      <rect x="470" y="174" width="220" height="50" rx="10" class="d-soft"/><text x="580" y="196" text-anchor="middle" class="d-tb">ap-south</text><text x="580" y="214" text-anchor="middle" class="d-ts">3 replicas</text>
+      <line x1="430" y1="125" x2="466" y2="125" class="d-hue" marker-end="url(#us-a2)"/>
+      <text x="350" y="256" text-anchor="middle" class="d-ts">Uniform codes → even load across partitions. One viral code → all its reads on one partition (max 3,000 RCU/s).</text>
+      <text x="350" y="278" text-anchor="middle" class="d-ts">Async replication between regions takes about 1–5 seconds.</text>
+    </svg>
+    <figcaption>Partitioning by short code spreads data evenly. Every partition is copied 3 times in each of 3 regions: 9 copies, which is where the ~82 TB figure comes from.</figcaption>
+  </figure>
+</section>
+
+
+<section class="chapter" id="url-shortener--ch7" style="--hue:var(--c7)">
+  <div class="ch-head"><div class="ch-num">07</div><div class="ch-label">Big picture</div><h2>High-level architecture and the life of a request</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Every box in the design and what it does</li><li>The write path, step by step</li><li>The read path, step by step, as a sequence diagram</li><li>The async path for analytics and safety</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/url-shortener/#high-level-architecture">Read · HLD 8.0 High-Level Architecture</a></div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 550" role="img" aria-label="Architecture: users, CDN, global load balancer, API gateway, create and redirect services, code generator, Redis, DynamoDB, Kafka, analytics workers, abuse scanner, ClickHouse">
+      <defs><marker id="us-a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="280" y="12" width="140" height="36" rx="10" class="d-box"/><text x="350" y="35" text-anchor="middle" class="d-tb">Users</text>
+      <rect x="250" y="72" width="200" height="42" rx="10" class="d-soft"/><text x="350" y="90" text-anchor="middle" class="d-tb">CDN edge</text><text x="350" y="107" text-anchor="middle" class="d-ts">viral codes cached (Workers KV)</text>
+      <rect x="250" y="138" width="200" height="42" rx="10" class="d-box"/><text x="350" y="156" text-anchor="middle" class="d-tb">Global load balancer</text><text x="350" y="173" text-anchor="middle" class="d-ts">GeoDNS + Anycast</text>
+      <rect x="250" y="204" width="200" height="42" rx="10" class="d-box"/><text x="350" y="222" text-anchor="middle" class="d-tb">API gateway</text><text x="350" y="239" text-anchor="middle" class="d-ts">auth + rate limit</text>
+      <line x1="350" y1="48" x2="350" y2="69" class="d-line" marker-end="url(#us-a3)"/>
+      <line x1="350" y1="114" x2="350" y2="135" class="d-line" marker-end="url(#us-a3)"/><text x="358" y="129" class="d-ts">miss</text>
+      <line x1="350" y1="180" x2="350" y2="201" class="d-line" marker-end="url(#us-a3)"/>
+      <rect x="30" y="276" width="170" height="44" rx="10" class="d-box"/><text x="115" y="296" text-anchor="middle" class="d-tb">Create service</text><text x="115" y="312" text-anchor="middle" class="d-ts">POST /v1/urls</text>
+      <rect x="500" y="276" width="170" height="44" rx="10" class="d-soft"/><text x="585" y="296" text-anchor="middle" class="d-tb">Redirect service</text><text x="585" y="312" text-anchor="middle" class="d-ts">GET /:code (Go/Rust)</text>
+      <line x1="290" y1="246" x2="170" y2="273" class="d-line" marker-end="url(#us-a3)"/>
+      <line x1="410" y1="246" x2="530" y2="273" class="d-hue" marker-end="url(#us-a3)"/>
+      <rect x="30" y="430" width="170" height="44" rx="10" class="d-box"/><text x="115" y="450" text-anchor="middle" class="d-tb">Code generator</text><text x="115" y="466" text-anchor="middle" class="d-ts">batch allocator</text>
+      <line x1="115" y1="320" x2="115" y2="427" class="d-line" marker-end="url(#us-a3)"/><text x="122" y="380" class="d-ts">in-memory range</text>
+      <rect x="265" y="330" width="170" height="40" rx="10" class="d-soft"/><text x="350" y="348" text-anchor="middle" class="d-tb">Redis cluster</text><text x="350" y="364" text-anchor="middle" class="d-ts">~9 GB hot set/region</text>
+      <rect x="265" y="420" width="170" height="44" rx="10" class="d-box"/><text x="350" y="440" text-anchor="middle" class="d-tb">DynamoDB</text><text x="350" y="456" text-anchor="middle" class="d-ts">Global Table</text>
+      <line x1="200" y1="292" x2="262" y2="342" class="d-line" marker-end="url(#us-a3)"/><text x="214" y="338" class="d-ts">warm</text>
+      <line x1="200" y1="312" x2="262" y2="430" class="d-line" marker-end="url(#us-a3)"/><text x="224" y="410" class="d-ts">put</text>
+      <line x1="500" y1="300" x2="438" y2="344" class="d-hue" marker-end="url(#us-a3)"/>
+      <line x1="350" y1="370" x2="350" y2="417" class="d-line" marker-end="url(#us-a3)"/><text x="358" y="398" class="d-ts">miss</text>
+      <rect x="500" y="350" width="170" height="40" rx="10" class="d-box"/><text x="585" y="368" text-anchor="middle" class="d-tb">Kafka</text><text x="585" y="384" text-anchor="middle" class="d-ts">click + url events</text>
+      <line x1="585" y1="320" x2="585" y2="347" class="d-line d-dash" marker-end="url(#us-a3)"/><text x="592" y="338" class="d-ts">async</text>
+      <rect x="460" y="430" width="120" height="40" rx="10" class="d-box"/><text x="520" y="448" text-anchor="middle" class="d-tb">Analytics</text><text x="520" y="463" text-anchor="middle" class="d-ts">workers</text>
+      <rect x="590" y="430" width="100" height="40" rx="10" class="d-box"/><text x="640" y="448" text-anchor="middle" class="d-tb">Abuse</text><text x="640" y="463" text-anchor="middle" class="d-ts">scanner</text>
+      <line x1="560" y1="390" x2="530" y2="427" class="d-line" marker-end="url(#us-a3)"/>
+      <line x1="615" y1="390" x2="635" y2="427" class="d-line" marker-end="url(#us-a3)"/>
+      <rect x="460" y="496" width="120" height="38" rx="10" class="d-box"/><text x="520" y="520" text-anchor="middle" class="d-tb">ClickHouse</text>
+      <line x1="520" y1="470" x2="520" y2="493" class="d-line" marker-end="url(#us-a3)"/>
+      <text x="40" y="512" class="d-ts">Coloured path = the hot redirect path.</text>
+      <text x="40" y="530" class="d-ts">Create also emits url.created to Kafka for the scanner.</text>
+    </svg>
+    <figcaption>The redirect path is lean: CDN edge, gateway, redirect service, Redis, DynamoDB. Analytics and safety scanning hang off Kafka so neither can slow a click. (Redrawn from HLD Handbook 8.0.)</figcaption>
+  </figure>
+
+  <h3>What each box does</h3>
+  <div class="tbl"><table>
+    <tr><th>Component</th><th>Job</th></tr>
+    <tr><td>CDN edge</td><td>Answers redirects for viral codes from a POP near the user, with a short TTL (30&ndash;60 s).</td></tr>
+    <tr><td>Global LB (GeoDNS + Anycast)</td><td>Sends each user to the nearest healthy region. <b>GeoDNS</b> answers DNS with a region-specific address; <b>Anycast</b> announces one IP from many places so the network picks the closest.</td></tr>
+    <tr><td>API gateway</td><td>Checks tokens, applies rate limits, routes POST to Create and GET to Redirect.</td></tr>
+    <tr><td>Create service</td><td>Validates the URL, gets a code, writes the row, warms the cache, emits an event.</td></tr>
+    <tr><td>Code generator</td><td>A library inside each Create instance holding a pre-allocated range of IDs. No network call per create.</td></tr>
+    <tr><td>Redirect service</td><td>Looks up the code through the cache layers and returns 302. Written in Go or Rust for low latency.</td></tr>
+    <tr><td>Redis cluster</td><td>Shared in-memory cache of hot mappings.</td></tr>
+    <tr><td>DynamoDB</td><td>The source of truth for mappings.</td></tr>
+    <tr><td>Kafka</td><td>Durable event log for click events and <code>url.created</code> events.</td></tr>
+    <tr><td>Analytics workers / ClickHouse</td><td>Enrich clicks and store them for dashboards.</td></tr>
+    <tr><td>Abuse scanner</td><td>Checks destinations against Google Web Risk and flags bad ones.</td></tr>
+  </table></div>
+
+  <h3>Write path: creating a link</h3>
+  <ol class="steps">
+    <li>The client sends <code>POST /v1/urls</code> to the API gateway, which checks the token and the rate limit.</li>
+    <li>The Create service asks its in-memory code generator for the next ID. No network call (Chapter 8).</li>
+    <li>It base62-encodes the ID into a code and writes the row to DynamoDB with a <b>conditional put</b> (&ldquo;only if this code does not exist&rdquo;).</li>
+    <li>It <b>warms</b> Redis: puts the new mapping in the cache so the first clicks do not miss.</li>
+    <li>It emits a <code>url.created</code> event to Kafka and returns <code>201</code>.</li>
+    <li>Later, the abuse scanner consumes the event and checks the destination against Google Web Risk.</li>
+  </ol>
+
+  <h3>Read path: following a link</h3>
+  <ol class="steps">
+    <li>The browser sends <code>GET /dX3kq8</code>. It reaches the nearest CDN POP. If the code is viral and cached there, the CDN returns the 302 immediately.</li>
+    <li>On a CDN miss, the request goes through the global LB and gateway to a Redirect instance.</li>
+    <li>The instance checks its <b>in-process LRU</b> cache (a small map in its own memory), then Redis, then DynamoDB.</li>
+    <li>It returns <code>302 Location: &lt;long_url&gt;</code>.</li>
+    <li>It appends a click event to an in-memory buffer. It <b>never waits</b> on Kafka.</li>
+  </ol>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 400" role="img" aria-label="Sequence diagram of a redirect that misses the CDN and Redis and reads DynamoDB">
+      <defs><marker id="us-a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="15" y="12" width="90" height="32" rx="8" class="d-box"/><text x="60" y="33" text-anchor="middle" class="d-tb">Client</text>
+      <rect x="135" y="12" width="90" height="32" rx="8" class="d-box"/><text x="180" y="33" text-anchor="middle" class="d-tb">CDN</text>
+      <rect x="250" y="12" width="100" height="32" rx="8" class="d-soft"/><text x="300" y="33" text-anchor="middle" class="d-tb">Redirect</text>
+      <rect x="375" y="12" width="90" height="32" rx="8" class="d-box"/><text x="420" y="33" text-anchor="middle" class="d-tb">Redis</text>
+      <rect x="490" y="12" width="100" height="32" rx="8" class="d-box"/><text x="540" y="33" text-anchor="middle" class="d-tb">DynamoDB</text>
+      <rect x="605" y="12" width="85" height="32" rx="8" class="d-box"/><text x="647" y="33" text-anchor="middle" class="d-tb">Kafka</text>
+      <line x1="60" y1="44" x2="60" y2="390" class="d-line d-dash"/><line x1="180" y1="44" x2="180" y2="390" class="d-line d-dash"/><line x1="300" y1="44" x2="300" y2="390" class="d-line d-dash"/><line x1="420" y1="44" x2="420" y2="390" class="d-line d-dash"/><line x1="540" y1="44" x2="540" y2="390" class="d-line d-dash"/><line x1="647" y1="44" x2="647" y2="390" class="d-line d-dash"/>
+      <line x1="60" y1="80" x2="176" y2="80" class="d-hue" marker-end="url(#us-a4)"/><text x="72" y="73" class="d-tm">GET /dX3kq8</text>
+      <line x1="180" y1="110" x2="296" y2="110" class="d-hue" marker-end="url(#us-a4)"/><text x="190" y="103" class="d-tm">edge miss</text>
+      <rect x="306" y="124" width="180" height="24" rx="6" class="d-box"/><text x="396" y="141" text-anchor="middle" class="d-ts">in-process LRU: miss</text>
+      <line x1="300" y1="175" x2="416" y2="175" class="d-hue" marker-end="url(#us-a4)"/><text x="310" y="168" class="d-tm">GET url:dX3kq8</text>
+      <line x1="420" y1="200" x2="304" y2="200" class="d-line d-dash" marker-end="url(#us-a4)"/><text x="330" y="194" class="d-tm">nil (miss)</text>
+      <line x1="300" y1="232" x2="536" y2="232" class="d-hue" marker-end="url(#us-a4)"/><text x="330" y="225" class="d-tm">GetItem via singleflight</text>
+      <line x1="540" y1="258" x2="304" y2="258" class="d-line d-dash" marker-end="url(#us-a4)"/><text x="350" y="252" class="d-tm">long_url, safety_status</text>
+      <line x1="300" y1="288" x2="416" y2="288" class="d-line" marker-end="url(#us-a4)"/><text x="310" y="282" class="d-tm">SET + TTL</text>
+      <line x1="300" y1="320" x2="64" y2="320" class="d-good" marker-end="url(#us-a4)"/><text x="80" y="313" class="d-tm">302 Location: long_url</text>
+      <line x1="300" y1="360" x2="643" y2="360" class="d-line d-dash" marker-end="url(#us-a4)"/><text x="380" y="353" class="d-tm">click event (buffered, after reply)</text>
+    </svg>
+    <figcaption>The worst case: miss at the CDN, in-process LRU and Redis. Even then the client only waits for one DynamoDB read (5&ndash;10 ms). The click event goes out after the reply.</figcaption>
+  </figure>
+
+  <h3>Async path</h3>
+  <p>Kafka consumers <b>enrich</b> click events (country from the IP address, browser from the user-agent string) and batch-insert them into ClickHouse. A separate consumer re-scans URLs for changes in safety status. Neither touches the redirect.</p>
+</section>
+
+
+<section class="chapter" id="url-shortener--ch8" style="--hue:var(--c8)">
+  <div class="ch-head"><div class="ch-num">08</div><div class="ch-label">Deep dive 1</div><h2>Short-code generation: four ways, one winner</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Base62 encoding, with code</li><li>Four strategies: hash, counter, random, pre-allocated batches</li><li>The birthday paradox, worked with numbers</li><li>Snowflake and Instagram ID layouts</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/url-shortener/#deep-dive-1-id-generation-strategies">Read · HLD 8.0 Deep dive 1</a></div>
+
+  <p>The generator must make codes that are <b>globally unique</b>, <b>URL-safe</b> and <b>short</b>, at 350 writes/s at peak, with <b>no coordination per request</b>. Most strategies start from a number and turn it into text with base62.</p>
+
+  <div class="term">
+    <p class="does"><span class="tag">Base62</span>Turn a number into a short code and back. Like writing a number in base 10, but with 62 digits.</p>
+    <div class="code"><pre><code>ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+def encode(n: int) -&gt; str:
+    if n == 0:
+        return ALPHABET[0]
+    out = []
+    while n &gt; 0:
+        n, rem = divmod(n, 62)      # peel off the last base-62 digit
+        out.append(ALPHABET[rem])
+    return "".join(reversed(out))
+
+def decode(code: str) -&gt; int:
+    n = 0
+    for ch in code:
+        n = n * 62 + ALPHABET.index(ch)
+    return n
+
+print(encode(1_000_001))   # "4c93"
+print(decode("4c93"))      # 1000001</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>ALPHABET</dt><dd>62 URL-safe symbols. The order is a choice; shuffling it makes codes look less sequential</dd>
+      <dt>divmod(n, 62)</dt><dd>quotient and remainder. The remainder picks the symbol for this position</dd>
+      <dt>reversed</dt><dd>we produced the lowest digit first, so flip at the end</dd>
+    </dl>
+    <p class="result"><b>Check by hand:</b> 4&times;62<sup>3</sup> + 12&times;62<sup>2</sup> + 9&times;62 + 3 = 953,312 + 46,128 + 558 + 3 = 1,000,001. (&ldquo;c&rdquo; is index 12, &ldquo;9&rdquo; is 9, &ldquo;3&rdquo; is 3.)</p>
+  </div>
+
+  <h3>Option A: hash the long URL and truncate</h3>
+  <p>Compute MD5 of the long URL, base62-encode it, keep the first 6 characters. It is <b>deterministic</b> (same URL, same code, so free deduplication). But two different URLs can produce the same 6 characters: a <b>collision</b>.</p>
+  <p>The <b>birthday paradox</b> says collisions become likely much sooner than you think: around the square root of the number of slots. With 6 characters there are 62<sup>6</sup> = 56.8 billion slots, and &radic;56.8B &asymp; <b>238,000</b>. So after only about 238,000 links, a collision is likely. It also <b>leaks information</b>: anyone with the long URL can compute its code.</p>
+
+  <h3>Option B: one global counter (Flickr ticket server)</h3>
+  <p>A single database hands out 1, 2, 3, &hellip;. Flickr ran this with two MySQL servers, one giving odd numbers and one even (<code>auto_increment_increment=2</code>, offsets 1 and 2), for high availability; it has been in production since January 2006. Zero collisions and compact codes. But the counter is a <b>single bottleneck</b>, and codes are <b>enumerable</b>: anyone can walk 1, 2, 3 and scrape every link.</p>
+
+  <h3>Option C: random code + conditional write</h3>
+  <p>Pick 7 random base62 characters and insert with &ldquo;only if absent&rdquo;. Codes are unguessable. The collision chance per attempt is the fraction of slots already used: after 5 years, 18.25B &divide; 3.52T &asymp; <b>0.5%</b>. So 1 in 200 creates retries once. It costs an extra database round trip when it collides, and the cost grows as the space fills.</p>
+
+  <h3>Option D: pre-allocated batches (the winner)</h3>
+  <p>A coordinator (ZooKeeper, or one Postgres row) hands each Create instance a <b>range</b> of 10,000 consecutive IDs. The instance gives out IDs from memory with zero coordination. When the range runs low, it fetches the next one in the background.</p>
+  <div class="story"><p>Back to the coat check: instead of asking the manager for each ticket number, each attendant takes a whole roll of 10,000 pre-numbered tickets. They only go back to the manager when a roll runs out.</p></div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 300" role="img" aria-label="A coordinator gives each create instance its own range of 10,000 IDs">
+      <defs><marker id="us-a5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="195" y="14" width="310" height="56" rx="12" class="d-soft"/><text x="350" y="38" text-anchor="middle" class="d-tb">Coordinator (ZooKeeper / Postgres row)</text><text x="350" y="58" text-anchor="middle" class="d-tm">next_free = 1,030,000</text>
+      <line x1="270" y1="70" x2="125" y2="120" class="d-line" marker-end="url(#us-a5)"/>
+      <line x1="350" y1="70" x2="350" y2="120" class="d-line" marker-end="url(#us-a5)"/>
+      <line x1="430" y1="70" x2="575" y2="120" class="d-line" marker-end="url(#us-a5)"/>
+      <text x="350" y="100" text-anchor="middle" class="d-ts">only when a range runs low</text>
+      <rect x="30" y="124" width="190" height="80" rx="12" class="d-box"/><text x="125" y="146" text-anchor="middle" class="d-tb">Create instance 1</text><text x="125" y="166" text-anchor="middle" class="d-tm">1,000,000–1,009,999</text><text x="125" y="186" text-anchor="middle" class="d-ts">next: 1,004,211</text>
+      <rect x="255" y="124" width="190" height="80" rx="12" class="d-box"/><text x="350" y="146" text-anchor="middle" class="d-tb">Create instance 2</text><text x="350" y="166" text-anchor="middle" class="d-tm">1,010,000–1,019,999</text><text x="350" y="186" text-anchor="middle" class="d-ts">next: 1,017,002</text>
+      <rect x="480" y="124" width="190" height="80" rx="12" class="d-box"/><text x="575" y="146" text-anchor="middle" class="d-tb">Create instance 3</text><text x="575" y="166" text-anchor="middle" class="d-tm">1,020,000–1,029,999</text><text x="575" y="186" text-anchor="middle" class="d-ts">next: 1,020,950</text>
+      <rect x="30" y="232" width="640" height="22" rx="6" class="d-box"/>
+      <rect x="30" y="232" width="213" height="22" rx="6" class="d-soft"/>
+      <rect x="243" y="232" width="214" height="22" class="d-soft"/>
+      <rect x="457" y="232" width="213" height="22" rx="6" class="d-soft"/>
+      <text x="136" y="248" text-anchor="middle" class="d-tm">range 1</text><text x="350" y="248" text-anchor="middle" class="d-tm">range 2</text><text x="563" y="248" text-anchor="middle" class="d-tm">range 3</text>
+      <text x="350" y="282" text-anchor="middle" class="d-ts">Ranges never overlap, so codes never collide. A crash wastes the unused rest of one range.</text>
+    </svg>
+    <figcaption>Each instance owns a disjoint slice of the number line. The hot path is a counter increment in memory: no network call.</figcaption>
+  </figure>
+
+  <div class="term">
+    <p class="does"><span class="tag">Allocator</span>A minimal batch allocator. The coordinator is one Postgres row updated atomically.</p>
+    <div class="code"><pre><code>-- coordinator table, one row
+CREATE TABLE id_ranges (name TEXT PRIMARY KEY, next_free BIGINT NOT NULL);
+INSERT INTO id_ranges VALUES ('url', 1000000);
+
+-- claim a range of 10,000 atomically; returns the start of my range
+UPDATE id_ranges SET next_free = next_free + 10000
+ WHERE name = 'url'
+ RETURNING next_free - 10000 AS range_start;</code></pre><button class="copy" type="button">Copy</button></div>
+    <div class="code"><pre><code>class CodeGenerator:
+    def __init__(self, db, size=10_000, refill_at=0.2):
+        self.db, self.size, self.refill_at = db, size, refill_at
+        self.next, self.end = self._claim()
+        self.pending = None
+
+    def _claim(self):
+        start = self.db.claim_range(self.size)   # the UPDATE ... RETURNING above
+        return start, start + self.size
+
+    def next_code(self) -&gt; str:
+        if self.end - self.next &lt; self.size * self.refill_at and not self.pending:
+            self.pending = background(self._claim)     # refill early, off the hot path
+        if self.next == self.end:
+            self.next, self.end = self.pending.result() # swap in the new range
+            self.pending = None
+        n, self.next = self.next, self.next + 1
+        return encode(n)</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>UPDATE &hellip; RETURNING</dt><dd>one atomic statement: two instances can never get the same range, because the row is locked while it changes</dd>
+      <dt>refill_at=0.2</dt><dd>when 20% of the range is left (2,000 IDs), fetch the next range in the background</dd>
+      <dt>encode(n)</dt><dd>the base62 function from above</dd>
+    </dl>
+    <p class="result"><b>Load on the coordinator:</b> at 350 creates/s, one 10,000-ID range lasts 10,000 &divide; 350 &asymp; 29 s, so the whole fleet makes about one coordinator call every 29 seconds. Negligible.</p>
+  </div>
+  <p><b>Why batches win:</b> no per-request coordination, throughput grows linearly as you add instances, zero collisions by construction. If an instance crashes holding 9,000 unused IDs, they are lost forever. With 3.52 trillion slots, that waste does not matter.</p>
+  <p>One weakness remains: IDs inside a range are sequential, so codes are <b>enumerable</b>. If that matters (private links), shuffle the alphabet, or pass the number through a reversible scrambling function (a keyed permutation) before encoding, or use Option C. Pastebin, where unlisted content must stay hidden, makes the opposite choice: see <a href="#pastebin">Design Pastebin</a>.</p>
+
+  <h3>The same idea elsewhere: Instagram and Snowflake IDs</h3>
+  <p>Instagram&rsquo;s sharded IDs and Twitter&rsquo;s Snowflake avoid coordination by packing time, a machine or shard number, and a counter into one 64-bit number:</p>
+  <div class="tbl"><table>
+    <tr><th>Scheme</th><th>Bit layout (64 bits)</th><th>Capacity</th></tr>
+    <tr><td>Instagram</td><td>41 bits milliseconds since epoch | 13 bits shard ID | 10 bits sequence</td><td>2<sup>10</sup> = 1,024 IDs per shard per millisecond; 2<sup>13</sup> = 8,192 shards</td></tr>
+    <tr><td>Twitter Snowflake</td><td>1 unused sign bit | 41 bits ms timestamp | 10 bits machine | 12 bits sequence</td><td>2<sup>12</sup> = 4,096 IDs per machine per ms</td></tr>
+  </table></div>
+  <p>41 bits of milliseconds is 2<sup>41</sup> ms &asymp; 69.7 years. These IDs are deep-dived in <a href="#unique-id-generator">Design a unique ID generator</a>. For a shortener, a 64-bit Snowflake ID is long: base62 of a full 64-bit number needs up to 11 characters, while a batch counter stays at 7 for centuries.</p>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 250" role="img" aria-label="Sequence: create service fetches a range at startup, hands out IDs from memory, refills asynchronously">
+      <defs><marker id="us-a6" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="40" y="12" width="140" height="30" rx="8" class="d-soft"/><text x="110" y="32" text-anchor="middle" class="d-tb">Create service</text>
+      <rect x="280" y="12" width="140" height="30" rx="8" class="d-box"/><text x="350" y="32" text-anchor="middle" class="d-tb">ZooKeeper</text>
+      <rect x="520" y="12" width="140" height="30" rx="8" class="d-box"/><text x="590" y="32" text-anchor="middle" class="d-tb">DynamoDB</text>
+      <line x1="110" y1="42" x2="110" y2="240" class="d-line d-dash"/><line x1="350" y1="42" x2="350" y2="240" class="d-line d-dash"/><line x1="590" y1="42" x2="590" y2="240" class="d-line d-dash"/>
+      <line x1="110" y1="70" x2="346" y2="70" class="d-line" marker-end="url(#us-a6)"/><text x="125" y="63" class="d-tm">startup: allocate_range(10000)</text>
+      <line x1="350" y1="95" x2="114" y2="95" class="d-line d-dash" marker-end="url(#us-a6)"/><text x="160" y="89" class="d-tm">[1000000, 1009999]</text>
+      <text x="122" y="128" class="d-th">hot path: next_id() → "4c93"</text>
+      <line x1="110" y1="150" x2="586" y2="150" class="d-hue" marker-end="url(#us-a6)"/><text x="360" y="143" class="d-tm">PutItem(short_code="4c93")</text>
+      <line x1="110" y1="190" x2="346" y2="190" class="d-line" marker-end="url(#us-a6)"/><text x="125" y="183" class="d-tm">range low: allocate_range</text>
+      <line x1="350" y1="215" x2="114" y2="215" class="d-line d-dash" marker-end="url(#us-a6)"/><text x="160" y="209" class="d-tm">[1010000, 1019999]</text>
+    </svg>
+    <figcaption>ZooKeeper is contacted only at startup and when a range runs low. (Redrawn from the handbook&rsquo;s sequence diagram.)</figcaption>
+  </figure>
+  <div class="note careful"><span class="k">Pitfall</span><p><b>Using MD5(long_url) as the code.</b> It leaks information, collides at ~238K URLs for 6 characters, and blocks revocation (the same URL always maps to the same code). And <b>choosing 6 characters to save one</b>: 15.6 years of headroom versus 965.</p></div>
+</section>
+
+
+<section class="chapter" id="url-shortener--ch9" style="--hue:var(--c9)">
+  <div class="ch-head"><div class="ch-num">09</div><div class="ch-label">Deep dive 2</div><h2>The read path at 100K QPS: four layers of cache</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The four cache tiers and their hit rates</li><li>The cache stampede and how singleflight stops it</li><li>Stale-while-revalidate, pre-warming and negative caching</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/url-shortener/#deep-dive-2-read-path-at-100k-qps">Read · HLD 8.0 Deep dive 2</a></div>
+
+  <p>One database cannot serve 100,000 reads/s at p99 &lt; 50 ms around the world. So we stack four layers. Each catches what the one above missed. (Caching basics: <a href="#blocks-traffic">Building blocks 1</a>.)</p>
+  <div class="tbl"><table>
+    <tr><th>Layer</th><th>Cumulative hit rate</th><th>Latency</th><th>Notes</th></tr>
+    <tr><td>CDN edge (Workers KV)</td><td>15&ndash;30%</td><td>5&ndash;20 ms</td><td>Viral codes only; short TTL (30&ndash;60 s)</td></tr>
+    <tr><td>In-process LRU</td><td>50&ndash;65%</td><td>~0.1 ms</td><td>Catches &ldquo;one link, many clicks in a row&rdquo;</td></tr>
+    <tr><td>Redis cluster</td><td>92&ndash;97%</td><td>1&ndash;2 ms</td><td>~9 GB working set per region</td></tr>
+    <tr><td>DynamoDB (origin)</td><td>100%</td><td>5&ndash;10 ms</td><td>Only 3&ndash;8% of requests reach it</td></tr>
+  </table></div>
+  <p>An <b>LRU</b> (least recently used) cache throws out the entry that has not been used for the longest time when it is full. Redis offers <code>allkeys-lru</code> for this; its docs recommend it when a subset of keys gets most of the traffic, which is exactly a shortener.</p>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 290" role="img" aria-label="Funnel: 100,000 requests per second shrink to 5,000 reaching DynamoDB">
+      <rect x="30" y="20" width="640" height="40" rx="8" class="d-soft"/><text x="350" y="45" text-anchor="middle" class="d-tb">100,000 req/s arrive at the CDN edge</text>
+      <rect x="110" y="80" width="480" height="40" rx="8" class="d-soft"/><text x="350" y="105" text-anchor="middle" class="d-tb">75,000 req/s miss the edge (25% hit)</text>
+      <rect x="190" y="140" width="320" height="40" rx="8" class="d-soft"/><text x="350" y="165" text-anchor="middle" class="d-tb">40,000 miss in-process LRU (60% cum.)</text>
+      <rect x="265" y="200" width="170" height="40" rx="8" class="d-fill"/><text x="350" y="225" text-anchor="middle" class="d-tw">5,000 → DynamoDB</text>
+      <text x="350" y="270" text-anchor="middle" class="d-ts">Redis brings the cumulative hit rate to 95%: 100,000 × 5% = 5,000 database reads/s.</text>
+    </svg>
+    <figcaption>Using mid-range hit rates from the table. The database sees 1 in 20 requests.</figcaption>
+  </figure>
+  <p>Why does this traffic cache so well? Cloudflare reports that less than <b>0.03%</b> of Workers KV keys account for nearly <b>half</b> of all KV requests, and its in-memory tier serves those hottest keys in under 1 ms. Shortener clicks follow the same pattern: a few links get almost all the clicks.</p>
+
+  <h3>The cache stampede</h3>
+  <p>A <b>cache stampede</b> (also called thundering herd) happens when a hot key expires and thousands of requests miss at the same moment. All of them go to the database for the same row. DynamoDB caps one partition at 3,000 RCU/s, so one viral code can saturate its partition and slow every other code that lives there.</p>
+  <div class="story"><p>A shop runs out of the one toy everybody wants. If every customer walks into the stock room to check, the stock room jams. Better: one clerk goes to check, and everybody else waits at the counter for that clerk&rsquo;s answer.</p></div>
+  <p>That clerk is <b>request coalescing</b>, also called <b>singleflight</b>: only one database lookup per key is in flight at a time per Redirect instance. Other callers wait for the same result. Go&rsquo;s <code>golang.org/x/sync/singleflight</code> does this in about 200 lines; Discord uses the same pattern in its Rust data services to collapse thousands of concurrent reads into one database call.</p>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 220" role="img" aria-label="Ten thousand concurrent misses pass through a singleflight gate and become one database call">
+      <defs><marker id="us-a7" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="90" y="24" text-anchor="middle" class="d-th">10,000 MISSES</text>
+      <rect x="30" y="40" width="120" height="28" rx="6" class="d-box"/><text x="90" y="59" text-anchor="middle" class="d-tm">GET dX3kq8</text>
+      <rect x="30" y="76" width="120" height="28" rx="6" class="d-box"/><text x="90" y="95" text-anchor="middle" class="d-tm">GET dX3kq8</text>
+      <rect x="30" y="112" width="120" height="28" rx="6" class="d-box"/><text x="90" y="131" text-anchor="middle" class="d-tm">GET dX3kq8</text>
+      <text x="90" y="162" text-anchor="middle" class="d-ts">… × 10,000</text>
+      <line x1="150" y1="54" x2="266" y2="95" class="d-line" marker-end="url(#us-a7)"/>
+      <line x1="150" y1="90" x2="266" y2="100" class="d-line" marker-end="url(#us-a7)"/>
+      <line x1="150" y1="126" x2="266" y2="107" class="d-line" marker-end="url(#us-a7)"/>
+      <rect x="270" y="70" width="160" height="66" rx="12" class="d-soft"/><text x="350" y="98" text-anchor="middle" class="d-tb">singleflight gate</text><text x="350" y="118" text-anchor="middle" class="d-ts">one call per key</text>
+      <line x1="430" y1="103" x2="526" y2="103" class="d-hue" marker-end="url(#us-a7)"/><text x="478" y="95" text-anchor="middle" class="d-th">1 call</text>
+      <rect x="530" y="78" width="140" height="50" rx="12" class="d-box"/><text x="600" y="108" text-anchor="middle" class="d-tb">DynamoDB</text>
+      <text x="350" y="190" text-anchor="middle" class="d-ts">All 10,000 callers get the same answer when the one call returns.</text>
+    </svg>
+    <figcaption>Per instance, a stampede shrinks from N database reads to 1. With 50 instances, the worst case is 50 reads, far under 3,000 RCU.</figcaption>
+  </figure>
+
+  <div class="term">
+    <p class="does"><span class="tag">Go</span>The redirect lookup: LRU, then Redis, then DynamoDB through singleflight, with negative caching.</p>
+    <div class="code"><pre><code>var group singleflight.Group
+
+func resolve(ctx context.Context, code string) (*Mapping, error) {
+    if m, ok := lru.Get(code); ok {                  // tier 2: ~0.1 ms
+        return m, nil
+    }
+    if m, err := redisGet(ctx, "url:"+code); err == nil {   // tier 3: 1-2 ms
+        lru.Add(code, m)
+        return m, nil
+    }
+    v, err, _ := group.Do(code, func() (any, error) {  // only one in flight per key
+        m, err := dynamoGet(ctx, code)                  // tier 4: 5-10 ms
+        if errors.Is(err, ErrNotFound) {
+            redisSet(ctx, "url:"+code, Tombstone, 60*time.Second) // negative cache 60 s
+            return nil, err
+        }
+        if err == nil {
+            redisSet(ctx, "url:"+code, m, ttlFor(m))
+        }
+        return m, err
+    })
+    if err != nil {
+        return nil, err
+    }
+    m := v.(*Mapping)
+    lru.Add(code, m)
+    return m, nil
+}</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>group.Do(key, fn)</dt><dd>runs <code>fn</code> once for a key; concurrent callers with the same key wait and share its result. The third return value says whether the result was shared</dd>
+      <dt>Tombstone, 60 s</dt><dd><b>negative caching</b>: remember &ldquo;this code does not exist&rdquo;, so bots guessing random codes do not hammer the database</dd>
+      <dt>ttlFor(m)</dt><dd>cache TTL, capped by the link&rsquo;s own expiry (Chapter 11)</dd>
+    </dl>
+    <p class="result"><b>So:</b> the database only ever sees one read per key per instance at a time, and never sees repeated misses for junk codes.</p>
+  </div>
+
+  <h3>Three more defences</h3>
+  <ul>
+    <li><b>Stale-while-revalidate:</b> when an entry expires, keep serving the old value while one background request refreshes it. Users never wait on the refresh.</li>
+    <li><b>Pre-warming:</b> on create, put the mapping into Redis with a long TTL, so the first wave of clicks hits the cache.</li>
+    <li><b>Negative caching:</b> cache 404s for 60 s to block scanners that try random codes.</li>
+  </ul>
+  <figure class="figure">
+    <svg viewBox="0 0 700 200" role="img" aria-label="Flow: CDN, LRU, Redis, singleflight, DynamoDB, each hit returns a 302; not found returns 404 and is negative-cached">
+      <defs><marker id="us-a8" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="40" width="100" height="40" rx="8" class="d-box"/><text x="60" y="65" text-anchor="middle" class="d-tb">CDN</text>
+      <rect x="150" y="40" width="100" height="40" rx="8" class="d-box"/><text x="200" y="65" text-anchor="middle" class="d-tb">LRU</text>
+      <rect x="290" y="40" width="100" height="40" rx="8" class="d-box"/><text x="340" y="65" text-anchor="middle" class="d-tb">Redis</text>
+      <rect x="430" y="40" width="110" height="40" rx="8" class="d-soft"/><text x="485" y="65" text-anchor="middle" class="d-tb">singleflight</text>
+      <rect x="580" y="40" width="110" height="40" rx="8" class="d-box"/><text x="635" y="65" text-anchor="middle" class="d-tb">DynamoDB</text>
+      <line x1="110" y1="60" x2="146" y2="60" class="d-line" marker-end="url(#us-a8)"/><line x1="250" y1="60" x2="286" y2="60" class="d-line" marker-end="url(#us-a8)"/><line x1="390" y1="60" x2="426" y2="60" class="d-line" marker-end="url(#us-a8)"/><line x1="540" y1="60" x2="576" y2="60" class="d-line" marker-end="url(#us-a8)"/>
+      <text x="128" y="52" text-anchor="middle" class="d-ts">miss</text><text x="268" y="52" text-anchor="middle" class="d-ts">miss</text><text x="408" y="52" text-anchor="middle" class="d-ts">miss</text>
+      <line x1="60" y1="80" x2="60" y2="126" class="d-good" marker-end="url(#us-a8)"/><text x="60" y="146" text-anchor="middle" class="d-tm">302</text>
+      <line x1="200" y1="80" x2="200" y2="126" class="d-good" marker-end="url(#us-a8)"/><text x="200" y="146" text-anchor="middle" class="d-tm">302</text>
+      <line x1="340" y1="80" x2="340" y2="126" class="d-good" marker-end="url(#us-a8)"/><text x="340" y="146" text-anchor="middle" class="d-tm">302 + fill LRU</text>
+      <line x1="610" y1="80" x2="610" y2="126" class="d-good" marker-end="url(#us-a8)"/><text x="580" y="146" text-anchor="middle" class="d-tm">302 + fill Redis, LRU</text>
+      <line x1="665" y1="80" x2="665" y2="166" class="d-bad" marker-end="url(#us-a8)"/><text x="655" y="186" text-anchor="end" class="d-tm">404 + negative cache 60 s</text>
+    </svg>
+    <figcaption>A miss falls to the next tier. Each hit fills the tiers above it on the way back. (Redrawn from the handbook.)</figcaption>
+  </figure>
+</section>
+
+
+<section class="chapter" id="url-shortener--ch10" style="--hue:var(--c10)">
+  <div class="ch-head"><div class="ch-num">10</div><div class="ch-label">Deep dive 3</div><h2>Async analytics: count every click without slowing any</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The in-process ring buffer and its flush rule</li><li>Sizing Kafka: throughput, partitions, retention</li><li>Enrichment and ClickHouse pre-aggregation</li><li>Why not write straight to ClickHouse</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/url-shortener/#deep-dive-3-async-analytics-pipeline">Read · HLD 8.0 Deep dive 3</a></div>
+
+  <p>Every millisecond added to the redirect is a direct hit to the latency target. So the redirect must never wait for analytics. The trick: write the click into memory, reply, and ship it later in batches.</p>
+  <ol class="steps">
+    <li>The Redirect service appends the click event to an in-process <b>ring buffer</b>: a fixed-size array used as a circular queue.</li>
+    <li>It flushes the buffer to Kafka every <b>100 ms or 1,000 events</b>, whichever comes first.</li>
+    <li>If the buffer is full (Kafka is slow or down), new events are <b>dropped</b>. Analytics can tolerate small loss (typically &lt; 0.1%); the redirect cannot tolerate blocking.</li>
+  </ol>
+  <div class="term">
+    <p class="does"><span class="tag">Pseudocode</span>Never block the click: try to enqueue, drop if full, flush in batches on a timer.</p>
+    <div class="code"><pre><code>buffer = BoundedQueue(capacity=1_000_000)   # ~10 s at 100K events/s
+
+def on_redirect(code, req):
+    event = {"t": now_ms(), "code": code, "ip": req.ip,
+             "ref": req.referrer_host, "ua": req.user_agent}
+    if not buffer.try_put(event):        # never waits
+        metrics.inc("clicks_dropped")
+
+def flusher():                           # background thread
+    while True:
+        batch = buffer.drain(max_items=1000, max_wait_ms=100)
+        if batch:
+            kafka.produce_batch("clicks", batch, key=lambda e: e["code"])</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>try_put</dt><dd>returns false instead of waiting when full. Count drops so you can alert on them</dd>
+      <dt>drain(1000, 100 ms)</dt><dd>the &ldquo;whichever comes first&rdquo; flush rule</dd>
+      <dt>key = code</dt><dd>all clicks for one code land on the same Kafka partition, in order</dd>
+    </dl>
+    <p class="result"><b>So:</b> the redirect&rsquo;s cost for analytics is one in-memory append, well under a microsecond.</p>
+  </div>
+
+  <h3>Sizing Kafka</h3>
+  <ol class="steps">
+    <li><b>Throughput:</b> 100,000 events/s at peak &times; 200 B/event = <b>20 MB/s</b>.</li>
+    <li><b>Partitions:</b> with 30 partitions, each carries 20 &divide; 30 &asymp; <b>0.67 MB/s</b>, under the 1 MB/s comfort level.</li>
+    <li><b>Retention:</b> 7 days = 604,800 s &times; 20 MB/s &asymp; <b>12 TB</b> of log (that is per copy; with 3&times; replication the disks hold about 36 TB).</li>
+    <li><b>Brokers:</b> a 3-broker cluster with 3&times; replication handles this comfortably.</li>
+  </ol>
+
+  <h3>Consumers and ClickHouse</h3>
+  <p>Analytics workers read batches, <b>enrich</b> them (country from the IP using a MaxMind database, browser family from the user-agent) and insert into ClickHouse <b>10,000 rows at a time</b>. ClickHouse <b>SummingMergeTree</b> materialized views add up daily counts at insert time, so dashboards read small pre-summed tables instead of scanning raw events.</p>
+  <div class="term">
+    <p class="does"><span class="tag">ClickHouse</span>A pre-aggregated daily count per code and country, filled automatically on every insert.</p>
+    <div class="code"><pre><code>CREATE TABLE clicks_daily (
+  day        Date,
+  short_code String,
+  country    FixedString(2),
+  clicks     UInt64
+) ENGINE = SummingMergeTree
+ORDER BY (short_code, day, country);
+
+CREATE MATERIALIZED VIEW clicks_daily_mv TO clicks_daily AS
+SELECT toDate(event_time) AS day, short_code, country, count() AS clicks
+FROM click_events
+GROUP BY day, short_code, country;</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>SummingMergeTree</dt><dd>when ClickHouse merges data parts in the background, rows with the same ORDER BY key are added together</dd>
+      <dt>MATERIALIZED VIEW &hellip; TO</dt><dd>a trigger: each insert into <code>click_events</code> also writes its grouped counts here</dd>
+    </dl>
+    <p class="result"><b>So:</b> the stats endpoint sums a few rows per day instead of millions of events. Query with <code>sum(clicks)</code>, because merges happen lazily.</p>
+  </div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 340" role="img" aria-label="Sequence: redirect replies first, then appends to buffer, flushes to Kafka, worker enriches and inserts into ClickHouse">
+      <defs><marker id="us-a9" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="12" width="90" height="30" rx="8" class="d-box"/><text x="55" y="32" text-anchor="middle" class="d-tb">User</text>
+      <rect x="125" y="12" width="100" height="30" rx="8" class="d-soft"/><text x="175" y="32" text-anchor="middle" class="d-tb">Redirect</text>
+      <rect x="250" y="12" width="100" height="30" rx="8" class="d-box"/><text x="300" y="32" text-anchor="middle" class="d-tb">Ring buffer</text>
+      <rect x="375" y="12" width="90" height="30" rx="8" class="d-box"/><text x="420" y="32" text-anchor="middle" class="d-tb">Kafka</text>
+      <rect x="490" y="12" width="90" height="30" rx="8" class="d-box"/><text x="535" y="32" text-anchor="middle" class="d-tb">Worker</text>
+      <rect x="600" y="12" width="95" height="30" rx="8" class="d-box"/><text x="647" y="32" text-anchor="middle" class="d-tb">ClickHouse</text>
+      <line x1="55" y1="42" x2="55" y2="330" class="d-line d-dash"/><line x1="175" y1="42" x2="175" y2="330" class="d-line d-dash"/><line x1="300" y1="42" x2="300" y2="330" class="d-line d-dash"/><line x1="420" y1="42" x2="420" y2="330" class="d-line d-dash"/><line x1="535" y1="42" x2="535" y2="330" class="d-line d-dash"/><line x1="647" y1="42" x2="647" y2="330" class="d-line d-dash"/>
+      <line x1="55" y1="70" x2="171" y2="70" class="d-hue" marker-end="url(#us-a9)"/><text x="65" y="63" class="d-tm">GET /dX3kq8</text>
+      <text x="185" y="98" class="d-ts">Redis lookup: HIT</text>
+      <line x1="175" y1="120" x2="59" y2="120" class="d-good" marker-end="url(#us-a9)"/><text x="70" y="113" class="d-tm">302 Location</text>
+      <line x1="40" y1="140" x2="690" y2="140" class="d-line d-dash"/><text x="350" y="158" text-anchor="middle" class="d-th">redirect already returned · async from here</text>
+      <line x1="175" y1="185" x2="296" y2="185" class="d-line" marker-end="url(#us-a9)"/><text x="185" y="178" class="d-tm">append event</text>
+      <line x1="300" y1="215" x2="416" y2="215" class="d-line" marker-end="url(#us-a9)"/><text x="306" y="208" class="d-tm">flush 100ms/1000</text>
+      <line x1="420" y1="245" x2="531" y2="245" class="d-line" marker-end="url(#us-a9)"/><text x="428" y="238" class="d-tm">consume batch</text>
+      <text x="545" y="275" class="d-ts">enrich geo, UA</text>
+      <line x1="535" y1="300" x2="643" y2="300" class="d-line" marker-end="url(#us-a9)"/><text x="541" y="293" class="d-tm">INSERT 10K</text>
+    </svg>
+    <figcaption>The redirect returns before any analytics I/O. Kafka is a replay log: if ClickHouse ingestion fails, events are re-read later without loss.</figcaption>
+  </figure>
+  <h3>Why not insert straight into ClickHouse?</h3>
+  <p>ClickHouse is tuned for big batch inserts, not single-row low-latency writes. A synchronous insert from the redirect handler would tie redirect latency to the health of the analytics database. When ClickHouse is partly degraded, redirects would time out. Kafka in the middle <b>decouples</b> them: the redirect only depends on memory.</p>
+  <div class="note careful"><span class="k">Pitfall</span><p><b>Writing a click row inside the redirect handler.</b> Even a 5 ms write doubles a 5 ms p50. The first viral link blows the SLO. Always buffer and flush asynchronously.</p></div>
+</section>
+
+
+<section class="chapter" id="url-shortener--ch11" style="--hue:var(--c11)">
+  <div class="ch-head"><div class="ch-num">11</div><div class="ch-label">Deep dive 4</div><h2>Abuse, expiry, aliases and what real shorteners do</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Bitly&rsquo;s three-stage abuse pipeline, off the hot path</li><li>Exact-time expiry with cache TTLs</li><li>Custom aliases with conditional writes and reservations</li><li>Lessons from t.co and the goo.gl shutdown</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/url-shortener/#real-world-example">Read · HLD 8.0 Real-World Example</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/url-shortener/#exercise-1-custom-alias-collision-handling">Read · HLD 8.0 Exercise</a></div>
+
+  <p>A shortener hides where a link goes. That is exactly what phishers want. Within days of launch, spammers will use your service to disguise phishing links, and email providers will start blocking your domain. Bitly serves billions of clicks a month across 190+ countries, for more than half of the Fortune 500, at a 99.99% uptime target, and its abuse system is designed never to touch the redirect.</p>
+  <h3>Bitly&rsquo;s abuse pipeline</h3>
+  <ol class="steps">
+    <li><b>Crawl.</b> When a link is created (&ldquo;encoding&rdquo; in Bitly&rsquo;s words), a crawler fetches the destination and records the page title, redirect chain, TLS certificate and hosting provider.</li>
+    <li><b>Classify.</b> A Threat Detection Service checks that data against Google Web Risk, which tracks over 1 million known-bad URLs, scans over 10 billion URLs a day, and returns a confidence score from low to extremely high.</li>
+    <li><b>Enforce.</b> The Abuse API is the single source of truth. The safety status lives <i>inside the cached record</i>, so on every click (&ldquo;decoding&rdquo;) the redirect already knows: show a warning page for flagged links, a block page for blocked ones. Enforcement adds <b>zero</b> latency.</li>
+  </ol>
+  <p><b>Re-scanning:</b> a page that is harmless today can become a phishing page tomorrow. So a rolling Kafka consumer re-checks existing links, for example every link clicked in the last 7 days, once every 24 hours. When the status changes it updates <code>safety_status</code> in DynamoDB and deletes the Redis entry, and the next click sees the new flag. This is why the scanner is a consumer, not a gate on the create path.</p>
+
+  <h3>Expiry that is exact to the second</h3>
+  <p>Store <code>expires_at</code> on the row. On a cache miss, the Redirect service checks it and returns 410 if passed. For cached entries, set the Redis TTL to <b>min(cache_ttl, expires_at &minus; now)</b>, so the cache entry dies no later than the link. A background sweeper deletes expired rows and emits cache-invalidation events.</p>
+  <div class="term">
+    <p class="does"><span class="tag">TTL</span>Never let a cache entry outlive the link it describes.</p>
+    <div class="code"><pre><code>def ttl_for(m, cache_ttl=86_400):
+    if m.expires_at is None:
+        return cache_ttl
+    remaining = (m.expires_at - now_ms()) // 1000
+    return max(1, min(cache_ttl, remaining))
+
+# link expires at midnight; it is 23:59:00 now -&gt; remaining = 60 s -&gt; cache for 60 s, not a day</code></pre><button class="copy" type="button">Copy</button></div>
+  </div>
+  <p>Deleting a link works the same way: delete the row, delete the Redis key, and either purge the CDN or rely on its short TTL. With 302 + <code>max-age=0</code> no browser holds a copy.</p>
+
+  <h3>Custom aliases: the handbook&rsquo;s exercise</h3>
+  <p>A premium user asks for <code>sho.rt/my-brand</code>, but someone already owns it. Handle the collision, the response, repeated checks, and a 5-minute hold during checkout:</p>
+  <ol class="steps">
+    <li><b>Conditional write.</b> <code>PutItem</code> with <code>attribute_not_exists(short_code)</code>. If the alias exists, DynamoDB throws <code>ConditionalCheckFailedException</code>; return <code>409 Conflict</code>.</li>
+    <li><b>Negative caching.</b> Popular aliases like <code>taylor-swift</code> get checked thousands of times. Cache &ldquo;alias taken&rdquo; in Redis for 60 s so the database does not see repeated failed writes.</li>
+    <li><b>Reservation.</b> At checkout, write <code>{status: "reserved", owner_id, expires_at: now + 5 min}</code> with the condition below. Payment succeeds: promote to permanent. Payment abandoned: the reservation expires and the alias is free again.</li>
+    <li><b>Race.</b> Two users reserve at the same instant: the conditional write lets exactly one win; the other gets 409. No distributed lock needed. <b>The conditional write is the lock.</b></li>
+  </ol>
+  <div class="term">
+    <p class="does"><span class="tag">DynamoDB</span>Reserve an alias only if it is free or its old reservation has lapsed.</p>
+    <div class="code"><pre><code>table.put_item(
+    Item={"short_code": "my-brand", "status": "reserved",
+          "owner_id": user_id, "expires_at": now_ms + 5 * 60 * 1000},
+    ConditionExpression="attribute_not_exists(short_code) "
+                        "OR (#s = :reserved AND expires_at &lt; :now)",
+    ExpressionAttributeNames={"#s": "status"},
+    ExpressionAttributeValues={":reserved": "reserved", ":now": now_ms},
+)
+# ConditionalCheckFailedException -&gt; HTTP 409</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>attribute_not_exists</dt><dd>nobody has this alias at all</dd>
+      <dt>expires_at &lt; :now</dt><dd>someone reserved it but never paid, and the hold has run out</dd>
+      <dt>#s</dt><dd><code>status</code> is a reserved word in DynamoDB expressions, so it is aliased</dd>
+    </dl>
+  </div>
+
+  <h3>Twitter t.co and Google goo.gl</h3>
+  <ul>
+    <li><b>t.co</b> wraps every link in every tweet automatically, with no opt-out. HTTPS links always count as 23 characters, which decouples link length from the character limit. Snowflake gives uncoordinated IDs at tens of thousands per second, and t.co likely uses it or something similar.</li>
+    <li><b>goo.gl</b> stopped accepting new links in 2018 and began showing interstitials in 2024. Google&rsquo;s own data: more than 99% of goo.gl links had no activity in the last month, yet the rest were embedded in countless documents, videos and posts. In August 2025 Google changed course and kept actively used links alive. The lesson: <b>a shortener makes a durability promise</b>. Breaking it breaks every artifact that embedded a link.</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="url-shortener--ch12" style="--hue:var(--c12)">
+  <div class="ch-head"><div class="ch-num">12</div><div class="ch-label">Survival</div><h2>Scaling and failure modes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What changes at 10&times;, 100&times; and 1000&times; load</li><li>Hot partitions and write-sharding</li><li>How the system survives region, Redis and Kafka failures</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/url-shortener/#scaling-and-failure-modes">Read · HLD 8.0 Scaling and Failure Modes</a></div>
+
+  <h3>Growing 10&times;, 100&times;, 1000&times;</h3>
+  <div class="tbl"><table>
+    <tr><th>Load</th><th>What breaks first</th><th>Fix</th></tr>
+    <tr><td><b>10&times;</b>: 100M writes/day, 10B reads/day, 1M peak read QPS</td><td>Redis memory grows to ~90 GB per region. A celebrity tweet makes one code viral; leakage past the cache can hit the 3,000 RCU partition cap. Kafka partitions fill.</td><td>Add Redis Cluster shards (native). <b>Write-sharding</b> the hot key: store copies under N keys (<code>dX3kq8#0</code> &hellip; <code>#N-1</code>) and read a random one. Kafka to 300 partitions to stay under 1 MB/s each.</td></tr>
+    <tr><td><b>100&times;</b>: 1B writes/day, 100B reads/day</td><td>Storage reaches petabytes; DynamoDB cost climbs.</td><td>Consider self-hosted ScyllaDB. Discord moved trillions of messages from Cassandra to ScyllaDB: p99 reads fell from 40&ndash;125 ms to 15 ms on 72 nodes instead of 177. The CDN becomes the main read path; DynamoDB sees &lt; 1% of reads.</td></tr>
+    <tr><td><b>1000&times;</b></td><td>Even origin round trips are too many.</td><td>CDN-first with edge compute (Cloudflare Workers) resolving most redirects without touching origin.</td></tr>
+  </table></div>
+
+  <h3>Failure modes</h3>
+  <figure class="figure">
+    <svg viewBox="0 0 700 290" role="img" aria-label="Three failure modes: a region down rerouted by GeoDNS, Redis down falls through to DynamoDB, Kafka down buffers then drops">
+      <defs><marker id="us-a10" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="115" y="22" text-anchor="middle" class="d-th">REGION OUTAGE</text>
+      <rect x="45" y="36" width="140" height="34" rx="8" class="d-box"/><text x="115" y="58" text-anchor="middle" class="d-tb">GeoDNS</text>
+      <rect x="15" y="110" width="90" height="40" rx="8" class="d-box"/><text x="60" y="135" text-anchor="middle" class="d-t">us-east ✕</text>
+      <rect x="125" y="110" width="90" height="40" rx="8" class="d-soft"/><text x="170" y="135" text-anchor="middle" class="d-t">eu-west ✓</text>
+      <line x1="95" y1="70" x2="62" y2="107" class="d-bad d-dash"/>
+      <line x1="135" y1="70" x2="168" y2="107" class="d-good" marker-end="url(#us-a10)"/>
+      <text x="115" y="178" text-anchor="middle" class="d-ts">traffic moves to survivors</text>
+      <text x="115" y="196" text-anchor="middle" class="d-ts">RPO &lt; 1 s for committed writes</text>
+      <text x="115" y="214" text-anchor="middle" class="d-ts">newest links may 404 briefly</text>
+      <text x="350" y="22" text-anchor="middle" class="d-th">REDIS DOWN</text>
+      <rect x="290" y="36" width="120" height="34" rx="8" class="d-soft"/><text x="350" y="58" text-anchor="middle" class="d-tb">Redirect</text>
+      <rect x="260" y="110" width="80" height="40" rx="8" class="d-box"/><text x="300" y="135" text-anchor="middle" class="d-t">Redis ✕</text>
+      <rect x="360" y="110" width="100" height="40" rx="8" class="d-box"/><text x="410" y="135" text-anchor="middle" class="d-t">DynamoDB</text>
+      <line x1="330" y1="70" x2="302" y2="107" class="d-bad d-dash"/>
+      <line x1="370" y1="70" x2="405" y2="107" class="d-good" marker-end="url(#us-a10)"/>
+      <text x="350" y="178" text-anchor="middle" class="d-ts">latency ~2 ms → ~8 ms</text>
+      <text x="350" y="196" text-anchor="middle" class="d-ts">singleflight stops a stampede</text>
+      <text x="350" y="214" text-anchor="middle" class="d-ts">CDN still absorbs viral codes</text>
+      <text x="585" y="22" text-anchor="middle" class="d-th">KAFKA DOWN</text>
+      <rect x="525" y="36" width="120" height="34" rx="8" class="d-soft"/><text x="585" y="58" text-anchor="middle" class="d-tb">Redirect</text>
+      <rect x="505" y="110" width="160" height="40" rx="8" class="d-box"/><text x="585" y="135" text-anchor="middle" class="d-t">ring buffer fills</text>
+      <line x1="585" y1="70" x2="585" y2="107" class="d-line" marker-end="url(#us-a10)"/>
+      <text x="585" y="178" text-anchor="middle" class="d-ts">~10 s of events at peak</text>
+      <text x="585" y="196" text-anchor="middle" class="d-ts">then events are dropped</text>
+      <text x="585" y="214" text-anchor="middle" class="d-ts">redirects unaffected</text>
+      <text x="350" y="262" text-anchor="middle" class="d-ts">In every case the redirect keeps working; only latency or analytics degrade.</text>
+    </svg>
+    <figcaption>Three failure modes from the handbook. The design always degrades the cheap thing (latency, analytics) to protect the expensive thing (the click).</figcaption>
+  </figure>
+  <ul>
+    <li><b>Regional outage:</b> GeoDNS sends traffic to surviving regions. DynamoDB Global Tables give an RPO (recovery point objective: how much recent data you can lose) under 1 s for committed writes. Links created in the failed region in the last replication window may 404 in other regions until replication catches up.</li>
+    <li><b>Redis cluster failure:</b> Redirect falls through to DynamoDB. Latency goes from ~2 ms to ~8 ms. Singleflight prevents a stampede. The CDN still absorbs viral traffic.</li>
+    <li><b>Kafka broker failure:</b> the ring buffer keeps accepting events. If all brokers are down for longer than its capacity (~10 s at peak), events drop. Analytics tolerates this; redirects are untouched.</li>
+  </ul>
+  <div class="note careful"><span class="k">Pitfall: cross-region 404s</span><p>A link created in us-east-1 cannot be resolved from ap-south-1 until replication catches up (1&ndash;5 s). If the creator immediately shares it with a friend abroad, the friend sees 404. Fix: pin the creating client to its origin region for a short time, or synchronously warm the cache in other regions on create. Also: a 404 must not be negative-cached for long right after a create, or you lock in the error.</p></div>
+</section>
+
+
+<section class="chapter" id="url-shortener--ch13" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">13</div><div class="ch-label">Judgement</div><h2>Trade-offs and common mistakes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Every major choice, what it costs and the alternative</li><li>The six pitfalls the handbook warns about</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/url-shortener/#trade-offs">Read · HLD 8.0 Trade-offs</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/url-shortener/#common-pitfalls">Read · HLD 8.0 Pitfalls</a></div>
+
+  <div class="tbl"><table>
+    <tr><th>Choice</th><th>Why</th><th>What we give up</th><th>Alternative / when</th></tr>
+    <tr><td>Pre-allocated batch IDs</td><td>No coordination, linear scale, zero collisions</td><td>IDs wasted on crash; codes enumerable</td><td><b>Default.</b> Random + conditional write for private codes when space &gt;&gt; population</td></tr>
+    <tr><td>Hash truncation (MD5)</td><td>Deterministic; free dedup</td><td>Birthday collisions; guessable</td><td>Prototypes and offline tools only</td></tr>
+    <tr><td>Global counter (Flickr)</td><td>Zero collisions; compact</td><td>Single bottleneck; enumerable</td><td>Low write QPS where enumeration is fine</td></tr>
+    <tr><td>DynamoDB Global Tables</td><td>Managed multi-region; ms point reads</td><td>3K RCU hot-partition cap; cost at scale</td><td>ScyllaDB self-hosted beyond ~100B links with a DB ops team</td></tr>
+    <tr><td>302 + <code>max-age=0</code></td><td>Every click counted; instant revocation</td><td>No intermediary caching; one round trip per click</td><td><b>Default.</b> 301 + <code>private, max-age=90</code> (Bitly) if a ~90 s lag is fine; it also passes SEO signals and delays revocation by max-age</td></tr>
+    <tr><td>Buffered analytics via Kafka</td><td>Redirect latency bounded; replay-safe</td><td>Small loss when the buffer overflows</td><td><b>Default.</b> Sync to OLAP only for internal dashboards with no bursts</td></tr>
+    <tr><td>Four cache tiers</td><td>95%+ hit rate; DB sees 5%</td><td>Invalidation is harder; more moving parts</td><td>Fewer tiers at small scale</td></tr>
+    <tr><td>Async abuse scanning</td><td>Zero click latency; re-scans over time</td><td>A bad link may work for seconds after creation</td><td>Synchronous check on create for anonymous users only</td></tr>
+  </table></div>
+  <p>The single biggest trade-off is <b>302 versus 301</b>: exact counting and instant revocation versus browser caching. Pick 302 when you want every click counted and control the whole path; pick 301 with a short <code>Cache-Control</code> when you want browser-cache friendliness and can live with max-age seconds of lag.</p>
+
+  <h3>Common mistakes</h3>
+  <div class="note careful"><span class="k">1 · MD5 of the URL as the code</span><p>Leaks information, collides around 238K links at 6 characters, prevents revocation. Use batches.</p></div>
+  <div class="note careful"><span class="k">2 · Writing a click row inside the redirect</span><p>A 5 ms write doubles p50. Buffer and flush asynchronously.</p></div>
+  <div class="note careful"><span class="k">3 · Bare 301 with no short Cache-Control</span><p>Browsers and proxies may cache it indefinitely: click counts decay, revocation does not work. Use 302, or 301 with <code>private, max-age=&lt;small&gt;</code>.</p></div>
+  <div class="note careful"><span class="k">4 · No malicious-URL scanning</span><p>Spammers arrive within days. Integrate threat intelligence from day one.</p></div>
+  <div class="note careful"><span class="k">5 · Single-region writes causing cross-region 404s</span><p>Pin the creator to its region briefly or warm caches synchronously.</p></div>
+  <div class="note careful"><span class="k">6 · 6-character codes to save one character</span><p>15.6 years versus 965 years of headroom.</p></div>
+</section>
+
+
+<section class="chapter" id="url-shortener--ch14" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">14</div><div class="ch-label">Practice</div><h2>Solve it on HLD Arena: HLD-201</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The HLD-201 spec in plain words, and its test cases</li><li>Our solution with HLD Arena&rsquo;s whiteboard components</li><li>Sizing per test case and the 105K RPS peak wave, latency budget against the 45 ms SLO, availability maths</li><li>A cost table that fits the $3,100/month cap</li><li>How each chaos fault and each FR is handled, plus a paste-ready write-up</li></ul></div>
+
+  <div class="arena">
+    <span class="k">HLD Arena · HLD-201 · Medium · 1,000 pts · Caching &amp; Edge</span>
+    <p><b>High-Throughput URL Shortener &amp; Redirector.</b> Design a URL shortening and redirect service that survives extreme, read-heavy viral spikes and storage-node failures, within a tight monthly cloud budget. <a href="https://www.hldarena.com/problems/url-shortener">Open the problem</a>.</p>
+    <ul>
+      <li><b>Consistency model:</b> eventual (&lt; 5 s propagation) is fine for reads; newly created codes must be durably stored.</li>
+      <li><b>Scale:</b> baseline 32,000 read RPS / 1,800 write RPS; viral peak 100,000 read / 5,000 write RPS (105,000 total); hot working set 24 GB of link mappings (500 GB in total); heavy Zipfian skew on viral codes.</li>
+      <li><b>SLO:</b> p99 &le; 45 ms and availability &ge; 99.5%. <b>Budget cap:</b> $3,100 per month (cluster + egress).</li>
+      <li><b>Relevant practice for:</b> Cloudflare. <b>Points:</b> 1,000 maximum.</li>
+      <li><b>Tests:</b> 3 sample cases + 4 hidden cases (#4&ndash;#7) that run on Submit, 7 in total. Each run has three 20-second waves: steady redirects (0&ndash;20 s), a viral spike at 105K RPS (20&ndash;40 s), and a primary storage node crash (40&ndash;60 s).</li>
+    </ul>
+  </div>
+  <p class="note key"><span class="k">Label</span>Our solution: written for these notes, not HLD Arena&rsquo;s official editorial.</p>
+
+  <h3>a) The spec, restated</h3>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>What it asks, in plain words</th></tr>
+    <tr><td>FR-1</td><td><code>POST /shorten</code> takes a long URL and durably stores a unique 7-character code for it.</td></tr>
+    <tr><td>FR-2</td><td><code>GET /{short_code}</code> finds the code and answers 301/302 with as little delay as possible.</td></tr>
+    <tr><td>FR-3</td><td><code>PATCH</code> and <code>DELETE /{short_code}</code> let the owner change the destination or revoke the code, and any cached redirects must expire.</td></tr>
+    <tr><td>FR-4</td><td>Active links keep resolving when a single node&rsquo;s hardware fails, with &ge; 99.5% availability.</td></tr>
+  </table></div>
+  <p><b>The numbers that drive the design.</b> The SLO is <b>p99 &le; 45 ms</b>, twice as strict as case 1&rsquo;s 90 ms. Peak traffic is about 3.1&times; the baseline (105,000 &divide; 33,800). And everything must cost at most <b>$3,100 a month</b>. So the trick is not to buy 105K RPS of servers; it is to stop most of that traffic before it reaches a server.</p>
+  <p><b>Hints.</b> Hint 1 is shown automatically. In short: traffic jumps about 3.1&times; to 105K RPS, so absorb the skewed reads with caching, a CDN or autoscaling instead of paying for peak-sized servers all month. Hint 2 is hidden until you open it. Its theme is protecting storage from viral keys and partitioning the durable store with failover replicas. The rules say auto-visible hints are free, but revealing an opt-in hint costs 5% of the maximum marks: 50 of 1,000 points here. Our design already covers both themes (CDN + singleflight + jittered TTLs; a hash-partitioned KV store with replicas in three AZs), so you can solve it without opening Hint 2.</p>
+
+  <h3>b) Test cases</h3>
+  <div class="tbl"><table>
+    <tr><th>Case</th><th>Read RPS</th><th>Write RPS</th><th>Key skew</th><th>Chaos fault</th><th>Pass criteria</th></tr>
+    <tr><td>1 · Smoke &amp; API contract (20 s)</td><td>2,000</td><td>180</td><td>Uniform (low skew)</td><td>None (healthy)</td><td>p99 &le; 90 ms; availability &ge; 99.5%; valid Client → Compute → Storage topology</td></tr>
+    <tr><td>2 · Baseline steady-state load (20 s)</td><td>32,000</td><td>1,800</td><td>Normal production skew</td><td>None (healthy)</td><td>p99 &le; 45 ms; availability &ge; 99.5%</td></tr>
+    <tr><td>3 · Monthly cloud budget gate (20 s)</td><td>32,000</td><td>1,800</td><td>Baseline provisioned cost</td><td>None (cost audit)</td><td>p99 &le; 45 ms; availability &ge; 99.5%; estimated cluster + egress cost &le; $3,100/month</td></tr>
+  </table></div>
+  <p><b>Hidden cases #4&ndash;#7.</b> The spec lists the three waves but not what each hidden case contains. Our plan, <b>inferred</b> from the waves (not confirmed):</p>
+  <div class="tbl"><table>
+    <tr><th>Wave (from the spec)</th><th>Load</th><th>Likely hidden case</th><th>What must hold</th></tr>
+    <tr><td>Wave 1: steady global redirects, 0&ndash;20 s</td><td>~32,000 R / 1,800 W</td><td>#4: baseline under production skew (like case 2)</td><td>p99 &le; 45 ms, &ge; 99.5%</td></tr>
+    <tr><td>Wave 2: viral link spike, 20&ndash;40 s</td><td>~100,000 R / 5,000 W, heavy Zipf</td><td>#5: burst + skew; tests the CDN, singleflight and Service headroom</td><td>Same SLO during the spike</td></tr>
+    <tr><td>Wave 3: primary storage node crash, 40&ndash;60 s</td><td>Probably baseline-level load</td><td>#6: one KV node killed; tests FR-4</td><td>No write or read errors beyond 0.5%; p99 still &le; 45 ms</td></tr>
+    <tr><td>All three back to back, 0&ndash;60 s</td><td>Mixed</td><td>#7: full run, likely with the budget check again</td><td>SLO + $3,100 cap together</td></tr>
+  </table></div>
+
+  <h3>c) Our solution: components and how they connect</h3>
+  <p>Built from HLD Arena&rsquo;s whiteboard inventory. We keep it small on purpose because of the budget: every box below has a job that a test case checks.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 420" role="img" aria-label="HLD-201 solution topology: Client, DNS, Edge CDN, Load Balancer, a pool of nine Service nodes, a two-shard Cache, a six-node NoSQL KV store with three replicas, Queue Stream for clicks and purges">
+      <defs><marker id="us-a11" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="20" width="110" height="40" rx="10" class="d-box"/><text x="75" y="45" text-anchor="middle" class="d-tb">Client</text>
+      <rect x="20" y="100" width="110" height="40" rx="10" class="d-box"/><text x="75" y="125" text-anchor="middle" class="d-tb">DNS</text>
+      <line x1="75" y1="60" x2="75" y2="97" class="d-line" marker-end="url(#us-a11)"/><text x="82" y="84" class="d-ts">resolve</text>
+      <rect x="190" y="20" width="160" height="52" rx="10" class="d-soft"/><text x="270" y="42" text-anchor="middle" class="d-tb">Edge CDN</text><text x="270" y="60" text-anchor="middle" class="d-ts">302s cached 4&ndash;5 s</text>
+      <line x1="130" y1="40" x2="187" y2="44" class="d-hue" marker-end="url(#us-a11)"/>
+      <rect x="190" y="110" width="160" height="44" rx="10" class="d-box"/><text x="270" y="130" text-anchor="middle" class="d-tb">Load Balancer</text><text x="270" y="146" text-anchor="middle" class="d-ts">L7, health checks, TLS</text>
+      <line x1="270" y1="72" x2="270" y2="107" class="d-hue" marker-end="url(#us-a11)"/><text x="278" y="94" class="d-ts">miss / POST</text>
+      <rect x="160" y="190" width="220" height="76" rx="12" class="d-soft"/><text x="270" y="212" text-anchor="middle" class="d-tb">Service × 9 (3 per AZ)</text><text x="270" y="232" text-anchor="middle" class="d-ts">create + redirect, in-process LRU</text><text x="270" y="252" text-anchor="middle" class="d-ts">ID range in memory, singleflight</text>
+      <line x1="270" y1="154" x2="270" y2="187" class="d-hue" marker-end="url(#us-a11)"/>
+      <rect x="440" y="110" width="230" height="56" rx="10" class="d-box"/><text x="555" y="132" text-anchor="middle" class="d-tb">Cache · 2 shards × 2 nodes</text><text x="555" y="152" text-anchor="middle" class="d-ts">32 GB usable, allkeys-lru</text>
+      <line x1="380" y1="210" x2="452" y2="168" class="d-hue" marker-end="url(#us-a11)"/>
+      <rect x="440" y="200" width="230" height="80" rx="10" class="d-box"/><text x="555" y="223" text-anchor="middle" class="d-tb">NoSQL / KV · RF = 3</text><text x="555" y="245" text-anchor="middle" class="d-ts">6 nodes, 2 per AZ, hash(code)</text><text x="555" y="266" text-anchor="middle" class="d-ts">W = 2 durable writes, R = 1 reads</text>
+      <line x1="380" y1="240" x2="437" y2="240" class="d-line" marker-end="url(#us-a11)"/><text x="384" y="232" class="d-ts">miss</text>
+      <rect x="160" y="320" width="220" height="56" rx="10" class="d-box"/><text x="270" y="342" text-anchor="middle" class="d-tb">Queue / Stream</text><text x="270" y="362" text-anchor="middle" class="d-ts">click events · invalidations</text>
+      <line x1="270" y1="266" x2="270" y2="317" class="d-line d-dash" marker-end="url(#us-a11)"/><text x="278" y="296" class="d-ts">async</text>
+      <rect x="440" y="320" width="230" height="56" rx="10" class="d-box"/><text x="555" y="342" text-anchor="middle" class="d-tb">Click counter worker</text><text x="555" y="362" text-anchor="middle" class="d-ts">(optional, drop under budget)</text>
+      <line x1="380" y1="348" x2="437" y2="348" class="d-line d-dash" marker-end="url(#us-a11)"/>
+      <path d="M160,346 L150,346 L150,84 L205,84 L205,76" class="d-line d-dash" marker-end="url(#us-a11)"/><text x="145" y="300" text-anchor="end" class="d-ts">CDN purge</text>
+      <text x="350" y="408" text-anchor="middle" class="d-ts">Coloured = hot read path. Dashed = async. No API Gateway or SQL DB: not needed, and they cost money.</text>
+    </svg>
+    <figcaption>HLD-201 topology. The CDN absorbs viral codes; nine stateless Service nodes spread over three AZs; a two-shard cache holds the 24 GB hot set; a six-node KV cluster keeps three copies of every link.</figcaption>
+  </figure>
+  <div class="tbl"><table>
+    <tr><th>Component</th><th>Role</th><th>Connects to</th></tr>
+    <tr><td>Client</td><td>Load generator / browsers</td><td>DNS, Edge CDN</td></tr>
+    <tr><td>DNS</td><td>Resolves <code>sho.rt</code> to the CDN</td><td>Client</td></tr>
+    <tr><td>Edge CDN</td><td>Caches 302 responses for 4&ndash;5 s (jittered <code>s-maxage</code>); passes POST/PATCH/DELETE straight through</td><td>Load Balancer</td></tr>
+    <tr><td>Load Balancer</td><td>Spreads requests over Service nodes; health check every 2 s, eject after 2 failures</td><td>Service</td></tr>
+    <tr><td>Service</td><td>Stateless create + redirect logic; in-process LRU (TTL 4&ndash;5 s, jittered); batch ID range; singleflight on misses; hedged KV reads</td><td>Cache, NoSQL/KV, Queue/Stream</td></tr>
+    <tr><td>Cache</td><td>Shared hot mappings, 2 shards (keys split by hash) &times; primary + replica; replica auto-promotes if a primary dies</td><td>Service</td></tr>
+    <tr><td>NoSQL / KV</td><td>Source of truth. 6 nodes, partitioned by <code>hash(short_code)</code>, 3 copies of each row (one per AZ). Also holds the ID-range counter row (atomic increment), so no separate Lock / Consensus box is needed</td><td>Service</td></tr>
+    <tr><td>Queue / Stream</td><td>Buffered click events; CDN-purge jobs</td><td>Service, worker</td></tr>
+  </table></div>
+  <p><b>Response headers for FR-2:</b> <code>302 Found</code>, <code>Location: &lt;url&gt;</code>, <code>Cache-Control: public, max-age=0, s-maxage=5</code>. Browsers keep nothing (<code>max-age=0</code>); the CDN, a shared cache, keeps it for up to 5 s (<code>s-maxage</code> applies only to shared caches). That 5 s matches the &lt; 5 s propagation allowed by the consistency model, so even a lost purge cannot leave a stale redirect for longer than the spec permits. Inside the Service we pick a random TTL between 4 and 5 s per entry (<b>jitter</b>), so thousands of hot entries do not all expire in the same millisecond and stampede the cache.</p>
+  <p><b>Why hash partitioning (and the &ldquo;salt&rdquo;).</b> Our codes come from a counter, so new codes are neighbours: <code>dX3kq8a</code>, <code>dX3kq8b</code>&hellip; A store that splits keys by <i>range</i> would send every new write to the same node. Partitioning by a hash of the code (Cassandra-style <code>murmur3(short_code)</code>) scatters neighbours across all six nodes. A salt is the same idea done by hand: mix a secret value into the key before hashing or before encoding, which also makes codes harder to guess.</p>
+
+  <h3>d) Sizing per test case and the peak wave</h3>
+  <p>Assumptions, all labelled <b>assumed</b> (Arena does not publish per-node capacities, so state yours):</p>
+  <ul>
+    <li><b>A1 (assumed):</b> one medium Service node (about 4 vCPU) handles 5,000 redirect RPS when the mapping is cached. We plan at 60% utilisation: <b>3,000 RPS usable</b> per node.</li>
+    <li><b>A2 (assumed):</b> one cache node (small tier, 8 GB included + 8 GB extra = 16 GB) handles 50,000 simple GET/SET per second (conservative for Redis).</li>
+    <li><b>A3 (assumed):</b> one small KV node (about 2 vCPU, log-structured storage, where writes are cheap appends) handles 5,000 replica writes/s and 8,000 point reads/s. At 60%: <b>3,000 writes/s usable</b>.</li>
+    <li><b>A4 (from the spec):</b> hot working set 24 GB, total 500 GB. (assumed) With 32 GB of usable cache RAM holding the whole hot set, <b>97%</b> of origin reads hit the cache.</li>
+    <li><b>A5 (assumed):</b> CDN hit rate depends on skew. Uniform keys (case 1): <b>0%</b> (we assume nothing; each code is rarely repeated within 5 s). Normal production skew (cases 2&ndash;3, wave 1): <b>60%</b>. Heavy viral Zipf (wave 2): <b>85%</b>, because each POP refetches a hot code at most once per 5 s.</li>
+    <li><b>A6 (assumed):</b> origin reads = reads &times; (1 &minus; CDN hit rate). Every write goes to origin.</li>
+  </ul>
+  <div class="tbl"><table>
+    <tr><th>Case / wave</th><th>Origin RPS</th><th>Service nodes</th><th>Cache</th><th>KV (RF 3)</th></tr>
+    <tr><td>1: 2,000 R + 180 W, uniform</td><td>2,000 &times; 100% + 180 = <b>2,180</b></td><td>2,180 &divide; 3,000 = 0.7 → 1, +1 spare = 2; we run the full 9 anyway (they are paid for in case 3): 4% busy</td><td>2,180 ops/s on 4 nodes: tiny</td><td>Misses 2,000 &times; 3% = 60 reads/s; writes 180 &times; 3 = 540 replica writes/s over 6 nodes = 90 each</td></tr>
+    <tr><td>2 &amp; 3 (wave 1): 32,000 R + 1,800 W, production skew</td><td>32,000 &times; 40% = 12,800 R + 1,800 W = <b>14,600</b></td><td>14,600 &divide; 3,000 = 4.9 → 5, +1 spare = 6 minimum. With 9: 1,622 RPS each, 32% of A1&rsquo;s 5,000</td><td>12,800 reads + misses refilled: 2 shards &times; 50K = 100K ops/s capacity, 13% used</td><td>Misses 12,800 &times; 3% = 384 reads/s; writes 1,800 &times; 3 = 5,400 replica writes/s &divide; 6 = 900 per node (30% of usable)</td></tr>
+    <tr><td>Wave 2: 100,000 R + 5,000 W, heavy Zipf</td><td>100,000 &times; 15% = 15,000 R + 5,000 W = <b>20,000</b></td><td>20,000 &divide; 3,000 = 6.7 → 7 needed; 9 provisioned → 2,222 RPS each (44% of max) ✓</td><td>15,000 reads/s: still far under capacity. Viral codes sit in each node&rsquo;s LRU anyway</td><td>Misses 15,000 &times; 3% = 450 reads/s; writes 5,000 &times; 3 = 15,000 &divide; 6 = <b>2,500 per node</b> (83% of usable, 50% of max) ✓</td></tr>
+    <tr><td>Wave 3: one KV node crashes (baseline load)</td><td>14,600</td><td>9, unchanged</td><td>unchanged</td><td>5 nodes left: 5,400 &divide; 5 = 1,080 writes/s each ✓. Even at peak: 15,000 &divide; 5 = 3,000 = exactly the usable line ✓</td></tr>
+  </table></div>
+  <p><b>Why 9 Service nodes and not 6?</b> A cloud VM takes 1&ndash;3 minutes to boot, but wave 2 lasts only 20 seconds. Autoscaling cannot react in time, so the burst must fit in the headroom we already run. Nine nodes (3 per AZ) cover the 20,000 origin RPS peak at 44% of their maximum, and still cover it if a whole AZ goes away (6 &times; 5,000 = 30,000 &ge; 20,000, 67% busy). For slower, real-world surges, autoscaling (9 → 15) still makes sense.</p>
+  <p><b>Storage sizing.</b> 500 GB &times; RF 3 = 1.5 TB in total, &divide; 6 nodes = 250 GB per node; give each a 400 GB SSD so compaction has room. <b>Cache sizing:</b> 24 GB hot set &divide; 2 shards = 12 GB per shard on 16 GB nodes (the spare 4 GB covers Redis overhead).</p>
+  <p><b>ID ranges:</b> each Service node claims 10,000 IDs with one atomic increment on the KV counter row. At 1,800 W/s over 9 nodes (200/s each), a range lasts 50 s; at the 5,000 W/s peak (556/s each), 18 s. That is one counter write every few seconds for the whole cluster. Starting from ID 62<sup>6</sup> = 56,800,235,584 makes every code exactly 7 characters (FR-1), and 62<sup>7</sup> &minus; 62<sup>6</sup> &asymp; 3.46 trillion codes remain.</p>
+
+  <h3>e) p99 latency budget and availability</h3>
+  <p>Case 1 allowed 90 ms; cases 2&ndash;3 and the SLO allow only <b>45 ms</b>, so we check every path against 45. Why every path? p99 is the slowest 1 request in 100. At baseline, cache misses are 384 of 33,800 requests a second, about 1.1%, and writes are 5.3%. Both groups are bigger than 1%, so the slowest of them <i>is</i> the p99. Each path must fit on its own.</p>
+  <div class="tbl"><table>
+    <tr><th>Hop</th><th>p99 budget</th><th>Basis</th></tr>
+    <tr><td>Client → Edge CDN</td><td>10 ms</td><td>assumed: nearby POP</td></tr>
+    <tr><td>Edge CDN → Load Balancer (origin region)</td><td>15 ms</td><td>assumed: same continent</td></tr>
+    <tr><td>Load Balancer → Service</td><td>1 ms</td><td>assumed: in-region</td></tr>
+    <tr><td>Service logic (LRU check, encode, headers)</td><td>2 ms</td><td>assumed</td></tr>
+    <tr><td>Service → Cache GET</td><td>2 ms</td><td>assumed: Redis p99 in-AZ</td></tr>
+    <tr><td>Service → KV read, R=1 (only on a cache miss, singleflight)</td><td>10 ms</td><td>assumed; handbook gives 5&ndash;10 ms for DynamoDB</td></tr>
+    <tr><td>Cache fill SET, click enqueue</td><td>0 ms</td><td>off the response path</td></tr>
+  </table></div>
+  <div class="tbl"><table>
+    <tr><th>Path</th><th>Sum</th><th>vs 45 ms</th></tr>
+    <tr><td>CDN hit</td><td>10 ms</td><td>✓ 35 ms spare</td></tr>
+    <tr><td>Origin, cache hit</td><td>10 + 15 + 1 + 2 + 2 = 30 ms</td><td>✓ 15 ms spare</td></tr>
+    <tr><td>Origin, cache miss (the worst read)</td><td>30 + 10 = <b>40 ms</b></td><td>✓ 5 ms spare</td></tr>
+    <tr><td>Write: POST /shorten</td><td>10 + 15 + 1 + 0.1 (ID from memory) + 12 (KV quorum write, W=2 across AZs) = <b>38 ms</b></td><td>✓ 7 ms spare</td></tr>
+    <tr><td>Wave 3, read that first tries the dead node (hedged after 4 ms)</td><td>30 + 4 + 10 = 44 ms</td><td>✓ and only for ~1&ndash;2 s, until the client marks the node down</td></tr>
+  </table></div>
+  <p class="note careful"><span class="k">What changed from a case-1-only design</span>A design that warms the cache <i>before</i> answering a POST adds 2 ms and a 15 ms quorum write gives 43 ms: it passes case 1&rsquo;s 90 ms but leaves no room under 45. We moved the cache warm off the response path (the first read fills it) and budget 12 ms for the cross-AZ quorum write. The miss path at 40 ms is why the cache must hold the <i>whole</i> 24 GB hot set: if misses grew from 3% to 10% of origin reads, more requests would pay the KV hop and any KV hiccup would show in p99.</p>
+  <p><b>Availability target 99.5%</b> allows 0.5% &times; 720 h = <b>3.6 hours</b> of failure per 30-day month. Inside one 20-second wave it allows 0.5% &times; 33,800 &times; 20 = <b>3,380 failed requests</b>. Assume (assumed) each node is up 99% of the time, independently.</p>
+  <ul>
+    <li><b>Service pool</b> (needs 7 of 9 at peak, 5 of 9 at baseline): losing 3+ nodes at once has probability about C(9,3) &times; 0.01<sup>3</sup> = 84 &times; 10<sup>&minus;6</sup> &asymp; 0.008%, so the pool is up <b>&ge; 99.99%</b>.</li>
+    <li><b>KV reads at R=1</b>: fail only if all 3 replicas of a key are down: 1 &minus; 0.01<sup>3</sup> = <b>99.9999%</b>. Writes at W=2 need 2 of 3: 3p<sup>2</sup>(1&minus;p) + p<sup>3</sup> = <b>99.97%</b>.</li>
+    <li><b>Cache</b> is not on the critical path: if a cache shard dies, Service falls through to KV (slower, still correct).</li>
+    <li><b>Load balancer + CDN</b>: managed, assume 99.99% each.</li>
+    <li><b>Series total:</b> 0.9999 &times; 0.9999 &times; 0.9999 &times; 0.9997 &asymp; <b>99.94%</b>, comfortably above 99.5%.</li>
+  </ul>
+
+  <h3>f) Surviving each chaos fault, and the FR map</h3>
+  <h4>Wave 3: primary storage node crash (FR-4)</h4>
+  <p>The word &ldquo;primary&rdquo; is a trap. If the store had one primary per shard, writes to that shard would fail until a replica was promoted. Work it out: with 6 shards, one shard takes 1,800 &divide; 6 = 300 writes/s. A 20-second failover loses 300 &times; 20 = 6,000 writes, more than the 3,380 the wave allows. Availability drops below 99.5% (6,000 &divide; 676,000 = 0.89% failed). Our KV store has <b>no primary</b>: every copy can take reads and writes (quorum replication), so there is nothing to promote.</p>
+  <ol class="steps">
+    <li>The KV node dies. Reads that would have gone to it are <b>hedged</b>: if no answer arrives in 4 ms, the Service asks a second replica. R=1 means any live copy works.</li>
+    <li>Within 1&ndash;2 s the client library marks the node down and stops sending to it, so the 4 ms penalty disappears.</li>
+    <li>Writes need W=2 of 3: the two live replicas acknowledge. The dead one is repaired later by hinted handoff / read repair (see <a href="#key-value-store">Design a key-value store</a>). If the dead node was the coordinator for an in-flight write, the Service retries with the same idempotency key.</li>
+    <li>The five live nodes now carry 1,080 writes/s each, well under 3,000. Hot codes never reach storage anyway: CDN, LRU and cache keep serving them.</li>
+  </ol>
+  <h4>Wave 2: viral spike on a few codes</h4>
+  <ol class="steps">
+    <li>The CDN caches each 302 for 4&ndash;5 s per POP: with ~300 POPs, the origin sees at most 300 &divide; 4 = 75 requests/s for one code, however big the spike.</li>
+    <li>At origin, the in-process LRU answers in 0.1 ms; <b>singleflight</b> collapses simultaneous misses into one cache or KV read per key per node.</li>
+    <li>The long tail of less-viral codes still reaches origin: 20,000 RPS, inside the 9-node headroom from (d).</li>
+  </ol>
+  <h4>Service node dies (not in the waves, but FR-4 covers it)</h4>
+  <ol class="steps">
+    <li>The LB health check fails twice (2 s apart) and ejects the node within ~4 s. The LB retries idempotent GETs on another node.</li>
+    <li>Its unused ID range is lost. Harmless: trillions of codes remain.</li>
+    <li>Eight nodes carry 14,600 RPS at baseline (1,825 each) or 20,000 at peak (2,500 each, 50% of max).</li>
+  </ol>
+  <h4>Cache primary dies</h4>
+  <ol class="steps">
+    <li>That shard&rsquo;s replica is promoted (Sentinel-style failover, a few seconds).</li>
+    <li>Meanwhile Service falls through to KV for that half of the keys: about 12,800 &divide; 2 = 6,400 extra KV reads/s spread over 6 nodes, about 1,070 each, under A3&rsquo;s 8,000. Singleflight and the LRU keep the hottest codes off KV.</li>
+  </ol>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>How our design satisfies it</th></tr>
+    <tr><td>FR-1 POST /shorten</td><td>Service takes the next ID from its in-memory range (claimed by an atomic counter in KV), base62-encodes it to exactly 7 characters, writes with a conditional put at W=2 (durable on two AZs before 201). An <code>Idempotency-Key</code> makes retries safe. p99 38 ms.</td></tr>
+    <tr><td>FR-2 GET /{code}</td><td>Edge CDN → LRU → Cache → KV; 302 with <code>s-maxage=5</code>. Worst read path 40 ms &le; 45 ms.</td></tr>
+    <tr><td>FR-3 PATCH / DELETE</td><td>Check owner token; update or delete the KV row (W=2); <code>DEL</code> the cache key synchronously; enqueue a CDN purge for <code>/code</code>. In-process LRU and CDN TTLs are &le; 5 s, so staleness is bounded by 5 s even if a purge is lost. DELETE returns 404 afterwards (or 410 if we keep a tombstone).</td></tr>
+    <tr><td>FR-4 single-node faults, &ge; 99.5%</td><td>Leaderless KV (RF 3, W=2/R=1, hedged reads): a crashed storage node causes no errors and no failover gap. Service has 9 nodes across 3 AZs behind health checks; cache shards have replicas and a bypass. Computed availability ~99.94%.</td></tr>
+  </table></div>
+
+  <h3>g) Cost table: fitting under $3,100 a month</h3>
+  <p>HLD Arena publishes its cost model on its <a href="https://www.hldarena.com/rules">rules page</a>: <b>total = sum of component costs + network egress</b>. Each box has a small / medium / large monthly unit price; databases multiply by shards &times; (1 + replicas); a cache node includes 8 GB of RAM and extra RAM costs $3/GB; a multi-AZ layout with redundancy multiplies by 1.05; egress is $32 per 10K average goodput RPS when an Edge CDN is in front ($55 without). What the rules do <i>not</i> publish is how much load each tier can carry, so our <b>tier choices are assumptions</b> (we treat small &asymp; 2 vCPU, medium &asymp; 4 vCPU, large &asymp; 8 vCPU), and so is the load used for egress: we use the 60-second run average, (33,800 + 105,000 + 33,800) &divide; 3 &asymp; 57,500 RPS, which is safer than the baseline alone.</p>
+  <div class="tbl"><table>
+    <tr><th>Box (tier, assumed)</th><th>Arena formula</th><th>Per month</th></tr>
+    <tr><td>DNS (small)</td><td>$25 flat</td><td>$25</td></tr>
+    <tr><td>Edge CDN (medium)</td><td>$160 &times; 1 instance</td><td>$160</td></tr>
+    <tr><td>Load Balancer (medium &times; 2)</td><td>$80 &times; 2</td><td>$160</td></tr>
+    <tr><td>Service (medium &times; 9)</td><td>$95 &times; 9</td><td>$855</td></tr>
+    <tr><td>Cache (small, 2 nodes, 32 GB, 1 replica)</td><td>($65 &times; 2 + 16 GB extra &times; $3) &times; (1 + 1) = ($130 + $48) &times; 2</td><td>$356</td></tr>
+    <tr><td>NoSQL / KV (small, 2 shards, 2 replicas = RF 3)</td><td>$95 &times; 2 &times; (1 + 2)</td><td>$570</td></tr>
+    <tr><td>Queue / Stream (small, 8 partitions, 1 replica)</td><td>$60 &times; max(1, 8 &divide; 8) &times; (1 + 1)</td><td>$120</td></tr>
+    <tr><td><b>Components</b></td><td>sum, then &times; 1.05 for multi-AZ with redundancy</td><td>$2,246 &times; 1.05 = <b>$2,358</b></td></tr>
+    <tr><td>Egress (with Edge CDN)</td><td>57,500 &divide; 10,000 &times; $32</td><td>$184</td></tr>
+    <tr><td><b>Total</b></td><td></td><td><b>$2,542</b> &le; $3,100 ✓ ($558 spare)</td></tr>
+  </table></div>
+  <p>Cost also earns points: the rules give 6% of the marks (60 of 1,000 here) to monthly cost efficiency, so a cheaper passing design scores better. Where the money goes, and what to cut:</p>
+  <ul>
+    <li><b>Lean on the CDN.</b> Without it, wave 2 would need 105,000 &divide; 3,000 = 35 medium Service nodes, 35 &times; $95 = $3,325 on its own, and egress would rise to $55 per 10K RPS. The CDN turns that into 9 nodes.</li>
+    <li><b>Skip the API Gateway and the SQL DB.</b> The LB can terminate TLS; rate limiting can live at the CDN edge or in the Service. Neither box is needed by any FR, and a medium SQL DB with RF 3 would cost $245 &times; 3 = $735.</li>
+    <li><b>Drop the Queue/Stream and analytics worker</b> (&minus;$126 after the multiplier) if you want the cost points: Arena&rsquo;s FRs do not require click analytics. Send CDN purges straight from the Service.</li>
+    <li><b>Autoscaling instead of 9 static nodes:</b> Arena prices it as a 25% burst pool, so 6 medium nodes with autoscaling cost $95 &times; 6 &times; 1.25 = $713 instead of $855. We keep 9 static nodes because, in a real cloud, the 20-second spike is over before new VMs boot; on Arena alone, the cheaper option is reasonable.</li>
+    <li><b>Do not over-size the KV store for reads.</b> Only 3% of origin reads reach it; it is sized for peak <i>writes</i> (15,000 replica writes/s).</li>
+    <li><b>Real-world note:</b> at ~83 billion redirects a month, a real CDN bill is dominated by per-request and per-GB fees (about 25 TB of 302s). Large shorteners use flat-rate or self-run edge caches for exactly this reason.</li>
+  </ul>
+
+  <h3>h) Ready-to-paste design write-up</h3>
+  <pre><code>### Architecture
+Client -&gt; DNS -&gt; Edge CDN -&gt; Load Balancer -&gt; Service (x9, 3 per AZ, stateless)
+Service -&gt; Cache (2 shards x primary+replica, 32 GB, allkeys-lru)
+Service -&gt; NoSQL/KV (6 nodes, 2 per AZ, hash(short_code) partitions, RF=3, W=2/R=1, leaderless)
+Service -&gt; Queue/Stream (async: click events, CDN purge jobs)
+
+### FR-1 POST /shorten
+Each Service node claims a range of 10,000 IDs with one atomic increment on a counter row in KV.
+Codes = base62(id), ids start at 62^6 so every code is exactly 7 chars (~3.46T codes available).
+Conditional put (attribute_not_exists) at W=2 across AZs before returning 201 = durable.
+Cache is filled by the first read (not on the write path). Idempotency-Key makes retries safe.
+p99: 10+15+1+0.1+12 = 38 ms.
+
+### FR-2 GET /{short_code}
+Lookup order: Edge CDN (s-maxage=5) -&gt; in-process LRU (TTL 4-5s jittered) -&gt; Cache -&gt; KV (R=1).
+Misses go through singleflight (one read per key per node). 404s negative-cached 60s.
+Response: 302 Found, Location, Cache-Control: public, max-age=0, s-maxage=5.
+p99: CDN hit 10 ms, cache hit 30 ms, cache miss 40 ms -- all &lt;= 45 ms SLO.
+
+### FR-3 PATCH / DELETE /{short_code}
+Verify owner token, update/delete KV row (W=2), DEL cache key synchronously, enqueue CDN purge.
+CDN and LRU TTLs are &lt;= 5s, so stale redirects are bounded by the 5s eventual-consistency window
+even if a purge is lost.
+
+### FR-4 Single-node faults, &gt;= 99.5% availability
+KV is leaderless (RF=3, W=2/R=1): a crashed storage node needs no failover; reads are hedged
+after 4 ms, writes still reach 2 of 3 replicas, hinted handoff repairs the node later.
+(A single-primary shard would lose ~6,000 writes in a 20s failover = 0.89% errors: fails 99.5%.)
+Service: 9 nodes across 3 AZs, LB ejects a dead node in ~4s. Cache shard replica auto-promotes;
+if a shard is down Service reads KV. Availability (each node 99%): ~99.94%.
+
+### Sizing (assumed: 3,000 usable RPS per Service node, CDN hit 60% normal / 85% viral,
+### cache hit 97% with the whole 24 GB hot set in RAM, 3,000 usable writes/s per KV node)
+Case 1 (2,000R+180W): 2,180 origin RPS, 4% of the pool.
+Cases 2-3 / wave 1 (32,000R+1,800W): origin 12,800R+1,800W = 14,600 RPS -&gt; 1,622/node.
+  KV: 384 miss reads/s + 5,400 replica writes/s (900/node).
+Wave 2 (100,000R+5,000W): origin 15,000R+5,000W = 20,000 RPS -&gt; 2,222/node (7 needed, 9 run,
+  because VMs cannot boot inside a 20s burst). KV: 15,000 replica writes/s = 2,500/node.
+Wave 3 (KV node crash): 5 KV nodes left, 1,080 writes/s each; no errors.
+
+### Cost (HLD Arena rules formula; tiers assumed) -- $2,542/mo &lt;= $3,100
+DNS $25; Edge CDN medium $160; LB 2 x medium $160; Service 9 x medium $855;
+Cache 2 small nodes + 16 GB extra RAM, 1 replica $356; KV small 2 shards x RF3 $570;
+Queue small $120. Components $2,246 x 1.05 multi-AZ = $2,358.
+Egress with CDN: 57,500 avg RPS / 10k x $32 = $184.
+No API Gateway, no SQL DB; Queue/analytics optional.</code></pre>
+</section>
+
+
+<section class="chapter" id="url-shortener--ch15" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">15</div><div class="ch-label">Interview</div><h2>Interview playbook</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>A minute-by-minute plan for 45 minutes</li><li>What to draw first</li><li>Twelve follow-up questions with model answers</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/url-shortener/#follow-up-questions">Read · HLD 8.0 Follow-up Questions</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/url-shortener/#key-takeaways">Read · HLD 8.0 Key Takeaways</a></div>
+
+  <h3>The 45-minute plan</h3>
+  <div class="tbl"><table>
+    <tr><th>Minutes</th><th>Do</th><th>Say out loud</th></tr>
+    <tr><td>0&ndash;5</td><td>Clarify: anonymous?, analytics?, aliases?, regions?, SLA?, expiry?</td><td>&ldquo;I&rsquo;ll assume 10M creates and 1B clicks a day.&rdquo;</td></tr>
+    <tr><td>5&ndash;10</td><td>Estimates: 115/350 writes/s, 11.5K/100K reads/s, 9 TB, 62<sup>7</sup></td><td>&ldquo;100:1 read-heavy, so the read path drives the design.&rdquo;</td></tr>
+    <tr><td>10&ndash;15</td><td>API (POST, GET 302, stats, DELETE) and the mapping table</td><td>&ldquo;302 so every click is counted and links can be revoked.&rdquo;</td></tr>
+    <tr><td>15&ndash;22</td><td>Draw the architecture; walk write and read paths</td><td>&ldquo;Analytics is async, off the hot path.&rdquo;</td></tr>
+    <tr><td>22&ndash;38</td><td>Deep dives: code generation, cache tiers + singleflight, Kafka analytics</td><td>&ldquo;Batches give zero coordination and zero collisions.&rdquo;</td></tr>
+    <tr><td>38&ndash;45</td><td>Failures (region, Redis, Kafka), abuse, trade-offs, scaling 10&times;</td><td>&ldquo;Every failure degrades latency or analytics, never the click.&rdquo;</td></tr>
+  </table></div>
+  <p><b>Draw first:</b> the read path as a vertical line: User → CDN → LB → Redirect → Redis → DB. Then hang Create, the code generator and Kafka off it. Interviewers want to see that you know where the load is.</p>
+
+  <h3>Likely follow-up questions</h3>
+  <details class="q"><summary>How would you handle multi-region active-active writes?</summary><div><p>DynamoDB Global Tables resolve conflicts with last-writer-wins on server timestamps. Auto-generated codes cannot conflict if each region allocates from non-overlapping ranges. For custom aliases, route the conditional write to a designated owner region for that alias (for example by prefix), or accept that two users racing in different regions see one succeed and one get 409.</p></div></details>
+  <details class="q"><summary>How do you catch links that turn malicious after creation?</summary><div><p>A rolling Kafka consumer re-scans against Google Web Risk on a schedule, such as every link clicked in the last 7 days, every 24 hours. On a status change, update <code>safety_status</code> in DynamoDB and invalidate the Redis entry; the next click sees the new flag.</p></div></details>
+  <details class="q"><summary>How would you make a link die exactly at midnight UTC?</summary><div><p>Store <code>expires_at</code>; check it on every cache miss; set the Redis TTL to <code>min(cache_ttl, expires_at &minus; now)</code>; a background sweeper deletes expired rows and emits invalidations.</p></div></details>
+  <details class="q"><summary>How do custom domains (branded links) work?</summary><div><p>The customer points a CNAME from <code>yourbrnd.co</code> to our edge. We issue a TLS certificate via ACME (Let&rsquo;s Encrypt). The edge routes on the <code>Host</code> header to the tenant&rsquo;s namespace. The table gains a <code>domain</code> field and the key becomes <code>(domain, short_code)</code>.</p></div></details>
+  <details class="q"><summary>What changes for a link-in-bio product?</summary><div><p>Add a page entity with an ordered list of short codes, stored with a sort key for order. The redirect path is unchanged; the new part is a read-heavy page renderer that fetches the list and renders HTML.</p></div></details>
+  <details class="q"><summary>How would you sell premium real-time analytics?</summary><div><p>A dedicated Kafka consumer group writes per-click rows into a per-tenant ClickHouse table (instead of daily aggregates). Export via scheduled S3 dumps or a Kafka topic the customer consumes.</p></div></details>
+  <details class="q"><summary>The same long URL is shortened twice. Same code or different?</summary><div><p>Usually different: two users may want separate analytics and separate expiry. If you want dedup for one user, keep a secondary index on <code>(owner_id, hash(long_url))</code> and return the existing code. Do not make the hash the code itself.</p></div></details>
+  <details class="q"><summary>How do you stop people enumerating all links?</summary><div><p>Batch IDs are sequential. Pass the ID through a keyed reversible permutation (or shuffle the alphabet) before base62, rate-limit 404s per IP, and negative-cache misses. If links are secret, use random codes with a conditional write instead.</p></div></details>
+  <details class="q"><summary>Why not just use one big Postgres?</summary><div><p>At 100K peak reads it cannot keep p99 under 50 ms worldwide, and it is one region. With 95% caching it would see 5K reads/s, which is feasible, but you still need multi-region replication and failover. A managed KV store gives both and its access pattern (get by key) is exactly ours.</p></div></details>
+  <details class="q"><summary>A celebrity shares a link. What happens?</summary><div><p>The CDN starts caching it within seconds (short TTL); in-process LRUs hold it; singleflight collapses misses. If leakage still threatens the 3,000 RCU partition cap, write-shard the hot key into N copies and read a random copy.</p></div></details>
+  <details class="q"><summary>How do you rate-limit anonymous creates?</summary><div><p>A token bucket per IP at the gateway or edge: 10 creates per minute for anonymous, 10K per day for registered accounts, counters in Redis. See <a href="#rate-limiter">Design a distributed rate limiter</a>.</p></div></details>
+  <details class="q"><summary>What if the code-generator coordinator is down?</summary><div><p>Each instance already holds up to 10,000 IDs and refills at 20% left, so it keeps working for minutes. Run the coordinator as a ZooKeeper ensemble or a replicated database; as a last resort fall back to random codes with conditional writes.</p></div></details>
+</section>
+
+
+<section class="chapter" id="url-shortener--timeline" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">A</div><div class="ch-label">Appendix</div><h2>Sources, part by part</h2></div>
+  <p>Every source used, section by section, with where each part is covered on this page.</p>
+  <div class="vtools"><span>1 reading · 1 practice problem</span></div>
+  <div class="vids">
+  <details class="vdet" style="--hue:var(--c2)">
+    <summary><span class="vnum">1</span><span class="vtitle"><b>8.0 Design a URL Shortener (TinyURL / bit.ly)</b><small>HLD Handbook · case study · CC BY-SA 4.0 · reading</small></span></summary>
+    <div class="vbody">
+      <p>An interview-grade walkthrough: capacity at 10M creates and 1B redirects a day, four code-generation strategies, a four-tier cache with singleflight, a buffered Kafka analytics pipeline, the 301/302 decision, and abuse scanning off the hot path, illustrated with Bitly, t.co and goo.gl.</p>
+      <p class="vk">Key takeaways</p>
+      <ul><li>Read-heavy caching problem: design the redirect first; creates are easy at 350/s</li><li>Pre-allocated batch IDs; 7-char base62 lasts ~965 years at 10M/day</li><li>CDN, in-process LRU, Redis, then DynamoDB; singleflight stops stampedes</li><li>302, or 301 with short Cache-Control; never a bare 301</li><li>Async analytics via Kafka; tolerate &lt; 0.1% loss</li><li>Abuse scanning from day one</li></ul>
+      <div class="tbl"><table><tr><th>Section</th><th>What it covers</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/url-shortener/#learning-objectives">Learning Objectives</a></td><td>Estimate, compare code gen, layered cache, async analytics, redirect code, abuse</td><td><a href="#url-shortener--ch1">Ch 1</a> (learn boxes throughout)</td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/url-shortener/#intuition">Intuition</a></td><td>Coat-check analogy; three scale problems; CDN insight</td><td><a href="#url-shortener--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/url-shortener/#clarifying-questions">Clarifying Questions</a></td><td>Anonymous, analytics, aliases, multi-region, SLA, expiry</td><td><a href="#url-shortener--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/url-shortener/#functional-requirements">Functional / Non-Functional Requirements</a></td><td>Six FRs; load, latency, availability, consistency, durability</td><td><a href="#url-shortener--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/url-shortener/#capacity-estimation">Capacity Estimation</a></td><td>18.25B records, 9.1 TB, 82 TB, 100K/350 peak, 9 GB cache, 62^7, 100 MB/s</td><td><a href="#url-shortener--ch4">Ch 4</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/url-shortener/#api-design">API Design</a></td><td>POST, GET 302, stats, DELETE; 301 vs 302; Bitly max-age=90</td><td><a href="#url-shortener--ch5">Ch 5</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/url-shortener/#data-model">Data Model</a></td><td>DynamoDB url_mappings, ClickHouse click_events, 3K RCU/1K WCU</td><td><a href="#url-shortener--ch6">Ch 6</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/url-shortener/#high-level-architecture">High-Level Architecture</a></td><td>Diagram; write, read and async paths</td><td><a href="#url-shortener--ch7">Ch 7</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/url-shortener/#deep-dive-1-id-generation-strategies">Deep dive 1</a></td><td>Hash, Flickr counter, random, batches; Instagram and Snowflake</td><td><a href="#url-shortener--ch8">Ch 8</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/url-shortener/#deep-dive-2-read-path-at-100k-qps">Deep dive 2</a></td><td>Four tiers, Cloudflare 0.03% stat, stampede, singleflight, SWR, pre-warm, negative cache</td><td><a href="#url-shortener--ch9">Ch 9</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/url-shortener/#deep-dive-3-async-analytics-pipeline">Deep dive 3</a></td><td>Ring buffer, Kafka sizing, enrichment, SummingMergeTree, why not direct</td><td><a href="#url-shortener--ch10">Ch 10</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/url-shortener/#real-world-example">Real-World Example</a></td><td>Bitly scale and abuse pipeline, re-scanning, t.co, goo.gl</td><td><a href="#url-shortener--ch11">Ch 11</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/url-shortener/#trade-offs">Trade-offs</a></td><td>10-row table; 302 vs 301</td><td><a href="#url-shortener--ch13">Ch 13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/url-shortener/#scaling-and-failure-modes">Scaling and Failure Modes</a></td><td>10&times;/100&times;/1000&times;; region, Redis, Kafka failures</td><td><a href="#url-shortener--ch12">Ch 12</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/url-shortener/#common-pitfalls">Common Pitfalls</a></td><td>Six warnings</td><td><a href="#url-shortener--ch13">Ch 13</a>, <a href="#url-shortener--ch8">Ch 8</a>, <a href="#url-shortener--ch12">Ch 12</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/url-shortener/#follow-up-questions">Follow-up Questions</a></td><td>Six questions</td><td><a href="#url-shortener--ch15">Ch 15</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/url-shortener/#exercise-1-custom-alias-collision-handling">Exercise 1</a></td><td>Alias collision, negative cache, reservation, race</td><td><a href="#url-shortener--ch11">Ch 11</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/url-shortener/#key-takeaways">Key Takeaways / Further Reading</a></td><td>Six takeaways; eight readings</td><td><a href="#url-shortener--ch15">Ch 15</a>, <a href="#url-shortener--refs">References</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/url-shortener/#flashcards">Flashcards</a></td><td>Ten cards</td><td><a href="#url-shortener--quiz">Check yourself</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+  <details class="vdet" style="--hue:var(--c8)">
+    <summary><span class="vnum">2</span><span class="vtitle"><b>HLD-201 High-Throughput URL Shortener &amp; Redirector</b><small>HLD Arena · Medium · Caching &amp; Edge · practice problem</small></span></summary>
+    <div class="vbody">
+      <p>A sharper, budget-constrained version of the case study: survive viral read spikes and storage-node failures, with editable and revocable links.</p>
+      <p class="vk">Spec items</p>
+      <ul><li>Consistency: eventual (&lt; 5 s) reads; durable creates</li><li>Relevant practice for: Cloudflare</li><li>FR-1 POST /shorten (7-char code), FR-2 GET redirect, FR-3 PATCH/DELETE + cache expiry, FR-4 single-node faults at &ge; 99.5%</li><li>Scale: baseline 32,000 read / 1,800 write RPS; peak 100,000 / 5,000; 24 GB hot working set (500 GB total); heavy Zipfian skew</li><li>SLO: p99 &le; 45 ms, &ge; 99.5%; budget cap $3,100/month; 1,000 points; 2 hints (1 auto-visible)</li><li>Case 1: 2,000 read / 180 write RPS, uniform, no fault, p99 &le; 90 ms, &ge; 99.5%, valid topology</li><li>Case 2: 32,000 read / 1,800 write RPS, production skew, no fault, p99 &le; 45 ms, &ge; 99.5%</li><li>Case 3: same load as case 2, cost audit, p99 &le; 45 ms, &ge; 99.5%, cost &le; $3,100/month</li><li>Waves: steady redirects, viral spike (105K RPS), primary storage node crash; hidden #4&ndash;#7 (7 cases in total) run on Submit</li></ul>
+      <div class="tbl"><table><tr><th>Spec item</th><th>What it covers</th><th>Where on this page</th></tr>
+        <tr><td>Summary, consistency, companies</td><td>Problem framing</td><td><a href="#url-shortener--ch14">Ch 14 (a)</a></td></tr>
+        <tr><td>FR-1 to FR-4</td><td>Functional requirements</td><td><a href="#url-shortener--ch3">Ch 3</a>, <a href="#url-shortener--ch14">Ch 14 (a, f)</a></td></tr>
+        <tr><td>Scale specs, SLO, hints</td><td>Baseline/peak load, p99 and availability targets, hint themes</td><td><a href="#url-shortener--ch14">Ch 14 (a, d, e)</a></td></tr>
+        <tr><td>Sample cases 1&ndash;3, waves</td><td>Workloads, pass criteria, hidden-case plan</td><td><a href="#url-shortener--ch14">Ch 14 (b, d, e, f)</a></td></tr>
+        <tr><td>Monthly budget ($3,100)</td><td>Cost cap checked by case 3</td><td><a href="#url-shortener--ch14">Ch 14 (g)</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+  </div>
+</section>
+
+
+<section class="chapter" id="url-shortener--words" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">B</div><div class="ch-label">Appendix</div><h2>Word list</h2></div>
+  <dl class="glossary">
+    <dt>Anycast</dt><dd>One IP address announced from many locations; the network routes you to the nearest.</dd>
+    <dt>Base62</dt><dd>Number system with 62 URL-safe symbols (0&ndash;9, a&ndash;z, A&ndash;Z).</dd>
+    <dt>Birthday paradox</dt><dd>Collisions among random values become likely after about &radic;(number of slots) values.</dd>
+    <dt>Burst factor</dt><dd>Peak traffic divided by average traffic.</dd>
+    <dt>Cache stampede</dt><dd>Many requests missing the same expired key at once and all hitting the database.</dd>
+    <dt>CDN / POP</dt><dd>A network of edge servers near users; each location is a point of presence.</dd>
+    <dt>ClickHouse</dt><dd>A column-oriented analytics database built for batch inserts and big scans.</dd>
+    <dt>Conditional write</dt><dd>A write that only succeeds if a condition holds, such as &ldquo;key does not exist&rdquo;.</dd>
+    <dt>Enumeration</dt><dd>Guessing valid codes by walking through sequential values.</dd>
+    <dt>GeoDNS</dt><dd>DNS that answers with different addresses depending on where the user is.</dd>
+    <dt>Global Table</dt><dd>DynamoDB&rsquo;s managed multi-region replication.</dd>
+    <dt>Hot partition</dt><dd>One partition getting far more traffic than the rest.</dd>
+    <dt>Idempotency key</dt><dd>A client-chosen id that makes retries safe.</dd>
+    <dt>LRU</dt><dd>Least recently used: evict the entry untouched for longest.</dd>
+    <dt>Negative caching</dt><dd>Caching &ldquo;not found&rdquo; answers for a short time.</dd>
+    <dt>RCU / WCU</dt><dd>DynamoDB read / write capacity units; a partition allows 3,000 RCU and 1,000 WCU per second.</dd>
+    <dt>Ring buffer</dt><dd>A fixed-size circular queue in memory.</dd>
+    <dt>RPO</dt><dd>Recovery point objective: how much recent data can be lost in a failure.</dd>
+    <dt>Singleflight</dt><dd>Request coalescing: one in-flight lookup per key; other callers share its result.</dd>
+    <dt>Snowflake ID</dt><dd>64-bit ID = timestamp + machine + sequence, made without coordination.</dd>
+    <dt>Stale-while-revalidate</dt><dd>Serve the expired value while refreshing it in the background.</dd>
+    <dt>SummingMergeTree</dt><dd>ClickHouse table engine that adds up rows with the same key during merges.</dd>
+    <dt>Write-sharding</dt><dd>Storing a hot key under several keys to spread its load.</dd>
+    <dt>301 / 302 / 410</dt><dd>Moved permanently (cacheable by default) / found elsewhere (not cached by default) / gone for good.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="url-shortener--quiz" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">C</div><div class="ch-label">Appendix</div><h2>Check yourself</h2></div>
+  <details class="q"><summary>Why are pre-allocated batch IDs preferred over a global counter or random codes?</summary><div><p>A global counter is a single bottleneck and gives enumerable codes. Random codes need a uniqueness check on each write. Batches let each instance hand out IDs from memory with zero coordination and scale linearly.</p></div></details>
+  <details class="q"><summary>How many codes do 7 base62 characters give, and how long do they last at 10M/day?</summary><div><p>62<sup>7</sup> &asymp; 3.52 trillion, about 965 years. Six characters (56.8 billion) last about 15.6 years.</p></div></details>
+  <details class="q"><summary>Why 302 (or 301 with a short Cache-Control) instead of a bare 301?</summary><div><p>A bare 301 can be cached by browsers essentially forever, so repeat clicks never reach you: analytics decay and revocation fails. 302 forces a round trip per click. Bitly&rsquo;s 301 with <code>private, max-age=90</code> bounds the cache window to 90 s.</p></div></details>
+  <details class="q"><summary>What is singleflight and why does a shortener need it?</summary><div><p>Only one in-flight lookup per key; other callers wait on the same result. It stops a hot-key expiry from sending thousands of reads to one DynamoDB partition with a 3,000 RCU cap.</p></div></details>
+  <details class="q"><summary>How does analytics avoid blocking the redirect?</summary><div><p>Clicks go into an in-process ring buffer, flushed to Kafka every 100 ms or 1,000 events; consumers enrich and batch-insert into ClickHouse. The redirect returns before any analytics I/O, and drops events if the buffer is full.</p></div></details>
+  <details class="q"><summary>What is DynamoDB&rsquo;s per-partition read limit and why does it matter here?</summary><div><p>3,000 RCU per second per partition. One viral code lives in one partition, so without caching and singleflight it can saturate that partition.</p></div></details>
+  <details class="q"><summary>Why is abuse scanning needed from day one?</summary><div><p>Shorteners hide destinations, which phishers exploit; without scanning, email providers blacklist your domain within days. Bitly checks every URL against Google Web Risk, which scans 10B+ URLs a day.</p></div></details>
+  <details class="q"><summary>A hot key expires and 10,000 clients ask for it at once. What happens and how do you defend?</summary><div><p>Without protection, all 10,000 go to the database (a stampede). Defences: singleflight, stale-while-revalidate and pre-warming with long TTLs.</p></div></details>
+  <details class="q"><summary>What did the goo.gl shutdown teach?</summary><div><p>Over 99% of links had no recent activity, yet the rest were embedded everywhere. A shortener promises durability; breaking it breaks every document that embedded a link.</p></div></details>
+  <details class="q"><summary>How does Bitly enforce safety with zero added latency?</summary><div><p>The safety status is stored in the cached record, so the redirect already has the verdict. Scanning runs asynchronously and updates the record when the status changes.</p></div></details>
+  <details class="q"><summary>Why does hash truncation collide after only ~238,000 links at 6 characters?</summary><div><p>The birthday bound: collisions are likely after about &radic;N values. &radic;56.8 billion &asymp; 238,000.</p></div></details>
+  <details class="q"><summary>In HLD-201, why is a 5-second CDN TTL enough to survive a viral spike?</summary><div><p>Each POP refetches a code at most once per 5 s, so origin load for that code is at most (number of POPs &divide; 5) requests/s regardless of spike size, and 5 s fits inside the &lt; 5 s consistency window for edits and deletes.</p></div></details>
+</section>
+
+
+<section class="chapter" id="url-shortener--refs" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">D</div><div class="ch-label">Appendix</div><h2>References</h2></div>
+  <ol class="refs">
+    <li><a href="https://hld.handbook.academy/curriculum/case-studies/url-shortener/">8.0 Design a URL Shortener (TinyURL / bit.ly)</a><small>HLD Handbook · case study · CC BY-SA 4.0 · source of chapters 1&ndash;13 and 15</small></li>
+    <li><a href="https://www.hldarena.com/problems/url-shortener">HLD-201 High-Throughput URL Shortener &amp; Redirector</a><small>HLD Arena · practice problem · source of chapter 14 spec (solution is our own)</small></li>
+    <li><a href="https://pkg.go.dev/golang.org/x/sync/singleflight">Go package singleflight</a><small>Go docs · Group.Do semantics used in chapter 9</small></li>
+    <li><a href="https://redis.io/docs/latest/develop/reference/eviction/">Redis: Key eviction</a><small>Redis docs · allkeys-lru and eviction policies</small></li>
+    <li><a href="https://bitly.com/blog/trust-safety-abuse-system/">Trust and Safety: An Overview of Our Abuse System</a><small>Bitly blog, 2023 · cited by the handbook</small></li>
+    <li><a href="https://discord.com/blog/how-discord-stores-trillions-of-messages">How Discord Stores Trillions of Messages</a><small>Discord engineering, 2023 · cited by the handbook</small></li>
+    <li><a href="https://blog.twitter.com/engineering/en_us/a/2010/announcing-snowflake">Announcing Snowflake</a><small>Twitter engineering, 2010 · cited by the handbook</small></li>
+    <li><a href="https://web.archive.org/web/20210112134155/https://instagram-engineering.com/sharding-ids-at-instagram-1cf5a71e5a5c">Sharding and IDs at Instagram</a><small>Instagram engineering, 2012 (archived) · cited by the handbook</small></li>
+    <li><a href="https://code.flickr.net/2010/02/08/ticket-servers-distributed-unique-primary-keys-on-the-cheap/">Ticket Servers: Distributed Unique Primary Keys on the Cheap</a><small>Flickr code blog, 2010 · cited by the handbook</small></li>
+    <li><a href="https://blog.cloudflare.com/faster-workers-kv/">We made Workers KV up to 3x faster</a><small>Cloudflare blog, 2024 · cited by the handbook</small></li>
+    <li><a href="https://stripe.com/blog/idempotency">Designing robust and predictable APIs with idempotency</a><small>Stripe blog, 2017 · cited by the handbook</small></li>
+    <li><a href="https://developers.googleblog.com/en/google-url-shortener-links-will-no-longer-be-available">Google URL Shortener links will no longer be available</a><small>Google Developers blog, 2024 · cited by the handbook</small></li>
+    <li><a href="https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-partition-key-design.html">DynamoDB: Best practices for designing partition keys</a><small>AWS docs · cited by the handbook (3,000 RCU / 1,000 WCU)</small></li>
+    <li><a href="https://clickhouse.com/docs/en/guides/improving-query-performance/sparse-primary-indexes">ClickHouse: A Practical Introduction to Sparse Primary Indexes</a><small>ClickHouse docs · cited by the handbook</small></li>
+    <li><a href="https://www.rfc-editor.org/rfc/rfc7231#section-6.4.2">RFC 7231 &sect;6.4.2: 301 Moved Permanently</a><small>IETF · cited by the handbook</small></li>
+    <li><a href="https://cloud.google.com/customers/bitly">Bitly: Ensuring real-time link safety with Web Risk</a><small>Google Cloud case study · cited by the handbook</small></li>
+    <li><a href="https://help.twitter.com/en/using-x/url-shortener">X link shortener (t.co) and how it works</a><small>X help center · cited by the handbook</small></li>
+  </ol>
+</section>
+<p class="origin">Notes made from the HLD Handbook case study 8.0 (CC BY-SA 4.0) and the HLD Arena problem HLD-201 spec, written for complete beginners. The HLD Arena solution is our own, not the official editorial. All credit for the original material goes to its authors.</p>
+</main>
+</html>

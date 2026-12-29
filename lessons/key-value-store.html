@@ -1,0 +1,1504 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Design a key-value store (Dynamo)</title>
+<!-- Loaded into ../index.html. Adapted from https://coderraj07.github.io/system-design-notes/core/key-value-store.html by coderraj07, CC BY-SA 4.0 -->
+<main>
+
+
+<section class="chapter" id="key-value-store--ch1" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">01</div><div class="ch-label">The problem</div><h2>A dictionary too big for one computer</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What a key-value store is, and why every big company has one</li><li>Why a single server stops working at large scale</li><li>The one business rule that shaped Amazon&rsquo;s Dynamo: never refuse a write</li><li>The two families of design you will meet: leaderless (AP) and leader-based (CP)</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/key-value-store/#intuition">Read · HLD 8.3 Intuition</a></div>
+
+  <p>Every programming language has a <b>dictionary</b> (also called a map or hash map). You put in a pair: a <b>key</b> such as <code>"cart:user42"</code> and a <b>value</b> such as the list of items in that cart. Later you ask for the key and get the value back. A <b>key-value store</b> (KV store) is the same idea, offered as a service over the network, so that thousands of servers can share one dictionary.</p>
+  <p>The store does not look inside the value. To the store it is just bytes, an <b>opaque</b> blob. That is why KV stores are so fast and so simple: there are only three operations, <code>PUT(key, value)</code>, <code>GET(key)</code> and <code>DELETE(key)</code>. Shopping carts, login sessions, user preferences, product catalogs and chat messages all live in stores like this. Amazon DynamoDB, Apache Cassandra, ScyllaDB and Riak are well-known examples.</p>
+
+  <h3>Why one computer is not enough</h3>
+  <p>On one server a KV store is easy: keep a hash map in memory and write every change to a log file on disk so you can rebuild the map after a crash. That handles ten users perfectly. Now imagine 10 million operations every second and 100 billion records. Three things break at once:</p>
+  <ul>
+    <li><b>Size.</b> 100 billion records do not fit on one machine&rsquo;s disk, let alone its memory.</li>
+    <li><b>Failure.</b> A disk dies, and every record on it is gone. In a fleet of hundreds of machines, something fails every day.</li>
+    <li><b>Distance.</b> Users on three continents cannot all get single-digit-millisecond answers from one building.</li>
+  </ul>
+  <p>So we split the data across many machines (this is called <b>partitioning</b> or <b>sharding</b>) and keep several copies of each record on different machines (<b>replication</b>). Both ideas are introduced in <a href="#blocks-data">Building blocks 2: storing data</a>.</p>
+
+  <div class="story"><p>Think of a theatre cloakroom. You hand over your coat (the value) and get a numbered ticket (the key). When the theatre grows, one cloakroom is not enough, so it opens ten. Now every attendant needs a rule for &ldquo;which room holds ticket 4,217?&rdquo; To make sure a fire in one room does not lose your coat, the theatre keeps three identical coats in three rooms. But now, if you swap the scarf in your coat pocket at room 2 while room 3 is closed for a break, the three copies no longer match. Which room is telling the truth? That last question is the whole difficulty of this lesson.</p></div>
+
+  <h3>The naive split, and why it fails</h3>
+  <p>The first idea everybody has is <code>server = hash(key) % N</code>: turn the key into a number, divide by the number of servers N, and use the remainder. It works until you add a ninth server to eight. Now almost every key&rsquo;s remainder changes, so almost every record must move to a different machine. On a petabyte cluster that is a disaster. <b>Consistent hashing</b> (chapter 8) fixes it: adding or removing one server moves only about 1/N of the keys.</p>
+  <p>But consistent hashing plus copies creates the real problem. Three machines each hold a copy of a key, and they can disagree about its current value. <b>Keeping replicas honest is the entire design problem.</b></p>
+
+  <h3>One business rule shaped everything</h3>
+  <p>In 2007 Amazon published the <b>Dynamo paper</b>. Its goal: the shopping cart must never reject &ldquo;add to cart&rdquo;, because a rejected write is lost money. So Dynamo accepts a write on any live copy, even when the network is split in two, and sorts out disagreements later, at read time, sometimes by asking the application to merge two versions. Every choice in Dynamo follows from <b>&ldquo;always writable, even during partitions&rdquo;</b>.</p>
+  <p>In 2022 Amazon published a second paper, about <b>DynamoDB</b> (the managed cloud service). It made the opposite choice: each partition has one leader elected with the Paxos consensus protocol, reads can be strictly up to date, and writes are refused if a partition cannot reach a majority. Same family name, opposite trade-off. This is the <b>CAP</b> trade-off from <a href="#blocks-data">Building blocks 2</a> made concrete: during a network partition you choose either <b>availability</b> (keep answering, maybe with stale data) or <b>consistency</b> (always correct, maybe refuse).</p>
+
+  <div class="compare">
+    <div style="--hue:var(--c2)"><h4>Leaderless, AP (Dynamo 2007, Cassandra, Riak)</h4><p>Any replica accepts writes. Never rejects a write. Replicas may diverge; repair and conflict resolution clean up afterwards.</p></div>
+    <div style="--hue:var(--c4)"><h4>Leader per partition, CP (DynamoDB 2022)</h4><p>One elected leader orders all writes for a partition. Reads can be linearizable. A partition that loses its majority stops accepting writes.</p></div>
+  </div>
+  <p>This lesson teaches the leaderless design in full (it is what the handbook case study and most interviews mean by &ldquo;design Dynamo&rdquo;), contrasts it with the leader-based one, and then uses the leader-based idea in the HLD Arena solution, because that problem demands atomic compare-and-swap.</p>
+  <div class="note key"><span class="k">Remember</span><p>Partition with consistent hashing, replicate to N nodes, tune consistency per request with R and W, detect failures with gossip, heal divergence with anti-entropy. DynamoDB peaked at 151 million requests per second on Prime Day 2025 with single-digit-millisecond latency.</p></div>
+</section>
+
+
+<section class="chapter" id="key-value-store--ch2" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">02</div><div class="ch-label">Vocabulary</div><h2>Words you need first</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Twelve terms that appear on every page of this lesson, each in one or two plain sentences</li><li>Where to read more in the foundations lessons</li></ul></div>
+  <p>Skim this now and come back when a word feels unfamiliar. Each term is explained again, with numbers, where it is used.</p>
+  <dl class="glossary">
+    <dt>Node</dt><dd>One server in the cluster. A cluster of 100 nodes is 100 machines.</dd>
+    <dt>Partition / shard</dt><dd>A slice of the data that lives on a particular node. Splitting data this way is <a href="#blocks-data">sharding</a>.</dd>
+    <dt>Replica</dt><dd>One copy of a partition. With a <b>replication factor</b> of 3, each key is stored on 3 different nodes. See <a href="#blocks-data">replication</a>.</dd>
+    <dt>Consistent hashing</dt><dd>A way to map keys to nodes on a circle so that adding a node moves only a small share of keys. See <a href="#blocks-data">consistent hashing</a>.</dd>
+    <dt>Virtual node (vnode)</dt><dd>One physical node pretending to be many points on the circle, so load spreads evenly.</dd>
+    <dt>Coordinator</dt><dd>The node that receives a client&rsquo;s request and talks to the replicas on the client&rsquo;s behalf. In Dynamo any node can play this role.</dd>
+    <dt>Quorum (N, R, W)</dt><dd>N copies exist; a write succeeds after W copies confirm; a read asks R copies. If R + W &gt; N, every read overlaps the latest write.</dd>
+    <dt>Eventual consistency</dt><dd>Copies may differ for a while but converge if writes stop. Contrast <b>strong consistency</b> (every read sees the latest write). See <a href="#blocks-data">consistency models</a>.</dd>
+    <dt>Vector clock</dt><dd>A small list of counters, one per writer, attached to a value so the system can tell &ldquo;this version replaced that one&rdquo; from &ldquo;these two were written at the same time&rdquo;.</dd>
+    <dt>Anti-entropy</dt><dd>Background repair that finds and fixes replicas that drifted apart. &ldquo;Entropy&rdquo; here means disorder.</dd>
+    <dt>WAL (write-ahead log)</dt><dd>An append-only file on disk. Every change is written there first, so a crash cannot lose it.</dd>
+    <dt>LSM tree</dt><dd>Log-structured merge tree: a storage engine that turns random writes into fast sequential appends, then merges files in the background.</dd>
+    <dt>Gossip</dt><dd>Nodes chat with a few random peers every second to share who is alive. News spreads like a rumour.</dd>
+    <dt>Idempotent</dt><dd>Doing it twice has the same effect as doing it once. Needed so that retries are safe. See <a href="#blocks-async">idempotency</a>.</dd>
+  </dl>
+  <p>Load balancers and caches, which appear in the HLD Arena solution, are explained in <a href="#blocks-traffic">Building blocks 1: traffic and caching</a>. The general method for these questions is in <a href="#how-to-approach">How to approach a design question</a>.</p>
+</section>
+
+
+<section class="chapter" id="key-value-store--ch3" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">03</div><div class="ch-label">Requirements</div><h2>What we must build, and what we will not</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The six clarifying questions to ask first, with sensible assumed answers</li><li>Functional requirements (what it does) and non-functional ones (how well)</li><li>The HLD Arena functional requirements and how they differ</li><li>What is out of scope</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/key-value-store/#requirements">Read · HLD 8.3 Requirements</a></div>
+
+  <p>In an interview, never start drawing before you ask questions. The answers change the design completely. Here are the six questions the handbook asks, with the answers we will assume.</p>
+  <div class="tbl"><table>
+    <tr><th>Question</th><th>Assumed answer</th><th>Why it matters</th></tr>
+    <tr><td>What consistency model?</td><td>Tunable per operation. Default eventual; strong available via quorum settings (R + W &gt; N).</td><td>Decides leaderless vs leader-based and the quorum maths.</td></tr>
+    <tr><td>Value size range?</td><td>Keys up to 256 bytes, values up to 1 MB, median value about 500 bytes.</td><td>Drives storage and bandwidth estimates.</td></tr>
+    <tr><td>Multi-region active-active?</td><td>Yes: 3 regions, each holds a full replica set; cross-region replication is asynchronous.</td><td>Async means a region failure can lose the last few seconds.</td></tr>
+    <tr><td>SLA target?</td><td>99.99% reads, 99.9% writes available. p99 &lt; 10 ms in a region, p99 &lt; 100 ms across regions.</td><td>Sets how many replicas we wait for.</td></tr>
+    <tr><td>Range scans or point lookups?</td><td>Point lookups only (GET/PUT/DELETE by key). Range scans are a follow-up.</td><td>Lets us hash keys, which destroys ordering (chapter 16).</td></tr>
+    <tr><td>Concurrent writes?</td><td>App chooses per bucket: vector clocks with app-side merge, or last-write-wins for immutable data.</td><td>Decides whether we keep &ldquo;siblings&rdquo;.</td></tr>
+  </table></div>
+
+  <h3>Functional requirements</h3>
+  <ul>
+    <li><b>PUT(key, value)</b>: store a pair, replicated to N nodes.</li>
+    <li><b>GET(key)</b>: return the latest value, or several <b>siblings</b> if concurrent writes exist.</li>
+    <li><b>DELETE(key)</b>: write a <b>tombstone</b> (a &ldquo;this was deleted&rdquo; marker) to all replicas.</li>
+    <li><b>Tunable consistency</b>: the caller chooses R and W per operation.</li>
+  </ul>
+
+  <h3>Non-functional requirements</h3>
+  <div class="tbl"><table>
+    <tr><th>Quality</th><th>Target</th><th>Plain meaning</th></tr>
+    <tr><td>Load</td><td>10M+ ops/s total, 100K ops/s per node (planning assumption)</td><td>About 100 nodes just for throughput.</td></tr>
+    <tr><td>Latency</td><td>p50 &lt; 5 ms, p99 &lt; 10 ms in a region; p999 &lt; 15 ms</td><td>99 of 100 requests finish in under 10 ms; 999 of 1,000 in under 15 ms.</td></tr>
+    <tr><td>Availability</td><td>99.99% read, 99.9% write</td><td>Reads down at most ~53 min/year; writes ~8.8 h/year.</td></tr>
+    <tr><td>Storage</td><td>100B+ records, petabyte scale</td><td>Far beyond one machine.</td></tr>
+    <tr><td>Durability</td><td>No loss on single-node failure; RPO &lt; 3 h on region failure</td><td><b>RPO</b> (recovery point objective) = how much recent data you may lose.</td></tr>
+  </table></div>
+  <p>Where do the downtime numbers come from? A year has 365 &times; 24 &times; 60 = 525,600 minutes. 99.99% allows 0.01% of that: 52.6 minutes. 99.9% allows 525.6 minutes, about 8.8 hours. The arithmetic is taught in <a href="#numbers-and-estimation">Numbers, latency and estimation</a>.</p>
+
+  <h3>The HLD Arena version (HLD-406)</h3>
+  <p>The practice problem asks for a stricter store. Its four functional requirements are:</p>
+  <ul>
+    <li><b>FR-1</b> <code>PUT /kv/{partition_key}</code> commits a versioned change on W quorum replicas, durable in the WAL.</li>
+    <li><b>FR-2</b> <code>GET /kv/{partition_key}</code> does an R quorum read (or cache lookup) and returns the latest committed version.</li>
+    <li><b>FR-3</b> <code>DELETE /kv/{partition_key}</code> atomically releases a cancelled or expired lease/hold and immediately refreshes any cached view.</li>
+    <li><b>FR-4</b> linearizable / quorum read-after-write and zero data loss across storage-node crashes at 240k requests per second.</li>
+  </ul>
+  <p>Its consistency model is <b>strict quorum</b> (R + W &gt; N) <b>plus atomic version compare-and-swap</b>, so concurrent writers never overwrite each other. That rules out Dynamo&rsquo;s &ldquo;accept anything, merge later&rdquo;. We solve it in chapters <a href="#key-value-store--ch17">17</a> and <a href="#key-value-store--ch18">18</a>.</p>
+
+  <h3>Out of scope</h3>
+  <ul>
+    <li>Range scans and secondary indexes (discussed as follow-ups in <a href="#key-value-store--ch16">chapter 16</a>).</li>
+    <li>Multi-key transactions across partitions.</li>
+    <li>Query languages, joins, full-text search.</li>
+    <li>Authentication and billing details (we mention rate limiting and the 429 error only).</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="key-value-store--ch4" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">04</div><div class="ch-label">Estimates</div><h2>Back-of-the-envelope numbers, worked</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Records, bytes per record, raw and replicated storage</li><li>Read and write QPS, node count, replication traffic</li><li>Bloom filter memory, compaction headroom, hot-key cache, bandwidth</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/key-value-store/#capacity-estimation">Read · HLD 8.3 Capacity Estimation</a></div>
+
+  <p>We do every estimate in round numbers. The goal is the right order of magnitude (10 nodes or 100 or 1,000?), not three decimal places.</p>
+  <div class="tbl"><table>
+    <tr><th>Metric</th><th>Value</th><th>How we got it</th></tr>
+    <tr><td>Total records (5 years)</td><td>100 billion</td><td>55M new keys/day &times; 365 &times; 5 = 100.4B</td></tr>
+    <tr><td>Bytes per record</td><td>600 B</td><td>key 64 + value 500 + metadata 36</td></tr>
+    <tr><td>Raw storage</td><td>60 TB</td><td>100B &times; 600 B = 60 &times; 10<sup>12</sup> B</td></tr>
+    <tr><td>With 3 replicas</td><td>180 TB</td><td>60 TB &times; 3</td></tr>
+    <tr><td>Disk to provision</td><td>360 TB</td><td>180 TB &times; 2 (compaction needs 50% free disk)</td></tr>
+    <tr><td>Peak reads</td><td>8M/s</td><td>80% of 10M ops/s</td></tr>
+    <tr><td>Peak writes</td><td>2M/s</td><td>20% of 10M ops/s</td></tr>
+    <tr><td>Nodes for throughput</td><td>100</td><td>10M &divide; 100K per node</td></tr>
+    <tr><td>Replica writes</td><td>6M/s</td><td>2M writes &times; 3 copies</td></tr>
+    <tr><td>Bloom filter RAM per node</td><td>~1.2 GB</td><td>10 bits &times; 1B keys = 10<sup>10</sup> bits = 1.25 GB</td></tr>
+    <tr><td>Hot-key cache (top 1%)</td><td>600 GB</td><td>1B keys &times; 600 B</td></tr>
+  </table></div>
+
+  <h3>Walking through the tricky lines</h3>
+  <ol class="steps">
+    <li><b>Read:write ratio is 4:1.</b> That is typical for session stores and product catalogs. Of 10M ops/s, 8M are reads and 2M are writes.</li>
+    <li><b>Why 2M writes/s but only 55M new keys/day?</b> 55M/day is only about 640 new keys per second (55,000,000 &divide; 86,400). The other ~2M writes/s are <i>updates</i> to keys that already exist (a cart changes many times). Records grow with new keys; load grows with all writes. Keep the two apart.</li>
+    <li><b>Node count.</b> We assume one node handles 100K ops/s. 10M &divide; 100K = 100 nodes. Per node that is 80K reads and 60K replica writes (6M &divide; 100), so the 100K budget is really ~140K replica operations. Real clusters add 30&ndash;50% headroom, so plan 130&ndash;150 nodes.</li>
+    <li><b>Disk per node.</b> 360 TB &divide; 100 nodes = 3.6 TB per node. That fits on a couple of NVMe drives.</li>
+    <li><b>Bloom filters.</b> A <b>Bloom filter</b> is a tiny bit array that answers &ldquo;is this key definitely not in this file?&rdquo; At 10 bits per key the false-positive rate is about 1%. If one node holds 1 billion keys: 10 &times; 10<sup>9</sup> bits &divide; 8 = 1.25 &times; 10<sup>9</sup> bytes, about 1.2 GB of RAM. (180 TB &divide; 600 B &divide; 100 nodes = 3B key copies per node in the full design, so budget ~3.7 GB at full size.)</li>
+    <li><b>Bandwidth.</b> Reads: 80K/s &times; 600 B = 48 MB/s per node. Replica writes: 60K/s &times; 600 B = 36 MB/s. Together about 84 MB/s, roughly 0.7 Gbit/s, comfortably under a 10 Gbit/s network card.</li>
+    <li><b>Hot-key cache.</b> If the hottest 1% of keys (1B) are cached: 1B &times; 600 B = 600 GB of RAM across the cluster, about 6 GB per node.</li>
+  </ol>
+  <div class="note tip"><span class="k">Interview tip</span><p>Say out loud which resource binds first. Here it is throughput (100 nodes) rather than storage (360 TB fits on ~100 nodes with 3.6 TB each). Both happen to land near 100 nodes, which is a sign the hardware is balanced.</p></div>
+</section>
+
+
+<section class="chapter" id="key-value-store--ch5" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">05</div><div class="ch-label">API</div><h2>API design</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The three endpoints with headers, bodies and errors</li><li>What the mysterious <code>context</code> field is for</li><li>Why an idempotency key is on the PUT</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/key-value-store/#api-design">Read · HLD 8.3 API Design</a></div>
+
+  <div class="term">
+    <p class="does"><span class="tag">PUT</span>Stores a value. The client says how many replicas must confirm (the consistency level) and passes back the version context it last read.</p>
+    <div class="code"><pre><code>PUT /v1/kv/cart:user42
+Consistency: QUORUM
+Idempotency-Key: 6f1c2a0e-8d1b-4c55-9a51-1f2b8f0c7e11
+
+{ "value": "eyJpdGVtcyI6WyJib29rIl19",
+  "context": "a85hYGBgzGDKBVIcR4M2cgczH7HNYMpkzGNlsP..." }
+
+201 Created
+{ "key": "cart:user42", "version": "v-1718", "timestamp": "2026-12-05T10:15:02Z" }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>Consistency: QUORUM</dt><dd>wait for a majority of the N replicas (2 of 3). Other levels: ONE, ALL.</dd>
+      <dt>Idempotency-Key</dt><dd>a unique id per logical request. If the client times out and retries, the server sees the same id and does not apply the write twice.</dd>
+      <dt>value</dt><dd>the opaque blob, base64-encoded so binary data survives JSON.</dd>
+      <dt>context</dt><dd>the vector clock (or dotted version vector) the client got from its last GET. It tells the coordinator which version this write replaces.</dd>
+      <dt>errors</dt><dd><code>503</code> not enough replicas answered; <code>429</code> rate limited.</dd>
+    </dl>
+    <p class="result"><b>So:</b> a PUT that omits <code>context</code> is treated as unrelated to anything before it, so it creates a new <b>sibling</b> instead of replacing the old value.</p>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">GET</span>Reads a value. If replicas hold versions written at the same time, all of them come back as siblings.</p>
+    <div class="code"><pre><code>GET /v1/kv/cart:user42
+Consistency: QUORUM
+
+200 OK
+{ "key": "cart:user42",
+  "value": "eyJpdGVtcyI6WyJib29rIl19",
+  "context": "a85hYGBgzGDKBVIcR4M2cgczH7HNYMpkzGNlsP...",
+  "siblings": [] }
+
+404 Not Found        (no such key, or it carries a tombstone)</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>context</dt><dd>keep this and send it with your next PUT or DELETE.</dd>
+      <dt>siblings</dt><dd>empty when there is one clear latest version; otherwise a list of concurrent values for the app to merge.</dd>
+    </dl>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">DELETE</span>Deletes a key by writing a tombstone with a context, so the delete is ordered against earlier writes.</p>
+    <div class="code"><pre><code>DELETE /v1/kv/cart:user42
+Consistency: QUORUM
+
+{ "context": "a85hYGBgzGDKBVIcR4M2cgczH7HNYMpkzGNlsP..." }
+
+204 No Content</code></pre><button class="copy" type="button">Copy</button></div>
+    <p class="result"><b>Why a tombstone and not a real delete?</b> If one replica missed the delete and we simply erased the key everywhere else, a later repair would see &ldquo;replica C has a value, others have nothing&rdquo; and copy the value back. The tombstone says &ldquo;nothing, on purpose, since version X&rdquo;. Chapter 12 shows what happens when tombstones are purged too early.</p>
+  </div>
+  <div class="note interview"><span class="k">Interview tip</span><p>Mention that the coordinator compares the incoming <code>context</code> with what replicas hold. Equal or newer means &ldquo;replace&rdquo;; concurrent means &ldquo;keep both as siblings&rdquo;. That one sentence shows you understand why the field exists.</p></div>
+</section>
+
+
+<section class="chapter" id="key-value-store--ch6" style="--hue:var(--c6)">
+  <div class="ch-head"><div class="ch-num">06</div><div class="ch-label">Data</div><h2>Data model</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What one row on one node looks like</li><li>The hint table used when a replica is down</li><li>Why the partition key is a hash, and why we use an LSM engine</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/key-value-store/#data-model">Read · HLD 8.3 Data Model</a></div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Schema</span>The per-node table in a Cassandra-like engine, plus the hint store for hinted handoff. Adapted from HLD Handbook, CC BY-SA 4.0.</p>
+    <div class="code"><pre><code>-- Per-node LSM storage
+-- Partition key: hash(key) decides where on the ring the row lives
+table kv_store (
+  key_hash     bigint,    -- Murmur3 token, 64-bit
+  key          blob,      -- original key bytes
+  value        blob,      -- opaque payload
+  vector_clock blob,      -- serialized vector clock / DVV
+  timestamp    bigint,    -- hybrid logical clock, for LWW fallback
+  tombstone    boolean,   -- soft-delete marker
+  PRIMARY KEY (key_hash)
+)
+
+-- Hint store (per node), for replicas that were down
+table hints (
+  target_node_id uuid,
+  hint_id        timeuuid,
+  key_hash       bigint,
+  mutation       blob,
+  created_at     timestamp,
+  PRIMARY KEY (target_node_id, hint_id)
+) WITH default_time_to_live = 10800;   -- 3 hours</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>key_hash</dt><dd>a 64-bit Murmur3 hash of the key. It is the position on the ring (chapter 8) and the row&rsquo;s primary key on disk.</dd>
+      <dt>key</dt><dd>kept as well, because two keys can (rarely) share a hash and because repair streams need the real key.</dd>
+      <dt>vector_clock</dt><dd>version history used to detect concurrent writes (chapter 10).</dd>
+      <dt>timestamp</dt><dd>a <b>hybrid logical clock</b> (wall time plus a counter that never goes backwards), used when a bucket chooses last-write-wins.</dd>
+      <dt>tombstone</dt><dd>true means &ldquo;deleted&rdquo;. Purged only after <code>gc_grace_seconds</code>.</dd>
+      <dt>hints table</dt><dd>grouped by the node the write was meant for, so replay can stream all hints for one node in order.</dd>
+      <dt>TTL 10800</dt><dd>10,800 seconds = 3 hours. Older hints are dropped; Merkle repair (chapter 12) handles longer outages.</dd>
+    </dl>
+  </div>
+
+  <h3>Why these choices</h3>
+  <ul>
+    <li><b>Why a hashed partition key?</b> Hashing spreads keys evenly, so no node gets all of &ldquo;today&rsquo;s&rdquo; keys. The price is that neighbouring keys end up on different nodes, so range scans become expensive (chapter 16).</li>
+    <li><b>Why no clustering column?</b> There is a single value per key. Cassandra allows extra sorted columns inside a partition; we do not need them for point lookups.</li>
+    <li><b>Why an LSM engine and not a B-tree?</b> Writes dominate replica traffic (6M/s). An LSM tree turns each write into one sequential log append plus one memory insert. A B-tree may have to rewrite a random page on disk. Chapter 11 explains the engine.</li>
+    <li><b>Why NoSQL and not a relational database?</b> We need no joins or multi-row transactions, and we need to add nodes without downtime. See <a href="#blocks-data">SQL vs NoSQL</a>.</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="key-value-store--ch7" style="--hue:var(--c7)">
+  <div class="ch-head"><div class="ch-num">07</div><div class="ch-label">Architecture</div><h2>The big picture and the life of a request</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The components: client SDK, coordinator, replicas, storage engine, gossip, repair</li><li>The write path, the read path and the failure path, step by step</li><li>A sequence diagram of one PUT and one GET</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/key-value-store/#high-level-architecture">Read · HLD 8.3 High-Level Architecture</a></div>
+
+  <p>There is no master server. Every node runs the same software and can do every job. That is called a <b>peer-to-peer</b> or <b>leaderless</b> design, and it means there is no single point of failure.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 390" role="img" aria-label="Client SDK hashes the key and sends it to any node acting as coordinator, which forwards to three replicas, each with an LSM engine; gossip connects all nodes; background repair runs hinted handoff, read repair and Merkle repair">
+      <defs><marker id="kv-a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="140" width="120" height="64" rx="10" class="d-box"/>
+      <text x="80" y="168" text-anchor="middle" class="d-tb">Client SDK</text>
+      <text x="80" y="188" text-anchor="middle" class="d-tm">hash(key)</text>
+      <line x1="140" y1="172" x2="176" y2="172" class="d-line" marker-end="url(#kv-a1)"/>
+      <rect x="180" y="130" width="140" height="84" rx="12" class="d-soft"/>
+      <text x="250" y="160" text-anchor="middle" class="d-tb">Any node</text>
+      <text x="250" y="180" text-anchor="middle" class="d-ts">coordinator role</text>
+      <text x="250" y="198" text-anchor="middle" class="d-ts">waits for W acks</text>
+      <line x1="320" y1="150" x2="378" y2="68" class="d-line" marker-end="url(#kv-a1)"/>
+      <line x1="320" y1="172" x2="378" y2="172" class="d-line" marker-end="url(#kv-a1)"/>
+      <line x1="320" y1="194" x2="378" y2="276" class="d-line" marker-end="url(#kv-a1)"/>
+      <text x="242" y="240" text-anchor="end" class="d-ts">forward to all N = 3</text>
+      <rect x="382" y="34" width="140" height="68" rx="10" class="d-box"/>
+      <text x="452" y="60" text-anchor="middle" class="d-tb">Replica 1</text>
+      <text x="452" y="82" text-anchor="middle" class="d-ts">LSM engine</text>
+      <rect x="382" y="138" width="140" height="68" rx="10" class="d-box"/>
+      <text x="452" y="164" text-anchor="middle" class="d-tb">Replica 2</text>
+      <text x="452" y="186" text-anchor="middle" class="d-ts">LSM engine</text>
+      <rect x="382" y="242" width="140" height="68" rx="10" class="d-box"/>
+      <text x="452" y="268" text-anchor="middle" class="d-tb">Replica 3</text>
+      <text x="452" y="290" text-anchor="middle" class="d-ts">LSM engine</text>
+      <rect x="548" y="34" width="118" height="276" rx="12" class="d-soft"/>
+      <text x="607" y="60" text-anchor="middle" class="d-th">BACKGROUND</text>
+      <text x="607" y="76" text-anchor="middle" class="d-th">REPAIR</text>
+      <text x="607" y="120" text-anchor="middle" class="d-t">Hinted</text>
+      <text x="607" y="138" text-anchor="middle" class="d-t">handoff</text>
+      <text x="607" y="186" text-anchor="middle" class="d-t">Read</text>
+      <text x="607" y="204" text-anchor="middle" class="d-t">repair</text>
+      <text x="607" y="252" text-anchor="middle" class="d-t">Merkle</text>
+      <text x="607" y="270" text-anchor="middle" class="d-t">repair</text>
+      <line x1="522" y1="68" x2="548" y2="68" class="d-line d-dash"/>
+      <line x1="522" y1="172" x2="548" y2="172" class="d-line d-dash"/>
+      <line x1="522" y1="276" x2="548" y2="276" class="d-line d-dash"/>
+      <rect x="180" y="334" width="342" height="40" rx="10" class="d-box"/>
+      <text x="351" y="359" text-anchor="middle" class="d-t">Gossip: membership + failure detection</text>
+      <line x1="250" y1="214" x2="250" y2="334" class="d-line d-dash"/>
+      <line x1="452" y1="310" x2="452" y2="334" class="d-line d-dash"/>
+    </svg>
+    <figcaption>Every node can coordinate any request. The SDK hashes the key to pick a coordinator close to the data; the coordinator forwards to the N = 3 replicas and answers after W of them confirm. Gossip keeps everyone&rsquo;s view of the cluster current; three repair layers fix replicas that drift.</figcaption>
+  </figure>
+
+  <h3>The parts</h3>
+  <ul>
+    <li><b>Client SDK.</b> A library inside the calling application. It knows the ring layout (learned from gossip), so it can hash the key and send the request straight to a node that holds a copy. That saves one network hop.</li>
+    <li><b>Coordinator.</b> Whichever node receives the request. It finds the N replicas for the key, sends them the request in parallel, and counts answers.</li>
+    <li><b>Replicas and the LSM engine.</b> Each replica stores its share on disk with a write-ahead log, an in-memory table and immutable sorted files (chapter 11).</li>
+    <li><b>Gossip.</b> Each node tells a few random peers what it knows about cluster membership and health (chapter 12).</li>
+    <li><b>Repair.</b> Hinted handoff, read repair and Merkle-tree anti-entropy (chapters 9 and 12).</li>
+  </ul>
+
+  <h3>Write path</h3>
+  <ol class="steps">
+    <li>The client hashes the key and picks a coordinator, preferably one of the key&rsquo;s own replicas.</li>
+    <li>The coordinator sends the write to all N = 3 replicas at the same time.</li>
+    <li>Each replica appends the change to its WAL on disk, inserts it into its memtable, and replies &ldquo;ack&rdquo;.</li>
+    <li>As soon as W acks have arrived (W = 2 for QUORUM), the coordinator tells the client &ldquo;success&rdquo;.</li>
+    <li>The slowest replica still receives the write; the coordinator simply does not wait for it.</li>
+  </ol>
+  <h3>Read path</h3>
+  <ol class="steps">
+    <li>The coordinator sends the read to the replicas and waits for R answers (R = 2 for QUORUM).</li>
+    <li>It compares the versions. If one dominates, that is the answer. If two are concurrent, it returns both as siblings.</li>
+    <li>If any replica answered with an older version, the coordinator sends that replica the newer one in the background. This is <b>read repair</b>.</li>
+  </ol>
+  <h3>Failure path</h3>
+  <ol class="steps">
+    <li>A replica in the key&rsquo;s list does not answer. The coordinator writes to the next live node clockwise instead, tagged as a <b>hint</b> for the missing node.</li>
+    <li>When the failed node comes back, the hint holder replays the write to it and deletes the hint.</li>
+    <li>Hints expire after 3 hours. If the outage was longer, scheduled Merkle-tree repair reconciles the replicas.</li>
+  </ol>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 430" role="img" aria-label="Sequence diagram: a PUT with W equals 2 is acknowledged after replicas A and B confirm; a GET with R equals 2 receives a new and a stale version, returns the new one, and repairs the stale replica">
+      <defs><marker id="kv-a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="16" width="100" height="34" rx="8" class="d-box"/><text x="70" y="38" text-anchor="middle" class="d-tb">Client</text>
+      <rect x="150" y="16" width="110" height="34" rx="8" class="d-soft"/><text x="205" y="38" text-anchor="middle" class="d-tb">Coordinator</text>
+      <rect x="290" y="16" width="100" height="34" rx="8" class="d-box"/><text x="340" y="38" text-anchor="middle" class="d-tb">Replica A</text>
+      <rect x="420" y="16" width="100" height="34" rx="8" class="d-box"/><text x="470" y="38" text-anchor="middle" class="d-tb">Replica B</text>
+      <rect x="550" y="16" width="100" height="34" rx="8" class="d-box"/><text x="600" y="38" text-anchor="middle" class="d-tb">Replica C</text>
+      <line x1="70" y1="50" x2="70" y2="420" class="d-line d-dash"/>
+      <line x1="205" y1="50" x2="205" y2="420" class="d-line d-dash"/>
+      <line x1="340" y1="50" x2="340" y2="420" class="d-line d-dash"/>
+      <line x1="470" y1="50" x2="470" y2="420" class="d-line d-dash"/>
+      <line x1="600" y1="50" x2="600" y2="420" class="d-line d-dash"/>
+      <text x="137" y="78" text-anchor="middle" class="d-ts">PUT k = v2, W = 2</text>
+      <line x1="70" y1="86" x2="203" y2="86" class="d-line" marker-end="url(#kv-a2)"/>
+      <text x="272" y="104" text-anchor="middle" class="d-ts">write to all 3</text>
+      <line x1="205" y1="112" x2="338" y2="112" class="d-line" marker-end="url(#kv-a2)"/>
+      <line x1="205" y1="126" x2="468" y2="126" class="d-line" marker-end="url(#kv-a2)"/>
+      <line x1="205" y1="140" x2="598" y2="140" class="d-line" marker-end="url(#kv-a2)"/>
+      <line x1="340" y1="166" x2="207" y2="166" class="d-hue" marker-end="url(#kv-a2)"/>
+      <text x="272" y="160" text-anchor="middle" class="d-ts">ack</text>
+      <line x1="470" y1="182" x2="207" y2="182" class="d-hue" marker-end="url(#kv-a2)"/>
+      <text x="410" y="176" text-anchor="middle" class="d-ts">ack</text>
+      <text x="137" y="200" text-anchor="middle" class="d-ts">201 (2 acks)</text>
+      <line x1="205" y1="208" x2="72" y2="208" class="d-good" marker-end="url(#kv-a2)"/>
+      <text x="535" y="222" text-anchor="middle" class="d-ts">late ack, ignored</text>
+      <line x1="600" y1="230" x2="207" y2="230" class="d-line d-dash" marker-end="url(#kv-a2)"/>
+      <rect x="20" y="246" width="640" height="24" rx="6" class="d-soft"/>
+      <text x="340" y="263" text-anchor="middle" class="d-th">LATER: READ WITH R = 2 (B lost v2 in a crash and still has v1)</text>
+      <text x="137" y="290" text-anchor="middle" class="d-ts">GET k, R = 2</text>
+      <line x1="70" y1="298" x2="203" y2="298" class="d-line" marker-end="url(#kv-a2)"/>
+      <line x1="205" y1="316" x2="338" y2="316" class="d-line" marker-end="url(#kv-a2)"/>
+      <line x1="205" y1="330" x2="468" y2="330" class="d-line" marker-end="url(#kv-a2)"/>
+      <text x="272" y="350" text-anchor="middle" class="d-ts">v2</text>
+      <line x1="340" y1="356" x2="207" y2="356" class="d-hue" marker-end="url(#kv-a2)"/>
+      <text x="410" y="366" text-anchor="middle" class="d-ts">v1 (stale)</text>
+      <line x1="470" y1="372" x2="207" y2="372" class="d-bad" marker-end="url(#kv-a2)"/>
+      <text x="137" y="384" text-anchor="middle" class="d-ts">v2</text>
+      <line x1="205" y1="390" x2="72" y2="390" class="d-good" marker-end="url(#kv-a2)"/>
+      <text x="400" y="406" text-anchor="middle" class="d-ts">read repair: send v2</text>
+      <line x1="205" y1="414" x2="468" y2="414" class="d-hue d-dash" marker-end="url(#kv-a2)"/>
+    </svg>
+    <figcaption>Top: the write succeeds as soon as two of three replicas confirm. Bottom: a quorum read sees one new and one stale copy, answers with the newer one, and fixes the stale replica in the background.</figcaption>
+  </figure>
+  <div class="note key"><span class="k">Key idea</span><p>Latency of a quorum operation equals the W-th (or R-th) fastest replica, not the slowest. With W = 2 of 3, one slow or dead replica does not slow the client down.</p></div>
+</section>
+
+
+<section class="chapter" id="key-value-store--ch8" style="--hue:var(--c8)">
+  <div class="ch-head"><div class="ch-num">08</div><div class="ch-label">Deep dive 1</div><h2>Consistent hashing and virtual nodes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The hash ring and how a key finds its node</li><li>The preference list: which N nodes hold a key</li><li>Why virtual nodes spread load, and why Cassandra cut them from 256 to 16</li><li>Jump consistent hash and ScyllaDB tablets, the alternatives</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/key-value-store/#deep-dive-1-consistent-hashing-and-virtual-nodes">Read · HLD 8.3 Deep dive 1</a></div>
+
+  <p>The problem: spread 100 billion keys over 100+ nodes so that adding or removing one node moves as little data as possible.</p>
+  <div class="story"><p>Picture a round clock face. Each node sticks a pin somewhere on the rim. To find where a key lives, you put the key on the rim too (by hashing it) and walk clockwise until you meet the first pin. If a new node adds a pin, only the keys between that pin and the one before it change owner. Everybody else stays put.</p></div>
+  <h3>The ring</h3>
+  <p>Keys and nodes are hashed into the same circular number space. Cassandra uses the 64-bit <b>Murmur3</b> hash, so positions (called <b>tokens</b>) run from &minus;2<sup>63</sup> to 2<sup>63</sup>. A key&rsquo;s <b>coordinator</b> (its first owner) is the first node clockwise from <code>hash(key)</code>. The next N &minus; 1 <i>distinct physical</i> nodes clockwise complete the <b>preference list</b>: the N nodes that store the key.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 400" role="img" aria-label="Hash ring with six virtual nodes from four physical nodes; key user_42 maps to node C and its preference list is C, A, D; key cart_9 maps to B and its list skips B's second virtual node">
+      <defs><marker id="kv-a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <circle cx="250" cy="200" r="145" class="d-line"/>
+      <circle cx="250" cy="55" r="9" class="d-fill"/><text x="250" y="36" text-anchor="middle" class="d-tm">A·v1  token 0</text>
+      <circle cx="352.5" cy="97.5" r="9" class="d-fill"/><text x="366" y="88" class="d-tm">B·v1  2^61</text>
+      <circle cx="395" cy="200" r="9" class="d-fill"/><text x="410" y="205" class="d-tm">C·v1  2^62</text>
+      <circle cx="384" cy="255.5" r="9" class="d-fill"/><text x="398" y="272" class="d-tm">A·v2  2^62+2^60</text>
+      <circle cx="250" cy="345" r="9" class="d-fill"/><text x="250" y="374" text-anchor="middle" class="d-tm">D·v1  2^63</text>
+      <circle cx="105" cy="200" r="9" class="d-fill"/><text x="90" y="205" text-anchor="end" class="d-tm">B·v2  3·2^62</text>
+      <circle cx="375.6" cy="127.5" r="6" class="d-box"/>
+      <text x="392" y="132" class="d-th">user_42 = 2^61+1</text>
+      <path d="M381,140 A145,145 0 0 1 393,184" class="d-hue" marker-end="url(#kv-a3)"/>
+      <circle cx="200.4" cy="336.3" r="6" class="d-box"/>
+      <text x="186" y="362" text-anchor="end" class="d-th">cart_9</text>
+      <path d="M186,330 A145,145 0 0 1 112,222" class="d-hue" marker-end="url(#kv-a3)"/>
+      <text x="250" y="196" text-anchor="middle" class="d-ts">walk clockwise</text>
+      <text x="250" y="214" text-anchor="middle" class="d-ts">to the first pin</text>
+      <rect x="466" y="300" width="206" height="90" rx="10" class="d-soft"/>
+      <text x="478" y="322" class="d-tb">Preference lists, N = 3</text>
+      <text x="478" y="344" class="d-t">user_42 → C, A, D</text>
+      <text x="478" y="364" class="d-t">cart_9 → B, A, C</text>
+      <text x="478" y="382" class="d-ts">(B·v1 skipped: B already chosen)</text>
+    </svg>
+    <figcaption>Four physical nodes (A&ndash;D) own six ring positions. <code>user_42</code> lands just past B&rsquo;s first vnode, so it belongs to C, then A (its second vnode), then D. <code>cart_9</code> lands on B&rsquo;s second vnode; walking on, it meets A, then B&rsquo;s first vnode, which is skipped because B is already in the list, then C. Positions are drawn roughly, not to scale.</figcaption>
+  </figure>
+
+  <h3>Virtual nodes</h3>
+  <p>If every physical node had only one pin, two problems appear. Pins land unevenly, so one node may own 30% of the ring and another 5%. And when a node dies, its whole range falls onto <i>one</i> neighbour. In a cluster of 8 nodes with one pin each, one death shifts 1/8 of all traffic onto a single successor, doubling its load.</p>
+  <p>The fix is <b>virtual nodes</b> (vnodes): each physical node claims many ring positions. Cassandra&rsquo;s default is 16 per node since version 4.0. Now the dead node&rsquo;s 16 small ranges are spread over the 7 survivors, each taking about 1/7 of the extra load instead of one node taking all of it.</p>
+  <ul>
+    <li><b>Rebalancing gets parallel.</b> A new node with 16 vnodes pulls 16 small data streams from up to 16 different nodes, so it bootstraps faster.</li>
+    <li><b>But repair gets heavier.</b> Every vnode range needs its own Merkle tree and streaming session. Cassandra&rsquo;s default went from 256 vnodes (before 4.0) to 16 (4.0+) to bound repair and streaming overhead.</li>
+    <li><b>ScyllaDB tablets.</b> ScyllaDB has moved away from vnodes in recent releases, replacing them with <b>tablets</b>: small per-table chunks that are scheduled and migrated independently.</li>
+  </ul>
+
+  <div class="term">
+    <p class="does"><span class="tag">Code</span>A tiny consistent-hash ring with virtual nodes and preference lists, in Python. Written for these notes.</p>
+    <div class="code"><pre><code>import bisect, hashlib
+
+def h(s: str) -&gt; int:                       # 64-bit position on the ring
+    return int.from_bytes(hashlib.md5(s.encode()).digest()[:8], "big")
+
+class Ring:
+    def __init__(self, nodes, vnodes=16):
+        self.points = sorted((h(f"{n}#{i}"), n) for n in nodes for i in range(vnodes))
+        self.tokens = [t for t, _ in self.points]
+
+    def preference_list(self, key: str, n: int = 3):
+        i = bisect.bisect_right(self.tokens, h(key))   # first pin clockwise
+        chosen = []
+        for step in range(len(self.points)):
+            node = self.points[(i + step) % len(self.points)][1]
+            if node not in chosen:                     # skip same physical node
+                chosen.append(node)
+                if len(chosen) == n:
+                    break
+        return chosen
+
+ring = Ring(["A", "B", "C", "D"])
+print(ring.preference_list("user_42"))     # e.g. ['C', 'A', 'D']</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>h()</dt><dd>turns any string into a 64-bit number. Real systems use Murmur3 because it is faster; MD5 keeps the example dependency-free.</dd>
+      <dt>f"{n}#{i}"</dt><dd>gives each physical node <code>vnodes</code> different names, so it gets that many pins.</dd>
+      <dt>bisect_right</dt><dd>binary search for the first pin at or after the key&rsquo;s position: O(log V) where V is the number of pins.</dd>
+      <dt>% len(self.points)</dt><dd>wraps around the end of the list, which is what makes it a ring.</dd>
+      <dt>if node not in chosen</dt><dd>the skip rule: a node&rsquo;s second vnode does not count as a second replica.</dd>
+    </dl>
+    <p class="result"><b>So:</b> adding node E with 16 pins takes over 16 small arcs; on average 1/5 of keys move (1/N with N = 5 after the join), and only onto E.</p>
+  </div>
+
+  <h3>Jump consistent hash</h3>
+  <p>Lamping and Veach (Google, 2014) published a function that maps a key to one of N buckets in O(ln N) time with zero memory: no ring, no table. When N grows to N + 1, only 1/(N + 1) of keys move. The catch: buckets must be numbered 0 to N &minus; 1, it cannot weight nodes differently, and it has no vnodes, so removing a node from the middle is awkward. That is why Dynamo descendants still use the ring.</p>
+  <div class="term">
+    <p class="does"><span class="tag">Code</span>Jump consistent hash, ported to Python from the algorithm in Lamping and Veach (2014).</p>
+    <div class="code"><pre><code>def jump_hash(key: int, num_buckets: int) -&gt; int:
+    b, j = -1, 0
+    while j &lt; num_buckets:
+        b = j
+        key = (key * 2862933555777941757 + 1) % (1 &lt;&lt; 64)
+        j = int((b + 1) * ((1 &lt;&lt; 31) / ((key &gt;&gt; 33) + 1)))
+    return b</code></pre><button class="copy" type="button">Copy</button></div>
+    <p class="result"><b>So:</b> each loop &ldquo;jumps&rdquo; forward to the next bucket count at which this key would move; the last bucket before passing <code>num_buckets</code> is the answer. Expected loop count is about ln N.</p>
+  </div>
+  <div class="note careful"><span class="k">Pitfall</span><p><b>Monotonic keys make hot partitions.</b> Hashing spreads <i>different</i> keys, but if all traffic is for the same key (a viral channel) or a key built from the current day, one vnode takes it all. Use a composite partition key with a high-cardinality prefix. Discord&rsquo;s hot channels (chapter 13) are the classic example.</p></div>
+</section>
+
+
+<section class="chapter" id="key-value-store--ch9" style="--hue:var(--c9)">
+  <div class="ch-head"><div class="ch-num">09</div><div class="ch-label">Deep dive 2</div><h2>Quorums: N, R and W</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why R + W &gt; N makes reads see the latest write</li><li>The menu of N/R/W settings and what each costs</li><li>Sloppy quorum and hinted handoff, and how they can lose acknowledged writes</li><li>Coordinator pseudocode</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/key-value-store/#deep-dive-2-quorum-replication-and-conflict-resolution">Read · HLD 8.3 Deep dive 2</a></div>
+
+  <div class="story"><p>Three friends keep the same shopping list. When you add milk, you tell at least two of them. When you later want the list, you ask any two. Because two plus two is more than three, at least one friend you ask was also one you told. That friend knows about the milk.</p></div>
+  <p>That is the whole quorum rule. With <b>N = 3, W = 2, R = 2</b>: R + W = 4 &gt; 3, so every read set overlaps every write set in at least one replica. The read is guaranteed to see the most recent committed value <i>for that key</i>. With <b>R = 1, W = 1</b>: 1 + 1 = 2 &lt; 3, and a read can go to a replica the write never reached.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 260" role="img" aria-label="Left: with R 2 and W 2 out of 3, the write set A,B and the read set B,C overlap at B. Right: with R 1 and W 1, the write set A and read set C do not overlap">
+      <text x="175" y="34" text-anchor="middle" class="d-tb">N = 3, W = 2, R = 2</text>
+      <text x="175" y="54" text-anchor="middle" class="d-ts">4 &gt; 3: overlap guaranteed</text>
+      <rect x="40" y="84" width="180" height="92" rx="14" class="d-hue"/>
+      <rect x="130" y="96" width="180" height="68" rx="14" class="d-good d-dash"/>
+      <circle cx="85" cy="130" r="26" class="d-box"/><text x="85" y="135" text-anchor="middle" class="d-tb">A</text>
+      <circle cx="175" cy="130" r="26" class="d-soft"/><text x="175" y="135" text-anchor="middle" class="d-tb">B</text>
+      <circle cx="265" cy="130" r="26" class="d-box"/><text x="265" y="135" text-anchor="middle" class="d-tb">C</text>
+      <text x="175" y="206" text-anchor="middle" class="d-t">B got the write and is asked</text>
+      <text x="175" y="226" text-anchor="middle" class="d-t">by the read, so the read sees it</text>
+      <text x="510" y="34" text-anchor="middle" class="d-tb">N = 3, W = 1, R = 1</text>
+      <text x="510" y="54" text-anchor="middle" class="d-ts">2 &lt; 3: no guarantee</text>
+      <rect x="378" y="96" width="74" height="68" rx="14" class="d-hue"/>
+      <rect x="568" y="96" width="74" height="68" rx="14" class="d-bad d-dash"/>
+      <circle cx="415" cy="130" r="26" class="d-box"/><text x="415" y="135" text-anchor="middle" class="d-tb">A</text>
+      <circle cx="510" cy="130" r="26" class="d-box"/><text x="510" y="135" text-anchor="middle" class="d-tb">B</text>
+      <circle cx="605" cy="130" r="26" class="d-box"/><text x="605" y="135" text-anchor="middle" class="d-tb">C</text>
+      <text x="510" y="206" text-anchor="middle" class="d-t">write went to A, read asked C:</text>
+      <text x="510" y="226" text-anchor="middle" class="d-t">stale value returned</text>
+      <line x1="40" y1="248" x2="70" y2="248" class="d-hue"/><text x="76" y="252" class="d-ts">write set (W)</text>
+      <line x1="190" y1="248" x2="220" y2="248" class="d-good d-dash"/><text x="226" y="252" class="d-ts">read set (R)</text>
+    </svg>
+    <figcaption>The overlap is pure counting: if R + W &gt; N, the two sets cannot avoid sharing a replica.</figcaption>
+  </figure>
+
+  <h3>The menu of settings (N = 3)</h3>
+  <div class="tbl"><table>
+    <tr><th>R</th><th>W</th><th>R + W &gt; N?</th><th>Good for</th><th>Cost</th></tr>
+    <tr><td>2</td><td>2</td><td>yes (4)</td><td>Balanced default (QUORUM)</td><td>Each op waits for the 2nd fastest replica</td></tr>
+    <tr><td>1</td><td>3</td><td>yes (4)</td><td>Read-heavy, rarely written data</td><td>A write fails if any replica is down</td></tr>
+    <tr><td>3</td><td>1</td><td>yes (4)</td><td>Write-heavy logging</td><td>A read fails if any replica is down</td></tr>
+    <tr><td>1</td><td>1</td><td>no (2)</td><td>Caches, metrics where staleness is fine</td><td>No consistency guarantee at all</td></tr>
+  </table></div>
+  <p>What R + W &gt; N does <b>not</b> give you: ordering across different keys, transactions, or read-your-writes across sessions. It is a per-key overlap guarantee only. And it assumes the write actually landed on the <i>intended</i> replicas, which brings us to sloppy quorums.</p>
+
+  <h3>Sloppy quorum and hinted handoff</h3>
+  <p>Dynamo wants writes to succeed even when replicas are unreachable. So when a node in the preference list is down, the coordinator writes to the next healthy node on the ring instead and still counts it toward W. That is a <b>sloppy quorum</b>. The stand-in node keeps the data as a <b>hint</b> (&ldquo;this belongs to node D&rdquo;) and hands it over when D returns: <b>hinted handoff</b>.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 690 400" role="img" aria-label="Sequence: coordinator writes to A and B, D times out, a hint for D is stored on E, the client gets OK after two acks; hours later D recovers and E replays the hint">
+      <defs><marker id="kv-a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="15" y="16" width="90" height="34" rx="8" class="d-box"/><text x="60" y="38" text-anchor="middle" class="d-tb">Client</text>
+      <rect x="125" y="16" width="110" height="34" rx="8" class="d-soft"/><text x="180" y="38" text-anchor="middle" class="d-tb">Coordinator</text>
+      <rect x="255" y="16" width="90" height="34" rx="8" class="d-box"/><text x="300" y="38" text-anchor="middle" class="d-tb">Node A</text>
+      <rect x="365" y="16" width="90" height="34" rx="8" class="d-box"/><text x="410" y="38" text-anchor="middle" class="d-tb">Node B</text>
+      <rect x="475" y="16" width="90" height="34" rx="8" class="d-box"/><text x="520" y="38" text-anchor="middle" class="d-tb">Node D</text>
+      <rect x="585" y="16" width="95" height="34" rx="8" class="d-box"/><text x="632" y="38" text-anchor="middle" class="d-tb">Node E</text>
+      <line x1="60" y1="50" x2="60" y2="350" class="d-line d-dash"/>
+      <line x1="180" y1="50" x2="180" y2="350" class="d-line d-dash"/>
+      <line x1="300" y1="50" x2="300" y2="350" class="d-line d-dash"/>
+      <line x1="410" y1="50" x2="410" y2="350" class="d-line d-dash"/>
+      <line x1="520" y1="50" x2="520" y2="350" class="d-line d-dash"/>
+      <line x1="632" y1="50" x2="632" y2="350" class="d-line d-dash"/>
+      <text x="120" y="76" text-anchor="middle" class="d-ts">PUT foo=bar, W=2</text>
+      <line x1="60" y1="84" x2="178" y2="84" class="d-line" marker-end="url(#kv-a4)"/>
+      <line x1="180" y1="106" x2="298" y2="106" class="d-line" marker-end="url(#kv-a4)"/>
+      <line x1="180" y1="120" x2="408" y2="120" class="d-line" marker-end="url(#kv-a4)"/>
+      <line x1="180" y1="134" x2="508" y2="134" class="d-bad d-dash"/>
+      <text x="520" y="139" text-anchor="middle" class="d-tb">✕</text>
+      <text x="355" y="152" text-anchor="middle" class="d-ts">D timed out</text>
+      <line x1="180" y1="172" x2="630" y2="172" class="d-hue" marker-end="url(#kv-a4)"/>
+      <text x="568" y="166" text-anchor="middle" class="d-ts">store hint for D</text>
+      <line x1="300" y1="196" x2="182" y2="196" class="d-hue" marker-end="url(#kv-a4)"/>
+      <text x="240" y="190" text-anchor="middle" class="d-ts">ack</text>
+      <line x1="410" y1="212" x2="182" y2="212" class="d-hue" marker-end="url(#kv-a4)"/>
+      <text x="350" y="228" text-anchor="middle" class="d-ts">ack</text>
+      <text x="120" y="236" text-anchor="middle" class="d-ts">200 OK (W met)</text>
+      <line x1="180" y1="244" x2="62" y2="244" class="d-good" marker-end="url(#kv-a4)"/>
+      <rect x="470" y="258" width="210" height="24" rx="6" class="d-soft"/>
+      <text x="575" y="275" text-anchor="middle" class="d-th">HOURS LATER: D RECOVERS</text>
+      <text x="576" y="300" text-anchor="middle" class="d-ts">replay foo=bar</text>
+      <line x1="632" y1="308" x2="522" y2="308" class="d-hue" marker-end="url(#kv-a4)"/>
+      <text x="576" y="326" text-anchor="middle" class="d-ts">ack, hint deleted</text>
+      <line x1="520" y1="334" x2="630" y2="334" class="d-good" marker-end="url(#kv-a4)"/>
+      <text x="345" y="380" text-anchor="middle" class="d-t">Hints expire after 3 hours; longer outages are fixed by Merkle repair.</text>
+    </svg>
+    <figcaption>Hinted handoff covers short outages. Here the two real replicas A and B acked, so the write is safe; E only holds a hint for D.</figcaption>
+  </figure>
+  <div class="note careful"><span class="k">Pitfall: false durability</span><p>Suppose both A and B were also down and the coordinator stored the write on two fallback nodes. W = 2 is &ldquo;satisfied&rdquo;, the client hears OK, yet the value lives on <i>zero</i> of its real replicas. If those fallback nodes die before replay, the write is gone. Jepsen testing showed Riak with sloppy quorum lost 91% of acknowledged writes during a partition. The cure is a <b>strict quorum</b>: count only primary replicas (often written PR + PW &gt; N, &ldquo;primary reads&rdquo; and &ldquo;primary writes&rdquo;). You lose some write availability in return.</p></div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Pseudocode</span>What a coordinator does for PUT and GET. Written for these notes.</p>
+    <div class="code"><pre><code>def put(key, value, ctx, W, strict=False):
+    replicas = ring.preference_list(key, N)
+    targets  = [r if alive(r) or strict else next_healthy_fallback(r) for r in replicas]
+    version  = vclock_increment(ctx, my_node_id)       # chapter 10
+    acks = send_parallel(targets, ("write", key, value, version), wait_for=W, timeout_ms=50)
+    if len(acks) &lt; W:
+        return 503                                     # not enough replicas
+    return 201, version
+
+def get(key, R):
+    replicas = ring.preference_list(key, N)
+    replies  = send_parallel(replicas, ("read", key), wait_for=R, timeout_ms=50)
+    if len(replies) &lt; R:
+        return 503
+    latest = reconcile(replies)          # newest version, or siblings if concurrent
+    for r in replies:
+        if r.version older_than latest:
+            async_send(r.node, ("write", key, latest))   # read repair
+    return 200, latest</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>strict</dt><dd>when true, a down primary is <i>not</i> replaced by a fallback, so the write may fail with 503 instead of being falsely durable.</dd>
+      <dt>wait_for=W</dt><dd>return as soon as W replies arrive; the others finish in the background.</dd>
+      <dt>reconcile</dt><dd>compares versions (vector clocks or timestamps) and picks the winner, or keeps all concurrent values.</dd>
+      <dt>async_send(... read repair)</dt><dd>fixes stale replicas on every quorum read, for free, off the client&rsquo;s critical path.</dd>
+    </dl>
+  </div>
+  <div class="note careful"><span class="k">Pitfall</span><p><b>R = 1, W = 1 with N = 3</b> is popular because it is fastest, but R + W = 2 &lt; 3 gives no consistency guarantee. Enforce R + W &gt; N in configuration for any data that must not be stale.</p></div>
+</section>
+
+
+<section class="chapter" id="key-value-store--ch10" style="--hue:var(--c10)">
+  <div class="ch-head"><div class="ch-num">10</div><div class="ch-label">Deep dive 3</div><h2>Conflicts: vector clocks vs last-write-wins</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>How two writes can be &ldquo;concurrent&rdquo;, and why that is normal in a leaderless store</li><li>Vector clocks: a worked example with siblings and a merge</li><li>Last-write-wins and the Jepsen numbers that show its danger</li><li>Dotted version vectors and CRDTs</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/key-value-store/#deep-dive-2-quorum-replication-and-conflict-resolution">Read · HLD 8.3 Vector clocks vs LWW</a></div>
+
+  <p>Because any replica accepts writes, two clients can update the same key at the same moment through different coordinators, or during a network split. Neither write &ldquo;knew about&rdquo; the other. The store has two ways to handle this: keep both and let the application decide (<b>vector clocks</b>), or pick one by timestamp and throw the other away (<b>last-write-wins</b>, LWW).</p>
+  <div class="story"><p>Two people edit the same paper shopping list from home and from the office, each starting from this morning&rsquo;s copy. Home adds eggs; office crosses out bread. When the copies meet, you cannot just keep &ldquo;the later one&rdquo;; you would lose either the eggs or the crossing-out. You need to see that both edits started from the same morning copy, and merge them.</p></div>
+
+  <h3>Vector clocks, worked</h3>
+  <p>A <b>vector clock</b> is a list of (node, counter) pairs. A coordinator that writes a key bumps its own counter. Version X <b>descends from</b> version Y if every counter in X is &ge; the matching counter in Y. If neither descends from the other, they are <b>concurrent</b>, and both are kept as <b>siblings</b>.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 300" role="img" aria-label="Vector clock history: v1 X1, v2 X2, then two concurrent versions X2 Y1 and X2 Z1, merged by the client into X3 Y1 Z1">
+      <defs><marker id="kv-a5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="15" y="120" width="105" height="60" rx="10" class="d-box"/>
+      <text x="67" y="145" text-anchor="middle" class="d-tb">v1 [book]</text><text x="67" y="166" text-anchor="middle" class="d-tm">{X:1}</text>
+      <line x1="120" y1="150" x2="152" y2="150" class="d-line" marker-end="url(#kv-a5)"/>
+      <rect x="155" y="120" width="115" height="60" rx="10" class="d-box"/>
+      <text x="212" y="145" text-anchor="middle" class="d-tb">v2 [book,pen]</text><text x="212" y="166" text-anchor="middle" class="d-tm">{X:2}</text>
+      <line x1="270" y1="140" x2="322" y2="80" class="d-line" marker-end="url(#kv-a5)"/>
+      <line x1="270" y1="160" x2="322" y2="220" class="d-line" marker-end="url(#kv-a5)"/>
+      <text x="280" y="98" text-anchor="end" class="d-ts">tab 1 via Y</text>
+      <text x="280" y="214" text-anchor="end" class="d-ts">tab 2 via Z</text>
+      <rect x="325" y="45" width="150" height="62" rx="10" class="d-soft"/>
+      <text x="400" y="70" text-anchor="middle" class="d-tb">v3 [book,pen,ink]</text><text x="400" y="92" text-anchor="middle" class="d-tm">{X:2, Y:1}</text>
+      <rect x="325" y="193" width="150" height="62" rx="10" class="d-soft"/>
+      <text x="400" y="218" text-anchor="middle" class="d-tb">v4 [book]</text><text x="400" y="240" text-anchor="middle" class="d-tm">{X:2, Z:1}</text>
+      <text x="400" y="155" text-anchor="middle" class="d-th">CONCURRENT → SIBLINGS</text>
+      <line x1="475" y1="76" x2="518" y2="135" class="d-line" marker-end="url(#kv-a5)"/>
+      <line x1="475" y1="224" x2="518" y2="165" class="d-line" marker-end="url(#kv-a5)"/>
+      <rect x="520" y="118" width="150" height="64" rx="10" class="d-box"/>
+      <text x="595" y="143" text-anchor="middle" class="d-tb">v5 [book,ink]</text><text x="595" y="165" text-anchor="middle" class="d-tm">{X:3, Y:1, Z:1}</text>
+      <text x="595" y="210" text-anchor="middle" class="d-ts">client merges both,</text>
+      <text x="595" y="228" text-anchor="middle" class="d-ts">writes via X</text>
+    </svg>
+    <figcaption>Tab 1 added ink; tab 2 removed pen. Neither clock {X:2,Y:1} nor {X:2,Z:1} is &ge; the other in every slot, so both survive. The next reader gets two siblings, merges them (keep ink, drop pen) and writes v5, whose clock dominates both.</figcaption>
+  </figure>
+  <div class="term">
+    <p class="does"><span class="tag">Code</span>Comparing two vector clocks. Written for these notes.</p>
+    <div class="code"><pre><code>def compare(a: dict, b: dict) -&gt; str:
+    nodes = a.keys() | b.keys()
+    a_ge = all(a.get(n, 0) &gt;= b.get(n, 0) for n in nodes)
+    b_ge = all(b.get(n, 0) &gt;= a.get(n, 0) for n in nodes)
+    if a_ge and b_ge: return "equal"
+    if a_ge:          return "a descends from b"     # keep a, drop b
+    if b_ge:          return "b descends from a"     # keep b, drop a
+    return "concurrent"                              # keep both as siblings
+
+compare({"X": 2, "Y": 1}, {"X": 2, "Z": 1})   # 'concurrent'
+compare({"X": 3, "Y": 1, "Z": 1}, {"X": 2, "Y": 1})   # 'a descends from b'</code></pre><button class="copy" type="button">Copy</button></div>
+    <p class="result"><b>So:</b> the store never has to guess. It knows exactly when two versions are truly concurrent, and only then asks the application to merge.</p>
+  </div>
+
+  <h3>Last-write-wins and why it loses data</h3>
+  <p><b>Last-write-wins</b> attaches a wall-clock timestamp to each write; the highest timestamp wins and the rest are silently discarded. It is simple and never shows siblings. But clocks on different machines disagree (<b>clock skew</b>). If node 1&rsquo;s clock runs 50 ms fast, a write it accepts at real time 10:00:00.000 gets stamp 10:00:00.050. A later write through node 2 at real time 10:00:00.020 gets stamp 10:00:00.020 and <i>loses</i>, even though it happened afterwards.</p>
+  <div class="tbl"><table>
+    <tr><th>Jepsen test (Kyle Kingsbury, 2013)</th><th>Setup</th><th>Acknowledged writes lost</th></tr>
+    <tr><td>Cassandra, QUORUM, LWW</td><td>Network partition</td><td>28%</td></tr>
+    <tr><td>Riak, LWW</td><td>Healthy, fully connected cluster, concurrent writers only</td><td>71.7%</td></tr>
+    <tr><td>Riak, sloppy quorum + LWW</td><td>Network partition</td><td>~91%</td></tr>
+  </table></div>
+  <p>The two numbers test different things. The Cassandra figure isolates behaviour under partition. The Riak 71.7% shows that LWW is unsafe for plain concurrent writes <i>even with no failures at all</i>, because concurrent writes race on wall-clock timestamps.</p>
+  <p>LWW is fine where data is <b>immutable</b> (written once, never updated), append-only logs, and caches. It is not safe for mutable data you care about.</p>
+
+  <h3>Better tools</h3>
+  <ul>
+    <li><b>Dotted version vectors (DVVs)</b> tag each stored value with the exact (replica id, counter) &ldquo;dot&rdquo; that created it. This stops <b>sibling explosion</b>, where pre-2.0 Riak piled up ever more siblings because the clock could not tell which sibling a write had already seen.</li>
+    <li><b>CRDTs</b> (conflict-free replicated data types) are data types whose merge is automatic and always correct: counters, sets, maps. They are always writable with no app-side merge, but you are limited to those types.</li>
+    <li><b>Hybrid logical clocks</b> (in our schema&rsquo;s <code>timestamp</code> column) make LWW safer by never letting a node&rsquo;s clock go backwards, but they do not detect true concurrency.</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="key-value-store--ch11" style="--hue:var(--c11)">
+  <div class="ch-head"><div class="ch-num">11</div><div class="ch-label">Deep dive 4</div><h2>The LSM storage engine and compaction</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What happens on one replica&rsquo;s disk when a write arrives</li><li>How a read finds a key among many files, and how Bloom filters skip files</li><li>Compaction strategies STCS, LCS and TWCS, with worked amplification numbers</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/key-value-store/#deep-dive-3-lsm-storage-engine-and-merkle-tree-anti-entropy">Read · HLD 8.3 Deep dive 3</a></div>
+
+  <div class="story"><p>A busy restaurant waiter does not walk to the filing cabinet after every order. He jots each order on a notepad in sequence (fast, in order), keeps a sorted list of open tables in his head, and at the end of the shift files the sorted sheets into the cabinet. Every few days somebody merges the old sheets so the cabinet does not overflow. That is an LSM tree.</p></div>
+  <p>A <b>log-structured merge tree</b> (LSM tree, O&rsquo;Neil et al., 1996) is the storage engine under Cassandra, ScyllaDB, RocksDB, DynamoDB&rsquo;s storage nodes and many more.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 330" role="img" aria-label="LSM engine: a PUT appends to the WAL on disk and inserts into the memtable in RAM; the memtable flushes to SSTables; compaction merges SSTables; a GET checks the memtable, then Bloom filters, then reads only SSTables that may contain the key">
+      <defs><marker id="kv-a6" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="28" width="660" height="118" rx="12" class="d-box"/>
+      <text x="22" y="46" class="d-th">RAM (fast, lost on crash)</text>
+      <rect x="10" y="160" width="660" height="160" rx="12" class="d-box"/>
+      <text x="540" y="182" class="d-th">DISK (durable)</text>
+      <rect x="20" y="70" width="90" height="50" rx="10" class="d-soft"/><text x="65" y="100" text-anchor="middle" class="d-tb">PUT(k,v)</text>
+      <rect x="170" y="70" width="150" height="50" rx="10" class="d-soft"/><text x="245" y="92" text-anchor="middle" class="d-tb">Memtable</text><text x="245" y="110" text-anchor="middle" class="d-ts">sorted, in memory</text>
+      <line x1="110" y1="95" x2="168" y2="95" class="d-line" marker-end="url(#kv-a6)"/>
+      <text x="140" y="88" text-anchor="middle" class="d-ts">b</text>
+      <rect x="20" y="200" width="160" height="44" rx="10" class="d-soft"/><text x="100" y="227" text-anchor="middle" class="d-t">WAL (append only)</text>
+      <line x1="65" y1="120" x2="65" y2="198" class="d-line" marker-end="url(#kv-a6)"/>
+      <text x="72" y="160" class="d-ts">a · append first</text>
+      <rect x="215" y="200" width="150" height="44" rx="10" class="d-box"/><text x="290" y="227" text-anchor="middle" class="d-t">SSTables L0</text>
+      <line x1="260" y1="120" x2="260" y2="198" class="d-line" marker-end="url(#kv-a6)"/>
+      <text x="200" y="192" text-anchor="end" class="d-ts">flush when full</text>
+      <rect x="430" y="264" width="170" height="44" rx="10" class="d-box"/><text x="515" y="291" text-anchor="middle" class="d-t">Merged SSTable (L1)</text>
+      <line x1="365" y1="232" x2="428" y2="276" class="d-line" marker-end="url(#kv-a6)"/>
+      <text x="440" y="254" class="d-ts">compaction: STCS / LCS / TWCS</text>
+      <rect x="360" y="70" width="130" height="50" rx="10" class="d-box"/><text x="425" y="92" text-anchor="middle" class="d-tb">Bloom filters</text><text x="425" y="110" text-anchor="middle" class="d-ts">one per SSTable</text>
+      <rect x="560" y="70" width="100" height="50" rx="10" class="d-soft"/><text x="610" y="100" text-anchor="middle" class="d-tb">GET(k)</text>
+      <polyline points="610,70 610,56 245,56 245,68" class="d-hue" marker-end="url(#kv-a6)"/>
+      <text x="470" y="51" text-anchor="middle" class="d-ts">1 · memtable first</text>
+      <line x1="560" y1="95" x2="492" y2="95" class="d-hue" marker-end="url(#kv-a6)"/>
+      <text x="526" y="88" text-anchor="middle" class="d-ts">2 · ask</text>
+      <line x1="410" y1="120" x2="335" y2="198" class="d-hue" marker-end="url(#kv-a6)"/>
+      <text x="410" y="168" class="d-ts">3 · read file only if &ldquo;maybe&rdquo;</text>
+    </svg>
+    <figcaption>Writes are sequential: (a) one log append, (b) one memory insert. Reads check the memtable, then ask each SSTable&rsquo;s Bloom filter, and only open files that might hold the key. Compaction merges files in the background to keep their number low.</figcaption>
+  </figure>
+
+  <h3>Write path</h3>
+  <ol class="steps">
+    <li>Append the change to the <b>commit log</b> (the WAL). If the machine crashes, replaying this log rebuilds what was in memory.</li>
+    <li>Insert into the <b>memtable</b>, a sorted in-memory structure.</li>
+    <li>When the memtable is full (tens to hundreds of MB), write it out as an immutable, sorted file: an <b>SSTable</b> (sorted string table). Then the matching part of the WAL can be thrown away.</li>
+  </ol>
+  <p>Both disk operations are <b>sequential</b> appends. A B-tree, by contrast, updates data in place and may dirty any page of the index, which means random disk writes. That is why LSM engines are chosen for write-heavy stores.</p>
+
+  <h3>Read path</h3>
+  <p>A key may have been written many times, so it can appear in the memtable and several SSTables. The read checks the memtable, then SSTables from newest to oldest, and stops at the first hit. <b>Read amplification</b> (files touched per read) grows with the number of SSTables. Two tools keep it low: Bloom filters and compaction.</p>
+  <p>A <b>Bloom filter</b> answers &ldquo;definitely not here&rdquo; or &ldquo;maybe here&rdquo;. At 10 bits per key the &ldquo;maybe&rdquo; is wrong about 1% of the time. Worked: a key lives in 1 of 20 SSTables. Without filters a read may touch up to 20 files. With filters it opens the 1 real file plus about 19 &times; 1% = 0.19 false hits, so about 1.2 file reads.</p>
+  <div class="term">
+    <p class="does"><span class="tag">Pseudocode</span>An LSM point lookup. Written for these notes.</p>
+    <div class="code"><pre><code>def lsm_get(key):
+    if key in memtable:
+        return memtable[key]                    # may be a tombstone
+    for sst in sstables_newest_first:
+        if not sst.bloom.might_contain(key):    # "definitely not": skip, no disk I/O
+            continue
+        row = sst.index_lookup(key)             # binary search, then one block read
+        if row is not None:
+            return row                          # newest version wins
+    return NOT_FOUND</code></pre><button class="copy" type="button">Copy</button></div>
+    <p class="result"><b>So:</b> a tombstone found early stops the search, which is how a delete hides older values still sitting in older SSTables until compaction removes them.</p>
+  </div>
+
+  <h3>Compaction strategies</h3>
+  <p><b>Compaction</b> merges several SSTables into one, keeping only the newest version of each key and dropping expired tombstones. Three strategies trade three kinds of &ldquo;amplification&rdquo;: extra bytes written (<b>write amplification</b>), extra files read (<b>read amplification</b>) and extra disk space (<b>space amplification</b>).</p>
+  <div class="tbl"><table>
+    <tr><th>Strategy</th><th>How it works</th><th>Good at</th><th>Bad at</th><th>Use for</th></tr>
+    <tr><td><b>STCS</b> size-tiered</td><td>Merge 4 SSTables of similar size into one bigger one</td><td>Low write amplification</td><td>Needs ~50% free disk during big merges; high space amplification</td><td>Write-heavy append workloads</td></tr>
+    <tr><td><b>LCS</b> leveled</td><td>Levels each 10&times; bigger than the last; each level has non-overlapping files</td><td>Bounded read amplification (about one file per level)</td><td>~10&times; write amplification</td><td>Read-heavy OLTP</td></tr>
+    <tr><td><b>TWCS</b> time-window</td><td>Group SSTables by time window; never re-merge old windows</td><td>No major re-compaction; whole windows expire at once</td><td>Only for time-ordered data with TTLs</td><td>Metrics, logs, TTL data</td></tr>
+  </table></div>
+  <ul>
+    <li><b>Worked, LCS:</b> writing 100 GB of new data causes roughly 10 &times; 100 GB = 1 TB of disk writes over time as data moves down the levels. Budget SSD endurance for that.</li>
+    <li><b>Worked, STCS:</b> a node with a 3.6 TB disk should hold at most about 1.8 TB of live data, because merging the largest tier can temporarily need as much free space as the data being merged. This is the &ldquo;provision 2&times; raw storage&rdquo; line in chapter 4.</li>
+  </ul>
+  <div class="note careful"><span class="k">Pitfall: compaction storms</span><p>If data arrives faster than compaction can merge it, the SSTable count balloons, reads touch more files, latency climbs, and STCS may run out of the free disk it needs. In the worst case the node evicts itself. Provision 2&times; raw storage and alert on <i>pending compactions</i>.</p></div>
+</section>
+
+
+<section class="chapter" id="key-value-store--ch12" style="--hue:var(--c12)">
+  <div class="ch-head"><div class="ch-num">12</div><div class="ch-label">Deep dive 5</div><h2>Failure detection, gossip and the three repair layers</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>How nodes learn who is alive: gossip and the phi-accrual detector, with the 18.4-second number derived</li><li>Hinted handoff, read repair and Merkle-tree anti-entropy, and why you need all three</li><li>Tombstones, <code>gc_grace_seconds</code> and &ldquo;zombie&rdquo; data</li><li>The real Cassandra settings behind these numbers</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/key-value-store/#deep-dive-3-lsm-storage-engine-and-merkle-tree-anti-entropy">Read · HLD 8.3 Merkle anti-entropy</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/key-value-store/#flashcards">Read · HLD 8.3 Flashcards (phi accrual)</a></div>
+
+  <h3>Gossip: spreading membership like a rumour</h3>
+  <p>With no master, how does each node know which others are alive and which token ranges they own? Every second each node picks one to three random peers and swaps its view: &ldquo;here is every node I know, its heartbeat counter and its status&rdquo;. Fresher entries win. News spreads like a rumour in an office: after one round 2 nodes know, then about 4, 8, 16&hellip; A standard estimate for rumour spreading is about log<sub>2</sub>N + ln N rounds, so for 100 nodes about 7 + 4.6 &asymp; 12 rounds, roughly 12 seconds at one round per second (an estimate, not a measured figure).</p>
+
+  <h3>Phi-accrual failure detection</h3>
+  <p>A fixed timeout (&ldquo;dead after 5 seconds of silence&rdquo;) flaps on a busy network: nodes are declared dead and alive again repeatedly. The <b>phi-accrual failure detector</b> (Hayashibara et al., 2004) instead outputs a continuous suspicion level &phi; based on how heartbeats have actually been arriving:</p>
+  <p>&phi; = &minus;log<sub>10</sub>( probability that a heartbeat would arrive even later than the silence we have seen so far )</p>
+  <p>&phi; = 1 means a 10% chance we are wrong to suspect the node; &phi; = 2 means 1%; &phi; = 8 means 1 in 100 million. Cassandra&rsquo;s threshold <code>phi_convict_threshold</code> defaults to 8.</p>
+  <p><b>Where does &ldquo;phi 8 &asymp; 18.4 seconds&rdquo; come from?</b> Cassandra models heartbeat gaps as exponential with the observed mean. With gossip every 1 second, the chance a heartbeat is still missing after t seconds is e<sup>&minus;t</sup>. So &phi; = &minus;log<sub>10</sub>(e<sup>&minus;t</sup>) = t &times; log<sub>10</sub>e = 0.434 t. Setting &phi; = 8 gives t = 8 &divide; 0.434 &asymp; 18.4 seconds of silence before conviction. On a jittery network the observed mean gap grows, so the bar rises automatically instead of flapping.</p>
+  <div class="note careful"><span class="k">Real-world trap</span><p>A long JVM garbage-collection pause makes a healthy node silent, which looks exactly like death to the detector. Discord&rsquo;s engineers spent a lot of on-call time telling real failures from GC-induced false convictions (chapter 13).</p></div>
+
+  <h3>Three repair layers</h3>
+  <div class="compare">
+    <div style="--hue:var(--c2)"><h4>Hinted handoff</h4><p>Short outages (up to 3 h). A stand-in node holds writes for the missing replica and replays them on return.</p></div>
+    <div style="--hue:var(--c4)"><h4>Read repair</h4><p>On every quorum read, stale replicas that answered are fixed in the background. Only heals keys that are read.</p></div>
+    <div style="--hue:var(--c5)"><h4>Merkle-tree repair</h4><p>Scheduled full comparison between replicas. Heals everything, including keys nobody reads, and outages longer than the hint window.</p></div>
+  </div>
+  <p>None is enough alone: hints expire, read repair never touches cold keys, and Merkle repair is too heavy to run constantly. Together they cover every gap.</p>
+
+  <h3>Merkle trees, worked</h3>
+  <p>A <b>Merkle tree</b> is a tree of hashes. Each leaf is the hash of all rows in one small token range; each parent is the hash of its two children; the root summarises the whole range. Two replicas compare roots. Equal roots: identical data, done. Different roots: compare the two children and recurse only into the side that differs.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 290" role="img" aria-label="Two Merkle trees for replicas A and B; roots differ, left children match, right children differ, and only the last leaf range differs and is streamed">
+      <text x="170" y="22" text-anchor="middle" class="d-tb">Replica A</text>
+      <text x="510" y="22" text-anchor="middle" class="d-tb">Replica B</text>
+      <rect x="120" y="40" width="100" height="40" rx="8" class="d-box"/><text x="170" y="65" text-anchor="middle" class="d-tm">root AAA</text>
+      <rect x="460" y="40" width="100" height="40" rx="8" class="d-soft"/><text x="510" y="65" text-anchor="middle" class="d-tm">root BBB</text>
+      <rect x="460" y="40" width="100" height="40" rx="8" class="d-bad"/>
+      <line x1="220" y1="60" x2="460" y2="60" class="d-line d-dash"/>
+      <text x="340" y="52" text-anchor="middle" class="d-ts">1 · roots differ</text>
+      <rect x="40" y="120" width="100" height="40" rx="8" class="d-box"/><text x="90" y="145" text-anchor="middle" class="d-tm">H1 ✓</text>
+      <rect x="200" y="120" width="100" height="40" rx="8" class="d-box"/><text x="250" y="145" text-anchor="middle" class="d-tm">H2</text>
+      <rect x="380" y="120" width="100" height="40" rx="8" class="d-box"/><text x="430" y="145" text-anchor="middle" class="d-tm">H1 ✓</text>
+      <rect x="540" y="120" width="100" height="40" rx="8" class="d-bad"/><text x="590" y="145" text-anchor="middle" class="d-tm">H5 ✕</text>
+      <line x1="150" y1="80" x2="90" y2="120" class="d-line"/><line x1="190" y1="80" x2="250" y2="120" class="d-line"/>
+      <line x1="490" y1="80" x2="430" y2="120" class="d-line"/><line x1="530" y1="80" x2="590" y2="120" class="d-line"/>
+      <text x="340" y="100" text-anchor="middle" class="d-ts">2 · left halves match,</text>
+      <text x="340" y="114" text-anchor="middle" class="d-ts">recurse right only</text>
+      <rect x="12" y="200" width="76" height="46" rx="8" class="d-box"/><text x="50" y="220" text-anchor="middle" class="d-tm">H3</text><text x="50" y="238" text-anchor="middle" class="d-ts">0–2^62</text>
+      <rect x="92" y="200" width="76" height="46" rx="8" class="d-box"/><text x="130" y="220" text-anchor="middle" class="d-tm">H4</text><text x="130" y="238" text-anchor="middle" class="d-ts">2^62–2^63</text>
+      <rect x="172" y="200" width="76" height="46" rx="8" class="d-box"/><text x="210" y="220" text-anchor="middle" class="d-tm">H6</text><text x="210" y="238" text-anchor="middle" class="d-ts">2^63–3·2^62</text>
+      <rect x="252" y="200" width="76" height="46" rx="8" class="d-box"/><text x="290" y="220" text-anchor="middle" class="d-tm">H7</text><text x="290" y="238" text-anchor="middle" class="d-ts">3·2^62–2^64</text>
+      <rect x="352" y="200" width="76" height="46" rx="8" class="d-box"/><text x="390" y="220" text-anchor="middle" class="d-tm">H3</text><text x="390" y="238" text-anchor="middle" class="d-ts">0–2^62</text>
+      <rect x="432" y="200" width="76" height="46" rx="8" class="d-box"/><text x="470" y="220" text-anchor="middle" class="d-tm">H4</text><text x="470" y="238" text-anchor="middle" class="d-ts">2^62–2^63</text>
+      <rect x="512" y="200" width="76" height="46" rx="8" class="d-box"/><text x="550" y="220" text-anchor="middle" class="d-tm">H6</text><text x="550" y="238" text-anchor="middle" class="d-ts">2^63–3·2^62</text>
+      <rect x="592" y="200" width="76" height="46" rx="8" class="d-bad"/><text x="630" y="220" text-anchor="middle" class="d-tm">H8 ✕</text><text x="630" y="238" text-anchor="middle" class="d-ts">3·2^62–2^64</text>
+      <line x1="80" y1="160" x2="50" y2="200" class="d-line"/><line x1="100" y1="160" x2="130" y2="200" class="d-line"/>
+      <line x1="240" y1="160" x2="210" y2="200" class="d-line"/><line x1="260" y1="160" x2="290" y2="200" class="d-line"/>
+      <line x1="420" y1="160" x2="390" y2="200" class="d-line"/><line x1="440" y1="160" x2="470" y2="200" class="d-line"/>
+      <line x1="580" y1="160" x2="550" y2="200" class="d-line"/><line x1="600" y1="160" x2="630" y2="200" class="d-line"/>
+      <text x="340" y="276" text-anchor="middle" class="d-t">3 · only range 3·2^62–2^64 is streamed between the replicas</text>
+    </svg>
+    <figcaption>Comparison goes top-down and stops wherever hashes match. The work is proportional to the number of differences, not to the size of the data.</figcaption>
+  </figure>
+  <p><b>Worked numbers.</b> A replica holds 1 TB: about 1.7 billion rows of 600 B. Build a tree with 2<sup>15</sup> = 32,768 leaves; each leaf covers about 51,000 rows (about 30 MB). With 32-byte hashes the whole tree is about 65,535 &times; 32 B &asymp; 2 MB. If exactly one leaf differs, the replicas exchange 2 hashes per level &times; 15 levels = 30 hashes, under 1 KB, and then stream one 30 MB range instead of 1 TB. That is how two 1 TB replicas can confirm they match by exchanging a few KB.</p>
+
+  <h3>Tombstones and zombie data</h3>
+  <p>Deletes are tombstones, and tombstones cannot live forever or the disk fills with them. Cassandra purges them during compaction after <code>gc_grace_seconds</code>, 10 days by default (864,000 seconds). Danger: a replica that was offline for 11 days still holds the old value. The others have already purged the tombstone, so they hold <i>nothing</i>. When repair runs, &ldquo;one replica has a value, the others have nothing&rdquo; looks like missing data, and the deleted value is copied back. This is <b>zombie resurrection</b>. The rule: run full repair on every replica more often than <code>gc_grace_seconds</code>, and never bring back a node that was down longer than that without wiping it first.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 230" role="img" aria-label="Timeline after a node fails: up to 3 hours hinted handoff covers it; up to 10 days Merkle repair can reconcile it; after 10 days tombstones are purged and returning without a wipe risks zombie data">
+      <defs><marker id="kv-a7" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <line x1="30" y1="120" x2="660" y2="120" class="d-line" marker-end="url(#kv-a7)"/>
+      <circle cx="40" cy="120" r="7" class="d-fill"/>
+      <text x="40" y="150" text-anchor="middle" class="d-tm">0</text>
+      <text x="40" y="168" text-anchor="middle" class="d-ts">node fails</text>
+      <rect x="40" y="70" width="140" height="34" rx="8" class="d-soft"/>
+      <text x="110" y="92" text-anchor="middle" class="d-t">hinted handoff</text>
+      <line x1="180" y1="110" x2="180" y2="130" class="d-line"/>
+      <text x="180" y="150" text-anchor="middle" class="d-tm">3 h</text>
+      <text x="180" y="168" text-anchor="middle" class="d-ts">hints expire</text>
+      <rect x="180" y="70" width="300" height="34" rx="8" class="d-box"/>
+      <text x="330" y="92" text-anchor="middle" class="d-t">Merkle repair must reconcile it</text>
+      <line x1="480" y1="110" x2="480" y2="130" class="d-line"/>
+      <text x="480" y="150" text-anchor="middle" class="d-tm">10 days</text>
+      <text x="480" y="168" text-anchor="middle" class="d-ts">gc_grace_seconds</text>
+      <rect x="480" y="70" width="170" height="34" rx="8" class="d-bad"/>
+      <text x="565" y="92" text-anchor="middle" class="d-t">zombie risk</text>
+      <text x="565" y="196" text-anchor="middle" class="d-ts">wipe + rebuild the node</text>
+      <text x="565" y="214" text-anchor="middle" class="d-ts">instead of rejoining</text>
+      <text x="110" y="196" text-anchor="middle" class="d-ts">read repair heals</text>
+      <text x="110" y="214" text-anchor="middle" class="d-ts">hot keys at any time</text>
+      <text x="330" y="42" text-anchor="middle" class="d-th">HOW LONG WAS THE REPLICA AWAY?</text>
+    </svg>
+    <figcaption>The length of an outage decides which repair layer heals it. The 3-hour and 10-day marks are Cassandra defaults.</figcaption>
+  </figure>
+
+  <div class="term">
+    <p class="does"><span class="tag">Config</span>The real Cassandra settings behind this chapter&rsquo;s numbers (Cassandra 4.0 names; 4.1 renamed some, e.g. <code>max_hint_window: 3h</code>).</p>
+    <div class="code"><pre><code># cassandra.yaml
+num_tokens: 16                       # vnodes per node (256 before 4.0)
+hinted_handoff_enabled: true
+max_hint_window_in_ms: 10800000      # 3 hours of hints per dead node
+phi_convict_threshold: 8             # failure-detector sensitivity
+
+-- per table, in CQL
+ALTER TABLE shop.kv_store WITH gc_grace_seconds = 864000;   -- 10 days</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>num_tokens</dt><dd>how many ring positions each node claims.</dd>
+      <dt>max_hint_window_in_ms</dt><dd>3 &times; 60 &times; 60 &times; 1000 = 10,800,000 ms. After that, the coordinator stops storing hints for the dead node.</dd>
+      <dt>phi_convict_threshold</dt><dd>raise it (say to 10&ndash;12) on cloud networks with jitter to avoid false convictions.</dd>
+      <dt>gc_grace_seconds</dt><dd>864,000 s = 10 days. Repair must complete on every replica within this window.</dd>
+    </dl>
+  </div>
+</section>
+
+
+<section class="chapter" id="key-value-store--ch13" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">13</div><div class="ch-label">Real world</div><h2>Discord&rsquo;s migration and DynamoDB&rsquo;s opposite choice</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What broke when Discord ran trillions of messages on 177 Cassandra nodes</li><li>The move to 72 ScyllaDB nodes, with before/after numbers</li><li>How DynamoDB (2022) differs from Dynamo (2007)</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/key-value-store/#real-world-example">Read · HLD 8.3 Real-World Example</a><a class="watch" href="https://discord.com/blog/how-discord-stores-trillions-of-messages">Read · Discord blog</a></div>
+
+  <p>Discord stored trillions of messages on a 177-node Cassandra cluster. (Apple has publicly discussed running tens of thousands of Cassandra nodes at multi-petabyte scale.) At that size every weakness of the Dynamo model showed up in practice:</p>
+  <ul>
+    <li><b>Hot partitions.</b> A server with hundreds of thousands of members produces orders of magnitude more traffic than a small friend group. All of a popular channel&rsquo;s traffic hit one partition, saturating one node&rsquo;s CPU while the rest of the cluster idled.</li>
+    <li><b>GC pauses.</b> Cassandra runs on the Java virtual machine. A full garbage-collection pause looks exactly like a dead node to the phi-accrual detector (threshold 8, roughly 18.4 seconds). Engineers wasted time telling real failures from false ones.</li>
+    <li><b>Compaction storms.</b> Compaction fell behind and could not catch up. Operators rotated nodes out of the cluster so they could compact without serving traffic, a routine they called the &ldquo;gossip dance&rdquo;.</li>
+  </ul>
+  <p>Discord moved to <b>ScyllaDB</b>, a C++ rewrite of Cassandra with a <b>shard-per-core</b> design (each CPU core owns its own slice of data and memory) and no garbage collector.</p>
+  <div class="tbl"><table>
+    <tr><th>Metric</th><th>Cassandra (before)</th><th>ScyllaDB (after)</th></tr>
+    <tr><td>Nodes</td><td>177</td><td>72</td></tr>
+    <tr><td>p99 read latency</td><td>40&ndash;125 ms</td><td>15 ms</td></tr>
+    <tr><td>p99 write latency</td><td>5&ndash;70 ms</td><td>5 ms (steady)</td></tr>
+    <tr><td>Migration speed</td><td>&ndash;</td><td>~3.2M messages/s</td></tr>
+  </table></div>
+  <p>Shard-per-core confines a hot partition to one CPU core without stalling queries on other cores. No GC means no false convictions. Discord also put a Rust <b>request-coalescing</b> layer in front: when many users ask for the same hot key at once, it sends one query to the database and shares the answer. The same idea appears in the next lesson, <a href="#distributed-cache">Design a distributed cache</a>, and in the HLD Arena solution below.</p>
+
+  <h3>Dynamo (2007) vs DynamoDB (2022)</h3>
+  <div class="tbl"><table>
+    <tr><th></th><th>Dynamo paper, 2007</th><th>DynamoDB paper, 2022</th></tr>
+    <tr><td>Who orders writes</td><td>Nobody: any replica, sloppy quorum</td><td>A Multi-Paxos leader per partition</td></tr>
+    <tr><td>Conflicts</td><td>Vector clocks, siblings, app merges</td><td>None within a region: the leader serialises writes</td></tr>
+    <tr><td>Reads</td><td>Eventual, or quorum</td><td>Eventually consistent or strongly consistent (from the leader)</td></tr>
+    <tr><td>During a partition</td><td>Always writable</td><td>Writes rejected without a majority</td></tr>
+    <tr><td>Hot partitions</td><td>Manual key design</td><td>Adaptive partition splitting and admission control</td></tr>
+    <tr><td>Scale reported</td><td>&ndash;</td><td>89.2M req/s (Prime Day 2021); 151M req/s (Prime Day 2025)</td></tr>
+  </table></div>
+  <p>DynamoDB Global Tables (multi-region) still resolve cross-region conflicts with last-writer-wins using region-tagged timestamps. Same lineage, opposite consistency trade-off within a region.</p>
+</section>
+
+
+<section class="chapter" id="key-value-store--ch14" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">14</div><div class="ch-label">Scale and failure</div><h2>Scaling 10&times;, 100&times;, 1000&times; and surviving failures</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What becomes the bottleneck at each growth step, and the fix</li><li>Single-node death, region loss and split brain, step by step</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/key-value-store/#scaling-and-failure-modes">Read · HLD 8.3 Scaling and Failure Modes</a></div>
+
+  <div class="tbl"><table>
+    <tr><th>Scale</th><th>Ops/s</th><th>What breaks</th><th>Fix</th></tr>
+    <tr><td>Today</td><td>10M</td><td>&ndash;</td><td>~100 nodes, RF = 3, 3 regions</td></tr>
+    <tr><td>10&times;</td><td>100M</td><td>Cross-region replication bandwidth; hot partitions on viral keys</td><td>Add nodes (the ring scales linearly); request coalescing (Discord); per-key rate limits; automatic partition splitting (DynamoDB)</td></tr>
+    <tr><td>100&times;</td><td>1B</td><td>Gossip convergence slows with thousands of nodes; compaction becomes the binding limit</td><td>Hierarchical gossip (within racks, then rack leaders across racks); tiered storage: hot SSTables on NVMe, cold on object storage</td></tr>
+    <tr><td>1000&times;</td><td>10B</td><td>The ring itself: ring metadata grows too big to share everywhere</td><td>Split into sub-rings per keyspace, each managed independently (in effect DynamoDB&rsquo;s partition groups)</td></tr>
+  </table></div>
+  <p>Worked: at 10&times; with the same 100K ops/s per node we need 1,000 nodes. Cross-region traffic: 20M writes/s &times; 600 B &times; 2 other regions = 24 GB/s, about 192 Gbit/s of inter-region links, which is why bandwidth, not CPU, binds first.</p>
+
+  <h3>Failure: one node dies</h3>
+  <ol class="steps">
+    <li>Gossip and phi-accrual mark it down after some seconds (about 18 s at threshold 8).</li>
+    <li>Coordinators keep serving: W = 2 and R = 2 still succeed with the two other replicas.</li>
+    <li>Writes meant for the dead node become hints (for up to 3 hours).</li>
+    <li>Read repair fixes hot keys when the node returns; full Merkle repair reconciles the rest within <code>gc_grace_seconds</code>. No data is lost if repair finishes in time.</li>
+  </ol>
+  <h3>Failure: a whole region goes down</h3>
+  <ol class="steps">
+    <li>Cross-region replication is asynchronous, so writes from the last seconds to minutes may not have reached the other regions. That gap is the RPO.</li>
+    <li>Clients fail over to the nearest healthy region (DNS or client-side routing).</li>
+    <li>When the region returns, conflict resolution (vector clocks or LWW) handles writes that happened on both sides.</li>
+  </ol>
+  <h3>Failure: split brain inside a region</h3>
+  <p>A network partition cuts the cluster in two. With sloppy quorum, both halves keep accepting writes for the same keys. When the network heals, vector clocks detect the concurrent versions and surface them as siblings. With LWW, one side&rsquo;s writes are silently lost.</p>
+  <div class="note tip"><span class="k">What to monitor</span><p>Per node: SSTable count, pending compactions, memtable size, Bloom-filter false-positive rate. Per operation: coordinator latency by consistency level, timeout rate. Cluster: gossip convergence time, hint backlog size, repair progress. Alert on pending compactions above a threshold and on growing hint queues.</p></div>
+</section>
+
+
+<section class="chapter" id="key-value-store--ch15" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">15</div><div class="ch-label">Trade-offs</div><h2>Trade-offs and common mistakes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Each major choice, what it buys, what it costs, and the alternative</li><li>The five classic mistakes and how to avoid them</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/key-value-store/#trade-offs">Read · HLD 8.3 Trade-offs</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/key-value-store/#common-pitfalls">Read · HLD 8.3 Common Pitfalls</a></div>
+
+  <div class="tbl"><table>
+    <tr><th>Choice</th><th>Why</th><th>What we give up</th><th>Alternative / when</th></tr>
+    <tr><td>Tunable quorum, AP (Dynamo)</td><td>Always writable, no leader bottleneck, per-op consistency</td><td>App must reconcile conflicts; LWW unsafe for mutable data</td><td>Session stores, carts, availability-first</td></tr>
+    <tr><td>Paxos per shard, CP (DynamoDB)</td><td>Linearizable reads, simple client contract</td><td>Writes rejected during partition; one leader per shard</td><td>Metadata, financial records, config</td></tr>
+    <tr><td>Vector clocks / DVVs</td><td>Detect concurrent writes, keep all data</td><td>Client-side merge logic; clock grows with writers</td><td>Mutable objects where loss is unacceptable</td></tr>
+    <tr><td>Last-write-wins</td><td>Simple API, no siblings, lower latency</td><td>Silent loss under skew or partition (~28% in Jepsen&rsquo;s partitioned Cassandra test)</td><td>Immutable data, append-only logs, caches</td></tr>
+    <tr><td>Leaderless with CRDTs</td><td>Always writable, automatic merge</td><td>Only counters, sets, maps and similar types</td><td>Collaborative state, counters</td></tr>
+    <tr><td>STCS compaction</td><td>Low write amplification</td><td>50% free disk, high space amplification</td><td>Write-heavy appends</td></tr>
+    <tr><td>LCS compaction</td><td>Bounded read and space amplification</td><td>~10&times; write amplification</td><td>Read-heavy OLTP</td></tr>
+    <tr><td>Consistent hashing + vnodes</td><td>Moves only ~1/N keys; spreads failure load</td><td>No key ordering; repair cost grows with vnodes</td><td>Range partitioning when scans dominate</td></tr>
+  </table></div>
+  <p>The single biggest trade-off: <b>availability versus consistency during partitions</b>. Ask which is more expensive for this business: a rejected write or a stale read?</p>
+
+  <h3>Common mistakes</h3>
+  <ol class="steps">
+    <li><b>Bad partition key.</b> Auto-increment IDs or &ldquo;today&rsquo;s date&rdquo; concentrate traffic on one vnode. Use a composite key with a high-cardinality prefix.</li>
+    <li><b>R = 1, W = 1 with N = 3.</b> 1 + 1 &lt; 3: no guarantee. Enforce R + W &gt; N in config.</li>
+    <li><b>Tombstone resurrection.</b> A replica offline longer than <code>gc_grace_seconds</code> (10 days) brings deleted data back. Repair more often than that.</li>
+    <li><b>Sloppy quorum as fake durability.</b> &ldquo;W = 2&rdquo; can mean zero primary copies. Use strict quorum when durability matters (Riak lost 91% of acknowledged writes in Jepsen&rsquo;s partition test).</li>
+    <li><b>Compaction storms filling disk.</b> STCS needs 50% free disk. Provision 2&times; and monitor pending compactions.</li>
+  </ol>
+</section>
+
+
+<section class="chapter" id="key-value-store--ch16" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">16</div><div class="ch-label">Follow-ups</div><h2>Follow-up questions and the range-scan exercise</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Six follow-ups the handbook expects you to handle: indexes, global tables, strong reads, backups, observability, cost</li><li>The range-scan exercise, solved three ways</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/key-value-store/#follow-up-questions">Read · HLD 8.3 Follow-ups</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/key-value-store/#exercise">Read · HLD 8.3 Exercise</a></div>
+
+  <details class="q"><summary>How would you add secondary indexes?</summary><div><p><b>Local</b> secondary indexes (each node indexes only its own rows) need no cross-node coordination on write, but a query must ask every node (scatter-gather). <b>Global</b> secondary indexes are a separately partitioned index keyed by the indexed value: one-node lookups, but each write must also update the index elsewhere. DynamoDB uses global secondary indexes, updated asynchronously from the base table.</p></div></details>
+  <details class="q"><summary>How do global tables work for multi-region active-active?</summary><div><p>Each region holds a full replica set and accepts writes locally. Writes replicate asynchronously to the other regions. Conflicts are resolved per key with vector clocks, or LWW with hybrid logical clocks. DynamoDB Global Tables use last-writer-wins with region-tagged timestamps.</p></div></details>
+  <details class="q"><summary>How would you offer a strong-consistency option?</summary><div><p>Elect a leader per partition with Paxos or Raft and route strongly consistent reads to it. That is what DynamoDB does. The cost: strongly consistent reads are unavailable during a leader election. (Chapter 18 builds exactly this for HLD Arena.)</p></div></details>
+  <details class="q"><summary>How do you do backups and point-in-time recovery?</summary><div><p>SSTables are immutable, so a snapshot is just hard-linking the current set of files: instant and nearly free. For point-in-time recovery, stream the commit log continuously to object storage. To restore, load the latest snapshot before the target time and replay the WAL up to that moment.</p></div></details>
+  <details class="q"><summary>What observability do you need?</summary><div><p>Per node: SSTable count, pending compactions, memtable size, Bloom-filter false-positive rate. Per operation: coordinator latency by consistency level, timeout rate. Cluster: gossip convergence time, hint backlog, repair progress. Alert on pending compactions above a threshold and on hint-queue growth.</p></div></details>
+  <details class="q"><summary>How would you cut cost at scale?</summary><div><p>Tiered storage (NVMe for hot, SSD for warm, object storage for cold with lazy rehydration). Choose on-demand capacity (DynamoDB model) or provisioned (Cassandra model) by how spiky traffic is. Compress values with LZ4 or Zstandard. Lower the replication factor for non-critical data: N = 2 for caches, N = 3 for durable state.</p></div></details>
+
+  <h3>Exercise: add range scans</h3>
+  <p>Product wants <code>GET /v1/kv/range?start=K1&amp;end=K2&amp;limit=100</code>. But consistent hashing scatters neighbouring keys by design. Design range scans without hurting point-write throughput.</p>
+  <p><i>Hint:</i> what does Cassandra do inside one partition? What does Bigtable do across partitions?</p>
+  <div class="compare">
+    <div style="--hue:var(--c2)"><h4>A. Range partitioning</h4><p>Bigtable/HBase style: keep keys sorted, split into contiguous ranges per node. A scan hits one or a few nodes. Cost: hot ranges (all of &ldquo;today&rdquo;) need automatic splitting, and write throughput is capped by the hottest range&rsquo;s node.</p></div>
+    <div style="--hue:var(--c4)"><h4>B. Hash + global index</h4><p>Keep the hashed store; add a secondary index partitioned by key prefix that maps a range to primary keys. A scan reads the index, then fetches each key. Read cost = 1 index lookup + up to <code>limit</code> point reads.</p></div>
+    <div style="--hue:var(--c5)"><h4>C. Cassandra&rsquo;s compromise</h4><p>Hash the partition key, but sort <b>clustering columns</b> inside each partition. Scans within one partition are sequential SSTable reads. Cross-partition scans still scatter-gather.</p></div>
+  </div>
+  <p><b>Decision:</b> ship C for most workloads. If cross-partition scans are the main access pattern, use range partitioning with automatic split/merge and pre-splitting, and accept the hot-range risk. Say it plainly in the interview: <b>uniform distribution and key locality are fundamentally at odds</b>.</p>
+</section>
+
+
+<section class="chapter" id="key-value-store--ch17" style="--hue:var(--c6)">
+  <div class="ch-head"><div class="ch-num">17</div><div class="ch-label">Solve it on HLD Arena</div><h2>HLD-406: the spec, in plain words</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What HLD Arena&rsquo;s problem HLD-406 asks for, including its scale, SLO and monthly budget</li><li>All three sample test cases, and the three load waves that the hidden cases follow</li><li>Why this problem pushes us from Dynamo&rsquo;s AP design toward a leader per partition</li></ul></div>
+  <div class="arena">
+    <span class="k">HLD Arena · HLD-406 · Expert · 2,000 points · Storage &amp; Caching</span>
+    <p><b>Partitioned Quorum Key-Value Store (Dynamo / Cassandra).</b> Design a planet-scale, consistent-hashed key-value storage engine with R + W &gt; N quorum consistency, hot-partition splitting or salting, and sub-second recovery from a node crash. Listed as relevant practice for <b>Amazon</b>. Problem page: <a href="https://www.hldarena.com/problems/dynamo-quorum-kv-store">hldarena.com/problems/dynamo-quorum-kv-store</a>.</p>
+    <p>HLD Arena also sells an official &ldquo;Architecture Editorial&rdquo;. We have not used it. Everything in the next chapter is our own design.</p>
+  </div>
+
+  <h3>The spec, restated</h3>
+  <div class="tbl"><table>
+    <tr><th>Item</th><th>What the spec says</th><th>What it means for us</th></tr>
+    <tr><td>Consistency model</td><td>Strict quorum (R + W &gt; N) plus atomic version CAS, so concurrent writers never clobber each other or serve stale values</td><td>No sloppy quorum, no LWW. Every write says which version it replaces, and the store refuses it if that is no longer current.</td></tr>
+    <tr><td>FR-1</td><td><code>PUT /kv/{partition_key}</code> commits a versioned mutation on W quorum replicas with WAL durability</td><td>Ack only after W replicas have the change in their write-ahead log on disk.</td></tr>
+    <tr><td>FR-2</td><td><code>GET /kv/{partition_key}</code> does an R quorum read / cache lookup returning the latest committed version</td><td>A read must never return something older than an acknowledged write.</td></tr>
+    <tr><td>FR-3</td><td><code>DELETE /kv/{partition_key}</code> atomically releases cancelled or expired leases/holds and immediately refreshes cached availability</td><td>Values can be time-limited &ldquo;holds&rdquo; (a reserved seat or item). Release must be a CAS, and any cached view must change at once.</td></tr>
+    <tr><td>FR-4</td><td>Linearizable / quorum read-after-write and zero data loss across storage-node crashes at 240k RPS</td><td>The scale target, and the durability bar: losing a node may not lose an acked write (RPO = 0).</td></tr>
+    <tr><td>Scale</td><td>Baseline 82,000 read + 14,000 quorum-write RPS; hot-partition storm 210,000 read + 34,000 write RPS (244k)</td><td>Size for the storm, run the baseline cheaply.</td></tr>
+    <tr><td>Working set</td><td>56 GB of hot memtables and block/row caches</td><td>Spread over the cluster, that is only a few GB of RAM per node.</td></tr>
+    <tr><td>SLO</td><td>p99 &le; 75 ms, availability &ge; 99.5%</td><td>Must hold during the surge and the crash wave too.</td></tr>
+    <tr><td>Budget</td><td>$11,600 per month (cluster + egress)</td><td>A real constraint: sample Case 3 fails if our estimate is above it.</td></tr>
+    <tr><td>Related problems</td><td>HLD-102 Pastebin &amp; ephemeral snippets (Easy); HLD-117 live webinar poll &amp; vote tally (Easy); HLD-114 SMS &amp; email OTP verifier (Easy)</td><td>Simpler problems that reuse pieces of this design.</td></tr>
+  </table></div>
+
+  <h3>The test cases</h3>
+  <p>7 test cases in total: the 3 samples below, plus 4 hidden ones that run on submit.</p>
+  <div class="tbl"><table>
+    <tr><th>Case</th><th>Read RPS</th><th>Write RPS</th><th>Key skew</th><th>Chaos fault</th><th>Pass criteria</th></tr>
+    <tr><td>1 · Smoke &amp; API contract</td><td>2,000</td><td>400</td><td>Uniform (low)</td><td>None</td><td>p99 &le; 150 ms; &ge; 99.5%; valid Client &rarr; Compute &rarr; Storage topology</td></tr>
+    <tr><td>2 · Baseline steady state</td><td>82,000</td><td>14,000</td><td>Normal production skew</td><td>None</td><td>p99 &le; 75 ms; &ge; 99.5%</td></tr>
+    <tr><td>3 · Monthly budget gate</td><td>82,000</td><td>14,000</td><td>Baseline provisioned cost</td><td>None (cost audit)</td><td>p99 &le; 75 ms; &ge; 99.5%; estimated cluster + egress cost &le; $11,600/month</td></tr>
+  </table></div>
+  <p>The problem page also describes a 60-second run in three <b>waves</b>. The hidden cases most likely replay these, alone or together (our inference, not published detail):</p>
+  <div class="tbl"><table>
+    <tr><th>Wave</th><th>Time</th><th>What happens</th><th>What it tests</th></tr>
+    <tr><td>1 · Steady multi-tenant KV operations</td><td>0&ndash;20 s</td><td>Baseline 82k R + 14k W</td><td>Cost-efficient steady state</td></tr>
+    <tr><td>2 · Skewed partition surge</td><td>20&ndash;40 s</td><td>244k RPS (210k R + 34k W), concentrated on some partitions</td><td>Hot-partition handling, headroom</td></tr>
+    <tr><td>3 · Storage replica coordinator crash</td><td>40&ndash;60 s</td><td>A storage node that leads partitions dies</td><td>Sub-second failover, RPO = 0, p99 under fault</td></tr>
+  </table></div>
+  <p>Two public hints point the same way as our design: isolate hot-key contention with atomic CAS or a coordination service plus quorum/sync replicas, and pair multi-AZ quorum replicas with circuit breakers, exponential backoff and connection pooling to ride out the crash wave.</p>
+
+  <h3>Why not just build chapter 7?</h3>
+  <p>The handbook&rsquo;s Dynamo design is AP: sloppy quorum and siblings or LWW. That fails this spec twice. Sloppy quorum can ack a write that lives on no real replica, breaking RPO = 0. And a leaderless quorum cannot do an atomic compare-and-swap: two coordinators can each read version 7 from overlapping quorums and both write version 8. Atomic CAS needs <b>consensus</b> on the order of writes per key. Cassandra adds Paxos for its &ldquo;lightweight transactions&rdquo; for exactly this reason; DynamoDB uses a Multi-Paxos leader per partition. So our solution keeps the Dynamo ideas that still fit (consistent hashing, N = 3 replicas, majority quorums, WAL plus LSM, partition splitting) and orders each partition&rsquo;s writes through a consensus leader.</p>
+</section>
+
+
+<section class="chapter" id="key-value-store--ch18" style="--hue:var(--c7)">
+  <div class="ch-head"><div class="ch-num">18</div><div class="ch-label">Solve it on HLD Arena</div><h2>HLD-406: our solution</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The components, using HLD Arena&rsquo;s whiteboard names, and how they connect</li><li>The CAS write path, the linearizable local-AZ read path, and DELETE of a hold</li><li>Sizing for every sample case and every wave, with each assumption labelled</li><li>A cost table under the $11,600 cap, a p99 budget, availability maths, chaos playbook and FR mapping</li><li>A ready-to-paste write-up</li></ul></div>
+  <div class="note key"><span class="k">Label</span><p><b>Our solution &mdash; written for these notes, not HLD Arena&rsquo;s official editorial.</b></p></div>
+
+  <h3>The components</h3>
+  <div class="tbl"><table>
+    <tr><th>Whiteboard block</th><th>Role in our design</th></tr>
+    <tr><td>Client</td><td>Calls the REST API; sends <code>Idempotency-Key</code> on every write and <code>If-Match: &lt;version&gt;</code> for CAS.</td></tr>
+    <tr><td>DNS</td><td>Resolves the API name to the regional load balancer.</td></tr>
+    <tr><td>Load Balancer</td><td>Spreads connections over the router fleet, keeping each client in its own availability zone (AZ).</td></tr>
+    <tr><td>Service (&ldquo;KV router&rdquo;)</td><td>14 stateless instances. Auth and per-key rate limits (429), hashing the key to one of 1,024 partitions, a cached partition map, pooled connections to storage, circuit breakers, retries with exponential backoff and jitter, and coalescing of hot-key reads.</td></tr>
+    <tr><td>NoSQL / KV (storage nodes)</td><td>18 nodes, 6 per AZ. Each partition is a 3-replica Raft group with one replica per AZ (N = 3). Each replica runs a WAL plus LSM engine with a row cache; together the row caches hold the 56 GB working set.</td></tr>
+    <tr><td>Lock / Consensus</td><td>A 3-node metadata store (etcd/ZooKeeper-style): partition map, leader epochs, leader moves. Not on the request path; routers watch it.</td></tr>
+    <tr><td>Object Store</td><td>SSTable snapshots and archived WAL segments: backups, point-in-time recovery and fast replica rebuilds.</td></tr>
+    <tr><td><i>Left out to fit the budget</i></td><td>A separate API Gateway (folded into the router), an external Cache (replica row caches already hold the working set and are updated in commit order), a Queue / Stream (hold expiry runs inside each partition), a DR region.</td></tr>
+  </table></div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 420" role="img" aria-label="HLD-406 solution topology: client, DNS, load balancer, KV router service, 18 storage nodes across three AZs holding 1024 Raft groups, lock and consensus metadata, object store for snapshots">
+      <defs><marker id="kv-a8" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="15" y="40" width="90" height="44" rx="10" class="d-box"/><text x="60" y="67" text-anchor="middle" class="d-tb">Client</text>
+      <rect x="15" y="120" width="90" height="40" rx="10" class="d-box"/><text x="60" y="145" text-anchor="middle" class="d-t">DNS</text>
+      <line x1="60" y1="84" x2="60" y2="118" class="d-line d-dash" marker-end="url(#kv-a8)"/>
+      <line x1="105" y1="62" x2="143" y2="62" class="d-line" marker-end="url(#kv-a8)"/>
+      <rect x="146" y="40" width="110" height="44" rx="10" class="d-box"/><text x="201" y="60" text-anchor="middle" class="d-tb">Load</text><text x="201" y="77" text-anchor="middle" class="d-tb">Balancer</text>
+      <line x1="256" y1="62" x2="294" y2="62" class="d-line" marker-end="url(#kv-a8)"/>
+      <rect x="297" y="26" width="190" height="78" rx="12" class="d-soft"/><text x="392" y="50" text-anchor="middle" class="d-tb">Service: KV router × 14</text><text x="392" y="70" text-anchor="middle" class="d-ts">auth · 429 · breakers · pools</text><text x="392" y="88" text-anchor="middle" class="d-ts">coalesce hot reads</text>
+      <rect x="565" y="34" width="120" height="62" rx="10" class="d-box"/><text x="625" y="60" text-anchor="middle" class="d-tb">Lock /</text><text x="625" y="78" text-anchor="middle" class="d-tb">Consensus</text>
+      <line x1="487" y1="65" x2="563" y2="65" class="d-line d-dash" marker-end="url(#kv-a8)"/>
+      <text x="525" y="57" text-anchor="middle" class="d-ts">map</text>
+      <rect x="15" y="170" width="670" height="160" rx="14" class="d-box"/>
+      <text x="28" y="190" class="d-th">NoSQL / KV · 18 storage nodes · 1,024 Raft groups · N = 3, W = 2, R = 2</text>
+      <rect x="30" y="202" width="200" height="112" rx="10" class="d-soft"/>
+      <text x="130" y="224" text-anchor="middle" class="d-tb">AZ a · 6 nodes</text>
+      <text x="130" y="246" text-anchor="middle" class="d-t">P17 leader</text>
+      <text x="130" y="266" text-anchor="middle" class="d-ts">WAL + LSM + row cache</text>
+      <text x="130" y="286" text-anchor="middle" class="d-ts">orders writes, CAS</text>
+      <rect x="250" y="202" width="200" height="112" rx="10" class="d-box"/>
+      <text x="350" y="224" text-anchor="middle" class="d-tb">AZ b · 6 nodes</text>
+      <text x="350" y="246" text-anchor="middle" class="d-t">P17 follower</text>
+      <text x="350" y="266" text-anchor="middle" class="d-ts">fsync, then ack</text>
+      <text x="350" y="286" text-anchor="middle" class="d-ts">serves AZ-b reads</text>
+      <rect x="470" y="202" width="200" height="112" rx="10" class="d-box"/>
+      <text x="570" y="224" text-anchor="middle" class="d-tb">AZ c · 6 nodes</text>
+      <text x="570" y="246" text-anchor="middle" class="d-t">P17 follower</text>
+      <text x="570" y="266" text-anchor="middle" class="d-ts">fsync, then ack</text>
+      <text x="570" y="286" text-anchor="middle" class="d-ts">serves AZ-c reads</text>
+      <line x1="230" y1="252" x2="248" y2="252" class="d-hue" marker-end="url(#kv-a8)"/>
+      <path d="M130,314 L130,322 L570,322 L570,316" class="d-hue" marker-end="url(#kv-a8)"/>
+      <line x1="360" y1="104" x2="160" y2="168" class="d-line" marker-end="url(#kv-a8)"/>
+      <text x="236" y="122" text-anchor="middle" class="d-ts">writes: to leader</text>
+      <line x1="430" y1="104" x2="560" y2="168" class="d-line d-dash" marker-end="url(#kv-a8)"/>
+      <text x="560" y="122" text-anchor="middle" class="d-ts">reads: local-AZ replica</text>
+      <rect x="250" y="358" width="200" height="50" rx="10" class="d-box"/><text x="350" y="380" text-anchor="middle" class="d-tb">Object Store</text><text x="350" y="398" text-anchor="middle" class="d-ts">snapshots + WAL archive</text>
+      <line x1="350" y1="330" x2="350" y2="356" class="d-line" marker-end="url(#kv-a8)"/>
+    </svg>
+    <figcaption>Each partition (P17 shown) has a leader in one AZ and followers in the other two. A write commits when the leader plus one follower have it on disk. Reads go to the replica in the router&rsquo;s own AZ, which first confirms with the leader that it is up to date, so payloads rarely cross AZs.</figcaption>
+  </figure>
+
+  <h3>How R + W &gt; N maps onto a leader</h3>
+  <p>With N = 3 replicas per partition, a write commits when it is durable on a <b>majority</b>: W = 2. A strict read must be confirmed by a majority: R = 2. 2 + 2 = 4 &gt; 3, so every read&rsquo;s majority overlaps every commit&rsquo;s majority. The leader adds what plain quorums lack: <b>one place that orders all writes</b> for the partition, which is what makes CAS atomic.</p>
+  <p>For the read confirmation we use Raft&rsquo;s <b>ReadIndex</b> idea. The replica in the router&rsquo;s AZ asks the leader for its latest commit index; the leader confirms it is still leader with one heartbeat round to a majority (batched across many reads, about 1&ndash;2 ms); the replica waits until it has applied that index, then answers from its own row cache. The value is linearizable, and the payload stays inside the AZ. That matters for cost, because cross-AZ traffic is billed.</p>
+
+  <h3>Write path: a CAS PUT</h3>
+  <ol class="steps">
+    <li>Client sends <code>PUT /kv/hold:seat-9F</code> with <code>If-Match: 7</code> and an <code>Idempotency-Key</code>.</li>
+    <li>Load Balancer &rarr; a router in the same AZ (auth, rate limit).</li>
+    <li>The router hashes the key: <code>murmur3(key) mod 1024 = 17</code>. Its cached map says P17&rsquo;s leader is node a-3 (epoch 42). It forwards over a pooled connection.</li>
+    <li>The leader checks the idempotency table (replicated inside the partition). Seen before? Return the stored result. Otherwise it checks <code>current_version == 7</code>. If not, it replies <b>412 Precondition Failed</b> with the current version.</li>
+    <li>It appends <code>(key, value, version 8, idem_key)</code> to the Raft log, fsyncs, and sends it to both followers in parallel. Each follower fsyncs and acks.</li>
+    <li>On the first follower ack the entry is on 2 of 3 disks in 2 AZs: committed. Replicas apply it to their memtables and row caches in log order. The leader replies <b>200</b> with version 8.</li>
+  </ol>
+  <figure class="figure">
+    <svg viewBox="0 0 680 300" role="img" aria-label="Sequence of a CAS write: service to leader, leader checks version, appends and fsyncs, replicates to two followers, commits on the first ack and replies with version 8">
+      <defs><marker id="kv-a9" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="16" width="100" height="34" rx="8" class="d-box"/><text x="70" y="38" text-anchor="middle" class="d-tb">Router</text>
+      <rect x="180" y="16" width="130" height="34" rx="8" class="d-soft"/><text x="245" y="38" text-anchor="middle" class="d-tb">Leader (AZ a)</text>
+      <rect x="370" y="16" width="130" height="34" rx="8" class="d-box"/><text x="435" y="38" text-anchor="middle" class="d-tb">Follower (AZ b)</text>
+      <rect x="540" y="16" width="130" height="34" rx="8" class="d-box"/><text x="605" y="38" text-anchor="middle" class="d-tb">Follower (AZ c)</text>
+      <line x1="70" y1="50" x2="70" y2="290" class="d-line d-dash"/>
+      <line x1="245" y1="50" x2="245" y2="290" class="d-line d-dash"/>
+      <line x1="435" y1="50" x2="435" y2="290" class="d-line d-dash"/>
+      <line x1="605" y1="50" x2="605" y2="290" class="d-line d-dash"/>
+      <text x="157" y="74" text-anchor="middle" class="d-ts">PUT k, If-Match 7</text>
+      <line x1="70" y1="82" x2="243" y2="82" class="d-line" marker-end="url(#kv-a9)"/>
+      <rect x="196" y="94" width="98" height="40" rx="6" class="d-box"/>
+      <text x="245" y="110" text-anchor="middle" class="d-ts">version == 7?</text>
+      <text x="245" y="126" text-anchor="middle" class="d-ts">append + fsync</text>
+      <text x="340" y="146" text-anchor="middle" class="d-ts">entry v8</text>
+      <line x1="245" y1="154" x2="433" y2="154" class="d-line" marker-end="url(#kv-a9)"/>
+      <line x1="245" y1="168" x2="603" y2="168" class="d-line" marker-end="url(#kv-a9)"/>
+      <text x="340" y="192" text-anchor="middle" class="d-ts">fsync, ack (2 of 3: commit)</text>
+      <line x1="435" y1="200" x2="247" y2="200" class="d-hue" marker-end="url(#kv-a9)"/>
+      <text x="157" y="222" text-anchor="middle" class="d-ts">200, version 8</text>
+      <line x1="245" y1="230" x2="72" y2="230" class="d-good" marker-end="url(#kv-a9)"/>
+      <line x1="605" y1="246" x2="247" y2="246" class="d-line d-dash" marker-end="url(#kv-a9)"/>
+      <text x="520" y="240" text-anchor="middle" class="d-ts">later ack</text>
+      <text x="340" y="278" text-anchor="middle" class="d-t">all replicas apply v8 in log order (row caches updated)</text>
+    </svg>
+    <figcaption>One leader serialises writes, so two clients both sending <code>If-Match: 7</code> cannot both win: the second sees version 8 and gets 412.</figcaption>
+  </figure>
+
+  <div class="term">
+    <p class="does"><span class="tag">Pseudocode</span>The partition leader&rsquo;s CAS handler. Written for these notes.</p>
+    <div class="code"><pre><code>def handle_put(key, value, expected_version, idem_key):
+    if not i_am_leader_with_valid_lease():
+        return NOT_LEADER(hint=current_leader())          # router retries there
+    if (done := idem_table.get(idem_key)) is not None:
+        return done                                       # retried request: same answer
+    cur = state.get(key)                                  # row cache / LSM
+    cur_ver = cur.version if cur else 0
+    if expected_version is not None and expected_version != cur_ver:
+        return 412, {"current_version": cur_ver}          # someone else won
+    entry = Entry(key, value, version=cur_ver + 1, idem_key=idem_key)
+    index = raft.append(entry)          # leader fsync + replicate in parallel
+    raft.wait_committed(index)          # majority (W = 2 of 3) durable
+    return 200, {"version": entry.version}
+    # apply() runs on every replica in log order: writes state, row cache, idem_table</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>i_am_leader_with_valid_lease</dt><dd>stops a deposed leader (one cut off by a partition) from accepting writes.</dd>
+      <dt>idem_table</dt><dd>part of the replicated state, so a retry after a leader change still finds the first result.</dd>
+      <dt>check before append</dt><dd>safe only because the leader applies entries one at a time in log order; a real engine also tracks versions of entries appended but not yet committed.</dd>
+      <dt>wait_committed</dt><dd>the W = 2 durability point. Nothing is acked before two disks in two AZs have it: RPO = 0.</dd>
+    </dl>
+  </div>
+  <p>An alternative with an off-the-shelf store: Cassandra&rsquo;s lightweight transactions give per-partition CAS with Paxos, for example <code>UPDATE kv SET value = ?, version = 8 WHERE pk = 'hold:seat-9F' IF version = 7;</code>. They cost several round trips per write (prepare, read, propose, commit), so they are slower than a stable leader, but meet the same contract.</p>
+
+  <h3>Read path: strict GET</h3>
+  <ol class="steps">
+    <li>The router sends the GET to P17&rsquo;s replica in its own AZ.</li>
+    <li>That replica does a ReadIndex check with the leader (batched heartbeat round, ~1&ndash;2 ms) and waits until it has applied up to that index.</li>
+    <li>It answers <code>{value, version}</code> from its row cache (or one SSD read on a cache miss).</li>
+    <li><b>Hot keys:</b> if many GETs for the same key arrive together, the router coalesces them: requests that arrive while a read is in flight wait for the <i>next</i> read, which starts after they arrived. One storage read then answers the whole batch, and it is still linearizable. (Joining a read that started <i>before</i> you arrived could miss a write that completed in between.)</li>
+  </ol>
+  <h3>DELETE of a hold (FR-3)</h3>
+  <ol class="steps">
+    <li>A hold is a value with <code>expires_at</code>. <code>DELETE /kv/hold:seat-9F</code> with <code>If-Match: 8</code> commits a tombstone as version 9 through the same CAS path, so a release never races with a renewal.</li>
+    <li>Expiry is the same CAS, issued by a small scanner inside each partition leader that walks a per-partition index of holds ordered by <code>expires_at</code>, using the version it saw expire.</li>
+    <li>&ldquo;Immediately refreshes cached availability&rdquo;: the cached view <i>is</i> each replica&rsquo;s row cache, updated when the tombstone is applied in log order. Because every read first waits for the commit index, no reader can see the hold after the DELETE returned. No separate cache to invalidate means no window of staleness.</li>
+  </ol>
+
+  <h3>Hot partitions: splitting and salting</h3>
+  <ul>
+    <li><b>Pre-split.</b> We start with 1,024 partitions, not the ~120 the baseline needs. A 20-second surge is too short to stream data for a range split, so instead the surge is handled by <b>moving leaders</b>, which takes milliseconds.</li>
+    <li><b>Leader balancing.</b> About 1,024 &divide; 18 &asymp; 57 leaders per node. Every leader reports ops/s; when a node runs hot, the controller transfers some of its leaderships to followers on cooler nodes in other AZs.</li>
+    <li><b>Range split</b> for sustained heat: if a partition stays above its budget (we assume 2,000 ops/s; for comparison, DynamoDB documents 3,000 read units and 1,000 write units per second per partition), split its token range at the traffic median, starting the new group from a snapshot.</li>
+    <li><b>One hot key</b> cannot be split. Reads: router coalescing plus local-AZ replicas spread them 3 ways. Writes with CAS are serialised by design. If the key is a commutative counter, <b>salt</b> it into <code>key#0</code> &hellip; <code>key#15</code> and sum on read, giving up single-key CAS for that key. If it needs CAS, rate-limit it at the router and say so.</li>
+  </ul>
+
+  <h3>Sizing, with every assumption labelled</h3>
+  <div class="tbl"><table>
+    <tr><th>#</th><th>Assumption</th><th>Basis</th></tr>
+    <tr><td>A1</td><td>Average value 500 B; ~250 B on the wire after LZ4</td><td>Handbook median value size; compression ratio assumed</td></tr>
+    <tr><td>A2</td><td>One storage node (8 vCPU, 64 GB RAM, local NVMe) sustains 25k replica-ops/s with group-committed fsync at p99 &lt; 5 ms</td><td>Assumed; a quarter of the handbook&rsquo;s 100K ops/node to pay for fsync per commit and consensus</td></tr>
+    <tr><td>A3</td><td>One router (4 vCPU) handles 20k req/s</td><td>Assumed; stateless proxy work</td></tr>
+    <tr><td>A4</td><td>Per-partition budget 2,000 ops/s</td><td>Assumed</td></tr>
+    <tr><td>A5</td><td>Node availability 99.9%, independent failures</td><td>Assumed</td></tr>
+    <tr><td>A6</td><td>During a 20 s surge we accept up to 85% utilisation</td><td>Assumed; short bursts can run hotter than steady state</td></tr>
+  </table></div>
+  <ol class="steps">
+    <li><b>Replica operations.</b> A read costs one replica read (local AZ). A write costs three replica writes. Baseline: 82k + 14k &times; 3 = 124k replica-ops/s. Surge: 210k + 34k &times; 3 = 312k.</li>
+    <li><b>Storage nodes for the surge, with one node dead (waves 2 and 3 can overlap).</b> (N &minus; 1) &times; 25k &times; 0.85 &ge; 312k gives N &minus; 1 &ge; 14.7, so N &ge; 16. Round up to <b>18</b> so each AZ gets 6.</li>
+    <li><b>Check.</b> Capacity 18 &times; 25k = 450k. Baseline 124k = 28%. Surge 312k = 69%. Surge with one node down: 312k &divide; 425k = 73%.</li>
+    <li><b>Partitions.</b> Baseline 96k RPS &divide; 2,000 = 48; surge 244k &divide; 2,000 = 122. We pre-split to 1,024 so hot ranges are small and leaders can be spread without moving data: 3,072 replicas, ~171 per node, ~57 leaders per node. Raft heartbeats are batched per node pair (&ldquo;multi-Raft&rdquo;), so many groups stay cheap.</li>
+    <li><b>Memory.</b> The 56 GB working set over 18 nodes is ~3.1 GB of row cache and memtables per node, well inside 64 GB. (If every replica cached the full hot set, it would be 3 &times; 56 = 168 GB, ~9.3 GB per node: still fine.)</li>
+    <li><b>Routers.</b> Surge 244k &divide; 20k = 12.2 at 100%. <b>14</b> routers: 87% during the surge, 34% at baseline (96k &divide; 280k).</li>
+    <li><b>Lock / Consensus.</b> 3 small nodes, one per AZ; tolerates one failure; off the request path.</li>
+  </ol>
+  <div class="tbl"><table>
+    <tr><th>Case / wave</th><th>Load</th><th>Replica-ops/s</th><th>Storage nodes</th><th>Routers</th><th>Utilisation</th></tr>
+    <tr><td>Case 1</td><td>2,000 R + 400 W</td><td>3,200</td><td>3 suffice (1 per AZ); we run the full 18</td><td>2 suffice; we run 14</td><td>under 1%</td></tr>
+    <tr><td>Case 2 / wave 1</td><td>82k R + 14k W</td><td>124k</td><td>18</td><td>14</td><td>storage 28%, routers 34%</td></tr>
+    <tr><td>Case 3 (cost audit)</td><td>82k R + 14k W</td><td>124k</td><td>18</td><td>14</td><td>~$11,038/month (table below)</td></tr>
+    <tr><td>Wave 2 surge</td><td>210k R + 34k W</td><td>312k</td><td>18</td><td>14</td><td>storage 69%, routers 87%</td></tr>
+    <tr><td>Wave 3 crash</td><td>surge or baseline, one node down</td><td>up to 312k</td><td>17 alive</td><td>14</td><td>storage 73% worst case</td></tr>
+  </table></div>
+  <p>Why run the full fleet for Case 1? Storage cannot be added inside a 20-second test, and the hidden cases replay the surge and the crash. The provisioned cluster is what the budget gate audits, so we size it once for the worst wave and prove it fits the cap.</p>
+
+  <h3>Cost under the $11,600 cap</h3>
+  <p><b>How HLD Arena grades this problem.</b> Every question splits its marks 60/40 (<a href="https://www.hldarena.com/rules">HLD Arena rules page</a>, section 1). <b>Part A, 60%, grades the write-up</b>: A1 coverage of every FR (22.5%), A2 plain-English explanation quality (10.5%), A3 data model, keys and partitioning (10.5%), A4 consistency and failure handling (9%), and A5 one-to-one alignment between diagram and write-up, with sizing stated for every box (7.5%). <b>Part B, 40%, is the simulation</b>: B1 p50/p99 latency against the SLO (11%), B2 throughput and burst goodput (11%), B3 resilience and availability (9%), B4 monthly cloud cost efficiency (6%) and B5 topology clarity (3%). For this Expert problem that is 1,200 + 800 of the 2,000 points. The verdict is <b>AC</b> only if all 7 waves pass; a monthly total above the cap returns <b>MLE_OVER_BUDGET</b>, and each opt-in hint you reveal costs 5% of the maximum marks.</p>
+  <p><b>The cost formula.</b> HLD Arena prices a design with one published formula: monthly total = the sum of every drawn box&rsquo;s cost + network egress (<a href="https://www.hldarena.com/rules">HLD Arena rules page</a>, section 2). Each box has a Small, Medium or Large unit price and its own scaling rule: compute, load balancers, locks and object stores cost unit &times; instances; a queue costs unit &times; max(instances, &lceil;partitions &divide; 8&rceil;) &times; (1 + min(2, replicas)); a cache costs (unit &times; nodes + $3 per GB above 8 GB per node) &times; (1 + replicas); a database costs unit &times; shards &times; (1 + replicas) &times; instances. Multi-AZ multiplies a box by 1.05 when it has redundancy (more than one instance, or a replica) and by 1.30 when it stands alone. Egress is $55 per 10,000 average RPS ($32 behind an Edge CDN).</p>
+  <p><b>Our assumptions</b> (the only inputs the rules leave open). <i>Tier mapping:</i> a 2 vCPU box is Small, 4 vCPU Medium, 8 vCPU / 64 GB Large; a database with 8 GB RAM is Small and 16&ndash;32 GB Medium; a cache node is Small up to about 25,000 ops/s and Medium above; a load-balancer pair is Medium up to 100,000 RPS at peak and Large above; DNS and Object Store are Small. <i>Average RPS for egress:</i> the budget-gate load, 96,000 RPS (82,000 reads + 14,000 quorum writes). We also read the Multi-AZ multiplier as per box and not applied to egress, and we price the fleet sized for the wave-2 peak running all month, since a 20-second wave is too short to add machines.</p>
+  <div class="tbl"><table>
+    <tr><th>Arena box and our sizing</th><th>Tier (assumed)</th><th>Rules formula, worked</th><th>$/month</th></tr>
+    <tr><td>DNS &times;1</td><td>Small</td><td>$25 &times; 1 = $25; &times; 1.30 standalone = $32.50</td><td>$32.50</td></tr>
+    <tr><td>Load Balancer &times;2 (244K RPS peak)</td><td>Large</td><td>$170 &times; 2 = $340; &times; 1.05 Multi-AZ = $357</td><td>$357</td></tr>
+    <tr><td>Service: KV routers &times;14, 4 vCPU / 8 GB</td><td>Medium</td><td>$95 &times; 14 = $1,330; &times; 1.05 Multi-AZ = $1,396.50</td><td>$1,396.50</td></tr>
+    <tr><td>NoSQL / KV: 18 storage nodes = 6 shard groups &times; (1 + 2 replicas), 8 vCPU / 64 GB / NVMe</td><td>Large</td><td>$450 &times; 6 shards &times; (1 + 2) &times; 1 = $8,100; &times; 1.05 Multi-AZ = $8,505</td><td>$8,505</td></tr>
+    <tr><td>Lock / Consensus &times;3, 2 vCPU</td><td>Small</td><td>$55 &times; 3 = $165; &times; 1.05 Multi-AZ = $173.25</td><td>$173.25</td></tr>
+    <tr><td>Object Store &times;1 (snapshots, WAL archive)</td><td>Small</td><td>$35 &times; 1 = $35; &times; 1.30 standalone = $45.50</td><td>$45.50</td></tr>
+    <tr><td colspan="3"><b>Components subtotal</b></td><td><b>$10,509.75</b></td></tr>
+    <tr><td>Network egress</td><td>no Edge CDN</td><td>96,000 average RPS (assumed) &divide; 10,000 &times; $55 = $528</td><td>$528</td></tr>
+    <tr><td colspan="3"><b>Total per month</b></td><td><b>$11,037.75</b></td></tr>
+    <tr><td colspan="3"><b>Budget cap</b></td><td><b>$11,600</b>: 95% used, $562.25 spare</td></tr>
+  </table></div>
+  <p><b>Sensitivity.</b> If the judge averaged all three waves instead (about 145,333 RPS), egress would be $799.33 and the total $11,309.08: still under the $11,600 cap. Lines from a real cloud bill such as cross-AZ transfer and monitoring are not in Arena&rsquo;s formula (the Multi-AZ multiplier stands in for cross-AZ traffic), so they no longer appear.</p>
+  <p><b>Cross-AZ traffic</b> is not a line in Arena&rsquo;s formula (the 1.05&times; Multi-AZ multiplier stands in for it), but a real cloud bills it, so here it is worked at baseline (the steady state a monthly bill reflects). Replication: 14k writes &times; 250 B &times; 2 followers = 7 MB/s. Router to leader for writes: 2 of 3 leaders are in another AZ, so 14k &times; 250 B &times; 2/3 = 2.3 MB/s. Reads stay in-AZ (only small ReadIndex messages cross). About 9.3 MB/s &times; 2.63M seconds/month &asymp; 24 TB, about $490 at $0.02/GB (a cent each way). If reads went to remote leaders instead, that would add 82k &times; 250 B &times; 2/3 &asymp; 14 MB/s, about $730 more on a real bill. Local-AZ reads are a cost decision as much as a latency one.</p>
+  <div class="note tip"><span class="k">If the budget were tighter</span><p>Arena&rsquo;s formula has no commitment discounts, so the levers are counts and tiers. Without the crash-during-surge overlap we could run 15 storage nodes (5 shard groups &times; 3; 15 &times; 25k &times; 0.85 = 319k &ge; 312k) and save $1,417.50. On a real cloud, a 1-year commitment typically cuts compute 30&ndash;40%, and two full replicas plus one log-only &ldquo;witness&rdquo; still give a majority of 3 and shrink storage.</p></div>
+
+  <h3>p99 latency budget (target 75 ms)</h3>
+  <div class="tbl"><table>
+    <tr><th>Hop</th><th>Write p99</th><th>Read p99</th><th>Note</th></tr>
+    <tr><td>Client &rarr; Load Balancer</td><td>10 ms</td><td>10 ms</td><td>Assumed in-region client, reused TLS; DNS answer cached</td></tr>
+    <tr><td>LB &rarr; router (same AZ)</td><td>1 ms</td><td>1 ms</td><td>&nbsp;</td></tr>
+    <tr><td>Router work</td><td>1 ms</td><td>1 ms</td><td>Auth, rate limit, hash, map lookup, pooled connection</td></tr>
+    <tr><td>Router &rarr; replica</td><td>2 ms (leader, maybe cross-AZ)</td><td>0.5 ms (local AZ)</td><td>&nbsp;</td></tr>
+    <tr><td>Storage work</td><td>10 ms</td><td>4 ms</td><td>Write: leader fsync in parallel with a cross-AZ round trip plus follower fsync. Read: ReadIndex round + row cache or one SSD read</td></tr>
+    <tr><td>Return path</td><td>3 ms</td><td>3 ms</td><td>&nbsp;</td></tr>
+    <tr><td><b>Total</b></td><td><b>~27 ms</b></td><td><b>~20 ms</b></td><td>Under 75 ms with ~2.5&times; headroom</td></tr>
+  </table></div>
+  <p><b>Under surge</b>, queueing at 69&ndash;87% utilisation can roughly double service times: still ~55 ms worst case. <b>During the crash wave</b>, requests that touch the dead node&rsquo;s partitions wait for a 100 ms timeout plus up to ~400 ms for a new leader. How many? The node led ~57 of 1,024 partitions (5.6% of keys) for about 0.5 s of a 20 s wave: 5.6% &times; 0.5 &divide; 20 &asymp; 0.14% of requests, well under the 1% that a p99 can absorb.</p>
+
+  <h3>Availability maths</h3>
+  <ul>
+    <li><b>One partition</b> is available while at least 2 of its 3 replicas are up. With each node down 0.1% of the time (A5): P(2 or 3 down) = 3 &times; 0.001<sup>2</sup> &times; 0.999 + 0.001<sup>3</sup> &asymp; 3.0 &times; 10<sup>&minus;6</sup>, so 99.9997%.</li>
+    <li><b>Routers</b>: any 1 of 14 is enough; <b>load balancer</b>: assume 99.99%.</li>
+    <li><b>In series:</b> 0.9999 &times; 0.999997 &asymp; 99.99%. Even counting every request slowed during failover (0.14%) as failed: ~99.85%, above the 99.5% target. With retries most of those succeed.</li>
+  </ul>
+
+  <h3>Surviving each wave and fault</h3>
+  <div class="tbl"><table>
+    <tr><th>Wave / fault</th><th>What happens, step by step</th></tr>
+    <tr><td>Wave 2: skewed surge</td><td>1) Router coalescing collapses duplicate reads of hot keys. 2) Reads spread over 3 local-AZ replicas. 3) The controller transfers leaderships off hot nodes within milliseconds; pre-split partitions mean no data movement. 4) Per-key rate limits return 429 with Retry-After to a single runaway key rather than letting it hurt everyone.</td></tr>
+    <tr><td>Wave 3: storage replica coordinator (leader) crash</td><td>1) Followers of its ~57 leader partitions miss heartbeats (every 50 ms, assumed). 2) After a randomised election timeout of 150&ndash;300 ms (assumed setting), one follower per partition wins; it has every committed entry, because commit needed a majority. 3) Routers see NOT_LEADER or a 100 ms timeout; the circuit breaker for that node opens, so new requests skip it at once; they retry with exponential backoff and jitter and the same Idempotency-Key. 4) Committed-but-unacked writes are answered from the idempotency table, never applied twice. 5) The controller rebuilds the lost replicas on other nodes from Object Store snapshots plus log catch-up. Service is back in well under a second; data loss is zero.</td></tr>
+    <tr><td>Whole AZ lost (beyond the spec)</td><td>Every partition keeps 2 of 3 replicas and elects new leaders as above; load on the surviving 12 nodes is 124k &divide; 300k = 41% at baseline.</td></tr>
+    <tr><td>Network partition isolates a leader</td><td>The old leader cannot renew its lease with a majority, so it stops accepting writes when the lease ends; the majority side elects a new leader only after that lease expires, so two leaders never serve at once.</td></tr>
+    <tr><td>Slow disk (gray failure)</td><td>A slow follower is simply not the first ack. A slow leader shows up in per-partition p99 and its leadership is transferred.</td></tr>
+    <tr><td>Lock / Consensus node crash</td><td>3 nodes tolerate 1 failure; routers keep their cached map anyway; only leader moves pause.</td></tr>
+  </table></div>
+
+  <h3>FR coverage</h3>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>How it is met</th></tr>
+    <tr><td>FR-1 PUT</td><td>CAS on the partition leader; Raft log entry fsynced on leader plus one follower (W = 2 of N = 3, two AZs) before 200; Idempotency-Key makes retries safe.</td></tr>
+    <tr><td>FR-2 GET</td><td>Local-AZ replica read after a ReadIndex majority confirmation (R = 2, R + W = 4 &gt; 3), served from the row cache or LSM; returns value + version; hot keys coalesced without breaking linearizability.</td></tr>
+    <tr><td>FR-3 DELETE</td><td>Versioned tombstone through the same CAS path; in-partition expiry scanner issues the same CAS; row caches updated in log order, so the cached view changes the moment the delete commits.</td></tr>
+    <tr><td>FR-4 consistency, durability, scale</td><td>Linearizable per key via one leader per partition; RPO = 0 because acks need 2 disks in 2 AZs; 18 nodes / 1,024 partitions / 14 routers carry 244k RPS at 69&ndash;87% and survive a node crash; ~$11,038/month.</td></tr>
+  </table></div>
+
+  <h3>Cost awareness</h3>
+  <ul>
+    <li><b>What we already dropped:</b> separate API Gateway, external Cache, Queue / Stream, DR region. Each is a fine addition with more budget; none is needed to pass the spec.</li>
+    <li><b>Biggest lever:</b> storage nodes are 77% of the bill ($8,505 of ~$11,038). A higher measured per-node throughput (benchmark it!) that lets you run fewer shard groups, or witness replicas, move the total most.</li>
+    <li><b>Real-cloud lever:</b> cross-AZ bytes. Local-AZ reads, LZ4 compression and AZ-sticky load balancing keep transfer near $490 instead of over $1,000 on a real bill; Arena covers it with its flat 1.05&times; Multi-AZ multiplier instead.</li>
+  </ul>
+
+  <h3>Ready-to-paste write-up</h3>
+  <pre><code>### Architecture
+Client -&gt; DNS -&gt; Load Balancer (AZ-sticky) -&gt; Service (14 stateless KV routers: auth, per-key 429,
+partition map cache, connection pools, circuit breakers, backoff+jitter retries, hot-read coalescing)
+-&gt; NoSQL / KV (18 storage nodes, 6 per AZ). Keys hash (Murmur3) onto 1,024 pre-split partitions; each
+partition is a 3-replica Raft group, one replica per AZ (N=3); each replica = WAL + LSM + row cache
+(56 GB working set ~3 GB/node). Lock / Consensus (3-node etcd-style) holds partition map, leader epochs,
+leader moves. Object Store keeps SSTable snapshots + WAL archive. No external cache: row caches are
+updated in commit order.
+
+### Consistency
+Strict quorum: commit = durable on a majority (W=2 of 3, two AZs); reads confirmed by a majority via
+ReadIndex (R=2), so R+W&gt;N. One leader per partition serialises writes =&gt; atomic version CAS.
+No sloppy quorum, no last-write-wins. RPO = 0.
+
+### FR-1 PUT /kv/{partition_key}
+Router -&gt; partition leader. Idempotency-Key check, then If-Match version (mismatch -&gt; 412).
+Append to Raft log, fsync, replicate; 200 {version} after leader + 1 follower fsync.
+
+### FR-2 GET /kv/{partition_key}
+Router -&gt; local-AZ replica; ReadIndex with leader (~1-2 ms, batched); wait for apply; return latest
+committed {value, version} from row cache / LSM. Hot keys: router coalesces concurrent GETs into the next
+read (starts after all waiters arrived =&gt; still linearizable).
+
+### FR-3 DELETE /kv/{partition_key}
+Versioned tombstone via the same CAS path; in-partition expiry scanner issues CAS deletes for expired
+holds. Row caches change when the tombstone is applied, so cached availability is refreshed at commit.
+
+### FR-4 Linearizable read-after-write, zero data loss, 240k RPS
+Baseline 82k R + 14k W = 124k replica-ops/s (28% of 450k). Surge 210k R + 34k W = 312k (69%; 73% with a
+node down). Leader balancing on pre-split partitions handles skew in ms. Leader crash: election timeout
+150-300 ms, breakers + backoff retries with the same Idempotency-Key =&gt; failover &lt; 1 s, no acked write lost.
+
+### Latency, availability, cost
+p99 write ~27 ms, read ~20 ms (surge ~55 ms worst) vs 75 ms. Partition availability 99.9997%;
+end-to-end ~99.99% vs 99.5%. Cost (HLD Arena formula, Multi-AZ): NoSQL large 6 shards x (1 + 2 replicas)
+= 18 nodes $8,505, routers medium x14 $1,396.50, LB large x2 $357, consensus small x3 $173.25, DNS $32.50,
+Object Store $45.50 = $10,509.75 + egress $528 (96k avg RPS) = ~$11,038/month vs $11,600 cap.</code></pre>
+</section>
+
+<section class="chapter" id="key-value-store--ch19" style="--hue:var(--c9)">
+  <div class="ch-head"><div class="ch-num">19</div><div class="ch-label">Interview</div><h2>Interview playbook</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>A minute-by-minute plan for 45 minutes</li><li>What to draw first</li><li>Twelve likely follow-ups with model answers</li></ul></div>
+  <div class="tbl"><table>
+    <tr><th>Minutes</th><th>Do this</th></tr>
+    <tr><td>0&ndash;5</td><td>Clarify: consistency model, value size, regions, SLA, point lookups vs scans, conflict policy (chapter 3).</td></tr>
+    <tr><td>5&ndash;10</td><td>Estimate: 10M ops/s, 4:1 reads, 100 nodes, 180 TB with RF = 3, 2&times; disk for compaction (chapter 4).</td></tr>
+    <tr><td>10&ndash;15</td><td>API (PUT/GET/DELETE with context) and the per-node data model.</td></tr>
+    <tr><td>15&ndash;25</td><td>Draw the ring, the coordinator, 3 replicas; walk the write, read and failure paths.</td></tr>
+    <tr><td>25&ndash;38</td><td>Deep dives the interviewer picks: quorums and sloppy quorum, vector clocks vs LWW, LSM and compaction, repair and tombstones.</td></tr>
+    <tr><td>38&ndash;45</td><td>Scaling 10&times;/100&times;, failure modes, the AP-vs-CP trade-off, and what you would monitor.</td></tr>
+  </table></div>
+  <p><b>Draw first:</b> the hash ring with vnodes and a key walking clockwise to its preference list. Everything else hangs off that picture. Then the coordinator fanning out to N = 3 with &ldquo;W of N&rdquo; written on the arrows.</p>
+
+  <details class="q"><summary>Why not hash(key) % N?</summary><div><p>Changing N remaps nearly every key, forcing a near-total data migration. Consistent hashing moves only about 1/N of keys when a node joins or leaves.</p></div></details>
+  <details class="q"><summary>Why virtual nodes?</summary><div><p>Even load, and a dead node&rsquo;s ranges spread across all survivors instead of one neighbour. Bootstrap streams from many peers in parallel. Cost: more Merkle trees and streaming sessions, which is why Cassandra dropped the default from 256 to 16.</p></div></details>
+  <details class="q"><summary>Pick R and W for a shopping cart and for a product catalog.</summary><div><p>Cart: availability first, W = 1 or sloppy W = 2 with vector clocks so adds are never lost, merge on read. Catalog: read-heavy, R = 1, W = 3 (or QUORUM/QUORUM if writes must not fail when one replica is down).</p></div></details>
+  <details class="q"><summary>Is R + W &gt; N enough for linearizability?</summary><div><p>Not alone. It guarantees overlap per key, but with sloppy quorum, concurrent writers, read repair timing and LWW clocks you can still see anomalies. Linearizable CAS needs consensus (Paxos/Raft), as DynamoDB and Cassandra LWT use.</p></div></details>
+  <details class="q"><summary>How does the system detect a dead node?</summary><div><p>Gossip spreads heartbeats; a phi-accrual detector converts the silence into a suspicion score adjusted for network jitter. Cassandra convicts at &phi; = 8, about 18.4 s of silence with 1-second gossip.</p></div></details>
+  <details class="q"><summary>A node was down for two weeks. Can it just rejoin?</summary><div><p>No. Tombstones older than <code>gc_grace_seconds</code> (10 days) may have been purged elsewhere, so its old values would be resurrected by repair. Wipe it and rebuild it as a new node.</p></div></details>
+  <details class="q"><summary>What does the coordinator do when it gets two different versions?</summary><div><p>Compare vector clocks: if one descends from the other, return the newer and read-repair the stale replica. If concurrent, return both as siblings with a merged context; the client merges and writes back.</p></div></details>
+  <details class="q"><summary>Why an LSM tree instead of a B-tree?</summary><div><p>Writes become sequential appends (WAL + memtable), ideal for 6M replica writes/s. Reads pay with read amplification, controlled by Bloom filters and compaction.</p></div></details>
+  <details class="q"><summary>How do you handle a celebrity key?</summary><div><p>Request coalescing in front of the store (Discord), a short-lived cache, per-key rate limits, and partition splitting for hot ranges. Salting works for commutative values like counters.</p></div></details>
+  <details class="q"><summary>How do you add strongly consistent reads?</summary><div><p>Elect a leader per partition (Paxos/Raft) and read from it under a lease or after a ReadIndex round. Consistent reads pause during elections.</p></div></details>
+  <details class="q"><summary>What breaks at 100&times; scale?</summary><div><p>Gossip convergence with thousands of nodes and compaction throughput. Use hierarchical gossip and tiered storage; at 1000&times; shard the ring into sub-rings per keyspace.</p></div></details>
+  <details class="q"><summary>Backups?</summary><div><p>Hard-link immutable SSTables for snapshots, stream the commit log to object storage, restore = snapshot + WAL replay to the chosen time.</p></div></details>
+  <p>Related designs: <a href="#distributed-cache">distributed cache</a> (next), <a href="#unique-id-generator">unique ID generator</a> (versions and ordering), <a href="#url-shortener">URL shortener</a> (a KV-heavy read path), <a href="#chat-system">chat system</a> (Discord&rsquo;s message store) and <a href="#ticketing-system">ticketing</a> (holds and CAS).</p>
+</section>
+
+
+<section class="chapter" id="key-value-store--timeline" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">A</div><div class="ch-label">Appendix</div><h2>Sources, part by part</h2></div>
+  <p>Every source used for this page, section by section, with where each part is covered here. This lesson has no videos.</p>
+  <div class="vtools"><span>2 sources · 0 videos</span></div>
+  <div class="vids">
+
+  <details class="vdet" style="--hue:var(--c2)">
+    <summary><span class="vnum">1</span><span class="vtitle"><b>8.3 Design a Distributed Key-Value Store (Dynamo / Cassandra / Riak)</b><small>HLD Handbook · case study · advanced · CC BY-SA 4.0 · reading</small></span></summary>
+    <div class="vbody">
+      <p>The handbook case study: a leaderless, Dynamo-style store with consistent hashing and vnodes, N/R/W quorums, vector clocks vs LWW, hinted handoff, read repair and Merkle-tree anti-entropy, LSM storage with STCS/LCS/TWCS compaction, the Discord migration, and the contrast with DynamoDB&rsquo;s Paxos-per-partition design.</p>
+      <p class="vk">Key takeaways</p>
+      <ul><li>Consistent hashing with vnodes is the foundation; the rest is keeping replicas honest</li><li>R + W &gt; N gives per-key overlap; write latency is the W-th slowest replica</li><li>Hinted handoff, read repair and Merkle repair are complementary; none suffices alone</li><li>LWW is unsafe for mutable data (Jepsen: 28% loss on partitioned Cassandra)</li><li>Dynamo (2007) and DynamoDB (2022) are cousins with opposite trade-offs</li><li>GC pauses, compaction storms and hot partitions are what page you at 3 AM</li></ul>
+      <div class="tbl"><table><tr><th>Section</th><th>What it covers</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/key-value-store/#learning-objectives">Learning Objectives</a></td><td>Ring with vnodes, quorum maths, VC vs LWW, repair layers, compaction choice, capacity at 10M+ ops/s</td><td><a href="#key-value-store--ch1">Ch 1</a> (and the whole page)</td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/key-value-store/#intuition">Intuition</a></td><td>Single-server limits, hash mod N, always-writable cart, AP vs CP lineage</td><td><a href="#key-value-store--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/key-value-store/#clarifying-questions">Clarifying Questions</a></td><td>Consistency, sizes, multi-region, SLA, scans, conflicts</td><td><a href="#key-value-store--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/key-value-store/#functional-requirements">Functional / Non-Functional Requirements</a></td><td>PUT/GET/DELETE, tunable consistency; load, latency, availability, storage, durability</td><td><a href="#key-value-store--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/key-value-store/#capacity-estimation">Capacity Estimation</a></td><td>100B records, 600 B each, 60/180 TB, 8M/2M QPS, 100 nodes, 600 GB hot cache, Bloom memory, compaction headroom</td><td><a href="#key-value-store--ch4">Ch 4</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/key-value-store/#api-design">API Design</a></td><td>PUT/GET/DELETE with Consistency, Idempotency-Key, context, siblings, errors</td><td><a href="#key-value-store--ch5">Ch 5</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/key-value-store/#data-model">Data Model</a></td><td>kv_store table and hints table with 3 h TTL</td><td><a href="#key-value-store--ch6">Ch 6</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/key-value-store/#high-level-architecture">High-Level Architecture</a></td><td>Coordinator, N replicas, LSM, gossip, repair; write, read, failure paths</td><td><a href="#key-value-store--ch7">Ch 7</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/key-value-store/#deep-dive-1-consistent-hashing-and-virtual-nodes">Deep dive 1</a></td><td>Murmur3 ring, preference lists, vnodes (256 &rarr; 16), rebalancing, tablets, jump hash</td><td><a href="#key-value-store--ch8">Ch 8</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/key-value-store/#deep-dive-2-quorum-replication-and-conflict-resolution">Deep dive 2</a></td><td>Quorum maths, sloppy quorum, VC vs LWW, Jepsen numbers, DVVs, hinted-handoff sequence</td><td><a href="#key-value-store--ch9">Ch 9</a>, <a href="#key-value-store--ch10">Ch 10</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/key-value-store/#deep-dive-3-lsm-storage-engine-and-merkle-tree-anti-entropy">Deep dive 3</a></td><td>LSM write/read paths, Bloom filters, STCS/LCS/TWCS, Merkle trees, gc_grace_seconds and zombies</td><td><a href="#key-value-store--ch11">Ch 11</a>, <a href="#key-value-store--ch12">Ch 12</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/key-value-store/#real-world-example">Real-World Example</a></td><td>Discord 177 Cassandra &rarr; 72 ScyllaDB nodes, hot partitions, GC, compaction, coalescing</td><td><a href="#key-value-store--ch13">Ch 13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/key-value-store/#trade-offs">Trade-offs</a></td><td>AP vs CP, VC vs LWW, CRDTs, STCS vs LCS</td><td><a href="#key-value-store--ch15">Ch 15</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/key-value-store/#scaling-and-failure-modes">Scaling and Failure Modes</a></td><td>10&times;/100&times;/1000&times;, node death, region loss, split brain</td><td><a href="#key-value-store--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/key-value-store/#common-pitfalls">Common Pitfalls</a></td><td>Hot keys, R=W=1, tombstone resurrection, sloppy quorum, compaction storms</td><td><a href="#key-value-store--ch15">Ch 15</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/key-value-store/#follow-up-questions">Follow-up Questions</a></td><td>Secondary indexes, global tables, strong reads, backup/PITR, observability, cost</td><td><a href="#key-value-store--ch16">Ch 16</a>, <a href="#key-value-store--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/key-value-store/#exercise">Exercise</a></td><td>Range scans: range partitioning, global index, Cassandra clustering columns</td><td><a href="#key-value-store--ch16">Ch 16</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/key-value-store/#key-takeaways">Key Takeaways / Further Reading</a></td><td>Summary bullets and eight readings</td><td><a href="#key-value-store--ch1">Ch 1</a>, <a href="#key-value-store--refs">References</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/key-value-store/#flashcards">Flashcards</a></td><td>Ten recall questions</td><td><a href="#key-value-store--quiz">Check yourself</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+
+  <details class="vdet" style="--hue:var(--c7)">
+    <summary><span class="vnum">2</span><span class="vtitle"><b>HLD-406 Partitioned Quorum Key-Value Store (Dynamo / Cassandra)</b><small>HLD Arena · Expert · 2,000 points · Storage &amp; Caching · practice problem</small></span></summary>
+    <div class="vbody">
+      <p>A practice problem graded by simulated load (7 cases, a 60-second three-wave run and a $11,600/month cost gate): build a consistent-hashed KV engine with strict R + W &gt; N quorums, atomic version CAS, hot-partition splitting or salting, and sub-second node-crash recovery. The official paid editorial was not used; the solution here is our own.</p>
+      <p class="vk">Spec items</p>
+      <div class="tbl"><table><tr><th>Item</th><th>Content</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/dynamo-quorum-kv-store">Summary</a></td><td>Planet-scale consistent-hashed KV, quorum, hot partitions, sub-second recovery</td><td><a href="#key-value-store--ch17">Ch 17</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/dynamo-quorum-kv-store">Consistency model</a></td><td>Strict quorum + atomic version CAS</td><td><a href="#key-value-store--ch17">Ch 17</a>, <a href="#key-value-store--ch18">Ch 18</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/dynamo-quorum-kv-store">Companies</a></td><td>Amazon</td><td><a href="#key-value-store--ch17">Ch 17</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/dynamo-quorum-kv-store">FR-1 &hellip; FR-4</a></td><td>PUT with W quorum + WAL; GET with R quorum / cache; DELETE releasing holds + cache refresh; linearizable, zero loss at 240k RPS</td><td><a href="#key-value-store--ch18">Ch 18</a> FR table</td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/dynamo-quorum-kv-store">Scale specs</a></td><td>Baseline 82k R / 14k W; hot-partition storm 210k R / 34k W; 56 GB working set; strict quorum + RPO = 0</td><td><a href="#key-value-store--ch17">Ch 17</a>, <a href="#key-value-store--ch18">Ch 18</a> sizing</td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/dynamo-quorum-kv-store">SLO and budget</a></td><td>p99 &le; 75 ms, &ge; 99.5%, $11,600/month</td><td><a href="#key-value-store--ch18">Ch 18</a> latency, availability, cost tables</td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/dynamo-quorum-kv-store">Sample cases 1&ndash;3</a></td><td>Smoke 2,000 R / 400 W (p99 &le; 150 ms); baseline 82k / 14k (p99 &le; 75 ms); budget gate 82k / 14k (&le; $11,600)</td><td><a href="#key-value-store--ch17">Ch 17</a>, <a href="#key-value-store--ch18">Ch 18</a> per-case table</td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/dynamo-quorum-kv-store">Waves (hidden 4&ndash;7)</a></td><td>Steady ops; skewed 244k surge; storage replica coordinator crash</td><td><a href="#key-value-store--ch17">Ch 17</a>, <a href="#key-value-store--ch18">Ch 18</a> fault table</td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/dynamo-quorum-kv-store">Hints</a></td><td>CAS / coordination for hot keys; multi-AZ quorum replicas with breakers, backoff, pooling</td><td><a href="#key-value-store--ch17">Ch 17</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/dynamo-quorum-kv-store">Related problems</a></td><td>HLD-102, HLD-117, HLD-114</td><td><a href="#key-value-store--ch17">Ch 17</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+  </div>
+</section>
+
+
+<section class="chapter" id="key-value-store--words" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">B</div><div class="ch-label">Appendix</div><h2>Word list</h2></div>
+  <dl class="glossary">
+    <dt>Anti-entropy</dt><dd>Background repair that finds and fixes replicas that drifted apart.</dd>
+    <dt>AP / CP</dt><dd>During a partition, stay Available (maybe stale) or stay Consistent (maybe refuse).</dd>
+    <dt>Bloom filter</dt><dd>Small bit array that says &ldquo;definitely not here&rdquo; or &ldquo;maybe here&rdquo; for a key.</dd>
+    <dt>CAS (compare-and-swap)</dt><dd>&ldquo;Write this only if the current version is still X.&rdquo;</dd>
+    <dt>Compaction (STCS / LCS / TWCS)</dt><dd>Merging SSTables: size-tiered, leveled, or time-window.</dd>
+    <dt>Consistent hashing</dt><dd>Mapping keys and nodes onto a ring so membership changes move ~1/N of keys.</dd>
+    <dt>Coordinator</dt><dd>The node that handles a client request and talks to replicas.</dd>
+    <dt>CRDT</dt><dd>Data type whose replicas always merge automatically and correctly.</dd>
+    <dt>DVV</dt><dd>Dotted version vector: a vector clock refinement that prevents sibling explosion.</dd>
+    <dt>gc_grace_seconds</dt><dd>How long tombstones are kept before purge (10 days default in Cassandra).</dd>
+    <dt>Gossip</dt><dd>Peer-to-peer exchange of membership and health, a few random peers per second.</dd>
+    <dt>Hinted handoff</dt><dd>A stand-in node holds writes for a down replica and replays them later.</dd>
+    <dt>Idempotency key</dt><dd>Unique id per logical request so a retry is not applied twice.</dd>
+    <dt>Leader lease / ReadIndex</dt><dd>Ways for a consensus leader to prove it is still leader before serving a read.</dd>
+    <dt>Linearizable</dt><dd>Every operation appears to happen at one instant between its start and end; reads never go back in time.</dd>
+    <dt>LSM tree</dt><dd>Storage engine: WAL + memtable + immutable SSTables merged by compaction.</dd>
+    <dt>LWW</dt><dd>Last-write-wins: highest timestamp kept, others silently dropped.</dd>
+    <dt>Memtable / SSTable</dt><dd>Sorted in-memory table / immutable sorted file on disk.</dd>
+    <dt>Merkle tree</dt><dd>Tree of hashes used to find differing ranges cheaply.</dd>
+    <dt>Phi-accrual detector</dt><dd>Failure detector producing a suspicion score from heartbeat history.</dd>
+    <dt>Preference list</dt><dd>The N distinct nodes that store a key, found by walking the ring.</dd>
+    <dt>Quorum (N, R, W)</dt><dd>Copies, read acks needed, write acks needed; R + W &gt; N overlaps.</dd>
+    <dt>Raft / Paxos</dt><dd>Consensus protocols that let a group agree on one order of operations.</dd>
+    <dt>Read repair</dt><dd>Fixing stale replicas noticed during a read.</dd>
+    <dt>RPO</dt><dd>Recovery point objective: how much recent data a disaster may lose.</dd>
+    <dt>Sibling</dt><dd>One of several concurrent versions of a key returned together.</dd>
+    <dt>Sloppy / strict quorum</dt><dd>Counting fallback nodes toward W / counting only the key&rsquo;s real replicas.</dd>
+    <dt>Tombstone</dt><dd>A &ldquo;deleted&rdquo; marker that is replicated like a write.</dd>
+    <dt>Vector clock</dt><dd>Per-node counters attached to a value to detect concurrent writes.</dd>
+    <dt>Virtual node (vnode)</dt><dd>One of many ring positions owned by a single physical node.</dd>
+    <dt>WAL / commit log</dt><dd>Append-only log written before anything else, for crash recovery.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="key-value-store--quiz" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">C</div><div class="ch-label">Appendix</div><h2>Check yourself</h2></div>
+  <details class="q"><summary>What happens to key placement when you add a node to hash(key) % N?</summary><div><p>Nearly every key remaps because the divisor changed. Consistent hashing moves only about 1/N of keys when a node joins or leaves.</p></div></details>
+  <details class="q"><summary>What does R + W &gt; N guarantee, and what does it not?</summary><div><p>Every read overlaps the latest write for one key. It does not give ordering across keys, transactions, or read-your-writes across sessions.</p></div></details>
+  <details class="q"><summary>Why is last-write-wins dangerous for mutable data?</summary><div><p>Under clock skew a causally later write with an older timestamp is silently dropped. Jepsen measured 28% write loss on Cassandra at QUORUM during partitions, and 71.7% on a healthy Riak cluster with concurrent writers.</p></div></details>
+  <details class="q"><summary>Name the three anti-entropy mechanisms and what each covers.</summary><div><p>Hinted handoff (short outages, up to 3 h), read repair (keys that are read), Merkle-tree repair (everything, scheduled). All three are needed.</p></div></details>
+  <details class="q"><summary>What advantage does phi-accrual detection have over a fixed timeout?</summary><div><p>Its suspicion score adapts to observed network jitter, so a noisy network raises the conviction bar instead of flapping nodes up and down.</p></div></details>
+  <details class="q"><summary>Derive why &phi; = 8 means about 18.4 seconds in Cassandra.</summary><div><p>With exponential heartbeat gaps of mean 1 s, P(still silent after t) = e<sup>&minus;t</sup>, so &phi; = 0.434 t. 8 &divide; 0.434 &asymp; 18.4 s.</p></div></details>
+  <details class="q"><summary>Why did Discord move from Cassandra to ScyllaDB, and what changed?</summary><div><p>GC pauses caused false failure convictions, compaction fell behind, and hot partitions saturated nodes. ScyllaDB&rsquo;s shard-per-core C++ design has no GC and isolates hot partitions to a core: 177 &rarr; 72 nodes, p99 reads 40&ndash;125 ms &rarr; 15 ms.</p></div></details>
+  <details class="q"><summary>What is tombstone resurrection?</summary><div><p>A replica offline longer than gc_grace_seconds returns after the others purged the tombstone; repair copies its old value back, undeleting it.</p></div></details>
+  <details class="q"><summary>How do Merkle trees make repair cheap? Give numbers.</summary><div><p>Compare hash trees top-down and recurse only where hashes differ. With 32,768 leaves over 1 TB, one differing leaf costs about 30 hashes (&lt; 1 KB) plus one ~30 MB range instead of 1 TB.</p></div></details>
+  <details class="q"><summary>STCS vs LCS?</summary><div><p>STCS merges similar-sized SSTables: low write amplification but needs 50% free disk. LCS keeps 10&times; levels: bounded read amplification but ~10&times; write amplification. STCS for write-heavy, LCS for read-heavy.</p></div></details>
+  <details class="q"><summary>How does DynamoDB differ from the 2007 Dynamo paper?</summary><div><p>Multi-Paxos leader per partition, linearizable reads, adaptive partition splitting and admission control, versus sloppy quorum, vector clocks and always-writable semantics.</p></div></details>
+  <details class="q"><summary>A cluster does 10M ops/s at 4:1 with RF = 3. How many replica writes per second?</summary><div><p>2M writes &times; 3 = 6M replica writes/s.</p></div></details>
+  <details class="q"><summary>Why can&rsquo;t a leaderless quorum store do atomic CAS?</summary><div><p>Two coordinators can read version 7 from overlapping quorums and both write version 8; nothing orders them. CAS needs consensus on write order (Paxos/Raft), as in our HLD-406 solution.</p></div></details>
+  <details class="q"><summary>In the HLD-406 design, why is a joined coalesced read still linearizable?</summary><div><p>Waiters only join a leader read that starts after they arrived, so the value reflects every write completed before each waiter began.</p></div></details>
+</section>
+
+
+<section class="chapter" id="key-value-store--refs" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">D</div><div class="ch-label">Appendix</div><h2>References</h2></div>
+  <ol class="refs">
+    <li><a href="https://hld.handbook.academy/curriculum/case-studies/key-value-store/">8.3 Design a Distributed Key-Value Store (Dynamo / Cassandra / Riak)</a><small>HLD Handbook · case study · CC BY-SA 4.0 · main source of chapters 1&ndash;16</small></li>
+    <li><a href="https://www.hldarena.com/problems/dynamo-quorum-kv-store">HLD-406 Partitioned Quorum Key-Value Store</a><small>HLD Arena · practice problem spec · chapters 17&ndash;18</small></li>
+    <li><a href="https://www.amazon.science/publications/dynamo-amazons-highly-available-key-value-store">Dynamo: Amazon&rsquo;s Highly Available Key-value Store</a><small>DeCandia et al. · SOSP 2007 · cited by 8.3</small></li>
+    <li><a href="https://www.usenix.org/conference/atc22/presentation/elhemali">Amazon DynamoDB: A Scalable, Predictably Performant, and Fully Managed NoSQL Database Service</a><small>Elhemali et al. · USENIX ATC 2022 · cited by 8.3</small></li>
+    <li><a href="https://aws.amazon.com/blogs/aws/aws-services-scale-to-new-heights-for-prime-day-2025-key-metrics-and-milestones/">AWS services scale to new heights for Prime Day 2025</a><small>AWS News Blog · 151M req/s figure · cited by 8.3</small></li>
+    <li><a href="https://www.amazon.science/latest-news/amazons-dynamodb-10-years-later">Amazon&rsquo;s DynamoDB 10 years later</a><small>Amazon Science · global tables · cited by 8.3</small></li>
+    <li><a href="https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-partition-key-design.html">Best practices for designing and using partition keys effectively</a><small>AWS DynamoDB docs · 3,000 read / 1,000 write units per partition</small></li>
+    <li><a href="https://discord.com/blog/how-discord-stores-trillions-of-messages">How Discord Stores Trillions of Messages</a><small>Bo Ingram · Discord engineering blog · cited by 8.3</small></li>
+    <li><a href="https://www.infoq.com/news/2023/06/discord-cassandra-scylladb/">Discord Migrates Trillions of Messages from Cassandra to ScyllaDB</a><small>InfoQ · cited by 8.3</small></li>
+    <li><a href="https://aphyr.com/posts/294-call-me-maybe-cassandra">Jepsen: Cassandra</a><small>Kyle Kingsbury · 2013 · cited by 8.3</small></li>
+    <li><a href="https://aphyr.com/posts/285-call-me-maybe-riak">Jepsen: Riak</a><small>Kyle Kingsbury · 2013 · cited by 8.3</small></li>
+    <li><a href="https://docs.riak.com/riak/kv/latest/learn/concepts/causal-context/">Riak KV: Causal Context</a><small>Riak docs · vector clocks and DVVs · cited by 8.3</small></li>
+    <li><a href="https://arxiv.org/abs/1406.2294">A Fast, Minimal Memory, Consistent Hash Algorithm</a><small>Lamping and Veach · 2014 · cited by 8.3</small></li>
+    <li><a href="https://en.wikipedia.org/wiki/Consistent_hashing">Consistent hashing</a><small>Wikipedia · background on Karger et al. 1997 · cited by 8.3</small></li>
+    <li><a href="https://www.cs.umb.edu/~poneil/lsmtree.pdf">The Log-Structured Merge-Tree (LSM-Tree)</a><small>O&rsquo;Neil et al. · Acta Informatica 1996 · cited by 8.3</small></li>
+    <li><a href="https://cassandra.apache.org/doc/latest/cassandra/managing/operating/compaction/index.html">Apache Cassandra: Compaction</a><small>Cassandra docs · cited by 8.3</small></li>
+    <li><a href="https://docs.scylladb.com/manual/stable/architecture/compaction/compaction-strategies.html">ScyllaDB: Choose a Compaction Strategy</a><small>ScyllaDB docs · cited by 8.3</small></li>
+    <li><a href="https://cassandra.apache.org/doc/latest/cassandra/managing/operating/hints.html">Apache Cassandra: Hints</a><small>Cassandra docs · 3 h hint window, 10-day gc_grace · cited by 8.3</small></li>
+    <li><a href="https://cassandra.apache.org/doc/stable/cassandra/managing/operating/topo_changes.html">Apache Cassandra: Adding, replacing, moving and removing nodes</a><small>Cassandra docs · num_tokens = 16 · cited by 8.3</small></li>
+    <li><a href="https://cassandra.apache.org/doc/latest/cassandra/managing/operating/repair.html">Apache Cassandra: Repair</a><small>Cassandra docs · cited by 8.3</small></li>
+    <li><a href="https://www.scylladb.com/product/technology/">ScyllaDB technology overview</a><small>ScyllaDB · shard-per-core, tablets · cited by 8.3</small></li>
+    <li><a href="https://ieeexplore.ieee.org/document/1353004">The &phi; Accrual Failure Detector</a><small>Hayashibara et al. · IEEE SRDS 2004 · cited by 8.3</small></li>
+    <li><a href="https://digitalis.io/post/understanding-phi-convict-threshold-in-apache-cassandra-a-deep-dive-into-failure-detection">Understanding phi_convict_threshold in Apache Cassandra</a><small>Digitalis blog · cited by 8.3</small></li>
+    <li><a href="https://raft.github.io/">The Raft Consensus Algorithm</a><small>Raft project site · consensus used in our HLD-406 solution</small></li>
+  </ol>
+</section>
+<p class="origin">Notes made from the HLD Handbook case study 8.3 (CC BY-SA 4.0) and the HLD Arena problem HLD-406, written for complete beginners. The HLD Arena solution is our own, not the official editorial. All credit for the original material goes to its authors.</p>
+</main>
+</html>

@@ -1,0 +1,1239 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Design a real-time leaderboard</title>
+<!-- Loaded into ../index.html. Adapted from https://coderraj07.github.io/system-design-notes/social/leaderboard.html by coderraj07, CC BY-SA 4.0 -->
+<main>
+
+
+<section class="chapter" id="leaderboard--ch1" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">01</div><div class="ch-label">The problem</div><h2>&ldquo;Who&rsquo;s on top, and where am I?&rdquo;</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What a leaderboard does and the three questions it must answer fast</li><li>Why a plain SQL table stops working somewhere between 50k and 500k players</li><li>The data structure that saves us: the skip list, inside a Redis sorted set</li><li>The real design problem: keeping a fast, forgetful cache honest</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/leaderboard/#intuition">Read · HLD 8.26 Intuition</a></div>
+
+  <p>A <b>leaderboard</b> is a ranked list of players by score. Games have them, fitness apps have them (Strava), language apps have them (Duolingo). Players hit it with three questions, all the time:</p>
+  <ol class="steps">
+    <li><b>Top-K:</b> &ldquo;Who are the top 100?&rdquo;</li>
+    <li><b>My rank:</b> &ldquo;What is my position, and my percentile?&rdquo;</li>
+    <li><b>Near me:</b> &ldquo;Who is just above and just below me?&rdquo; (the people I can realistically beat)</li>
+  </ol>
+  <p>Plus two variations: boards per time window (today, this week, all time), and boards limited to my friends.</p>
+
+  <h3>Why the obvious answer breaks</h3>
+  <p>The first idea is a database table <code>scores(player_id, score)</code> and the query <code>SELECT &hellip; ORDER BY score DESC LIMIT 10</code>. For 100 users this is perfect. At <b>10 million players</b> with <b>100,000 score updates per second</b>, it collapses. The handbook (citing Trophy&rsquo;s engineering blog) puts the breaking point somewhere between <b>50,000 and 500,000 users</b>, depending on how often scores change:</p>
+  <ul>
+    <li>Every score update has to re-balance the database&rsquo;s sorted index (a <b>B-tree</b>), which costs disk work and locks.</li>
+    <li>&ldquo;What is my rank?&rdquo; becomes &ldquo;count everyone with a higher score&rdquo;: <code>SELECT COUNT(*) WHERE score &gt; mine</code>, which walks a big part of the index. For a player in the middle of 10M, that is about 5 million index entries per question.</li>
+  </ul>
+  <p>The database ends up spending its time keeping things in order instead of answering players.</p>
+
+  <div class="story"><p>Picture a marathon with ten million runners where finishing times keep changing. A clerk with a paper ledger has to rewrite pages every time anyone improves, and to tell a runner &ldquo;you are 4,217th&rdquo; he must count every name above theirs. Now picture a smarter clerk with a ledger that has express lanes: a sheet listing every 4th runner, a sheet listing every 16th, every 64th, and so on. To find a spot, she starts on the sparsest sheet and drops down to finer sheets. Each sheet also notes how many runners each jump skips, so she can add up the jumps and know the rank without counting names one by one. That ledger is a <b>skip list</b>.</p></div>
+
+  <h3>The insight: skip lists, wrapped as Redis sorted sets</h3>
+  <p>A <b>skip list</b> (invented by William Pugh in 1990) is a sorted linked list with extra &ldquo;express lane&rdquo; links. It gives <b>O(log N)</b> insert and <b>O(log N + M)</b> range reads (M = how many items you return), without the weight of a full database engine. <b>Redis</b>, the popular in-memory data store, wraps it in a <b>sorted set</b> (ZSET): each member (a player ID) has a score, and Redis keeps them ordered.</p>
+  <div class="compare">
+    <div style="--hue:var(--c4)"><h4>ZADD</h4><p>Set a player&rsquo;s score. O(log N).</p></div>
+    <div style="--hue:var(--c6)"><h4>ZREVRANGE</h4><p>Top 100, highest first. O(log N + 100).</p></div>
+    <div style="--hue:var(--c8)"><h4>ZREVRANK</h4><p>A player&rsquo;s position. O(log N).</p></div>
+  </div>
+  <p>10M entries fit in about <b>640 MB of RAM</b> (the handbook&rsquo;s figure, ~64 bytes each). Each call takes microseconds.</p>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 250" role="img" aria-label="Comparison: SQL counts millions of rows to find a rank; a sorted set walks about log N express-lane steps">
+      <text x="160" y="24" text-anchor="middle" class="d-th">SQL: COUNT(*) WHERE SCORE &gt; MINE</text>
+      <rect x="30" y="40" width="260" height="22" rx="4" class="d-soft"/><text x="40" y="56" class="d-ts">score 9,900 ... rank 1</text>
+      <rect x="30" y="66" width="260" height="22" rx="4" class="d-soft"/><text x="40" y="82" class="d-ts">score 9,850 ... rank 2</text>
+      <rect x="30" y="92" width="260" height="22" rx="4" class="d-soft"/><text x="40" y="108" class="d-ts">... about 5,000,000 rows ...</text>
+      <rect x="30" y="118" width="260" height="22" rx="4" class="d-box"/><text x="40" y="134" class="d-tb">you: score 7,300</text>
+      <text x="160" y="170" text-anchor="middle" class="d-t">walks every row above you</text>
+      <text x="160" y="192" text-anchor="middle" class="d-t">~5M steps per rank query</text>
+      <text x="160" y="214" text-anchor="middle" class="d-ts">and every update re-balances the B-tree</text>
+      <line x1="340" y1="30" x2="340" y2="230" class="d-line d-dash"/>
+      <text x="510" y="24" text-anchor="middle" class="d-th">ZSET: ZREVRANK</text>
+      <line x1="380" y1="60" x2="640" y2="60" class="d-hue"/><text x="380" y="52" class="d-ts">express lane (sparse)</text>
+      <line x1="380" y1="100" x2="640" y2="100" class="d-hue"/>
+      <line x1="380" y1="140" x2="640" y2="140" class="d-line"/><text x="380" y="158" class="d-ts">all players (dense)</text>
+      <circle cx="390" cy="60" r="5" class="d-fill"/><circle cx="560" cy="60" r="5" class="d-fill"/>
+      <circle cx="390" cy="100" r="5" class="d-fill"/><circle cx="470" cy="100" r="5" class="d-fill"/><circle cx="560" cy="100" r="5" class="d-fill"/><circle cx="620" cy="100" r="5" class="d-fill"/>
+      <circle cx="390" cy="140" r="5" class="d-fill"/><circle cx="430" cy="140" r="5" class="d-fill"/><circle cx="470" cy="140" r="5" class="d-fill"/><circle cx="510" cy="140" r="5" class="d-fill"/><circle cx="560" cy="140" r="5" class="d-fill"/><circle cx="590" cy="140" r="5" class="d-fill"/><circle cx="620" cy="140" r="5" class="d-fill"/>
+      <text x="510" y="192" text-anchor="middle" class="d-t">jumps down the lanes, adding spans</text>
+      <text x="510" y="214" text-anchor="middle" class="d-t">~log N steps: dozens, not millions</text>
+    </svg>
+    <figcaption>The same rank question. SQL counts rows one by one; a skip list jumps along sparse lanes, adds up how many players each jump skipped, and drops to denser lanes only near the answer.</figcaption>
+  </figure>
+
+  <h3>So what is actually hard?</h3>
+  <p>Redis keeps data in memory, so a crash can lose it. And one sorted set on one machine cannot absorb <b>500,000 writes per second</b>, which is what you get when every score event updates five boards (daily, weekly, all-time and two more). The handbook frames the real problem as:</p>
+  <div class="note key"><span class="k">The real problem</span><p>Not &ldquo;how do I sort scores&rdquo;, but: how do I keep a <b>volatile cache</b> (Redis) consistent with a <b>durable log</b> (Kafka), split it for throughput, break ties, serve friend-only views, and degrade gracefully for the 95% of players who will never see the top 1,000.</p></div>
+  <p>Related lessons: the cache side is taught in <a href="#distributed-cache">Design a distributed cache</a>; the durable log in <a href="#message-queue">Design a message queue</a>; the push-vs-pull fan-out debate in <a href="#news-feed">Design a news feed</a>.</p>
+</section>
+
+
+<section class="chapter" id="leaderboard--ch2" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">02</div><div class="ch-label">Vocabulary</div><h2>Words you need first</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Every building block this design uses, in one sentence each</li><li>Where to learn each one properly</li></ul></div>
+  <div class="tbl"><table>
+    <tr><th>Word</th><th>Plain meaning</th><th>Learn more</th></tr>
+    <tr><td><b>Cache</b></td><td>A fast copy of data kept in memory so you don&rsquo;t ask the slow store each time.</td><td><a href="#blocks-traffic">Building blocks 1</a></td></tr>
+    <tr><td><b>Redis</b></td><td>An in-memory data store with rich types (strings, hashes, sorted sets) and atomic scripts in Lua.</td><td><a href="#blocks-traffic">Building blocks 1</a></td></tr>
+    <tr><td><b>Sorted set (ZSET)</b></td><td>A Redis set where each member has a score and members stay ordered by score.</td><td>Chapter <a href="#leaderboard--ch8">8</a></td></tr>
+    <tr><td><b>Load balancer / API gateway</b></td><td>The traffic cop and the front door: spread requests, check identity, apply rate limits.</td><td><a href="#blocks-traffic">Building blocks 1</a></td></tr>
+    <tr><td><b>CDN / edge cache</b></td><td>Copies of popular responses on servers near users, e.g. the top-10 list for a few seconds.</td><td><a href="#blocks-traffic">Building blocks 1</a></td></tr>
+    <tr><td><b>Kafka (log / stream)</b></td><td>A durable, ordered, replayable list of events split into <b>partitions</b>. Consumers remember their position as an <b>offset</b>.</td><td><a href="#blocks-async">Building blocks 3</a></td></tr>
+    <tr><td><b>Source of truth vs projection</b></td><td>The source of truth is the record you trust (Kafka here); a projection is a view built from it (Redis) that you can throw away and rebuild.</td><td>Chapter <a href="#leaderboard--ch7">7</a></td></tr>
+    <tr><td><b>Sharding</b> and <b>hash tags</b></td><td>Splitting data across machines; in Redis Cluster, the part of a key inside <code>{&hellip;}</code> decides the machine.</td><td><a href="#blocks-data">Building blocks 2</a></td></tr>
+    <tr><td><b>Replication</b></td><td>Copies on several machines so one failure loses nothing (or little).</td><td><a href="#blocks-data">Building blocks 2</a></td></tr>
+    <tr><td><b>Eventual vs read-after-write consistency</b></td><td>Eventual: reads catch up &ldquo;soon&rdquo;. Read-after-write: once you&rsquo;re told &ldquo;saved&rdquo;, your next read shows it.</td><td><a href="#blocks-data">Building blocks 2</a></td></tr>
+    <tr><td><b>Write amplification</b></td><td>One input event causing several writes (one per board).</td><td>Chapter <a href="#leaderboard--ch4">4</a></td></tr>
+    <tr><td><b>Fan-out</b></td><td>Copying one event to many places (e.g. every friend&rsquo;s board).</td><td>Chapter <a href="#leaderboard--ch10">10</a></td></tr>
+    <tr><td><b>Count-Min Sketch (CMS)</b></td><td>A tiny fixed-size table that estimates counts, never under-counting.</td><td>Chapter <a href="#leaderboard--ch11">11</a></td></tr>
+    <tr><td><b>Percentile</b></td><td>&ldquo;Top 15%&rdquo;: the share of players at or above you.</td><td>Chapter <a href="#leaderboard--ch11">11</a></td></tr>
+    <tr><td><b>Idempotency</b></td><td>Applying the same request twice has the effect of applying it once.</td><td><a href="#blocks-async">Building blocks 3</a></td></tr>
+    <tr><td><b>Rate limiting / token bucket</b></td><td>Capping how fast a client can send requests.</td><td><a href="#rate-limiter">Rate limiter lesson</a></td></tr>
+    <tr><td><b>p99 latency</b>, <b>QPS</b></td><td>The time 99% of requests beat; queries per second.</td><td><a href="#numbers-and-estimation">Numbers and estimation</a></td></tr>
+  </table></div>
+  <div class="note tip"><span class="k">How the chapters are ordered</span><p>Requirements, estimates, API, data, architecture, deep dives, trade-offs: the standard interview framework from <a href="#how-to-approach">How to approach a design question</a>.</p></div>
+</section>
+
+
+<section class="chapter" id="leaderboard--ch3" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">03</div><div class="ch-label">Requirements</div><h2>What exactly are we building?</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Seven clarifying questions and the assumed answers</li><li>Functional and non-functional requirements</li><li>How the HLD Arena version differs: score deltas and read-after-write</li><li>What is out of scope</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/leaderboard/#requirements">Read · HLD 8.26 Requirements</a></div>
+
+  <div class="tbl"><table>
+    <tr><th>Question</th><th>Assumed answer</th><th>Why it matters</th></tr>
+    <tr><td>What triggers a score update?</td><td>A game-completion event. Scores only go up (<b>high-score semantics</b>): a lower score never replaces a higher one</td><td>Lets us use &ldquo;only if greater&rdquo; writes</td></tr>
+    <tr><td>How are ties broken?</td><td><b>Earliest submission wins</b></td><td>Needs a tie-breaker inside the score (chapter <a href="#leaderboard--ch8">8</a>)</td></tr>
+    <tr><td>Which time windows?</td><td>All-time, weekly (Monday reset), daily, plus a friend view per window</td><td>Each window is a board to update</td></tr>
+    <tr><td>Exact rank for all 10M?</td><td>Exact for the top 1M; approximate percentile (&ldquo;top 15%&rdquo;) for the tail</td><td>Frees memory and work (chapter <a href="#leaderboard--ch11">11</a>)</td></tr>
+    <tr><td>How fresh?</td><td>Top-N reflects scores within <b>1 s</b>; friend views may be <b>5 s</b> stale</td><td>Allows asynchronous updates</td></tr>
+    <tr><td>Global or per game?</td><td>Per game: each game has its own boards in every window</td><td>Natural partition key</td></tr>
+    <tr><td>Tournament spikes?</td><td>Peak = 3&times; average during scheduled events; never drop a score event</td><td>Needs a durable buffer</td></tr>
+  </table></div>
+
+  <h3>Functional requirements</h3>
+  <ul>
+    <li>Submit a score for a player in a game; it is stored durably and updates every active window.</li>
+    <li>Get the top-N players (with scores and names/avatars) for any window.</li>
+    <li>Get a player&rsquo;s rank, score and percentile in any window.</li>
+    <li>Get K neighbours above and below a player (&ldquo;near me&rdquo;).</li>
+    <li>Get a friends-only leaderboard for a player in any window.</li>
+  </ul>
+  <h3>Non-functional requirements</h3>
+  <div class="tbl"><table>
+    <tr><th>Quality</th><th>Target</th></tr>
+    <tr><td>Load</td><td>100K score updates/s peak; 20K read RPS peak (top-N and rank)</td></tr>
+    <tr><td>Latency</td><td>p99 &lt; 50 ms for top-10 reads; p99 &lt; 100 ms for rank and near-me</td></tr>
+    <tr><td>Availability</td><td>99.95% through Redis node failures; score events never silently lost</td></tr>
+    <tr><td>Consistency</td><td>Eventual: up to 1 s stale on reads; friend views up to 5 s</td></tr>
+    <tr><td>Durability</td><td>Kafka keeps events 90 days; a Redis loss is recoverable by replay</td></tr>
+  </table></div>
+
+  <h3>How the HLD Arena version differs</h3>
+  <p><a href="#leaderboard--ch15">HLD-307</a> is a global esports leaderboard: tens of thousands of match score <i>increments</i> per second, real-time top-100 and percentile lookups. Its four FRs:</p>
+  <ul>
+    <li><b>FR-1</b> <code>POST /leaderboards/{tournament_id}/score</code> records a player&rsquo;s match score <b>delta</b> (an increment, not a new high score).</li>
+    <li><b>FR-2</b> <code>GET /leaderboards/{tournament_id}/top</code> returns the top-K standings and the caller&rsquo;s rank.</li>
+    <li><b>FR-3</b> <code>PATCH</code> and <code>DELETE /leaderboards/{tournament_id}/score</code> update, cancel or delete records and immediately update or invalidate cached state.</li>
+    <li><b>FR-4</b> Players see their updated score <b>immediately</b> after a match: <b>read-after-write</b>.</li>
+  </ul>
+  <p>Two big changes from the handbook: deltas need <b>idempotency</b> (a retried &ldquo;+50&rdquo; must not become +100), and read-after-write rules out the handbook&rsquo;s &ldquo;reply 202, update within 1 s&rdquo; path. Chapter 15 redesigns the write path for that.</p>
+
+  <h3>Out of scope</h3>
+  <ul><li>Matchmaking and the game servers themselves.</li><li>Payments and prizes.</li><li>The full anti-cheat ML system (we design where it plugs in, chapter <a href="#leaderboard--ch13">13</a>).</li></ul>
+</section>
+
+
+<section class="chapter" id="leaderboard--ch4" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">04</div><div class="ch-label">Estimates</div><h2>Back-of-the-envelope numbers</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The handbook&rsquo;s capacity table, every row worked out</li><li>Write amplification: why 100K events become 500K writes</li><li>Why this is a write-heavy system, and how many Redis nodes that implies</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/leaderboard/#capacity-estimation">Read · HLD 8.26 Capacity Estimation</a></div>
+
+  <div class="tbl"><table>
+    <tr><th>Metric</th><th>Value</th><th>Worked out</th></tr>
+    <tr><td>Players per game</td><td>10M</td><td>Given</td></tr>
+    <tr><td>Memory per ZSET entry</td><td>~64 B</td><td>Member + score + skip-list node overhead (pointers, levels)</td></tr>
+    <tr><td>One window&rsquo;s memory</td><td>640 MB</td><td>10,000,000 &times; 64 B = 640,000,000 B</td></tr>
+    <tr><td>Total memory</td><td>~15 GB</td><td>3 windows + 20 regional boards = 23 ZSETs &times; 640 MB = 14.7 GB</td></tr>
+    <tr><td>Peak write QPS (raw)</td><td>100K</td><td>Given</td></tr>
+    <tr><td>Write amplification</td><td>500K ZADDs/s</td><td>100K events &times; 5 active windows</td></tr>
+    <tr><td>Kafka ingress</td><td>10 MB/s</td><td>100,000 events &times; 100 B = 10,000,000 B/s</td></tr>
+    <tr><td>Kafka 90-day retention</td><td>~75 TB</td><td>10 MB/s &times; 86,400 s &times; 90 days = 77.8 TB (the handbook rounds to ~75), before replication</td></tr>
+    <tr><td>Read QPS (peak)</td><td>20K</td><td>1M daily active users &times; 100 reads/day &divide; 86,400 s = 1,157/s average; &times; 17 peak factor = 19,700 &asymp; 20K</td></tr>
+  </table></div>
+  <ul>
+    <li><b>Read:write about 1:25 at the Redis layer</b> (20K reads vs 500K ZADDs). Unusually for a consumer product, this is a <b>write-dominated</b> workload.</li>
+    <li><b>One Redis node handles ~100K ops/s.</b> 500K &divide; 100K = <b>at least 5 nodes</b> just for writes.</li>
+    <li><b>Bandwidth into Redis:</b> 500K ZADDs &times; ~24 B per command = 12 MB/s. Small.</li>
+  </ul>
+  <div class="note careful"><span class="k">Sanity checks worth saying out loud</span><p><b>Memory per entry:</b> 64 B is a lean estimate. A 10-character player ID plus Redis&rsquo;s internal hash-table entry plus skip-list node often measures higher. Check with <code>MEMORY USAGE</code> on a sample and budget 1.5&ndash;2&times; headroom (so 23 boards might need 22&ndash;30 GB, still small for a cluster). <b>Kafka retention:</b> 77.8 TB is before replication; with replication factor 3 that is ~233 TB of disk. Both are the kind of follow-up an interviewer likes.</p></div>
+  <div class="note interview"><span class="k">Interview angle</span><p>Lead with the surprise: &ldquo;Reads are only 20K/s, but writes are 500K/s after amplification, so Redis write throughput, not memory, decides the cluster size.&rdquo;</p></div>
+</section>
+
+
+<section class="chapter" id="leaderboard--ch5" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">05</div><div class="ch-label">API</div><h2>API design: one write, four reads</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The five endpoints with example requests and responses</li><li>Why the write returns 202 Accepted in the handbook design</li><li>How the window name is reported back to clients</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/leaderboard/#api-design">Read · HLD 8.26 API Design</a></div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Submit a score</span>The game server reports a finished game. The reply only says &ldquo;received&rdquo;; the boards update within about a second.</p>
+    <div class="code"><pre><code>POST /v1/scores
+{ "playerId": "p123", "gameId": "g456", "score": 9500, "timestamp": 1714800000 }
+
+202 Accepted
+{ "eventId": "evt_abc" }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>202 Accepted</dt><dd>&ldquo;I have it, safely, but haven&rsquo;t finished processing it.&rdquo; The event is in Kafka before this reply</dd>
+      <dt>timestamp</dt><dd>when the score was achieved: the tie-breaker (earliest wins)</dd>
+      <dt>eventId</dt><dd>a handle to trace the event; also useful for deduplication</dd>
+    </dl>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Read the board</span>Top-N, my rank, my neighbours, and my friends&rsquo; board.</p>
+    <div class="code"><pre><code>GET /v1/leaderboards/g456/top?window=weekly&amp;limit=100
+200 { "entries": [ { "rank": 1, "playerId": "p9", "score": 9500, "name": "Ana" }, ... ],
+      "window": "weekly:2026-W18" }
+
+GET /v1/leaderboards/g456/players/p123?window=weekly
+200 { "rank": 4217, "score": 7300, "percentile": 0.58, "window": "weekly:2026-W18" }
+
+GET /v1/leaderboards/g456/players/p123/neighbors?window=weekly&amp;k=5
+200 { "above": [ ... ], "player": { ... }, "below": [ ... ] }
+
+GET /v1/leaderboards/g456/friends?playerId=p123&amp;window=weekly
+200 { "entries": [ ... ], "cached": true, "ttl": 55 }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>window=weekly</dt><dd>the client asks for &ldquo;weekly&rdquo;; the server resolves it to the concrete board <code>weekly:2026-W18</code> (ISO week 18 of 2026) and echoes it back, so clients never compute week numbers themselves</dd>
+      <dt>percentile</dt><dd>the share of players ranked below you as a fraction: 0.58 here (approximate for tail players, chapter <a href="#leaderboard--ch11">11</a>)</dd>
+      <dt>cached / ttl</dt><dd>friend boards are cached for 60 s; the reply says it came from cache and expires in 55 s</dd>
+    </dl>
+  </div>
+  <p>All reads are served from Redis. Writes go fire-and-forget into Kafka with a 202. Authentication uses a <b>server-signed session token</b> checked at the API gateway, so a player can only submit scores from a real, server-verified game session.</p>
+</section>
+
+
+<section class="chapter" id="leaderboard--ch6" style="--hue:var(--c6)">
+  <div class="ch-head"><div class="ch-num">06</div><div class="ch-label">Data</div><h2>Data model: sorted sets, a player table and a log</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The Redis key scheme, one sorted set per game per window</li><li>Why the <code>{gameId}</code> braces matter</li><li>Player metadata in DynamoDB and the Kafka event format</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/leaderboard/#data-model">Read · HLD 8.26 Data Model</a></div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Schema</span>Three stores: Redis sorted sets for ranking, DynamoDB for player profiles, Kafka for the durable event log.</p>
+    <div class="code"><pre><code>-- Redis sorted sets (one per game per window)
+Key:    lb:{gameId}:{window}      e.g. lb:{g456}:alltime, lb:{g456}:weekly:2026-W18
+Member: playerId                  string, 8-12 chars
+Score:  composite float           score * 10^7 + (MAX_TS - timestamp)
+
+-- Player metadata (DynamoDB)
+Table: players
+  PK: playerId
+  Attributes: name, avatar_url, country, friend_list[]
+
+-- Durable event log (Kafka)
+Topic: score-events
+  Partition key: playerId
+  Value: { gameId, playerId, rawScore, timestamp, sessionSignature }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>{gameId}</dt><dd>a Redis Cluster <b>hash tag</b>: only the text inside the braces is hashed to pick the node. All of one game&rsquo;s windows share a node, so one <code>MULTI/EXEC</code> transaction can update every window without &ldquo;cross-slot&rdquo; errors</dd>
+      <dt>composite float</dt><dd>the raw score and the tie-breaker packed into one number (chapter <a href="#leaderboard--ch8">8</a>)</dd>
+      <dt>DynamoDB</dt><dd>a managed key-value store: profile lookups by <code>playerId</code> are single-key reads, which is exactly what it is good at</dd>
+      <dt>partition key: playerId</dt><dd>all events of one player stay in order on one Kafka partition; different players spread across partitions</dd>
+      <dt>sessionSignature</dt><dd>proof from the game server that this score came from a real session (anti-cheat gate)</dd>
+    </dl>
+    <p class="result"><b>Note:</b> Redis Cluster has 16,384 hash slots; each key maps to one slot by hashing its name (or its hash tag), and each node owns a range of slots. (Schema adapted from HLD Handbook 8.26, CC BY-SA 4.0.)</p>
+  </div>
+  <div class="note careful"><span class="k">The price of the hash tag</span><p>Putting every window of a game on one node makes multi-window updates atomic and makes top-N a single-node read. It also means a <b>hot game becomes a hot node</b>. The handbook&rsquo;s tournament exercise (chapter <a href="#leaderboard--ch16">16</a>) is exactly this problem.</p></div>
+</section>
+
+
+<section class="chapter" id="leaderboard--ch7" style="--hue:var(--c7)">
+  <div class="ch-head"><div class="ch-num">07</div><div class="ch-label">Architecture</div><h2>High-level architecture and the life of a score</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The six parts and what each owns</li><li>The write path, the read path and the recovery path, step by step</li><li>How the sorted sets are laid out across Redis Cluster nodes</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/leaderboard/#high-level-architecture">Read · HLD 8.26 Architecture</a></div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 330" role="img" aria-label="Game client to API gateway; score submit service writes to Kafka; leaderboard updater writes Redis cluster and hourly S3 snapshots; read service reads Redis and DynamoDB">
+      <defs><marker id="lba1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="135" width="100" height="56" rx="10" class="d-box"/><text x="60" y="160" text-anchor="middle" class="d-tb">Game</text><text x="60" y="178" text-anchor="middle" class="d-tb">client</text>
+      <rect x="140" y="135" width="100" height="56" rx="10" class="d-box"/><text x="190" y="160" text-anchor="middle" class="d-tb">API</text><text x="190" y="178" text-anchor="middle" class="d-tb">gateway</text>
+      <line x1="110" y1="163" x2="136" y2="163" class="d-line" marker-end="url(#lba1)"/>
+      <text x="350" y="22" text-anchor="middle" class="d-th">WRITE PATH</text>
+      <rect x="270" y="40" width="130" height="50" rx="10" class="d-soft"/><text x="335" y="62" text-anchor="middle" class="d-tb">Score submit</text><text x="335" y="80" text-anchor="middle" class="d-ts">validate signature</text>
+      <rect x="430" y="40" width="120" height="50" rx="10" class="d-box"/><text x="490" y="62" text-anchor="middle" class="d-tb">Kafka</text><text x="490" y="80" text-anchor="middle" class="d-ts">score-events</text>
+      <rect x="575" y="40" width="115" height="50" rx="10" class="d-soft"/><text x="632" y="62" text-anchor="middle" class="d-tb">LB updater</text><text x="632" y="80" text-anchor="middle" class="d-ts">batch ZADDs</text>
+      <path d="M240,150 C255,150 255,65 266,65" class="d-line" marker-end="url(#lba1)"/>
+      <line x1="400" y1="65" x2="426" y2="65" class="d-line" marker-end="url(#lba1)"/>
+      <line x1="550" y1="65" x2="571" y2="65" class="d-line" marker-end="url(#lba1)"/>
+      <rect x="430" y="135" width="180" height="56" rx="10" class="d-box"/><text x="520" y="158" text-anchor="middle" class="d-tb">Redis Cluster</text><text x="520" y="178" text-anchor="middle" class="d-ts">ZSETs per game per window</text>
+      <line x1="632" y1="90" x2="580" y2="131" class="d-line" marker-end="url(#lba1)"/>
+      <rect x="575" y="230" width="115" height="50" rx="10" class="d-box"/><text x="632" y="252" text-anchor="middle" class="d-tb">S3</text><text x="632" y="270" text-anchor="middle" class="d-ts">hourly snapshots</text>
+      <path d="M680,90 C700,150 700,200 670,226" class="d-line d-dash" marker-end="url(#lba1)"/><text x="640" y="214" text-anchor="end" class="d-ts">hourly</text>
+      <text x="350" y="318" text-anchor="middle" class="d-th">READ PATH</text>
+      <rect x="270" y="230" width="130" height="50" rx="10" class="d-soft"/><text x="335" y="252" text-anchor="middle" class="d-tb">LB read service</text><text x="335" y="270" text-anchor="middle" class="d-ts">top, rank, near-me</text>
+      <path d="M240,176 C255,176 255,255 266,255" class="d-line" marker-end="url(#lba1)"/>
+      <line x1="400" y1="245" x2="470" y2="195" class="d-line" marker-end="url(#lba1)"/>
+      <rect x="430" y="240" width="120" height="50" rx="10" class="d-box"/><text x="490" y="262" text-anchor="middle" class="d-tb">DynamoDB</text><text x="490" y="280" text-anchor="middle" class="d-ts">player metadata</text>
+      <line x1="400" y1="268" x2="426" y2="268" class="d-line" marker-end="url(#lba1)"/>
+    </svg>
+    <figcaption>Score events flow through Kafka to the leaderboard updater, which projects them into Redis sorted sets. Reads are served straight from Redis, joined with names and avatars from DynamoDB. Hourly snapshots in S3 speed up recovery. (Redrawn from the HLD Handbook 8.26 diagram.)</figcaption>
+  </figure>
+
+  <h3>Write path</h3>
+  <ol class="steps">
+    <li>The game client (really, the game server for that match) submits the score.</li>
+    <li>The <b>score-submit service</b> validates the session signature: the server-side anti-cheat gate.</li>
+    <li>It produces the event to Kafka, partitioned by <code>playerId</code>, and replies 202.</li>
+    <li>The <b>leaderboard updater</b> consumes events in small batches, computes each composite score, and sends one pipelined <code>MULTI</code> with one <code>ZADD</code> per active window.</li>
+    <li>After <code>EXEC</code> succeeds, it commits its Kafka offset. If it crashes before committing, it re-reads and re-applies the batch; because the writes set absolute values (and only raise them), re-applying is harmless.</li>
+  </ol>
+  <h3>Read path</h3>
+  <ul>
+    <li><b>Top-N:</b> <code>ZREVRANGE</code>.</li>
+    <li><b>Rank:</b> <code>ZREVRANK</code>.</li>
+    <li><b>Near-me:</b> <code>ZREVRANK</code> to find my position <i>r</i>, then <code>ZREVRANGE</code> from <i>r</i>&minus;K to <i>r</i>+K.</li>
+    <li><b>Friends:</b> pipelined <code>ZMSCORE</code> for the friend IDs plus a sort in the service (chapter <a href="#leaderboard--ch10">10</a>).</li>
+    <li>Names and avatars come from DynamoDB, cached in the read service for 60 seconds.</li>
+  </ul>
+  <h3>Recovery path</h3>
+  <p>If Redis loses data (node failure, eviction, operator error), the updater replays Kafka from the earliest retained offset for the affected game. Hourly S3 snapshots of the Redis <b>RDB file</b> (Redis&rsquo;s point-in-time dump) cut that replay from hours to minutes: load the snapshot, then replay only the last hour.</p>
+
+  <h3>One score, end to end</h3>
+  <figure class="figure">
+    <svg viewBox="0 0 700 380" role="img" aria-label="Sequence: client posts score, submit validates, produces to Kafka, returns 202; updater consumes, computes composite, MULTI with three ZADDs, EXEC, commits offset">
+      <defs><marker id="lba2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="10" width="110" height="34" rx="8" class="d-box"/><text x="65" y="32" text-anchor="middle" class="d-tb">Game client</text>
+      <rect x="150" y="10" width="110" height="34" rx="8" class="d-soft"/><text x="205" y="32" text-anchor="middle" class="d-tb">Score submit</text>
+      <rect x="290" y="10" width="100" height="34" rx="8" class="d-box"/><text x="340" y="32" text-anchor="middle" class="d-tb">Kafka</text>
+      <rect x="420" y="10" width="120" height="34" rx="8" class="d-soft"/><text x="480" y="32" text-anchor="middle" class="d-tb">LB updater</text>
+      <rect x="570" y="10" width="120" height="34" rx="8" class="d-box"/><text x="630" y="32" text-anchor="middle" class="d-tb">Redis {g456}</text>
+      <line x1="65" y1="44" x2="65" y2="370" class="d-line d-dash"/><line x1="205" y1="44" x2="205" y2="370" class="d-line d-dash"/><line x1="340" y1="44" x2="340" y2="370" class="d-line d-dash"/><line x1="480" y1="44" x2="480" y2="370" class="d-line d-dash"/><line x1="630" y1="44" x2="630" y2="370" class="d-line d-dash"/>
+      <line x1="65" y1="70" x2="201" y2="70" class="d-hue" marker-end="url(#lba2)"/><text x="72" y="64" class="d-ts">POST score 9500</text>
+      <rect x="160" y="80" width="90" height="24" rx="5" class="d-soft"/><text x="205" y="97" text-anchor="middle" class="d-ts">check sig</text>
+      <line x1="205" y1="120" x2="336" y2="120" class="d-hue" marker-end="url(#lba2)"/><text x="212" y="114" class="d-ts">produce (p123)</text>
+      <line x1="205" y1="146" x2="69" y2="146" class="d-good" marker-end="url(#lba2)"/><text x="80" y="140" class="d-ts">202 Accepted</text>
+      <line x1="340" y1="172" x2="476" y2="172" class="d-hue" marker-end="url(#lba2)"/><text x="346" y="166" class="d-ts">batch (10 ms)</text>
+      <rect x="400" y="182" width="160" height="24" rx="5" class="d-soft"/><text x="480" y="199" text-anchor="middle" class="d-ts">compute composite</text>
+      <line x1="480" y1="222" x2="626" y2="222" class="d-hue" marker-end="url(#lba2)"/><text x="488" y="217" class="d-ts">MULTI</text>
+      <line x1="480" y1="246" x2="626" y2="246" class="d-hue" marker-end="url(#lba2)"/><text x="488" y="241" class="d-ts">ZADD alltime</text>
+      <line x1="480" y1="270" x2="626" y2="270" class="d-hue" marker-end="url(#lba2)"/><text x="488" y="265" class="d-ts">ZADD weekly</text>
+      <line x1="480" y1="294" x2="626" y2="294" class="d-hue" marker-end="url(#lba2)"/><text x="488" y="289" class="d-ts">ZADD daily</text>
+      <line x1="480" y1="318" x2="626" y2="318" class="d-hue" marker-end="url(#lba2)"/><text x="488" y="313" class="d-ts">EXEC</text>
+      <line x1="630" y1="338" x2="484" y2="338" class="d-good" marker-end="url(#lba2)"/><text x="560" y="333" class="d-ts">OK</text>
+      <line x1="480" y1="362" x2="344" y2="362" class="d-line" marker-end="url(#lba2)"/><text x="352" y="356" class="d-ts">commit offset</text>
+    </svg>
+    <figcaption>The client is told &ldquo;accepted&rdquo; as soon as the event is durable in Kafka. One event becomes one atomic multi-window update on the game&rsquo;s Redis node; the offset is committed only after the update succeeds. (Redrawn from the HLD Handbook 8.26 sequence diagram.)</figcaption>
+  </figure>
+
+  <h3>How the boards sit on the cluster</h3>
+  <figure class="figure">
+    <svg viewBox="0 0 680 280" role="img" aria-label="Left: shard by game hash tag, all windows of a game on one node. Right: shard by player, top-N needs scatter-gather and merge">
+      <text x="160" y="22" text-anchor="middle" class="d-th">SHARD BY {gameId} (HANDBOOK)</text>
+      <rect x="12" y="40" width="152" height="120" rx="10" class="d-soft"/><text x="88" y="62" text-anchor="middle" class="d-tb">Node 1</text>
+      <text x="22" y="86" class="d-tm">lb:{g456}:alltime</text><text x="22" y="106" class="d-tm">lb:{g456}:weekly</text><text x="22" y="126" class="d-tm">lb:{g456}:daily</text>
+      <rect x="174" y="40" width="152" height="120" rx="10" class="d-box"/><text x="250" y="62" text-anchor="middle" class="d-tb">Node 2</text>
+      <text x="184" y="86" class="d-tm">lb:{g777}:alltime</text><text x="184" y="106" class="d-tm">lb:{g777}:weekly</text><text x="184" y="126" class="d-tm">lb:{g777}:daily</text>
+      <text x="160" y="190" text-anchor="middle" class="d-t">+ atomic multi-window MULTI</text>
+      <text x="160" y="212" text-anchor="middle" class="d-t">+ top-N on one node</text>
+      <text x="160" y="234" text-anchor="middle" class="d-t">&minus; hot game = hot node</text>
+      <line x1="340" y1="30" x2="340" y2="260" class="d-line d-dash"/>
+      <text x="510" y="22" text-anchor="middle" class="d-th">SHARD BY PLAYER (AT 10&times;)</text>
+      <rect x="360" y="40" width="90" height="70" rx="10" class="d-box"/><text x="405" y="64" text-anchor="middle" class="d-t">shard A</text><text x="405" y="86" text-anchor="middle" class="d-ts">top 100</text>
+      <rect x="465" y="40" width="90" height="70" rx="10" class="d-box"/><text x="510" y="64" text-anchor="middle" class="d-t">shard B</text><text x="510" y="86" text-anchor="middle" class="d-ts">top 100</text>
+      <rect x="570" y="40" width="90" height="70" rx="10" class="d-box"/><text x="615" y="64" text-anchor="middle" class="d-t">shard C</text><text x="615" y="86" text-anchor="middle" class="d-ts">top 100</text>
+      <line x1="405" y1="110" x2="490" y2="146" class="d-hue"/><line x1="510" y1="110" x2="510" y2="146" class="d-hue"/><line x1="615" y1="110" x2="530" y2="146" class="d-hue"/>
+      <rect x="440" y="146" width="140" height="40" rx="10" class="d-soft"/><text x="510" y="171" text-anchor="middle" class="d-tb">merge &rarr; top 100</text>
+      <text x="510" y="212" text-anchor="middle" class="d-t">+ writes spread evenly</text>
+      <text x="510" y="234" text-anchor="middle" class="d-t">&minus; scatter-gather on every read</text>
+    </svg>
+    <figcaption>Two ways to split boards across nodes. The handbook starts with one game per node (hash tag); at 10&times; it shards one game&rsquo;s players across nodes and merges each shard&rsquo;s top 100 at read time.</figcaption>
+  </figure>
+  <p>Why is the merge correct? The global top 100 can only contain players who are in the top 100 of their own shard: anyone ranked 101st in their shard already has 100 people above them. So asking each of S shards for its top 100 and merging S &times; 100 rows gives the exact answer. A player&rsquo;s global rank under player sharding is the sum, over shards, of how many players have a higher score: one <code>ZCOUNT</code> per shard, sent in parallel.</p>
+</section>
+
+
+<section class="chapter" id="leaderboard--ch8" style="--hue:var(--c8)">
+  <div class="ch-head"><div class="ch-num">08</div><div class="ch-label">Deep dive 1</div><h2>Breaking ties, and how a skip list finds a rank</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The composite-score trick, worked with real numbers</li><li>The floating-point precision ceiling, and a correction to the handbook&rsquo;s figure</li><li>Inside the skip list: levels, p = 0.25, spans, and why rank is O(log N)</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/leaderboard/#deep-dive-1-composite-scores-and-the-precision-ceiling">Read · HLD 8.26 Deep dive 1</a></div>
+
+  <h3>The tie problem</h3>
+  <p>Two players both score 9,500. Who is higher? Redis sorts equal scores by member name, alphabetically. So &ldquo;aaron&rdquo; beats &ldquo;zoe&rdquo; forever, which is arbitrary and unfair. Our rule is &ldquo;earliest submission wins&rdquo;.</p>
+  <div class="story"><p>Think of a price tag &ldquo;9,500.5200000&rdquo;. The whole-number part is the score. The tiny decimal tail is a bonus that gets smaller the later you arrive. Two equal scores now differ in the tail, and the early bird&rsquo;s tail is bigger. Sorting by the full number sorts by score first and arrival second.</p></div>
+
+  <h3>The composite score</h3>
+  <p>Pack both numbers into one 64-bit floating-point score: <code>raw_score &times; 10&#8311; + (MAX_TS &minus; t)</code>, where <i>t</i> is the time inside a 10&#8311;-second window. As time moves forward, <code>MAX_TS &minus; t</code> shrinks, so an earlier submission gets a larger bonus and outranks a later one with the same raw score.</p>
+  <div class="term">
+    <p class="does"><span class="tag">Python</span>Encode a score with its tie-breaker, and decode the raw score again.</p>
+    <div class="code"><pre><code>MULTIPLIER = 10**7
+MAX_TS     = 10**7          # tie-break window: 10^7 s = about 115.7 days
+
+def composite(raw_score: int, ts: int, season_start: int) -&gt; float:
+    t = ts - season_start   # must stay below MAX_TS
+    return raw_score * MULTIPLIER + (MAX_TS - t)
+
+def raw(composite_score: float) -&gt; int:
+    return int(composite_score) // MULTIPLIER</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>MULTIPLIER = 10&#8311;</dt><dd>reserves 7 decimal digits under the raw score for the tie-breaker</dd>
+      <dt>MAX_TS = 10&#8311;</dt><dd>10,000,000 s &divide; 86,400 &asymp; 115.7 days of one-second resolution</dd>
+      <dt>ts &minus; season_start</dt><dd>our adjustment. The handbook&rsquo;s snippet subtracts the full Unix time (about 1.7 billion, far bigger than 10&#8311;), and its sequence diagram uses <code>timestamp % 10&#8311;</code>. The modulo works but wraps every 115.7 days, so two ties straddling a wrap would be ordered backwards. Measuring from the start of the season (or board) avoids that</dd>
+      <dt>raw()</dt><dd>integer division by 10&#8311; drops the tie-breaker digits and gives the raw score back</dd>
+    </dl>
+    <p class="result"><b>Worked example</b> (the handbook&rsquo;s numbers, using the modulo form): raw 9,500 at t = 1,714,800,000. 1,714,800,000 mod 10&#8311; = 4,800,000, so the bonus is 10,000,000 &minus; 4,800,000 = 5,200,000. Composite = 9,500 &times; 10&#8311; + 5,200,000 = <b>95,005,200,000</b>. A rival scoring 9,500 one minute later gets bonus 5,199,940 and composite 95,005,199,940: smaller, so ranked below. Decoding: 95,005,200,000 // 10&#8311; = 9,500.</p>
+  </div>
+  <div class="term">
+    <p class="does"><span class="tag">Redis</span>Keep only a player&rsquo;s best score, then read the board.</p>
+    <div class="code"><pre><code>ZADD lb:{g456}:alltime GT 95005200000 p123     # update only if higher
+ZREVRANGE lb:{g456}:alltime 0 99 WITHSCORES     # top 100, best first
+ZREVRANK  lb:{g456}:alltime p123                # 0-based position from the top
+ZREVRANGE lb:{g456}:alltime 4211 4221           # near-me: rank 4216 +/- 5</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>GT</dt><dd>&ldquo;greater than&rdquo;: only update if the new score is higher (Redis 6.2+). A later equal raw score has a smaller composite, so the earliest one stays: exactly our tie rule. It also makes re-applying an event after a crash harmless</dd>
+      <dt>ZREVRANGE 0 99</dt><dd>positions 0 to 99 counted from the top: O(log N + 100)</dd>
+      <dt>ZREVRANK</dt><dd>0-based, so the API adds 1 to show rank 4,217 for position 4,216</dd>
+    </dl>
+  </div>
+
+  <h3>The precision ceiling</h3>
+  <p>Redis scores are IEEE-754 <b>double-precision floats</b>. A double has a 53-bit <b>mantissa</b> (the digits part), so it represents every integer exactly only up to 2&#8309;&#179; = <b>9,007,199,254,740,992</b>. Above that, neighbouring integers collapse together and the tie-breaker digits are silently rounded away.</p>
+  <ol class="steps">
+    <li>The largest composite is about raw &times; 10&#8311; + 10&#8311;.</li>
+    <li>It must stay below 9.007 &times; 10&#185;&#8309;, so raw &lt; 9.007 &times; 10&#185;&#8309; &divide; 10&#8311; &asymp; <b>900,719,925</b>.</li>
+    <li>So with 7 tie-breaker digits, raw scores must stay below about <b>900 million</b>.</li>
+  </ol>
+  <div class="note careful"><span class="k">A correction</span><p>The handbook text says &ldquo;~900 billion&rdquo;. The arithmetic above gives ~900 <i>million</i>: 2&#8309;&#179; &divide; 10&#8311; = 900,719,925. The conclusion still holds for most games. For games with unbounded scores (idle clickers), the handbook&rsquo;s remedy is right: shrink the multiplier to 10&#8309; (raw scores up to ~90 billion) and accept coarser tie-breaking, e.g. 10-second buckets. Always unit-test collisions at the top of your score range.</p></div>
+
+  <h3>Under the hood: the skip list</h3>
+  <p>A skip list is a sorted linked list where each node also appears in some &ldquo;express lanes&rdquo; above. When a node is inserted, Redis flips a biased coin to choose its height: it reaches level 2 with probability p = <b>0.25</b>, level 3 with 0.25&#178;, and in general level k with probability 0.25<sup>k&minus;1</sup> (<code>ZSKIPLIST_P</code> in the Redis source). Height is capped at <b>32 levels</b>, which the source comments as enough for 2&#8310;&#8308; elements (with p = 0.25 the expected capacity is 4&#179;&#178; &asymp; 1.8 &times; 10&#185;&#8313;).</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 290" role="img" aria-label="A four-level skip list; the search for score 950 goes along level 3 to 700, tries level 2, drops to level 1 and reaches 950; spans add to rank 6">
+      <defs><marker id="lba3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="20" y="64" class="d-tm">L3</text><text x="20" y="104" class="d-tm">L2</text><text x="20" y="144" class="d-tm">L1</text><text x="20" y="184" class="d-tm">L0</text>
+      <rect x="50" y="50" width="40" height="22" rx="4" class="d-soft"/><rect x="50" y="90" width="40" height="22" rx="4" class="d-soft"/><rect x="50" y="130" width="40" height="22" rx="4" class="d-soft"/><rect x="50" y="170" width="40" height="22" rx="4" class="d-soft"/>
+      <text x="70" y="214" text-anchor="middle" class="d-ts">head</text>
+      <rect x="130" y="170" width="40" height="22" rx="4" class="d-box"/><text x="150" y="214" text-anchor="middle" class="d-tm">120</text>
+      <rect x="210" y="130" width="40" height="22" rx="4" class="d-box"/><rect x="210" y="170" width="40" height="22" rx="4" class="d-box"/><text x="230" y="214" text-anchor="middle" class="d-tm">340</text>
+      <rect x="290" y="170" width="40" height="22" rx="4" class="d-box"/><text x="310" y="214" text-anchor="middle" class="d-tm">510</text>
+      <rect x="370" y="50" width="40" height="22" rx="4" class="d-box"/><rect x="370" y="90" width="40" height="22" rx="4" class="d-box"/><rect x="370" y="130" width="40" height="22" rx="4" class="d-box"/><rect x="370" y="170" width="40" height="22" rx="4" class="d-box"/><text x="390" y="214" text-anchor="middle" class="d-tm">700</text>
+      <rect x="450" y="170" width="40" height="22" rx="4" class="d-box"/><text x="470" y="214" text-anchor="middle" class="d-tm">880</text>
+      <rect x="530" y="130" width="40" height="22" rx="4" class="d-soft"/><rect x="530" y="170" width="40" height="22" rx="4" class="d-soft"/><text x="550" y="214" text-anchor="middle" class="d-tb">950</text>
+      <rect x="610" y="90" width="40" height="22" rx="4" class="d-box"/><rect x="610" y="130" width="40" height="22" rx="4" class="d-box"/><rect x="610" y="170" width="40" height="22" rx="4" class="d-box"/><text x="630" y="214" text-anchor="middle" class="d-tm">1200</text>
+      <line x1="90" y1="61" x2="366" y2="61" class="d-hue" marker-end="url(#lba3)"/><text x="228" y="54" text-anchor="middle" class="d-th">span 4</text>
+      <line x1="410" y1="101" x2="606" y2="101" class="d-line d-dash" marker-end="url(#lba3)"/><text x="508" y="94" text-anchor="middle" class="d-ts">1200 &gt; 950: drop down</text>
+      <line x1="90" y1="101" x2="366" y2="101" class="d-line"/>
+      <line x1="90" y1="141" x2="206" y2="141" class="d-line"/><line x1="250" y1="141" x2="366" y2="141" class="d-line"/>
+      <line x1="410" y1="141" x2="526" y2="141" class="d-hue" marker-end="url(#lba3)"/><text x="468" y="134" text-anchor="middle" class="d-th">span 2</text>
+      <line x1="570" y1="141" x2="606" y2="141" class="d-line"/>
+      <line x1="90" y1="181" x2="126" y2="181" class="d-line"/><line x1="170" y1="181" x2="206" y2="181" class="d-line"/><line x1="250" y1="181" x2="286" y2="181" class="d-line"/><line x1="330" y1="181" x2="366" y2="181" class="d-line"/><line x1="410" y1="181" x2="446" y2="181" class="d-line"/><line x1="490" y1="181" x2="526" y2="181" class="d-line"/><line x1="570" y1="181" x2="606" y2="181" class="d-line"/>
+      <line x1="390" y1="72" x2="390" y2="88" class="d-hue"/><line x1="390" y1="112" x2="390" y2="128" class="d-hue"/>
+      <text x="350" y="250" text-anchor="middle" class="d-t">Find 950: L3 to 700 (span 4), L2 would overshoot, L1 to 950 (span 2).</text>
+      <text x="350" y="272" text-anchor="middle" class="d-t">Rank from the bottom = 4 + 2 = 6th; no counting of individual nodes.</text>
+    </svg>
+    <figcaption>Each forward link stores its <b>span</b>: how many nodes it jumps over. Adding the spans along the search path gives the rank directly, which is why <code>ZRANK</code> and <code>ZREVRANK</code> are O(log N) too.</figcaption>
+  </figure>
+  <p><b>Search:</b> start at the top level of the head; walk forward while the next node&rsquo;s score is smaller than the target; when the next one is too big, drop one level; repeat. Pugh&rsquo;s analysis (summarised in IISc&rsquo;s notes cited by the handbook) shows the chance of a search taking more than 3&times; its expected time is already below 10&#8315;&#8310; at N = 256, and gets smaller as N grows.</p>
+  <p><b>Why p = 0.25 and not 0.5?</b> Expected search cost is about log<sub>1/p</sub>(N) &divide; p comparisons. For N = 10&#8311;: with p = 0.5, log&#8322;(10&#8311;) &asymp; 23.3, divided by 0.5 = ~47; with p = 0.25, log&#8324;(10&#8311;) &asymp; 11.6, divided by 0.25 = ~47. Same speed. But the average node has 1/(1&minus;p) levels: 2 pointers at p = 0.5 versus 1.33 at p = 0.25. So p = 0.25 saves a third of the pointer memory at no speed cost.</p>
+  <p>Small sets don&rsquo;t even use a skip list: Redis stores sorted sets of up to 128 entries (default <code>zset-max-listpack-entries</code>) as a compact <b>listpack</b>, and converts to skip list + hash table when they grow. A big ZSET is therefore a skip list (for order and rank) plus a hash table (for O(1) &ldquo;what is p123&rsquo;s score?&rdquo;, which <code>ZSCORE</code> and <code>ZMSCORE</code> use).</p>
+</section>
+
+
+<section class="chapter" id="leaderboard--ch9" style="--hue:var(--c9)">
+  <div class="ch-head"><div class="ch-num">09</div><div class="ch-label">Deep dive 2</div><h2>Daily, weekly and all-time boards</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>One sorted set per window, and the write amplification it causes</li><li>The four-step rotation protocol with zero downtime</li><li>Roll-ups across windows with ZUNIONSTORE</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/leaderboard/#deep-dive-2-windowed-leaderboards-and-key-rotation">Read · HLD 8.26 Deep dive 2</a></div>
+
+  <p>Each time window is its own sorted set, named after the window: <code>lb:{g456}:daily:2026-05-04</code>, <code>lb:{g456}:weekly:2026-W18</code>, <code>lb:{g456}:alltime</code>. Every score event writes to every active window: K windows means K ZADDs per event. That is the 5&times; amplification from chapter <a href="#leaderboard--ch4">4</a>.</p>
+
+  <h3>The rotation protocol</h3>
+  <ol class="steps">
+    <li><b>Prepare one hour early.</b> A scheduled job (see <a href="#job-scheduler">Design a distributed job scheduler</a>) creates the next window&rsquo;s key at 23:00 UTC on May 4, e.g. <code>lb:{g456}:daily:2026-05-05</code>, warming it from Kafka if the board carries anything over.</li>
+    <li><b>Point readers through a manifest.</b> A small key <code>lb:{g456}:current_daily</code> holds the name of the active board. Readers read it first and follow it, in one atomic step.</li>
+    <li><b>Flip at midnight, with overlap.</b> The manifest switches to the new key. For 60 seconds the updater writes to both old and new boards (<b>dual-write</b>), then stops writing to the old one.</li>
+    <li><b>Expire the old board.</b> The old key gets a TTL of 172,800 s (2 days) for &ldquo;yesterday&rsquo;s results&rdquo; queries, then Redis deletes it automatically.</li>
+  </ol>
+  <figure class="figure">
+    <svg viewBox="0 0 700 250" role="img" aria-label="Timeline from 22:00 to two days later: new board prepared at 23:00, manifest flips at 00:00, 60 seconds of dual write, old board expires after 2 days">
+      <defs><marker id="lba4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <line x1="40" y1="200" x2="680" y2="200" class="d-line" marker-end="url(#lba4)"/>
+      <text x="60" y="222" text-anchor="middle" class="d-tm">22:00</text><text x="200" y="222" text-anchor="middle" class="d-tm">23:00</text><text x="340" y="222" text-anchor="middle" class="d-tm">00:00</text><text x="410" y="222" text-anchor="middle" class="d-tm">00:01</text><text x="620" y="222" text-anchor="middle" class="d-tm">+2 days</text>
+      <text x="40" y="52" class="d-tb">old: daily:2026-05-04</text>
+      <rect x="40" y="62" width="370" height="22" rx="5" class="d-soft"/><text x="200" y="78" text-anchor="middle" class="d-ts">active: receives writes, readers use it</text>
+      <rect x="410" y="62" width="210" height="22" rx="5" class="d-box"/><text x="515" y="78" text-anchor="middle" class="d-ts">read-only, TTL 172,800 s</text>
+      <text x="40" y="122" class="d-tb">new: daily:2026-05-05</text>
+      <rect x="200" y="132" width="140" height="22" rx="5" class="d-box"/><text x="270" y="148" text-anchor="middle" class="d-ts">prepared, warming</text>
+      <rect x="340" y="132" width="340" height="22" rx="5" class="d-soft"/><text x="510" y="148" text-anchor="middle" class="d-ts">active</text>
+      <line x1="340" y1="40" x2="340" y2="196" class="d-hue d-dash"/><text x="334" y="104" text-anchor="end" class="d-th">manifest flips</text>
+      <line x1="410" y1="88" x2="410" y2="196" class="d-line d-dash"/><text x="416" y="182" class="d-ts">dual-write ends</text>
+      <line x1="620" y1="88" x2="620" y2="196" class="d-bad d-dash"/><text x="614" y="182" text-anchor="end" class="d-ts">key deleted</text>
+    </svg>
+    <figcaption>The next board exists before it is needed, readers switch through one pointer at one instant, both boards receive writes for a minute around the switch, and the old board lingers two days for history before expiring.</figcaption>
+  </figure>
+  <div class="term">
+    <p class="does"><span class="tag">Redis</span>The flip, the expiry, and an end-of-day roll-up of personal bests.</p>
+    <div class="code"><pre><code># 00:00 - readers now follow the new board
+SET lb:{g456}:current_daily lb:{g456}:daily:2026-05-05
+
+# 00:01 - stop dual-writing; keep the old board 2 days
+EXPIRE lb:{g456}:daily:2026-05-04 172800
+
+# end of day, batch job: weekly "personal best across daily boards"
+ZUNIONSTORE lb:{g456}:weekbest:2026-W18 2 \
+    lb:{g456}:daily:2026-05-04 lb:{g456}:daily:2026-05-05 AGGREGATE MAX</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>current_daily</dt><dd>the manifest. It shares the <code>{g456}</code> hash tag, so it sits on the same node as the boards</dd>
+      <dt>AGGREGATE MAX</dt><dd>when a player appears in several input sets, keep their highest score rather than the sum</dd>
+      <dt>batch job</dt><dd>ZUNIONSTORE over millions of members is heavy; run it off the hot path, once a day</dd>
+    </dl>
+  </div>
+  <div class="note key"><span class="k">Why each step exists</span><p>Without preparation and the manifest, readers at exactly midnight may point at a key nobody writes to yet and see an empty board. Without the manifest, every client must compute the current window name from its own clock: a distributed clock problem. Without the dual-write minute, a score submitted at 23:59:59.9 may land only on one side. (A brand-new daily board is naturally almost empty at 00:00; what we prevent is pointing readers at the wrong key.)</p></div>
+</section>
+
+
+<section class="chapter" id="leaderboard--ch10" style="--hue:var(--c10)">
+  <div class="ch-head"><div class="ch-num">10</div><div class="ch-label">Deep dive 3</div><h2>Friend leaderboards without the fan-out trap</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why a board per user explodes: 2 billion entries and 20M writes/s</li><li>Query-time intersection with one ZMSCORE call</li><li>Why feeds push but friend boards pull</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/leaderboard/#deep-dive-3-friend-leaderboards-without-materialization">Read · HLD 8.26 Deep dive 3</a></div>
+
+  <p><b>The naive idea:</b> keep a sorted set per user containing just their friends. With 10M players and a median of 200 friends that is 10,000,000 &times; 200 = <b>2 billion entries</b>, and every score event must update 200 boards: 100,000 events/s &times; 200 = <b>20 million writes/s</b>. Unacceptable.</p>
+  <p><b>The better idea:</b> don&rsquo;t precompute. When someone opens their friend board, look up just their friends&rsquo; scores in the one global board.</p>
+  <ol class="steps">
+    <li>Fetch the friend list from DynamoDB (~200 IDs), cached in the service for 5 minutes.</li>
+    <li>Send one <code>ZMSCORE</code> with all ~200 IDs against the global board. Each lookup uses the sorted set&rsquo;s internal hash table, O(1) per member, so the call is O(K) for K friends, in one round trip.</li>
+    <li>Sort the ~200 (member, score) pairs in the service.</li>
+    <li>Cache the result per (user, game, window) for 60 seconds.</li>
+  </ol>
+  <figure class="figure">
+    <svg viewBox="0 0 700 280" role="img" aria-label="Left: one score event writes to 200 friend boards. Right: a friend-board request checks cache, fetches 200 IDs, runs one ZMSCORE, sorts and caches">
+      <defs><marker id="lba5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="165" y="22" text-anchor="middle" class="d-th">MATERIALISED FAN-OUT (REJECTED)</text>
+      <rect x="20" y="40" width="120" height="40" rx="8" class="d-box"/><text x="80" y="65" text-anchor="middle" class="d-t">score event</text>
+      <line x1="140" y1="55" x2="196" y2="45" class="d-bad" marker-end="url(#lba5)"/><line x1="140" y1="60" x2="196" y2="75" class="d-bad" marker-end="url(#lba5)"/><line x1="140" y1="65" x2="196" y2="105" class="d-bad" marker-end="url(#lba5)"/><line x1="140" y1="70" x2="196" y2="135" class="d-bad" marker-end="url(#lba5)"/>
+      <rect x="200" y="32" width="110" height="24" rx="5" class="d-box"/><text x="255" y="49" text-anchor="middle" class="d-ts">friend board 1</text>
+      <rect x="200" y="62" width="110" height="24" rx="5" class="d-box"/><text x="255" y="79" text-anchor="middle" class="d-ts">friend board 2</text>
+      <rect x="200" y="92" width="110" height="24" rx="5" class="d-box"/><text x="255" y="109" text-anchor="middle" class="d-ts">...</text>
+      <rect x="200" y="122" width="110" height="24" rx="5" class="d-box"/><text x="255" y="139" text-anchor="middle" class="d-ts">friend board 200</text>
+      <text x="165" y="186" text-anchor="middle" class="d-t">200 writes per event</text>
+      <text x="165" y="208" text-anchor="middle" class="d-t">= 20M writes/s at peak</text>
+      <text x="165" y="230" text-anchor="middle" class="d-t">2B stored entries</text>
+      <line x1="340" y1="30" x2="340" y2="260" class="d-line d-dash"/>
+      <text x="520" y="22" text-anchor="middle" class="d-th">QUERY-TIME INTERSECTION (CHOSEN)</text>
+      <rect x="360" y="38" width="150" height="30" rx="6" class="d-soft"/><text x="435" y="58" text-anchor="middle" class="d-ts">1 check 60 s cache</text>
+      <rect x="360" y="84" width="150" height="30" rx="6" class="d-box"/><text x="435" y="104" text-anchor="middle" class="d-ts">2 get 200 friend IDs</text>
+      <rect x="360" y="130" width="150" height="30" rx="6" class="d-box"/><text x="435" y="150" text-anchor="middle" class="d-ts">3 one ZMSCORE call</text>
+      <rect x="360" y="176" width="150" height="30" rx="6" class="d-box"/><text x="435" y="196" text-anchor="middle" class="d-ts">4 sort 200 pairs</text>
+      <rect x="360" y="222" width="150" height="30" rx="6" class="d-soft"/><text x="435" y="242" text-anchor="middle" class="d-ts">5 cache for 60 s</text>
+      <line x1="435" y1="68" x2="435" y2="80" class="d-line" marker-end="url(#lba5)"/><line x1="435" y1="114" x2="435" y2="126" class="d-line" marker-end="url(#lba5)"/><line x1="435" y1="160" x2="435" y2="172" class="d-line" marker-end="url(#lba5)"/><line x1="435" y1="206" x2="435" y2="218" class="d-line" marker-end="url(#lba5)"/>
+      <text x="530" y="58" class="d-ts">hit: one GET, done</text>
+      <text x="530" y="104" class="d-ts">DynamoDB, cached 5 min</text>
+      <text x="530" y="150" class="d-ts">O(200), one round trip</text>
+      <text x="530" y="196" class="d-ts">in the read service</text>
+      <text x="530" y="242" text-anchor="start" class="d-ts">&lt; 10 ms uncached</text>
+    </svg>
+    <figcaption>Materialising per-user boards costs O(players &times; friends) storage and 200&times; write amplification. Intersecting at query time costs one slightly slower read, no extra storage, and no write fan-out.</figcaption>
+  </figure>
+  <div class="term">
+    <p class="does"><span class="tag">Redis + Python</span>Look up all friends&rsquo; scores in one call, then sort them.</p>
+    <div class="code"><pre><code>scores = r.zmscore("lb:{g456}:weekly:2026-W18", friend_ids)   # one round trip
+board = sorted(
+    ((fid, s) for fid, s in zip(friend_ids, scores) if s is not None),
+    key=lambda pair: pair[1], reverse=True)
+r.set(f"fb:{{g456}}:{user}:weekly", json.dumps(board),
+      ex=60 + random.randint(-30, 30))                           # jittered TTL</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>zmscore</dt><dd>returns one score per ID, or <code>None</code> for friends who haven&rsquo;t played in this window</dd>
+      <dt>reverse=True</dt><dd>highest composite first: the same order as the global board</dd>
+      <dt>ex=60 &plusmn; 30</dt><dd>a 60 s TTL with random jitter, so millions of cached boards don&rsquo;t all expire together at the weekly reset (chapter <a href="#leaderboard--ch14">14</a>)</dd>
+    </dl>
+    <p class="result"><b>So:</b> even uncached, 200 friends take under 10 ms; with the 60-second cache most friend-board reads are a single GET.</p>
+  </div>
+  <p>This is the push-vs-pull debate from <a href="#news-feed">Design a news feed</a>, inverted. Feeds favour push (fan-out on write) because reads dominate and each user&rsquo;s feed is unique. Friend boards favour pull because the friend set is always a tiny slice of a global ranking that already exists. Above roughly 1,000 friends the pull gets slow; that&rsquo;s the point to cap or paginate the friend list.</p>
+</section>
+
+
+<section class="chapter" id="leaderboard--ch11" style="--hue:var(--c11)">
+  <div class="ch-head"><div class="ch-num">11</div><div class="ch-label">Deep dive 4</div><h2>Approximate rank for the long tail</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why &ldquo;rank 4,317,482&rdquo; is worth less than &ldquo;top 43%&rdquo;</li><li>Count-Min Sketch and TOP-K, with the maths behind the 40 KB figure</li><li>Log-scale score buckets for percentiles</li><li>Duolingo&rsquo;s radically simpler alternative</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/leaderboard/#deep-dive-4-approximate-rank-for-the-long-tail">Read · HLD 8.26 Deep dive 4</a></div>
+
+  <p>Exact rank with ZREVRANK costs only O(log N), so speed is not the issue. Memory and work are: keeping every player&rsquo;s exact position in every window costs RAM for a feature most players never check. And below rank 1M, the precise number means little. The handbook&rsquo;s plan:</p>
+  <ul>
+    <li>Keep the full, exact sorted set for the <b>top 1M</b> players.</li>
+    <li>For the other 9M, estimate the <b>score distribution</b>, and report a percentile.</li>
+    <li>Bucket scores on a <b>logarithmic</b> scale into <b>100 buckets</b>; a player&rsquo;s percentile comes from the cumulative count of the buckets above theirs.</li>
+  </ul>
+
+  <h3>Count-Min Sketch in one picture</h3>
+  <p>A <b>Count-Min Sketch</b> (CMS) is a grid of counters with <i>d</i> rows and <i>w</i> columns, and one hash function per row. To count an item, hash it once per row and add to that cell. To estimate its count, look at its <i>d</i> cells and take the <b>minimum</b>. Collisions can only add to a cell, never subtract, so the estimate is never too low: errors are one-sided overestimates.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 250" role="img" aria-label="Count-min sketch grid with 5 rows; an item hashes to one cell per row; the estimate is the minimum of the five counts">
+      <text x="20" y="30" class="d-th">ITEM &ldquo;BUCKET 37&rdquo;</text>
+      <text x="20" y="62" class="d-tm">h1</text><text x="20" y="96" class="d-tm">h2</text><text x="20" y="130" class="d-tm">h3</text><text x="20" y="164" class="d-tm">h4</text><text x="20" y="198" class="d-tm">h5</text>
+      <rect x="50" y="44" width="460" height="170" rx="6" class="d-box"/>
+      <line x1="50" y1="78" x2="510" y2="78" class="d-line"/><line x1="50" y1="112" x2="510" y2="112" class="d-line"/><line x1="50" y1="146" x2="510" y2="146" class="d-line"/><line x1="50" y1="180" x2="510" y2="180" class="d-line"/>
+      <rect x="130" y="46" width="50" height="30" class="d-soft"/><text x="155" y="66" text-anchor="middle" class="d-tm">812</text>
+      <rect x="330" y="80" width="50" height="30" class="d-soft"/><text x="355" y="100" text-anchor="middle" class="d-tm">799</text>
+      <rect x="230" y="114" width="50" height="30" class="d-soft"/><text x="255" y="134" text-anchor="middle" class="d-tm">845</text>
+      <rect x="410" y="148" width="50" height="30" class="d-soft"/><text x="435" y="168" text-anchor="middle" class="d-tm">799</text>
+      <rect x="80" y="182" width="50" height="30" class="d-soft"/><text x="105" y="202" text-anchor="middle" class="d-tm">803</text>
+      <text x="280" y="236" text-anchor="middle" class="d-ts">w = 2048 columns (only a few drawn)</text>
+      <text x="540" y="90" class="d-t">estimate =</text>
+      <text x="540" y="112" class="d-t">min(812, 799,</text>
+      <text x="540" y="134" class="d-t">845, 799, 803)</text>
+      <text x="540" y="160" class="d-tb">= 799</text>
+      <text x="540" y="186" class="d-ts">true count &le; 799</text>
+    </svg>
+    <figcaption>Each row adds collisions to a different cell. Taking the minimum across rows picks the cell polluted least, giving an estimate that may be a little high but is never low.</figcaption>
+  </figure>
+  <ul>
+    <li><b>Memory:</b> width 2,048 &times; depth 5 = 10,240 counters &times; 4 bytes = 40,960 B &asymp; <b>40 KB</b>, whatever the number of players.</li>
+    <li><b>Error bound:</b> the standard CMS guarantee is that the overestimate is at most (e &divide; w) &times; total count = 2.718 &divide; 2,048 &asymp; <b>0.13%</b> of all counts, with probability at least 1 &minus; e<sup>&minus;d</sup> = 1 &minus; e<sup>&minus;5</sup> &asymp; <b>99.3%</b>.</li>
+    <li><b>TOP-K</b> is a companion Redis structure that tracks the heaviest hitters (the most frequent items) in fixed memory.</li>
+  </ul>
+  <div class="term">
+    <p class="does"><span class="tag">Redis</span>Create a sketch, count a score bucket, query it; track heavy hitters with TOP-K. (These come from the Redis probabilistic data types, formerly the RedisBloom module.)</p>
+    <div class="code"><pre><code>CMS.INITBYDIM lb:{g456}:weekly:cms 2048 5
+CMS.INCRBY    lb:{g456}:weekly:cms bucket:37 1
+CMS.QUERY     lb:{g456}:weekly:cms bucket:37
+
+TOPK.RESERVE  lb:{g456}:weekly:hot 100
+TOPK.ADD      lb:{g456}:weekly:hot p123
+TOPK.LIST     lb:{g456}:weekly:hot</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>INITBYDIM 2048 5</dt><dd>width 2,048, depth 5: the 40 KB sketch above</dd>
+      <dt>bucket:37</dt><dd>we count score <i>buckets</i>, not players</dd>
+      <dt>TOPK.RESERVE &hellip; 100</dt><dd>keep the 100 most frequent items seen</dd>
+    </dl>
+  </div>
+
+  <h3>Percentiles from log buckets</h3>
+  <p>Scores usually have a long tail: a few huge, many small. Log buckets give the crowded low range fine resolution and the sparse top coarse resolution. With maximum score <i>M</i>: <code>bucket = floor(100 &times; log(score + 1) &divide; log(M + 1))</code>. Then a player&rsquo;s percentile = (players in buckets above theirs) &divide; total. Example: 10,000,000 players, 4,300,000 in higher buckets: 4.3M &divide; 10M = 43%, shown as &ldquo;<b>top 43%</b>&rdquo;.</p>
+  <div class="note careful"><span class="k">A practical simplification</span><p>With only 100 buckets you don&rsquo;t strictly need a sketch: 100 exact counters (a Redis hash with 100 fields and <code>HINCRBY</code>) take ~2 KB, are exact, and can be <i>decremented</i> when a player moves up a bucket. A CMS earns its keep when the item space is large, for example estimating counts per exact score value or per player. Mentioning this trade-off is a good senior signal.</p></div>
+
+  <h3>The UX argument</h3>
+  <p>&ldquo;You are rank 4,317,482 of 10,000,000&rdquo; looks precise but means nothing to a player. &ldquo;Top 43%&rdquo; is honest and actionable. <b>Duolingo</b> sidesteps the problem completely: it caps each league at about <b>30 users</b> so every rank is exact and meaningful, across <b>10 tiers</b> (Bronze up to Diamond) with weekly promotion and relegation. Engagement comes from a race you can win, not from a global ranking.</p>
+</section>
+
+
+<section class="chapter" id="leaderboard--ch12" style="--hue:var(--c12)">
+  <div class="ch-head"><div class="ch-num">12</div><div class="ch-label">Real world</div><h2>Real systems: Strava, Duolingo, Halo</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Strava&rsquo;s segment leaderboards on Kafka, and its anti-cheat numbers</li><li>Why hyper-local competition beats a global ranking</li><li>Where the saga pattern from Halo fits</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/leaderboard/#real-world-example">Read · HLD 8.26 Real-World Example</a></div>
+
+  <h3>Strava segment leaderboards</h3>
+  <p>A Strava <b>segment</b> is a stretch of road or trail; each has its own leaderboard, so Strava runs tens of millions of them. Through 2021 Strava processed <b>1.8 billion activity uploads</b> in a 12-month window. When it rebuilt its segment leaderboards, it chose Kafka for &ldquo;replication, strong ordering, high availability, and partitioning&rdquo;. Activities flow as events; consumers build the ranked projections per segment. That is our design: Kafka as source of truth, a sorted projection as the read layer.</p>
+  <p><b>Anti-cheat at scale.</b> Strava&rsquo;s integrity programme removed <b>14.85 million</b> anomalous activities in three clean-ups: 4.45M runs (May 2025), 3.9M rides (January 2026) and 6.5M through rules-based fixes (December 2024). 4.45 + 3.9 + 6.5 = 14.85. The system layers fast rule checks (impossible speed, impossible climb rate) before machine-learning models trained on community-flagged examples, and its stated priority is to minimise false positives so genuinely extraordinary athletes are not punished.</p>
+  <div class="note key"><span class="k">The product insight</span><p>A user ranked 50,000th globally has no reason to come back; the same user ranked 3rd on their local hill climb checks daily. Strava&rsquo;s segments and Duolingo&rsquo;s ~30-person leagues both make competition winnable by scoping it tightly. In an interview, suggesting smaller scoped boards can be a better answer than scaling one giant board.</p></div>
+
+  <h3>Halo and the saga pattern</h3>
+  <p>At extreme scale (chapter <a href="#leaderboard--ch13">13</a>), the handbook points to how Halo on Xbox scaled to over 10 million players using <b>sagas</b>: long workflows split into steps, each with a compensating step if something later fails. Score events become saga steps rather than direct writes, which lets independent regional systems converge without one global transaction.</p>
+</section>
+
+
+<section class="chapter" id="leaderboard--ch13" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">13</div><div class="ch-label">Scale and failure</div><h2>Scaling, failures and cheating</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What changes at 10&times;, 100&times; and 1000&times;</li><li>Three failures step by step: Redis node loss, Kafka leader election, tournament spikes</li><li>Anti-cheat and abuse controls</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/leaderboard/#scaling-and-failure-modes">Read · HLD 8.26 Scaling and Failure Modes</a></div>
+
+  <div class="tbl"><table>
+    <tr><th>Scale</th><th>What breaks</th><th>Fix</th></tr>
+    <tr><td><b>10&times;</b> (1M writes/s)</td><td>A single Redis node saturates at ~100K ops/s</td><td>Shard one game&rsquo;s players by <code>playerId</code> over 10+ nodes; keep a thin top-1,000 summary set per game for hot reads. Kafka partitions 32 &rarr; 256; consumer group 50+ instances</td></tr>
+    <tr><td><b>100&times;</b> (10M writes/s)</td><td>5 windows &times; 10M = 50M ZADDs/s, beyond a Redis Cluster alone</td><td>Widen updater batch windows from 10 ms to 100 ms; cache the top-10 at the CDN edge for 1&ndash;5 s; score-bucket sharding for the hottest games</td></tr>
+    <tr><td><b>1000&times;</b> (100M writes/s)</td><td>One global ranking</td><td>Regional clusters with asynchronous merge into a worldwide view (~10 s stale); approximate rank for everyone but the top 10,000; saga-style event processing</td></tr>
+  </table></div>
+  <p><b>Score-bucket sharding</b> means splitting a board by score range (shard 1 holds scores 0&ndash;999, shard 2 1,000&ndash;9,999, &hellip;). Top-N reads only the top shard, and a rank is &ldquo;size of all higher shards + rank inside mine&rdquo;. The cost: a player whose score crosses a boundary moves between shards.</p>
+
+  <h3>Failure 1: a Redis node dies</h3>
+  <figure class="figure">
+    <svg viewBox="0 0 700 270" role="img" aria-label="Recovery: replica serves stale reads; new node loads hourly S3 snapshot then replays Kafka from snapshot offset to now">
+      <defs><marker id="lba6" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="30" width="150" height="56" rx="10" class="d-box"/><text x="95" y="54" text-anchor="middle" class="d-tb">Redis primary</text><text x="95" y="74" text-anchor="middle" class="d-ts">for slots of {g456}</text>
+      <line x1="30" y1="36" x2="160" y2="80" class="d-bad"/><line x1="160" y1="36" x2="30" y2="80" class="d-bad"/>
+      <rect x="20" y="130" width="150" height="56" rx="10" class="d-soft"/><text x="95" y="154" text-anchor="middle" class="d-tb">Replica</text><text x="95" y="174" text-anchor="middle" class="d-ts">serves reads, stale</text>
+      <rect x="250" y="30" width="150" height="56" rx="10" class="d-box"/><text x="325" y="54" text-anchor="middle" class="d-tb">S3 snapshot</text><text x="325" y="74" text-anchor="middle" class="d-ts">RDB, 1 h old</text>
+      <rect x="250" y="130" width="150" height="56" rx="10" class="d-box"/><text x="325" y="154" text-anchor="middle" class="d-tb">Kafka</text><text x="325" y="174" text-anchor="middle" class="d-ts">score-events</text>
+      <rect x="500" y="80" width="180" height="56" rx="10" class="d-soft"/><text x="590" y="104" text-anchor="middle" class="d-tb">New primary</text><text x="590" y="124" text-anchor="middle" class="d-ts">rebuilt, then promoted</text>
+      <line x1="400" y1="58" x2="496" y2="98" class="d-hue" marker-end="url(#lba6)"/><text x="420" y="66" class="d-ts">1 load</text>
+      <line x1="400" y1="158" x2="496" y2="122" class="d-hue" marker-end="url(#lba6)"/><text x="420" y="168" class="d-ts">2 replay last hour</text>
+      <line x1="170" y1="158" x2="246" y2="158" class="d-line d-dash"/>
+      <text x="20" y="226" class="d-t">Reads: degrade to &ldquo;slightly stale&rdquo;, never &ldquo;unavailable&rdquo;.</text>
+      <text x="20" y="250" class="d-t">Data: rebuilt from the snapshot + Kafka replay; nothing lost.</text>
+    </svg>
+    <figcaption>Redis is a projection, so losing it is annoying, not catastrophic. Replicas keep reads going; the snapshot plus a Kafka replay of the last hour rebuilds exact state.</figcaption>
+  </figure>
+  <ol class="steps">
+    <li>The updater notices (consumer lag and write errors for the affected hash slots).</li>
+    <li>Reads fall back to the replica: slightly stale, not unavailable.</li>
+    <li>The rebuild loads the latest hourly S3 RDB snapshot, then replays Kafka from the offset recorded with that snapshot. Because writes are absolute and use <code>GT</code>, replaying events the snapshot already contains is harmless.</li>
+    <li>Without snapshots, replay from the earliest retained offset for that game: hours instead of minutes.</li>
+  </ol>
+
+  <h3>Failure 2: a Kafka partition leader election</h3>
+  <p>When a Kafka broker leading a partition dies, a new leader is elected. During that window (the handbook budgets up to 30 seconds) writes queue at the score-submit service. The producer retries with <b>idempotent delivery</b> enabled (<code>enable.idempotence=true</code>), so retries don&rsquo;t create duplicates. Displayed ranks freeze briefly but are never corrupted.</p>
+
+  <h3>Failure 3: a tournament spike saturates writes</h3>
+  <ul>
+    <li><b>Pre-split hash tags</b> before scheduled events (chapter <a href="#leaderboard--ch16">16</a> exercise): <code>{g456:0}</code> &hellip; <code>{g456:3}</code> spread one game over 4 nodes.</li>
+    <li><b>Token-bucket rate limiting</b> at the API gateway; excess gets 429 (see <a href="#rate-limiter">the rate limiter lesson</a>).</li>
+    <li><b>Batch ZADDs</b> in the updater with a 10&ndash;100 ms flush window: one multi-element <code>ZADD key s1 m1 s2 m2 &hellip;</code> is cheaper per element than many single ZADDs, because per-command overhead dominates small Redis operations.</li>
+  </ul>
+  <div class="term">
+    <p class="does"><span class="tag">Pseudocode</span>The updater&rsquo;s consume loop: batch for up to 10 ms, collapse duplicates, write every window atomically, then commit.</p>
+    <div class="code"><pre><code>while True:
+    batch = consumer.poll(max_records=5000, timeout_ms=10)
+    best = {}                                   # (game, player) -&gt; best composite
+    for ev in batch:
+        if not verify(ev.sessionSignature): continue
+        c = composite(ev.rawScore, ev.timestamp, season_start(ev.gameId))
+        k = (ev.gameId, ev.playerId)
+        best[k] = max(best.get(k, 0), c)
+    pipe = redis.pipeline(transaction=True)     # MULTI ... EXEC per node
+    for (game, player), c in best.items():
+        for window in active_windows(game):     # alltime, weekly, daily, ...
+            pipe.zadd(f"lb:{{{game}}}:{window}", {player: c}, gt=True)
+    pipe.execute()
+    consumer.commit()                           # only after Redis succeeded</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>timeout_ms=10</dt><dd>the handbook&rsquo;s 10 ms batch window; widen to 100 ms at 100&times;</dd>
+      <dt>best = {}</dt><dd>if a player finishes three games in one batch, only the best one needs writing: fewer ZADDs</dd>
+      <dt>gt=True</dt><dd>high-score semantics, and safe replays</dd>
+      <dt>commit after execute</dt><dd>at-least-once processing; replays are harmless because writes are absolute and monotonic</dd>
+    </dl>
+    <p class="result"><b>Note:</b> a Redis transaction can only touch keys in one hash slot in Cluster mode; group the pipeline per game (per hash tag).</p>
+  </div>
+
+  <h3>Cheating and abuse</h3>
+  <ul>
+    <li><b>Never trust the client.</b> Scores are computed server-side from game-session telemetry; the submit service rejects payloads without a valid session signature.</li>
+    <li><b>Rules first, ML second, human appeals third</b> (Strava&rsquo;s order): flag impossible scores (above the theoretical maximum, sub-human reaction times), then models trained on community flags, then an appeal path.</li>
+    <li><b>Retraction</b>: produce a &ldquo;score-retraction&rdquo; event; the updater runs <code>ZREM</code> on all active windows in one MULTI/EXEC (same hash tag, so atomic on one shard). Already-expired windows are ignored.</li>
+    <li><b>Rate limits per player and per game server</b> stop score flooding.</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="leaderboard--ch14" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">14</div><div class="ch-label">Trade-offs</div><h2>Trade-offs and common mistakes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Seven approaches compared</li><li>The biggest trade-off: durability versus latency</li><li>Six classic mistakes and their fixes</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/leaderboard/#trade-offs">Read · HLD 8.26 Trade-offs</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/leaderboard/#common-pitfalls">Read · HLD 8.26 Common Pitfalls</a></div>
+
+  <div class="tbl"><table>
+    <tr><th>Approach</th><th>Pros</th><th>Cons</th><th>When to use</th></tr>
+    <tr><td>Redis sorted set</td><td>O(log N), in memory, proven</td><td>Volatile; needs an event log for durability</td><td>General leaderboards, &lt; 100M entries</td></tr>
+    <tr><td>SQL <code>ORDER BY score</code></td><td>Simple, ACID-durable</td><td>Dies at 50K&ndash;500K users under write load</td><td>Small games, admin dashboards</td></tr>
+    <tr><td>Shard by game (hash tag)</td><td>Atomic multi-window writes; top-N on one shard</td><td>Hot games become hot nodes</td><td>Per-game boards with moderate player counts</td></tr>
+    <tr><td>Shard by player</td><td>Even write spread</td><td>Top-N needs scatter-gather and merge</td><td>Write-heavy boards, per-player rank reads</td></tr>
+    <tr><td>Materialised friend boards</td><td>O(1) reads</td><td>O(players &times; friends) storage, 200&times; write amplification</td><td>Tiny friend graphs (&lt; 50 friends)</td></tr>
+    <tr><td>Query-time intersection (ZMSCORE)</td><td>No extra storage, always consistent</td><td>Slow above ~1,000 friends</td><td>Normal friend graphs, with caching</td></tr>
+    <tr><td>Approximate rank (CMS + TOP-K)</td><td>Constant memory, one-sided error</td><td>Percentiles only, not exact rank</td><td>The long tail, where exact rank has no UX value</td></tr>
+  </table></div>
+  <div class="note key"><span class="k">The single biggest trade-off: durability vs latency</span><p>Redis answers in under a millisecond but forgets on a crash. Kafka never forgets but adds 100&ndash;500 ms end to end. The production answer accepts both: Kafka is the source of truth, Redis is the projection, and about 1 second of staleness is the price of speed. (HLD-307 refuses that price for the player&rsquo;s own score; chapter <a href="#leaderboard--ch15">15</a> shows what it costs instead.)</p></div>
+
+  <h3>Our decisions</h3>
+  <div class="tbl"><table>
+    <tr><th>Choice</th><th>Why</th><th>What we give up</th><th>Alternative</th></tr>
+    <tr><td>Kafka as source of truth, Redis as projection</td><td>Durable, replayable, decoupled from Redis speed</td><td>~1 s staleness; two systems</td><td>Redis with AOF <code>always</code> (10&times; slower) or a database as truth</td></tr>
+    <tr><td>Composite score for ties</td><td>Stable ordering in one number, zero extra storage</td><td>Score range limited by float precision</td><td>Secondary sort in the service (costly at scale)</td></tr>
+    <tr><td>One ZSET per window + manifest rotation</td><td>Simple reads; clean resets</td><td>K&times; write amplification</td><td>Compute windows from an event store on read (slow)</td></tr>
+    <tr><td>Hash tag per game</td><td>Atomic multi-window writes</td><td>Hot game, hot node</td><td>Player sharding + merge</td></tr>
+    <tr><td>Pull-based friend boards</td><td>No fan-out explosion</td><td>Slightly slower reads; 60 s cache staleness</td><td>Materialised per-user boards</td></tr>
+    <tr><td>Approximate tail rank</td><td>Constant memory</td><td>No exact rank below 1M</td><td>Exact ZREVRANK for everyone (more RAM)</td></tr>
+  </table></div>
+
+  <h3>Six classic mistakes</h3>
+  <div class="note careful"><span class="k">Treating Redis as durable storage</span><p>AOF with <code>appendfsync everysec</code> can lose up to 1 second of writes on a crash; <code>appendfsync always</code> cuts throughput by about 10&times;. Use Kafka as the source of truth and treat Redis as a rebuildable projection.</p></div>
+  <div class="note careful"><span class="k">Ignoring write amplification</span><p>5 windows &times; 100K events/s = 500K ZADDs/s into one hot game shard. &ldquo;Just ZADD to each window&rdquo;, without sizing it, hits the Redis ceiling in production.</p></div>
+  <div class="note careful"><span class="k">Composite-score precision overflow</span><p><code>score &times; 10&#185;&#8304;</code> with raw scores above 10&#8310; passes 2&#8309;&#179; (10&#8310; &times; 10&#185;&#8304; = 10&#185;&#8310; &gt; 9 &times; 10&#185;&#8309;) and silently rounds. Unit-test collisions at the top of your score range.</p></div>
+  <div class="note careful"><span class="k">Friend-cache stampede at the weekly reset</span><p>At reset, every cached friend board expires at once and the backend is flooded. Jitter TTLs by &plusmn;30 s per user and pre-warm the most engaged users&rsquo; boards in the minute before the rollover.</p></div>
+  <div class="note careful"><span class="k">Materialising friend leaderboards</span><p>10M players &times; 200 friends = 2 billion entries and 20M ZADDs/s. This is the fan-out trap; prefer query-time intersection with a short-TTL cache.</p></div>
+  <div class="note careful"><span class="k">Window-boundary &ldquo;not found&rdquo; race</span><p>At the instant a daily window rolls, clients may point at a key with no data yet. Prepare the next key an hour early and switch with a manifest key.</p></div>
+</section>
+
+
+<section class="chapter" id="leaderboard--ch15" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">15</div><div class="ch-label">Practice</div><h2>Solve it on HLD Arena: HLD-307</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The HLD-307 spec in plain words: all three sample cases, the scale specs, the SLO, the $8,900/month cap and the three waves</li><li>Why read-after-write and the budget together rule out both the handbook&rsquo;s write path and managed NoSQL transactions</li><li>Our solution: a partitioned Kafka log, one updater per partition, and a watermark the API waits on</li><li>Sizing for every case and the 168k RPS finals burst, a latency budget, availability maths, chaos handling, FR mapping, a cost table and a write-up</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://www.hldarena.com/problems/gaming-leaderboard">Practice · HLD-307 on HLD Arena</a></div>
+
+  <div class="arena">
+    <span class="k">HLD Arena · HLD-307 · Hard · Caching &amp; Consistency · 1,500 points</span>
+    <p><b>Live Gaming Leaderboard &amp; Rank Aggregator.</b> A global esports leaderboard handling tens of thousands of concurrent match score increments per second while serving real-time top-100 and player percentile lookups.</p>
+    <ul>
+      <li><b>Consistency model:</b> read-after-write rank accuracy (a write-through sorted cache, or immediate cache invalidation, plus a durable backing store).</li>
+      <li><b>SLO:</b> p99 &le; 55 ms, availability &ge; 99.5%. <b>Budget:</b> $8,900 per month.</li>
+      <li><b>Scale specs:</b> baseline matches 50,000 rank reads/s + 14,000 score writes/s; finals burst 130,000 reads/s + 38,000 writes/s; active working set 28 GB of sorted rank sets and player scores; high skew on the flagship global <code>tournament_id</code>.</li>
+      <li><b>Relevant practice for:</b> Discord. <b>Related:</b> HLD-325 Inline Low-Latency LLM Prompt-Injection &amp; Guardrails Gateway (Hard), HLD-227 Geo-Sharded Dating Deck &amp; Mutual Swipe Matcher (Medium), HLD-204 Viral News Article Comment Thread Backend (Medium).</li>
+      <li><b>Tests:</b> 7 in total: 3 sample cases plus 4 hidden ones that run on Submit. The run has three waves: qualifying-round submissions (0&ndash;20 s), the global finals match-end burst at 168k RPS (20&ndash;40 s), and a primary database crash during rank queries (40&ndash;60 s).</li>
+      <li><b>Public hints:</b> (1) buffer write spikes through a partitioned Queue / Stream and shard storage on a <i>salted</i> <code>tournament_id</code>; (2) to survive Wave 3 within p99 55 ms, pair Multi-AZ synchronous or quorum replicas with circuit breakers, exponential backoff and connection pooling.</li>
+    </ul>
+  </div>
+  <div class="note key"><span class="k">Read this first</span><p>Our solution &mdash; written for these notes, not HLD Arena&rsquo;s official editorial. The Arena&rsquo;s own editorial is paid; we did not read or use it. The cost table uses HLD Arena&rsquo;s published price formula; only the tier we map each box to and the average RPS used for egress are our assumptions.</p></div>
+
+  <h3>a) The spec in plain words</h3>
+  <p>Esports tournaments run many matches. When a match ends, each player&rsquo;s tournament score goes up (or down) by some amount. Players and spectators constantly ask for the top 100 and &ldquo;where am I?&rdquo;. Organisers sometimes correct or void a match result. The hard rule: once a player is told their match was recorded, any read they make must show the new score and rank. And during the world final, almost everyone hammers one tournament.</p>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>Endpoint</th><th>Plain meaning</th></tr>
+    <tr><td>FR-1</td><td><code>POST /leaderboards/{tournament_id}/score</code></td><td>Record a player&rsquo;s match score delta</td></tr>
+    <tr><td>FR-2</td><td><code>GET /leaderboards/{tournament_id}/top</code></td><td>Top-K standings plus the caller&rsquo;s rank</td></tr>
+    <tr><td>FR-3</td><td><code>PATCH</code> / <code>DELETE /leaderboards/{tournament_id}/score</code></td><td>Correct, cancel or delete records; cached state updated or invalidated immediately</td></tr>
+    <tr><td>FR-4</td><td>(property)</td><td>Players see their updated score right after a match: read-after-write</td></tr>
+  </table></div>
+  <div class="note careful"><span class="k">Two designs that fail this spec</span><p><b>The handbook&rsquo;s path</b> replies 202 once the event is in Kafka and lets Redis catch up within ~1 s. A player refreshing 200 ms later can see the old score: FR-4 fails. Deltas (+50, &minus;20) also need protection against double application, and corrections make scores go down, so &ldquo;only if greater&rdquo; no longer works.</p><p><b>A managed NoSQL transaction per score</b> (put the event, add to the total) is correct but too expensive here. A 2-item transactional write costs about 4 write units, so 14,000 writes/s needs ~56,000 write units every second, around the clock. At typical managed prices that is tens of thousands of dollars a month, several times the $8,900 cap. At this rate, durability has to come from a log you run on your own instances.</p></div>
+
+  <h3>b) The test cases and the waves</h3>
+  <div class="tbl"><table>
+    <tr><th>Case</th><th>Read RPS</th><th>Write RPS</th><th>Key skew</th><th>Fault</th><th>Pass criteria</th></tr>
+    <tr><td>Sample 1 &middot; Smoke &amp; API contract</td><td>2,000</td><td>400</td><td>Uniform (low skew)</td><td>None (healthy)</td><td>p99 &le; 110 ms; availability &ge; 99.5%; valid end-to-end Client &rarr; Compute &rarr; Storage topology</td></tr>
+    <tr><td>Sample 2 &middot; Baseline steady state</td><td>50,000</td><td>14,000</td><td>Normal production skew</td><td>None (healthy)</td><td>p99 &le; 55 ms; availability &ge; 99.5%</td></tr>
+    <tr><td>Sample 3 &middot; Monthly budget gate</td><td>50,000</td><td>14,000</td><td>Baseline provisioned cost</td><td>None (cost audit)</td><td>p99 &le; 55 ms; availability &ge; 99.5%; estimated cluster + egress cost &le; $8,900/month</td></tr>
+  </table></div>
+  <p>Each sample runs for 20 seconds. The four hidden cases follow the spec&rsquo;s wave plan (<b>our inference</b> of how they map):</p>
+  <div class="tbl"><table>
+    <tr><th>Wave</th><th>Time</th><th>Load</th><th>What it checks</th><th>Our answer</th></tr>
+    <tr><td>1 &middot; Qualifying-round submissions</td><td>0&ndash;20 s</td><td>50,000 reads + 14,000 writes/s</td><td>Baseline p99, read-after-write</td><td>27 Service nodes at ~60%; updaters at ~12%; Redis well under half load</td></tr>
+    <tr><td>2 &middot; Global finals match-end burst</td><td>20&ndash;40 s</td><td>130,000 reads + 38,000 writes/s = 168,000 RPS, mostly on the flagship tournament</td><td>Hot key, burst absorption</td><td>Scheduled scale-out to 35 nodes before the final; salted partitions; spectator reads from a 100 ms snapshot</td></tr>
+    <tr><td>3 &middot; Primary DB crash during rank queries</td><td>40&ndash;60 s</td><td>Baseline-to-burst load (assumed)</td><td>No lost or stale acknowledged scores; availability through failover</td><td>Rank reads from replicas; durable writes keep landing in Kafka; the updater resumes exactly from the offset stored in Redis</td></tr>
+  </table></div>
+  <p>Likely hidden cases: each wave on its own plus one full 60-second run, with the budget audited too.</p>
+
+  <h3>c) Our solution: components and how they connect</h3>
+  <p>The core idea: <b>Kafka is the durable truth, the updater is the only writer to Redis, and the API waits for the updater.</b> A write appends the score event to a Kafka partition with <code>acks=all</code> (on 2+ brokers in different AZs before the ack) and learns its <i>(partition, offset)</i>. The partition&rsquo;s single updater applies events in order and, in the same atomic Redis script, records &ldquo;applied up to offset N&rdquo; for that partition: a <b>watermark</b>. The API waits until the watermark reaches its offset (usually 5&ndash;15 ms), reads the fresh rank, and replies. Because state and watermark are updated together, any crash can resume exactly: re-read Kafka from the stored watermark, so nothing is lost and nothing is applied twice.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 410" role="img" aria-label="HLD-307 topology: clients, DNS, load balancer, score API service with gateway sidecar, Kafka partitioned on salted tournament id, rank updater service, Redis cluster with replicas and watermarks, SQL metadata DB, object store snapshots">
+      <defs><marker id="lba7" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="60" width="110" height="50" rx="10" class="d-box"/><text x="65" y="82" text-anchor="middle" class="d-tb">Client</text><text x="65" y="100" text-anchor="middle" class="d-ts">match servers</text>
+      <rect x="10" y="220" width="110" height="50" rx="10" class="d-box"/><text x="65" y="242" text-anchor="middle" class="d-tb">Client</text><text x="65" y="260" text-anchor="middle" class="d-ts">players, viewers</text>
+      <rect x="150" y="20" width="90" height="34" rx="8" class="d-box"/><text x="195" y="42" text-anchor="middle" class="d-t">DNS</text>
+      <rect x="140" y="140" width="110" height="50" rx="10" class="d-box"/><text x="195" y="162" text-anchor="middle" class="d-tb">Load</text><text x="195" y="180" text-anchor="middle" class="d-tb">Balancer</text>
+      <line x1="120" y1="80" x2="148" y2="50" class="d-line d-dash" marker-end="url(#lba7)"/>
+      <line x1="120" y1="95" x2="160" y2="138" class="d-line" marker-end="url(#lba7)"/>
+      <line x1="120" y1="240" x2="160" y2="192" class="d-line" marker-end="url(#lba7)"/>
+      <rect x="270" y="130" width="140" height="70" rx="10" class="d-soft"/><text x="340" y="153" text-anchor="middle" class="d-tb">Service</text><text x="340" y="171" text-anchor="middle" class="d-ts">Score API &times; 27</text><text x="340" y="187" text-anchor="middle" class="d-ts">+ API Gateway sidecar</text>
+      <line x1="250" y1="165" x2="266" y2="165" class="d-line" marker-end="url(#lba7)"/>
+      <rect x="470" y="20" width="210" height="56" rx="10" class="d-box"/><text x="575" y="43" text-anchor="middle" class="d-tb">Queue / Stream (Kafka)</text><text x="575" y="62" text-anchor="middle" class="d-ts">24 partitions, salted, acks=all</text>
+      <line x1="410" y1="145" x2="466" y2="56" class="d-line" marker-end="url(#lba7)"/><text x="418" y="92" class="d-ts">1 append</text>
+      <rect x="470" y="140" width="210" height="56" rx="10" class="d-soft"/><text x="575" y="163" text-anchor="middle" class="d-tb">Cache: Redis Cluster</text><text x="575" y="182" text-anchor="middle" class="d-ts">4 &times; (primary + 2 replicas)</text>
+      <line x1="410" y1="172" x2="466" y2="172" class="d-line" marker-end="url(#lba7)"/><text x="418" y="164" class="d-ts">3 read</text>
+      <rect x="470" y="250" width="210" height="50" rx="10" class="d-soft"/><text x="575" y="272" text-anchor="middle" class="d-tb">Service: rank updater</text><text x="575" y="290" text-anchor="middle" class="d-ts">1 writer per partition</text>
+      <path d="M680,48 C700,48 700,275 684,275" class="d-line" marker-end="url(#lba7)"/>
+      <line x1="560" y1="250" x2="560" y2="200" class="d-line" marker-end="url(#lba7)"/><text x="566" y="230" class="d-ts">2 apply + watermark</text>
+      <rect x="270" y="330" width="160" height="56" rx="10" class="d-box"/><text x="350" y="353" text-anchor="middle" class="d-tb">SQL DB</text><text x="350" y="372" text-anchor="middle" class="d-ts">tournaments, players</text>
+      <line x1="320" y1="200" x2="330" y2="326" class="d-line d-dash" marker-end="url(#lba7)"/>
+      <rect x="490" y="340" width="170" height="50" rx="10" class="d-box"/><text x="575" y="362" text-anchor="middle" class="d-tb">Object Store</text><text x="575" y="380" text-anchor="middle" class="d-ts">hourly snapshots</text>
+      <line x1="575" y1="300" x2="575" y2="336" class="d-line d-dash" marker-end="url(#lba7)"/>
+      <text x="20" y="306" class="d-ts">solid = request / apply path</text>
+      <text x="20" y="322" class="d-ts">dashed = metadata, snapshots</text>
+    </svg>
+    <figcaption>(1) The Score API appends each event to a salted Kafka partition. (2) That partition&rsquo;s single updater applies it to Redis and advances the partition watermark in the same script. (3) The API waits for the watermark to pass its offset, reads the fresh rank, and replies. Rank reads are spread over Redis replicas with a watermark check.</figcaption>
+  </figure>
+  <div class="tbl"><table>
+    <tr><th>Component</th><th>Role</th><th>Connects to</th></tr>
+    <tr><td><b>Client</b> (match servers; players and spectators)</td><td>Report signed match results; read standings</td><td>DNS, Load Balancer</td></tr>
+    <tr><td><b>DNS</b> / <b>Load Balancer</b></td><td>Regional entry; 3 AZs, zone-aware</td><td>Service</td></tr>
+    <tr><td><b>API Gateway</b> (sidecar on each Service node)</td><td>Auth (match-server keys, player sessions), per-player and per-tournament token buckets, connection pooling</td><td>Service</td></tr>
+    <tr><td><b>Service</b> (Score API &times; 27, stateless)</td><td>Append to Kafka; wait for the watermark; read rank; serve top-K from a 100 ms snapshot plus the caller&rsquo;s live row</td><td>Queue / Stream, Cache, SQL DB</td></tr>
+    <tr><td><b>Queue / Stream</b> (Kafka, 3 brokers, RF 3, <code>min.insync.replicas=2</code>)</td><td>The durable source of truth for every score change. Key = <code>tournament_id#salt</code> with salt = hash(player) mod 8, so one hot tournament spreads over 8 partitions while each player stays in one partition. Also a compacted <code>totals</code> topic</td><td>Service, updater</td></tr>
+    <tr><td><b>Service</b> (rank updater &times; 6, consumer group)</td><td>The only writer to Redis: dedups by match, applies deltas, advances watermarks atomically; publishes compacted totals; takes snapshots</td><td>Queue / Stream, Cache, Object Store</td></tr>
+    <tr><td><b>Cache</b> (Redis Cluster, 4 shards &times; primary + 2 replicas, 3 AZs)</td><td>Per-tournament sorted sets, per-partition watermark hashes, short-lived dedup keys</td><td>Service, updater</td></tr>
+    <tr><td><b>SQL DB</b> (small, Multi-AZ)</td><td>Tournament configuration and player names/avatars (cached in Services for 60 s); audit of corrections</td><td>Service</td></tr>
+    <tr><td><b>Object Store</b></td><td>Hourly Redis snapshots, final standings</td><td>Updater</td></tr>
+  </table></div>
+
+  <h4>The data</h4>
+  <div class="term">
+    <p class="does"><span class="tag">Kafka and Redis</span>One event per score change; per tournament, a sorted set, a watermark hash and short-lived dedup keys, all under one hash tag.</p>
+    <div class="code"><pre><code>topic score-events   key = "t42#3"   (tournament t42, salt 3 = hash(player) % 8)
+  value: { type: delta|correct|void|remove, tournament, player, match_id,
+           delta, old_delta, ts, match_server_sig }
+
+lb:{t42}             sorted set  member = player   score = composite(total, first-reached)
+wm:{t42}             hash        field = partition  value = last applied offset
+d:{t42}:p9:m77       string      dedup marker for (player, match), TTL 600 s</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>salted key</dt><dd>hint 1&rsquo;s &ldquo;salted tournament_id&rdquo;: the flagship tournament&rsquo;s events spread over 8 partitions, and so over several updaters, while one player&rsquo;s events stay in order on one partition</dd>
+      <dt>wm:{t42}</dt><dd>the watermark per partition, stored next to the board so one script updates both</dd>
+      <dt>d:&hellip; TTL 600 s</dt><dd>a client that retries the same match result within 10 minutes is ignored. Memory: 14,000/s &times; 600 s = 8.4M keys &times; ~80 B &asymp; 0.7 GB</dd>
+    </dl>
+  </div>
+
+  <h4>Write path (FR-1, FR-3, FR-4)</h4>
+  <ol class="steps">
+    <li>The sidecar checks the match server&rsquo;s key and the per-player token bucket.</li>
+    <li>The Service produces the event to Kafka with <code>acks=all</code> and the idempotent producer on. The ack returns <i>(partition p, offset o)</i>; the event is now on at least 2 brokers in different AZs.</li>
+    <li>The partition&rsquo;s updater picks it up within a few milliseconds (<code>fetch.max.wait.ms</code> ~5) and runs the apply script below for its batch.</li>
+    <li>The Service polls <code>HGET wm:{t42} p</code> every 2 ms (at most 40 ms) until it is &ge; <i>o</i>, then reads <code>ZREVRANK</code> and <code>ZSCORE</code> on the primary.</li>
+    <li>It replies 200 with <code>{ total, rank, token: [p, o] }</code>. The client keeps the token in its session.</li>
+  </ol>
+  <p><b>Corrections and deletes (FR-3)</b> are just more events on the same partition, so they are ordered after the original: <code>correct</code> adds (new &minus; old), <code>void</code> adds &minus;delta, <code>remove</code> runs <code>ZREM</code>. Each carries its own ID for dedup, and the API waits for the watermark exactly as above. Deleting a whole tournament writes a tombstone in SQL (reads return 404 at once), then the updater unlinks its keys.</p>
+  <div class="term">
+    <p class="does"><span class="tag">Lua in the Cache</span>Apply one partition&rsquo;s batch for one tournament: skip what was already applied, skip duplicate matches, add deltas, then move the watermark, all in one atomic step.</p>
+    <div class="code"><pre><code>-- KEYS[1]=lb:{t42}  KEYS[2]=wm:{t42}
+-- ARGV[1]=partition  ARGV[2]="{t42}"
+-- then groups of five per event: offset, player, match, delta, t (s since start)
+local M = 10000000                                      -- 10^7
+local last = tonumber(redis.call('HGET', KEYS[2], ARGV[1]) or '-1')
+local top = last
+for i = 3, #ARGV, 5 do
+  local off, player, match = tonumber(ARGV[i]), ARGV[i+1], ARGV[i+2]
+  local delta, t = tonumber(ARGV[i+3]), tonumber(ARGV[i+4])
+  if off &gt; last then                                   -- not applied before
+    local d = 'd:' .. ARGV[2] .. ':' .. player .. ':' .. match
+    if redis.call('SET', d, 1, 'NX', 'EX', 600) then     -- not a duplicate retry
+      local cur = tonumber(redis.call('ZSCORE', KEYS[1], player) or '0')
+      local total = math.floor(cur / M) + delta
+      redis.call('ZADD', KEYS[1], total * M + (M - t), player)
+    end
+    if off &gt; top then top = off end
+  end
+end
+redis.call('HSET', KEYS[2], ARGV[1], top)               -- watermark, same script
+return top</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>off &gt; last</dt><dd>offsets already covered by the watermark are skipped, so replaying Kafka after any crash applies nothing twice</dd>
+      <dt>SET &hellip; NX EX 600</dt><dd>a client retry creates a second event with the same match ID; the marker makes the second one a no-op</dd>
+      <dt>total * M + (M &minus; t)</dt><dd>the composite score from chapter <a href="#leaderboard--ch8">8</a>: the new total in the high digits, and in the low digits a bonus that is larger the earlier this total was reached. Ties go to whoever got there first. (Assumes totals stay &ge; 0; with negative totals, store an offset base.)</dd>
+      <dt>one script</dt><dd>Redis replicates the script&rsquo;s effects as one unit, so a replica never has the score without the watermark or the other way round</dd>
+    </dl>
+  </div>
+
+  <h4>Read path (FR-2, FR-4)</h4>
+  <ol class="steps">
+    <li><b>Top-K:</b> each Service node refreshes the top 100 of each busy tournament every 100 ms (<code>ZREVRANGE 0 99 WITHSCORES</code>, ~10 calls/s per node per tournament). Spectators, who have no rank of their own, are served from this snapshot with no Redis call at all.</li>
+    <li><b>Caller rank:</b> one pipeline to a replica: <code>HGET wm:{t42} p</code>, <code>ZREVRANK</code>, <code>ZSCORE</code>. If the replica&rsquo;s watermark is behind the caller&rsquo;s token, the Service retries on the primary. The caller&rsquo;s own fresh row is patched into the snapshot list, so a player who just entered the top 100 sees themselves there.</li>
+    <li><b>Percentile:</b> rank &divide; <code>ZCARD</code>; for the long tail, the bucket counters from chapter <a href="#leaderboard--ch11">11</a>.</li>
+  </ol>
+  <p>Is a 100 ms-old top list allowed? Read-after-write is about <i>your own</i> writes, and the caller&rsquo;s own row is always live. Other players&rsquo; changes appear within 100 ms, which is the normal meaning of &ldquo;real-time&rdquo;. Say this trade-off explicitly in the interview.</p>
+
+  <h3>d) Sizing for every case and the peak</h3>
+  <div class="tbl"><table>
+    <tr><th>#</th><th>Assumption</th><th>Source</th></tr>
+    <tr><td>B1</td><td>One 4-vCPU Service node (sidecar included) handles ~4,000 req/s; a snapshot-served spectator read costs about a third of a normal request</td><td>assumed</td></tr>
+    <tr><td>B2</td><td>Baseline at &le; 60%; the finals are scheduled, so we scale out beforehand and run the burst at &le; 90%</td><td>assumed</td></tr>
+    <tr><td>B3</td><td>One Redis node ~100K simple ops/s; a caller-rank read = 3 ops; an applied event &asymp; 3 ops</td><td>handbook (8.26) / assumed</td></tr>
+    <tr><td>B4</td><td>One updater partition applies ~5,000 events/s with 100-event batches</td><td>assumed</td></tr>
+    <tr><td>B5</td><td>Flagship tournament = 40% of traffic at baseline, 60% in the finals; half of finals reads are spectators</td><td>assumed from &ldquo;high skew on flagship&rdquo;</td></tr>
+    <tr><td>B6</td><td>Working set 28 GB (+0.7 GB dedup markers), Redis overhead &times;1.3; events ~250 B</td><td>spec / assumed</td></tr>
+  </table></div>
+  <div class="tbl"><table>
+    <tr><th>Tier</th><th>Sample 1 (2,000 + 400)</th><th>Sample 2 &amp; 3, Wave 1 (50,000 + 14,000)</th><th>Peak, Wave 2 (130,000 + 38,000)</th></tr>
+    <tr><td>Service</td><td>2,400 &rarr; 1 node&rsquo;s worth; run 3 (1 per AZ)</td><td>64,000 &divide; (4,000 &times; 0.6) = <b>27 nodes</b></td><td>38K writes + 65K caller reads + 65K spectator reads &times; &#8531; &asymp; 125K units &divide; (4,000 &times; 0.9) = <b>35 nodes</b> (scheduled +8)</td></tr>
+    <tr><td>Queue / Stream</td><td>Trivial</td><td>14K events/s &divide; 24 partitions &asymp; 580/s each (12% of B4)</td><td>Flagship 60% &times; 38K = 22.8K over its 8 salted partitions = 2,850/s each (57%)</td></tr>
+    <tr><td>Rank updaters</td><td colspan="3">6 nodes &times; 4 partitions each; 24 &times; 5,000 = 120K events/s of capacity (12% at baseline, 32% at peak)</td></tr>
+    <tr><td>Cache writes (flagship primary)</td><td>Trivial</td><td>5.6K events &times; 3 = 17K ops/s</td><td>22.8K &times; 3 = 68K ops/s (68%)</td></tr>
+    <tr><td>Cache reads (flagship shard, 2 replicas)</td><td>Trivial</td><td>20K reads &times; 3 = 60K &rarr; 30K per replica</td><td>39K caller reads &times; 3 = 117K &rarr; 58K per replica (spectators hit the snapshot, not Redis)</td></tr>
+    <tr><td>Cache memory</td><td colspan="3">(28 + 0.7) GB &times; 1.3 &asymp; 37 GB &divide; 4 shards &asymp; 9.3 GB per node, on 13 GB nodes; every shard has 2 replicas in other AZs</td></tr>
+    <tr><td>Kafka storage</td><td colspan="3">14K &times; 250 B = 3.5 MB/s = ~300 GB/day &times; RF 3 &asymp; 0.9 TB/day; 3 &times; 1 TB disks keep ~3 days, plus the compacted totals topic and hourly snapshots</td></tr>
+  </table></div>
+
+  <h3>e) p99 latency budget and availability</h3>
+  <div class="tbl"><table>
+    <tr><th>Hop</th><th>Write (POST/PATCH/DELETE)</th><th>Read with caller rank</th><th>Spectator top-K</th></tr>
+    <tr><td>Client &rarr; Load Balancer</td><td>5 ms</td><td>5 ms</td><td>5 ms</td></tr>
+    <tr><td>Load Balancer</td><td>2 ms</td><td>2 ms</td><td>2 ms</td></tr>
+    <tr><td>Gateway sidecar</td><td>2 ms</td><td>2 ms</td><td>2 ms</td></tr>
+    <tr><td>Service logic</td><td>3 ms</td><td>3 ms</td><td>2 ms</td></tr>
+    <tr><td>Kafka produce, <code>acks=all</code> across AZs</td><td>12 ms</td><td>&mdash;</td><td>&mdash;</td></tr>
+    <tr><td>Updater picks up + applies, watermark visible</td><td>10 ms</td><td>&mdash;</td><td>&mdash;</td></tr>
+    <tr><td>Redis rank read (primary / replica)</td><td>2 ms</td><td>2 ms</td><td>&mdash; (snapshot)</td></tr>
+    <tr><td>Internal hops</td><td>3 ms</td><td>2 ms</td><td>1 ms</td></tr>
+    <tr><td><b>Total at baseline (sum of p99s)</b></td><td><b>39 ms</b></td><td><b>16 ms</b></td><td><b>12 ms</b></td></tr>
+    <tr><td>Extra queueing at the finals peak (assumed)</td><td>+10 ms &rarr; 49 ms</td><td>+10 ms &rarr; 26 ms</td><td>+5 ms &rarr; 17 ms</td></tr>
+    <tr><td>Target</td><td colspan="3">Sample 1: &le; 110 ms. Sample 2, 3 and the SLO: &le; 55 ms. The write path is the tight one: keep <code>linger.ms</code> at 0&ndash;2 and <code>fetch.max.wait.ms</code> at ~5</td></tr>
+  </table></div>
+  <p><b>Availability.</b> 99.5% allows 432 s, about 7.2 minutes of failure a day. Assumed: Load Balancer 99.99%, Service fleet 99.99%, Kafka (RF 3, 2 in sync) 99.95%, Redis (primary + 2 replicas) 99.95%. In series: 0.9999 &times; 0.9999 &times; 0.9995 &times; 0.9995 = <b>99.88%</b>.</p>
+
+  <h3>f) Surviving the faults, and meeting each FR</h3>
+  <h4>Wave 3: the primary database crashes during rank queries</h4>
+  <p>In this design the &ldquo;primary database&rdquo; on the rank path is the Redis primary holding the flagship board; the SQL metadata primary is covered too.</p>
+  <ol class="steps">
+    <li><b>Rank reads don&rsquo;t notice.</b> They already go to the two replicas (with the watermark check). The Service&rsquo;s connection pools and circuit breakers mark the dead primary within one timeout and stop sending it anything.</li>
+    <li><b>No acknowledged score can be lost.</b> Every score was durable in Kafka before the reply. Redis only holds a projection of it.</li>
+    <li>A replica is promoted (assumed ~5 s with a short cluster node timeout). Because scores and watermarks were replicated together, the new primary&rsquo;s watermark tells the updater exactly where to resume. It re-reads Kafka from there: events the old primary had applied but not replicated are simply applied again, once.</li>
+    <li>Writes that arrive during those seconds still append to Kafka. If the watermark doesn&rsquo;t move within 40 ms, the Service replies 202 with the durable event ID, <code>"rank_pending": true</code>, and the new total computed from the replica&rsquo;s score plus this delta. The player still sees their own update; the rank number catches up within seconds. Retries use exponential backoff with jitter, so the new primary isn&rsquo;t stampeded.</li>
+    <li>If the SQL metadata primary crashes instead, its synchronous Multi-AZ standby takes over, and names and avatars are served from the Services&rsquo; 60-second cache in the meantime. Rank queries are unaffected.</li>
+  </ol>
+  <h4>Wave 2: the finals burst on one tournament</h4>
+  <p>The final is scheduled, so the Service fleet scales from 27 to 35 nodes beforehand. Salting spreads the flagship&rsquo;s writes over 8 partitions and 8 updater threads, while still landing in one sorted set (68% of one primary). Spectator reads come from the 100 ms snapshot; caller reads spread over 2 replicas. If an unannounced surge outran the fleet, Kafka would absorb writes and the gateway would return 429 to over-quota callers first.</p>
+  <h4>Other faults</h4>
+  <ul>
+    <li><b>Kafka broker loss:</b> RF 3 with 2 in sync keeps accepting <code>acks=all</code> writes; partition leaders move in seconds; the idempotent producer retries without duplicates.</li>
+    <li><b>Updater crash:</b> the consumer group reassigns its partitions; the new owner reads the watermark from Redis and continues: exactly-once projection.</li>
+    <li><b>Total Redis loss:</b> load the last hourly snapshot from the Object Store (or rebuild from the compacted totals topic), then replay Kafka from each partition&rsquo;s recorded watermark.</li>
+    <li><b>AZ loss:</b> 2 of 3 AZs keep Kafka&rsquo;s in-sync quorum, at least one Redis replica per shard, and two-thirds of the Service fleet; scale out to compensate.</li>
+  </ul>
+
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>How it is satisfied</th><th>Components</th></tr>
+    <tr><td>FR-1 record a delta</td><td>Durable <code>acks=all</code> append to a salted partition; single updater applies with offset + match dedup; API waits for the watermark and replies with total and rank</td><td>Service, Queue / Stream, rank updater, Cache</td></tr>
+    <tr><td>FR-2 top-K + caller rank</td><td>100 ms top-100 snapshot per node plus the caller&rsquo;s live rank from a replica that has passed the caller&rsquo;s token (else the primary)</td><td>Service, Cache</td></tr>
+    <tr><td>FR-3 update / cancel / delete + cache</td><td>Correct, void and remove events on the same partition, applied in order by the same writer; the API waits for the watermark; tournament tombstone for whole deletes</td><td>Service, Queue / Stream, rank updater, Cache, SQL DB</td></tr>
+    <tr><td>FR-4 read-after-write</td><td>No reply until the change is durable and visible in Redis (watermark &ge; offset); tokens route later reads to an up-to-date copy; 202 with the computed total only during failover</td><td>Service, Queue / Stream, Cache</td></tr>
+  </table></div>
+
+  <h3>g) Cost: fitting under $8,900 a month</h3>
+  <div class="note key"><span class="k">How HLD Arena grades</span><p>Every problem splits its marks 60/40 (<a href="https://www.hldarena.com/rules">HLD Arena rules</a>). <b>Part A, 60%, is the write-up</b>: A1 every FR covered end to end (22.5%), A2 plain-English explanation (10.5%), A3 data model, keys and partitioning (10.5%), A4 consistency and failure handling (9%), A5 diagram and write-up matching one to one, with sizing for every box (7.5%). <b>Part B, 40%, is the simulation</b>: B1 latency against the SLO (11%), B2 throughput and burst goodput (11%), B3 resilience and availability (9%), B4 monthly cost efficiency (6%), B5 topology clarity (3%). For this Hard problem that is 900 + 600 of the 1,500 points. A design over the budget cap gets the verdict <code>MLE_OVER_BUDGET</code>, and each opt-in hint you reveal costs 5% of the maximum.</p></div>
+  <p>HLD Arena publishes its exact cost formula on its <a href="https://www.hldarena.com/rules">rules page</a>: each drawn box costs a Small, Medium or Large unit price times its scaling formula, times a Multi-AZ multiplier, plus network egress. Only these inputs are ours (<b>assumed</b>):</p>
+  <ul>
+    <li><b>Tier per box</b>, mapped from our sizing: about 2 vCPU = Small, 4 vCPU = Medium, 8 vCPU = Large. Redis nodes are Small plus $3 per GB of RAM above the 8 GB included per node; the Kafka brokers (4 vCPU) are Medium. The Load Balancer is two Medium instances (64K RPS), DNS one Small node, the Object Store one Small instance. The API Gateway runs as a sidecar inside the Service box, so it is not a separate box.</li>
+    <li><b>Multi-AZ multiplier per box</b>: 1.05 for a box with more than one instance or at least one replica, 1.30 for a single-instance box, 1.0 for the global Edge CDN.</li>
+    <li><b>Average RPS for egress</b> = the baseline load the budget gate audits, 50,000 + 14,000 = 64,000 RPS, rounded up to whole 10K blocks at $55 each. There is no Edge CDN: every answer is personal or changes every 100 ms.</li>
+    <li><b>Auto-scaling</b>: where our design scales a tier up for the peak, we tick HLD Arena&rsquo;s Auto-scaling option on that box, which adds 25% to its cost. The rules page says only &ldquo;+25% burst pool&rdquo;; we read it as the price of elastic capacity, not a promise of exactly 25% more instances.</li>
+  </ul>
+  <div class="tbl"><table>
+    <tr><th>Box</th><th>Our sizing &rarr; tier (assumed)</th><th>Arena formula, worked</th><th>$/month</th></tr>
+    <tr><td>Anycast DNS</td><td>1 node &rarr; Small</td><td>$25 &times; 1 &times; 1.30</td><td>32.50</td></tr>
+    <tr><td>Load Balancer</td><td>2 instances &rarr; Medium (64K RPS)</td><td>$80 &times; 2 &times; 1.05</td><td>168</td></tr>
+    <tr><td>Service: Score API (+ gateway sidecar)</td><td>27 &times; 4 vCPU &rarr; Medium; Auto-scaling on (27 &rarr; 35 for the finals)</td><td>$95 &times; 27 &times; 1.25 &times; 1.05</td><td>3,366.56</td></tr>
+    <tr><td>Service: rank updaters</td><td>6 &times; 2 vCPU &rarr; Small</td><td>$45 &times; 6 &times; 1.05</td><td>283.50</td></tr>
+    <tr><td>Cache (Redis Cluster)</td><td>4 shards &times; 13 GB, 2 replicas each &rarr; Small</td><td>($65 &times; 4 + 20 GB &times; $3) &times; (1+2) &times; 1.05</td><td>1,008</td></tr>
+    <tr><td>Queue / Stream (Kafka)</td><td>3 brokers (4 vCPU), 24 partitions, RF 3 &rarr; Medium</td><td>$135 &times; max(3, &lceil;24/8&rceil;) &times; (1+2) &times; 1.05</td><td>1,275.75</td></tr>
+    <tr><td>SQL DB (metadata)</td><td>1 small primary + 1 Multi-AZ standby &rarr; Small</td><td>$115 &times; 1 &times; (1+1) &times; 1.05</td><td>241.50</td></tr>
+    <tr><td>Object Store</td><td>1 instance &rarr; Small</td><td>$35 &times; 1 &times; 1.30</td><td>45.50</td></tr>
+    <tr><td>Network egress</td><td>avg 64,000 RPS (assumed = baseline read + write), no Edge CDN</td><td>&lceil;64,000/10,000&rceil; = 7 &times; $55</td><td>385</td></tr>
+    <tr><td><b>Total</b></td><td></td><td></td><td><b>6,806.31</b> (cap $8,900; headroom $2,093.69)</td></tr>
+  </table></div>
+  <p>The finals scale-out (27 &rarr; 35 nodes) is what the Auto-scaling tick pays for. If the simulator adds only 25% more nodes (27 &times; 1.25 = 33.75), the 100 ms spectator snapshot and 429s for over-quota callers absorb the gap; and pricing all 35 nodes as always on instead would cost $95 &times; 35 &times; 1.05 = $3,491.25 for the Service box, $124.69 more, still well under the cap. The formula does not price cross-AZ transfer or monitoring, which are not boxes.</p>
+  <ul>
+    <li><b>The rejected alternative:</b> on a real cloud bill, a managed NoSQL transaction per score would cost several times the cap on its own (section a). A log on your own brokers turns durable throughput from a per-request bill into a fixed one.</li>
+    <li><b>No per-request services on the hot path:</b> on a real cloud bill (the Arena formula charges per box, not per request), ~170 billion requests a month (64,000/s &times; 2.63M s) through CDN requests, managed gateways or serverless functions priced per request would each exceed the whole budget.</li>
+    <li><b>Headroom options:</b> $2,093.69 is left. Each extra Medium Service node costs $99.75 a month after the multiplier; one replica per Redis shard outside the finals season would save $336 ((4 &times; $65 + $60) &times; 1 &times; 1.05), at the cost of read headroom.</li>
+    <li><b>What we refuse to cut:</b> Kafka RF 3 with 2 in sync (it is the durability), and at least one Redis replica per shard (seconds-long failover instead of a cold rebuild).</li>
+  </ul>
+
+  <h3>h) Ready-to-paste write-up</h3>
+  <pre><code>### Architecture
+Client (match servers, players, spectators) -&gt; DNS -&gt; Load Balancer (3 AZs)
+-&gt; Service "Score API" x27 (x35 scheduled for finals) with API Gateway sidecar
+(auth, per-player/per-tournament token buckets, connection pools, circuit
+breakers). Queue / Stream = Kafka, 3 brokers, RF 3, min.insync=2, acks=all,
+24 partitions keyed on salted tournament_id (tournament#hash(player)%8): the
+durable source of truth + compacted totals topic. Service "rank updater" x6 =
+single writer per partition into Cache = Redis Cluster 4 shards x (primary + 2
+replicas): lb:{t} sorted set, wm:{t} per-partition watermark, 10-min dedup
+markers, all under one hash tag. SQL DB (Multi-AZ) for tournament/player
+metadata; Object Store for hourly snapshots and final standings.
+
+### Functional requirements
+FR-1 POST /leaderboards/{tournament_id}/score: acks=all append -&gt; (partition,
+offset); updater Lua skips offsets &lt;= watermark and duplicate match_ids,
+ZINCRBY delta, advances watermark atomically; API waits until watermark &gt;=
+offset (2 ms polls, 40 ms max), reads ZREVRANK/ZSCORE, replies {total, rank,
+token}.
+FR-2 GET /leaderboards/{tournament_id}/top: 100 ms top-100 snapshot per node
+(spectators: no Redis call) + caller's live rank from a replica whose watermark
+&gt;= caller token (else primary), caller row patched into the list.
+FR-3 PATCH/DELETE: correct/void/remove events on the same partition, applied in
+order by the same writer, API waits for the watermark; tournament delete =
+tombstone then unlink.
+FR-4 read-after-write: reply only when durable and visible; tokens route later
+reads; 202 + computed total only while a Redis primary fails over.
+
+### Sizing
+Sample 1 (2,000 + 400): 3 nodes would do. Sample 2/3 and Wave 1 (50,000 +
+14,000): 27 Service nodes at 60%, partitions at 12%, flagship primary 17K ops/s.
+Peak / Wave 2 (130,000 + 38,000): 35 nodes, flagship partitions 57%, flagship
+primary 68K ops/s, replicas 58K each. Memory ~37 GB over 4 shards (9.3 GB/node).
+
+### Latency and availability
+p99 write 39 ms (49 at peak), caller read 16 ms (26), spectator 12 ms vs 55 ms.
+Availability 0.9999 x 0.9999 x 0.9995 x 0.9995 = 99.88% vs 99.5%.
+
+### Chaos (Wave 3: primary DB crash during rank queries)
+Reads already on replicas; breakers drop the dead primary; replica promoted;
+updater resumes from the replicated watermark (exactly-once projection); writes
+stay durable in Kafka, 202 + computed total if the watermark stalls; backoff
+with jitter. SQL metadata primary: sync standby + 60 s name cache.
+
+### Cost (budget gate $8,900/mo)
+HLD Arena formula: Service 27 x Medium + Auto-scaling $3,366.56, Kafka $1,275.75,
+Redis $1,008, updaters $283.50, SQL $241.50, LB $168, Object Store $45.50, DNS $32.50,
+egress 7 x $55 = $385. Total $6,806.31. Managed NoSQL transactions rejected on cost.</code></pre>
+</section>
+
+
+<section class="chapter" id="leaderboard--ch16" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">16</div><div class="ch-label">Interview</div><h2>Interview playbook</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>A minute-by-minute plan for 45 minutes</li><li>What to draw first</li><li>Twelve follow-up questions with model answers</li><li>The handbook&rsquo;s tournament-spike exercise, fully worked</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/leaderboard/#follow-up-questions">Read · HLD 8.26 Follow-up Questions</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/leaderboard/#exercise">Read · HLD 8.26 Exercise</a></div>
+
+  <div class="tbl"><table>
+    <tr><th>Minutes</th><th>Do</th><th>Say</th></tr>
+    <tr><td>0&ndash;5</td><td>Clarify: trigger, ties, windows, exact vs approximate rank, freshness, per game, spikes</td><td>&ldquo;High-score semantics, earliest wins ties, 1 s freshness.&rdquo;</td></tr>
+    <tr><td>5&ndash;10</td><td>Estimates: 640 MB per board, 500K ZADDs/s after amplification, 20K reads/s</td><td>&ldquo;Write throughput sizes the cluster, not memory.&rdquo;</td></tr>
+    <tr><td>10&ndash;15</td><td>API (1 write, 4 reads) and keys with <code>{gameId}</code> hash tags</td><td>&ldquo;202 on write; reads straight from Redis.&rdquo;</td></tr>
+    <tr><td>15&ndash;25</td><td>Draw: submit &rarr; Kafka &rarr; updater &rarr; Redis; read service + DynamoDB; S3 snapshots</td><td>&ldquo;Kafka is truth, Redis is a projection.&rdquo;</td></tr>
+    <tr><td>25&ndash;40</td><td>Deep dives: composite score, window rotation, friend boards, approximate tail</td><td>Name the trade-off in each</td></tr>
+    <tr><td>40&ndash;45</td><td>Failures, 10&times;/100&times;, anti-cheat</td><td>&ldquo;A Redis loss costs minutes of replay, not data.&rdquo;</td></tr>
+  </table></div>
+  <div class="note tip"><span class="k">What to draw first</span><p>One sorted set with three arrows: <b>ZADD</b> in, <b>ZREVRANGE</b> (top-N) out, <b>ZREVRANK</b> (my rank) out. Then wrap it: Kafka in front for durability, a read service behind for metadata. The sorted set is the heart; everything else protects or scales it.</p></div>
+
+  <h3>Likely follow-ups</h3>
+  <details class="q"><summary>How do you detect cheating?</summary><div><p>Never trust the client: compute scores server-side from session telemetry and reject unsigned payloads at the submit service. Then a rules engine for impossible scores (above the theoretical maximum, sub-human reaction times), an ML model trained on community flags for subtle cases, and a human appeal path, in that order, as Strava does.</p></div></details>
+  <details class="q"><summary>How do you retract a score from every active window at once?</summary><div><p>Produce a score-retraction event to Kafka. The updater runs <code>ZREM</code> on all active windows inside one MULTI/EXEC; since all windows share the game&rsquo;s hash tag, it is a single-shard atomic operation. Expired historical windows are ignored.</p></div></details>
+  <details class="q"><summary>What changes if scores can go down (Elo/MMR ratings)?</summary><div><p>The composite trick still works, but every event now overwrites unconditionally: drop the <code>GT</code> flag (use <code>XX</code> to update existing members only, as the handbook suggests, or a plain ZADD). &ldquo;Highest wins&rdquo; no longer holds, and the tie-breaker becomes &ldquo;most recent update wins&rdquo; rather than &ldquo;earliest achiever wins&rdquo;. Replays must then be ordered or versioned, since an old event could overwrite a newer one.</p></div></details>
+  <details class="q"><summary>How would you add a guild (team) leaderboard?</summary><div><p>A separate sorted set <code>lb:{gameId}:guild:{window}</code>. On each player event, look up the player&rsquo;s guild, recompute the guild aggregate (sum or average) and ZADD it: one extra ZADD per window per event. When guild membership changes, recompute that guild from a Kafka replay.</p></div></details>
+  <details class="q"><summary>How do you go multi-region active-active?</summary><div><p>Each region runs its own Redis Cluster and ZSETs; score events replicate across regions with Kafka MirrorMaker; every region&rsquo;s updater processes all events, so regions converge within replication lag (~2&ndash;5 s). For tournaments needing one global truth, make one region primary and route those reads there.</p></div></details>
+  <details class="q"><summary>How would you A/B test a new scoring formula?</summary><div><p>Send events to two topics (or one topic with a version field), run two updaters writing to separate key prefixes (<code>lb:v1:{gameId}:&hellip;</code> and <code>lb:v2:{gameId}:&hellip;</code>), route users to a prefix by experiment cohort, and compare engagement (return rate, session length).</p></div></details>
+  <details class="q"><summary>Why not just use SQL with an index on score?</summary><div><p>It works to roughly 50K&ndash;500K users. Beyond that, every update re-balances the B-tree and every rank query counts rows above you (~5M for a mid-table player of 10M). A skip list gives O(log N) for both, in memory.</p></div></details>
+  <details class="q"><summary>Redis crashed. What did you lose?</summary><div><p>Nothing durable: Redis is a projection. Load the latest hourly RDB snapshot from S3, replay Kafka from that snapshot&rsquo;s offset, and serve stale reads from replicas meanwhile. Minutes of degraded freshness, no lost scores.</p></div></details>
+  <details class="q"><summary>Why are friend boards pull while news feeds are push?</summary><div><p>Materialising per-user friend boards means 200&times; write amplification (20M writes/s) and 2B entries. Pull is one ZMSCORE of ~200 IDs against a ranking that already exists, under 10 ms, cached for 60 s. Feeds push because reads dominate and each feed is unique; a friend board is just a filter on the global board.</p></div></details>
+  <details class="q"><summary>A game becomes wildly popular and its node is hot. Options?</summary><div><p>Batch ZADDs (10&ndash;100 ms windows), pre-split the game over several hash tags and merge top-N (exact, since the global top-K is within the union of shard top-Ks), keep a thin top-1,000 summary, cache top-10 at the CDN for 1&ndash;5 s, and rate-limit at the gateway with 429s.</p></div></details>
+  <details class="q"><summary>How do you give a player read-after-write on their own rank?</summary><div><p>Make the write durable first (an <code>acks=all</code> Kafka append returns a partition and offset), let a single updater per partition apply it to Redis while advancing a per-partition watermark in the same atomic script, and reply only once the watermark has passed your offset, with the fresh rank. Give the client that offset as a token so later reads go to a replica that has caught up, or to the primary. This is the HLD-307 design in <a href="#leaderboard--ch15">chapter 15</a>.</p></div></details>
+  <details class="q"><summary>Why is exact rank for the tail &ldquo;vanity&rdquo;?</summary><div><p>Rank 4,317,482 isn&rsquo;t actionable; &ldquo;top 43%&rdquo; is. A fixed-size sketch or 100 bucket counters gives percentiles in kilobytes, whatever the player count. Or scope the competition (Duolingo&rsquo;s ~30-person leagues) so every rank is small and exact.</p></div></details>
+
+  <h3>Practice exercise: sizing a tournament spike</h3>
+  <p>A new game runs a 24-hour tournament: 500K concurrent players, 50K submissions/s sustained, <b>200K/s peak</b> at hour 22. Three active windows (all-time, daily, tournament). The Redis Cluster has 5 nodes rated 100K ops/s each. Does it survive the peak?</p>
+  <ol class="steps">
+    <li><b>Amplified writes:</b> 200,000 events/s &times; 3 windows = <b>600,000 ZADDs/s</b>.</li>
+    <li><b>Where they land:</b> with <code>{gameId}</code> hash tags, all 600K hit <i>one</i> node rated 100K ops/s. It is overloaded <b>6&times;</b>. (The other four nodes don&rsquo;t help: 5 &times; 100K = 500K would still fall short even if spread perfectly.)</li>
+    <li><b>Fix 1, batch:</b> a 50 ms flush window with multi-element ZADDs (<code>ZADD key s1 m1 s2 m2 &hellip;</code>, O(N log M) for N members) cuts round trips and command overhead by roughly 10&times;.</li>
+    <li><b>Fix 2, pre-split:</b> split the tournament over 4 hash tags, <code>{gameId:0}</code> to <code>{gameId:3}</code>, putting writes on 4 nodes. Top-N becomes a 4-way merge, still under 10 ms.</li>
+    <li><b>Fix 3, shed and queue:</b> rate-limit submissions at the API to 150K/s and let Kafka hold the excess for delayed processing, accepting 2&ndash;3 extra seconds of staleness during the spike.</li>
+  </ol>
+  <p>The model interview answer: name the bottleneck with numbers, propose batching plus pre-splitting, and state the staleness trade-off out loud.</p>
+  <div class="note key"><span class="k">Key takeaways</span><ul><li>Sorted sets are the right primitive; SQL doesn&rsquo;t scale here and anything else reinvents the skip list.</li><li>Tie-breaking belongs inside the score: <code>score &times; 10&#8311; + (MAX_TS &minus; t)</code>.</li><li>Redis is the cache, Kafka is the source of truth; a Redis flush costs minutes, not data.</li><li>Friend boards are a fan-out trap; intersect at query time and cache for 60 s.</li><li>Exact rank for the long tail is vanity; percentiles in constant memory are what players need.</li><li>Write amplification is the hidden bottleneck: size for 5 &times; 100K, not 100K.</li></ul></div>
+  <p>Related lessons: <a href="#live-comments">Design live comments and reactions</a> (counting votes for millions of viewers), <a href="#ad-click-aggregation">Design ad-click aggregation and top-K</a> (heavy hitters and sketches at stream scale), <a href="#distributed-cache">Design a distributed cache</a> and <a href="#rate-limiter">Design a distributed rate limiter</a>. Next topic: <a href="#topic-search">Search, Discovery &amp; Location</a>.</p>
+</section>
+
+
+<section class="chapter" id="leaderboard--timeline" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">A</div><div class="ch-label">Appendix</div><h2>Sources, part by part</h2></div>
+  <p>Every source used for this page, section by section, with where each part is covered here. This lesson has no videos.</p>
+  <div class="vtools"><span>1 reading · 1 practice problem</span></div>
+  <div class="vids">
+
+  <details class="vdet" style="--hue:var(--c5)">
+    <summary><span class="vnum">1</span><span class="vtitle"><b>8.26 Design a Real-Time Leaderboard</b><small>HLD Handbook · hld.handbook.academy · case study · CC BY-SA 4.0</small></span></summary>
+    <div class="vbody">
+      <p>A leaderboard for 10M players and 100K score updates/s with ties, windowed boards, friend boards and approximate tail rank. Redis sorted sets give O(log N) operations; Kafka is the source of truth and Redis a rebuildable projection.</p>
+      <p class="vk">Key takeaways</p>
+      <ul><li>Skip lists inside Redis ZSETs; 640 MB per 10M-entry board</li><li>Composite score <code>score &times; 10&#8311; + (MAX_TS &minus; t)</code> for ties, within float precision</li><li>Window rotation with pre-creation, manifest key, 60 s dual-write, 2-day TTL</li><li>Friend boards by query-time ZMSCORE, not fan-out; CMS/TOP-K for the tail</li><li>Write amplification (5 &times; 100K = 500K ZADDs/s) sizes the cluster</li></ul>
+      <div class="tbl"><table><tr><th>Section</th><th>What it covers</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/leaderboard/#learning-objectives">Learning Objectives</a></td><td>Six goals: ZSET costs, composite scores, windows, friend boards, approximate rank, log vs cache</td><td><a href="#leaderboard--ch1">Ch 1</a>, <a href="#leaderboard--ch16">Ch 16</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/leaderboard/#intuition">Intuition</a></td><td>Why SQL ORDER BY collapses (50K&ndash;500K users); skip lists; the real problem</td><td><a href="#leaderboard--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/leaderboard/#clarifying-questions">Clarifying Questions</a></td><td>Trigger, ties, windows, exact vs approximate, freshness, per game, spikes</td><td><a href="#leaderboard--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/leaderboard/#functional-requirements">Functional / Non-Functional Requirements</a></td><td>Five FRs; load, latency, availability, consistency, durability</td><td><a href="#leaderboard--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/leaderboard/#capacity-estimation">Capacity Estimation</a></td><td>Nine-row table, read:write ratio, node capacity, bandwidth</td><td><a href="#leaderboard--ch4">Ch 4</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/leaderboard/#api-design">API Design</a></td><td>One write (202), four reads; auth</td><td><a href="#leaderboard--ch5">Ch 5</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/leaderboard/#data-model">Data Model</a></td><td>ZSET keys with hash tags, DynamoDB players, Kafka topic</td><td><a href="#leaderboard--ch6">Ch 6</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/leaderboard/#high-level-architecture">High-Level Architecture</a></td><td>Diagram; write, read and recovery paths</td><td><a href="#leaderboard--ch7">Ch 7</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/leaderboard/#deep-dive-1-composite-scores-and-the-precision-ceiling">Deep dive 1: Composite scores</a></td><td>Tie-break encoding, 53-bit ceiling, skip-list internals, sequence diagram</td><td><a href="#leaderboard--ch8">Ch 8</a>, <a href="#leaderboard--ch7">Ch 7</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/leaderboard/#deep-dive-2-windowed-leaderboards-and-key-rotation">Deep dive 2: Windowed leaderboards</a></td><td>Per-window keys, rotation protocol, state diagram, ZUNIONSTORE MAX</td><td><a href="#leaderboard--ch9">Ch 9</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/leaderboard/#deep-dive-3-friend-leaderboards-without-materialization">Deep dive 3: Friend leaderboards</a></td><td>Fan-out cost, ZMSCORE intersection, push vs pull</td><td><a href="#leaderboard--ch10">Ch 10</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/leaderboard/#deep-dive-4-approximate-rank-for-the-long-tail">Deep dive 4: Approximate rank</a></td><td>CMS + TOP-K, log buckets, 40 KB sketch, Duolingo leagues</td><td><a href="#leaderboard--ch11">Ch 11</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/leaderboard/#real-world-example">Real-World Example</a></td><td>Strava on Kafka, anti-cheat numbers, hyper-local competition</td><td><a href="#leaderboard--ch12">Ch 12</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/leaderboard/#trade-offs">Trade-offs</a></td><td>Seven-approach table; durability vs latency</td><td><a href="#leaderboard--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/leaderboard/#scaling-and-failure-modes">Scaling and Failure Modes</a></td><td>10&times;, 100&times;, 1000&times;; Redis loss, Kafka election, tournament spike</td><td><a href="#leaderboard--ch13">Ch 13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/leaderboard/#common-pitfalls">Common Pitfalls</a></td><td>Six warnings</td><td><a href="#leaderboard--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/leaderboard/#follow-up-questions">Follow-up Questions</a></td><td>Cheating, retraction, decreasing scores, guilds, multi-region, A/B tests</td><td><a href="#leaderboard--ch16">Ch 16</a>, <a href="#leaderboard--ch13">Ch 13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/leaderboard/#exercise">Exercise</a></td><td>Tournament spike sizing, hint and solution</td><td><a href="#leaderboard--ch16">Ch 16</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/leaderboard/#key-takeaways">Key Takeaways</a></td><td>Six takeaways</td><td><a href="#leaderboard--ch16">Ch 16</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/leaderboard/#further-reading">Further Reading</a></td><td>Eight links</td><td><a href="#leaderboard--refs">References</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/leaderboard/#flashcards">Flashcards</a></td><td>Ten cards</td><td><a href="#leaderboard--quiz">Check yourself</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+
+  <details class="vdet" style="--hue:var(--c4)">
+    <summary><span class="vnum">2</span><span class="vtitle"><b>HLD-307 Live Gaming Leaderboard &amp; Rank Aggregator</b><small>HLD Arena · hldarena.com · Hard · Caching &amp; Consistency · practice problem</small></span></summary>
+    <div class="vbody">
+      <p>A global esports leaderboard with tens of thousands of score increments per second, real-time top-100 and percentiles, read-after-write rank accuracy and a $8,900/month budget. Graded on throughput, p99, availability, cost and topology across 3 sample and 4 hidden cases (1,500 points). The paid Architecture Editorial was not used.</p>
+      <p class="vk">Key takeaways</p>
+      <ul><li>Read-after-write rules out reply-before-apply; the budget rules out per-score managed transactions</li><li>A partitioned log + single writer + watermark gives durability, exactly-once projection and read-your-writes</li><li>Salted partitions spread the flagship tournament; spectators read a 100 ms snapshot</li></ul>
+      <div class="tbl"><table><tr><th>Spec item</th><th>Content</th><th>Where on this page</th></tr>
+        <tr><td>Summary, consistency</td><td>Tens of thousands of increments/s; read-after-write rank accuracy with a durable backing store</td><td><a href="#leaderboard--ch15">Ch 15</a> (a, c), <a href="#leaderboard--ch3">Ch 3</a></td></tr>
+        <tr><td>Companies, related</td><td>Discord; HLD-325, HLD-227, HLD-204</td><td><a href="#leaderboard--ch15">Ch 15</a></td></tr>
+        <tr><td>FR-1 &hellip; FR-4</td><td>Record delta; top-K + caller rank; update/cancel/delete with cache update; read-after-write</td><td><a href="#leaderboard--ch15">Ch 15</a> (c, f)</td></tr>
+        <tr><td>Sample 1</td><td>2,000 / 400 RPS, uniform, healthy, p99 &le; 110 ms, &ge; 99.5%, valid topology</td><td><a href="#leaderboard--ch15">Ch 15</a> (b, d)</td></tr>
+        <tr><td>Sample 2</td><td>50,000 / 14,000 RPS, normal skew, healthy, p99 &le; 55 ms, &ge; 99.5%</td><td><a href="#leaderboard--ch15">Ch 15</a> (b, d, e)</td></tr>
+        <tr><td>Sample 3</td><td>Same load, cost &le; $8,900/month</td><td><a href="#leaderboard--ch15">Ch 15</a> (g)</td></tr>
+        <tr><td>Scale specs</td><td>Baseline 50K/14K; finals burst 130K/38K; 28 GB working set; flagship skew</td><td><a href="#leaderboard--ch15">Ch 15</a> (d)</td></tr>
+        <tr><td>Waves</td><td>Qualifying (0&ndash;20 s); finals burst 168K RPS (20&ndash;40 s); primary DB crash during rank queries (40&ndash;60 s); 7 cases total</td><td><a href="#leaderboard--ch15">Ch 15</a> (b, f)</td></tr>
+        <tr><td>Hints, points</td><td>Partitioned Queue/Stream, salted tournament_id; Multi-AZ replicas, breakers, backoff, pooling; 1,500 points</td><td><a href="#leaderboard--ch15">Ch 15</a> (a, c, f)</td></tr>
+      </table></div>
+    </div>
+  </details>
+  </div>
+</section>
+
+<section class="chapter" id="leaderboard--words" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">B</div><div class="ch-label">Appendix</div><h2>Word list</h2></div>
+  <dl class="glossary">
+    <dt>B-tree</dt><dd>The sorted index structure most SQL databases use; costly to keep balanced under heavy updates.</dd>
+    <dt>Composite score</dt><dd>One number that packs the raw score and a tie-breaker.</dd>
+    <dt>Count-Min Sketch</dt><dd>A fixed grid of counters that estimates counts and never under-counts.</dd>
+    <dt>Dual-write</dt><dd>Writing to the old and the new board for a short overlap at rotation.</dd>
+    <dt>Exactly-once projection</dt><dd>Updating a view and its &ldquo;applied up to&rdquo; position in one atomic step, so replays never double-apply.</dd>
+    <dt>Fan-out</dt><dd>Copying one event to many places.</dd>
+    <dt>Hash slot / hash tag</dt><dd>Redis Cluster splits keys into 16,384 slots; the <code>{&hellip;}</code> part of a key picks the slot.</dd>
+    <dt>High-score semantics</dt><dd>Keep only a player&rsquo;s best score; lower scores never replace it.</dd>
+    <dt>Listpack</dt><dd>Redis&rsquo;s compact encoding for small sorted sets.</dd>
+    <dt>Manifest key</dt><dd>A key holding the name of the active board, so readers switch atomically.</dd>
+    <dt>Mantissa</dt><dd>The digits part of a floating-point number; 53 bits in a double.</dd>
+    <dt>Offset</dt><dd>A record&rsquo;s position in a Kafka partition.</dd>
+    <dt>Percentile</dt><dd>Where a player stands as a share of all players, e.g. top 15%.</dd>
+    <dt>Projection</dt><dd>A derived, rebuildable view of a source of truth.</dd>
+    <dt>RDB snapshot</dt><dd>Redis&rsquo;s point-in-time dump file.</dd>
+    <dt>Read-after-write</dt><dd>After you&rsquo;re told your write succeeded, your reads show it.</dd>
+    <dt>Salted key</dt><dd>A key with a small hash suffix so one hot key spreads over several partitions.</dd>
+    <dt>Scatter-gather</dt><dd>Asking every shard and merging the answers.</dd>
+    <dt>Skip list</dt><dd>A sorted linked list with express lanes: O(log N) search, insert and rank.</dd>
+    <dt>Sorted set (ZSET)</dt><dd>Redis type: unique members ordered by a numeric score.</dd>
+    <dt>Span</dt><dd>How many nodes a skip-list link jumps over; summed to get a rank.</dd>
+    <dt>TOP-K</dt><dd>A fixed-memory structure tracking the most frequent items.</dd>
+    <dt>TTL</dt><dd>Time to live before a key expires.</dd>
+    <dt>Watermark</dt><dd>The highest offset already applied, stored with the state it describes.</dd>
+    <dt>Write amplification</dt><dd>One input event causing several writes.</dd>
+    <dt>Write-through</dt><dd>Updating the cache in the same request that updates the durable store.</dd>
+  </dl>
+</section>
+
+<section class="chapter" id="leaderboard--quiz" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">C</div><div class="ch-label">Appendix</div><h2>Check yourself</h2></div>
+  <details class="q"><summary>Why does <code>SQL ORDER BY score LIMIT 10</code> fail at scale?</summary><div><p>Every update re-balances the B-tree index, and rank questions walk the index leaf chain. Somewhere between 50K and 500K users under frequent updates, that maintenance dominates and latency blows up.</p></div></details>
+  <details class="q"><summary>What are the costs of ZADD and ZREVRANGE?</summary><div><p>ZADD is O(log N) per element; ZREVRANGE is O(log N + M) for M returned elements. Both come from the skip list.</p></div></details>
+  <details class="q"><summary>How does the composite score break ties? Encode raw 9,500 at t mod 10&#8311; = 4,800,000.</summary><div><p>Multiply the raw score by 10&#8311; and add (10&#8311; &minus; t), which shrinks over time, so earlier submissions get bigger bonuses. 9,500 &times; 10&#8311; + 5,200,000 = 95,005,200,000.</p></div></details>
+  <details class="q"><summary>With 7 tie-breaker digits, what is the largest safe raw score?</summary><div><p>2&#8309;&#179; &divide; 10&#8311; = 9,007,199,254,740,992 &divide; 10,000,000 &asymp; 900 million. Above that, doubles round and tie-breakers vanish.</p></div></details>
+  <details class="q"><summary>Why does Redis use p = 0.25 for skip-list levels?</summary><div><p>Each node reaches level k with probability 0.25<sup>k&minus;1</sup>. Search cost is about the same as p = 0.5 (~47 comparisons for 10M items), but nodes average 1.33 pointers instead of 2, saving memory.</p></div></details>
+  <details class="q"><summary>What is write amplification in windowed leaderboards?</summary><div><p>Every event writes every active window: 5 windows turn 100K events/s into 500K ZADDs/s. Size the cluster for the amplified number.</p></div></details>
+  <details class="q"><summary>Why intersect friends at query time instead of materialising friend boards?</summary><div><p>Materialising needs 2 billion entries and 20M writes/s (200 friends &times; 100K events). One ZMSCORE of ~200 IDs takes under 10 ms, needs no extra storage, and can be cached for 60 s.</p></div></details>
+  <details class="q"><summary>What does the <code>{gameId}</code> hash tag buy you, and what does it cost?</summary><div><p>All of a game&rsquo;s windows share a slot, so MULTI/EXEC can update every window atomically and top-N is one node. The cost: a hot game becomes a hot node.</p></div></details>
+  <details class="q"><summary>A Redis node holding a game&rsquo;s boards crashes. What happens?</summary><div><p>Reads go to replicas (slightly stale). The board is rebuilt from the latest hourly S3 RDB snapshot plus a Kafka replay from that snapshot&rsquo;s offset. Nothing durable is lost.</p></div></details>
+  <details class="q"><summary>How does Duolingo avoid huge leaderboards?</summary><div><p>Leagues of about 30 users across 10 tiers with weekly promotion and relegation: every rank is exact and cheap, and the race is winnable.</p></div></details>
+  <details class="q"><summary>Why use a Count-Min Sketch for tail ranks, and what does a 2,048 &times; 5 sketch cost?</summary><div><p>Constant memory and one-sided (over-)estimates. 2,048 &times; 5 counters &times; 4 B &asymp; 40 KB; error &le; e/2,048 &asymp; 0.13% of the total, with probability &asymp; 99.3%.</p></div></details>
+  <details class="q"><summary>A 200K/s tournament peak, 3 windows, 5 Redis nodes of 100K ops/s, one game hash tag. Does it survive?</summary><div><p>No: 600K ZADDs/s on one node is 6&times; its capacity. Batch multi-element ZADDs (50 ms), pre-split the game over 4 hash tags, and rate-limit to ~150K/s with Kafka holding the excess (2&ndash;3 s more staleness).</p></div></details>
+  <details class="q"><summary>In HLD-307, how does the Score API guarantee read-after-write without a per-score database transaction?</summary><div><p>It appends the event to Kafka with <code>acks=all</code>, gets (partition, offset), and waits until that partition&rsquo;s updater has advanced the watermark in Redis past the offset. The watermark and the score change in one atomic script, so the reply&rsquo;s rank already includes the write, and replays never double-apply.</p></div></details>
+  <details class="q"><summary>Why does HLD-307&rsquo;s $8,900 budget rule out a managed NoSQL transaction per score?</summary><div><p>At 14,000 writes/s, a 2-item transactional write (~4 write units) means ~56,000 write units every second, all month. At typical managed prices that is several times the cap, so durability has to come from a log on self-run brokers.</p></div></details>
+</section>
+
+<section class="chapter" id="leaderboard--refs" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">D</div><div class="ch-label">Appendix</div><h2>References</h2></div>
+  <ol class="refs">
+    <li><a href="https://hld.handbook.academy/curriculum/case-studies/leaderboard/">8.26 Design a Real-Time Leaderboard</a><small>HLD Handbook · case study (reading) · source of chapters 1&ndash;14 and 16 · CC BY-SA 4.0</small></li>
+    <li><a href="https://www.hldarena.com/problems/gaming-leaderboard">HLD-307 Live Gaming Leaderboard &amp; Rank Aggregator</a><small>HLD Arena · practice problem · source of chapter 15&rsquo;s spec, sample cases, scale specs, budget and waves (solution is our own)</small></li>
+    <li><a href="https://github.com/handbook-academy/engineering-handbook">handbook-academy/engineering-handbook</a><small>GitHub · full source text of the case study (CC BY-SA 4.0)</small></li>
+    <li><a href="https://redis.io/docs/latest/commands/zadd/">ZADD</a><small>Redis documentation · cited by 8.26</small></li>
+    <li><a href="https://redis.io/docs/latest/operate/oss_and_stack/management/scaling/">Scale with Redis Cluster</a><small>Redis documentation · 16,384 slots, hash tags · cited by 8.26</small></li>
+    <li><a href="https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/">Redis persistence</a><small>Redis documentation · RDB, AOF, fsync policies · cited by 8.26</small></li>
+    <li><a href="https://redis.io/docs/latest/develop/data-types/probabilistic/count-min-sketch/">Count-min sketch</a><small>Redis documentation · cited by 8.26</small></li>
+    <li><a href="https://redis.io/blog/streaming-analytics-with-probabilistic-data-structures/">Streaming analytics with probabilistic data structures</a><small>Redis blog · CMS and TOP-K · cited by 8.26</small></li>
+    <li><a href="https://github.com/redis/redis/blob/unstable/src/t_zset.c">src/t_zset.c</a><small>Redis source · zskiplist and zslRandomLevel · cited by 8.26</small></li>
+    <li><a href="https://dl.acm.org/doi/abs/10.1145/78973.78977">Skip Lists: A Probabilistic Alternative to Balanced Trees</a><small>William Pugh · CACM 33(6), 1990 · cited by 8.26</small></li>
+    <li><a href="https://gtl.csa.iisc.ac.in/dsa/node52.html">3.8 Skip Lists</a><small>IISc lecture notes · cited by 8.26</small></li>
+    <li><a href="https://trophy.so/blog/scaling-leaderboards-redis-architecture">How to Scale a Leaderboard Beyond Basic Redis</a><small>Trophy engineering blog · cited by 8.26</small></li>
+    <li><a href="https://oneuptime.com/blog/post/2026-03-31-redis-sorted-sets-work-internally-skiplist/view">How Redis Sorted Sets Work Internally</a><small>OneUptime blog · cited by 8.26</small></li>
+    <li><a href="https://www.percona.com/blog/distributing-data-in-a-redis-valkey-cluster-slots-hash-tags-and-hot-spots/">Distributing Data in a Redis/Valkey Cluster</a><small>Percona blog · cited by 8.26</small></li>
+    <li><a href="https://www.systemdesignsandbox.com/learn/design-leaderboard">Design a Real-Time Leaderboard</a><small>System Design Sandbox · composite scores · cited by 8.26</small></li>
+    <li><a href="https://redis.antirez.com/community/leaderboards.html">Leaderboard Patterns</a><small>Redis community · cited by 8.26</small></li>
+    <li><a href="https://medium.com/strava-engineering/rebuilding-the-segment-leaderboards-infrastructure-part-3-design-of-the-new-system-39fdcf0d5eb4">Rebuilding the Segment Leaderboards Infrastructure, Part 3</a><small>Strava Engineering · cited by 8.26</small></li>
+    <li><a href="https://stories.strava.com/articles/keeping-stravas-segment-leaderboards-fair-an-engineers-perspective">Keeping Strava&rsquo;s Segment Leaderboards Fair</a><small>Strava Stories · James Wang · cited by 8.26</small></li>
+    <li><a href="https://blog.duolingo.com/duolingo-leagues-leaderboards/">How do Duolingo Leaderboards work?</a><small>Duolingo blog · cited by 8.26</small></li>
+    <li><a href="https://duolingoguides.com/duolingo-leaderboard/">Compete &amp; Track Your Language Progress</a><small>Duolingo Guides · cited by 8.26</small></li>
+    <li><a href="https://blog.bytebytego.com/p/how-halo-on-xbox-scaled-to-10-million">How Halo on Xbox Scaled to 10+ Million Players using the Saga Pattern</a><small>ByteByteGo · cited by 8.26</small></li>
+  </ol>
+</section>
+<p class="origin">Notes made from the sources listed under References (HLD Handbook case study 8.26, CC BY-SA 4.0, and the HLD Arena problem HLD-307 spec), written for complete beginners. The HLD-307 solution is our own. All credit for the original material goes to its authors.</p>
+</main>
+</html>

@@ -1,0 +1,1433 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Design a news feed (Twitter/Instagram)</title>
+<!-- Loaded into ../index.html. Adapted from https://coderraj07.github.io/system-design-notes/social/news-feed.html by coderraj07, CC BY-SA 4.0 -->
+<main>
+
+
+<section class="chapter" id="news-feed--ch1" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">01</div><div class="ch-label">The problem</div><h2>What a news feed does, and why it is hard</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What a <b>home feed</b> is, in plain words</li><li>Why one person with 100 million followers can break a simple design</li><li>The three forces every decision in this lesson fights: write cost, read cost, ranking cost</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/social-media-feed/#intuition">Read · HLD 8.6 Intuition</a></div>
+
+  <p>On a social app you <b>follow</b> other people. When they write a <b>post</b> (a tweet, a photo, an update), it should show up in your <b>home feed</b>: the scrolling list you see when you open the app. Your feed is personal. Nobody else follows exactly the same set of people, so nobody else sees exactly the same feed.</p>
+  <p>That sounds like a simple database query: &ldquo;give me the newest posts written by anyone I follow.&rdquo; For ten users it is. For 500 million people opening the app 50 times a day, it is one of the hardest problems in system design. Here is why.</p>
+  <ul>
+    <li><b>Reads hugely outnumber writes.</b> Twitter reported about 300,000 timeline reads per second against only about 6,000 new tweets per second in 2013. That is 300,000 &divide; 6,000 = <b>50 reads for every write</b>.</li>
+    <li><b>Follower counts are wildly uneven.</b> The typical user has about 300 followers. A few accounts have 50 million to 237 million. One post from such an account must reach a population the size of a large country.</li>
+    <li><b>Order matters.</b> Since about 2011 the best feeds are not simply &ldquo;newest first&rdquo;. A machine-learning model scores every candidate post, and running that model is expensive.</li>
+  </ul>
+
+  <div class="story"><p>Imagine you run a newspaper with 500 million subscribers. Every morning 50,000 journalists file stories. For a normal journalist you print the story and drop a copy into the mailbox of each of their 300 readers. Mailboxes are full when people wake up. Now one journalist has 100 million readers. Printing and delivering 100 million copies takes hours, and every other journalist&rsquo;s story waits behind it in the printing queue. The fix: do not deliver the celebrity&rsquo;s story at all. Pin one copy on a bulletin board in the town square. Each reader finds the normal stories in their mailbox, plus a note: &ldquo;also check the board.&rdquo; The board holds one copy, everyone reads it, and it can be copied onto every street corner.</p></div>
+
+  <p>That story is the whole lesson in miniature. Delivering a copy to each mailbox is <b>fan-out on write</b> (also called <b>push</b>). Making the reader go and look is <b>fan-out on read</b> (<b>pull</b>). Doing push for normal authors and pull for celebrities, then merging the two at read time, is the <b>hybrid</b> model. Every big feed (Twitter for a decade, Instagram, LinkedIn) converged on some version of it.</p>
+
+  <h3>The three pressures</h3>
+  <p>The handbook frames every design choice as a fight with three forces at once:</p>
+  <ol class="steps">
+    <li><b>Write amplification.</b> One post from a celebrity becomes 100 million cache writes if you push it. &ldquo;Amplification&rdquo; means one action causes many.</li>
+    <li><b>Read amplification.</b> If you pull instead, one feed open by a user who follows 10,000 accounts becomes 10,000 lookups.</li>
+    <li><b>Ranking latency.</b> Scoring thousands of candidates with a neural network on every feed open costs time and money.</li>
+  </ol>
+  <div class="note key"><span class="k">Remember this</span><p>A news feed is the classic <b>read-heavy</b> system. Optimise the read path first (make opening the feed cheap), then put a ceiling on how much work a single write can cause. The tool that connects the two is the follower distribution: most authors are small, a tiny few are enormous.</p></div>
+  <p>You will meet the same fan-out problem in <a href="#chat-system">group chat</a>, <a href="#live-comments">live comments</a> and <a href="#notification-system">notifications</a>, and the photo side of Instagram in <a href="#photo-sharing">the photo-sharing lesson</a>.</p>
+</section>
+
+
+<section class="chapter" id="news-feed--ch2" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">02</div><div class="ch-label">Vocabulary</div><h2>Words you need first</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The building blocks this design uses, each in one or two sentences</li><li>Links to the foundations lessons where each block is taught properly</li></ul></div>
+  <p>Read this list once. Each word comes back many times. If a word is new, follow its link to the foundations lesson and come back.</p>
+  <dl class="glossary">
+    <dt>Load balancer</dt><dd>A server that spreads incoming requests across many identical copies of a service, so no single copy is overloaded. See <a href="#blocks-traffic">Building blocks 1</a>.</dd>
+    <dt>API gateway</dt><dd>The front door for all API calls: checks who you are, applies rate limits, routes the call to the right service. See <a href="#blocks-traffic">Building blocks 1</a>.</dd>
+    <dt>Cache</dt><dd>A small, very fast store (usually in memory) that keeps copies of data you read often, so you do not hit the slow database every time. See <a href="#blocks-traffic">Building blocks 1</a>.</dd>
+    <dt>Redis</dt><dd>A popular in-memory data store used as a cache. It has rich data types, including the <b>sorted set</b> this design uses for timelines.</dd>
+    <dt>Sorted set</dt><dd>A Redis collection where each member has a number (its <b>score</b>) and members are kept ordered by score. Adding one member costs O(log N), so it stays fast even with many members.</dd>
+    <dt>CDN</dt><dd>Content delivery network: servers spread around the world that keep copies of files (images, videos) close to users. See <a href="#blocks-traffic">Building blocks 1</a>.</dd>
+    <dt>Sharding</dt><dd>Splitting one big dataset across many machines by a key (for example by user ID), so each machine holds a slice. See <a href="#blocks-data">Building blocks 2</a>.</dd>
+    <dt>Replication</dt><dd>Keeping copies of the same data on several machines so one failure does not lose it, and so reads can be spread out. See <a href="#blocks-data">Building blocks 2</a>.</dd>
+    <dt>Consistency model</dt><dd>The promise a system makes about how fresh the data you read is. <b>Eventual consistency</b> means copies agree &ldquo;soon&rdquo;; <b>read-your-writes</b> means at least you always see your own changes. See <a href="#blocks-data">Building blocks 2</a>.</dd>
+    <dt>Consistent hashing</dt><dd>A way to map keys to machines so that adding or removing a machine moves only a small share of keys. See <a href="#blocks-data">Building blocks 2</a>.</dd>
+    <dt>Queue / stream (Kafka)</dt><dd>A durable list of messages. Producers append; consumers read at their own pace. Kafka is a partitioned, replayable <b>log</b>. See <a href="#blocks-async">Building blocks 3</a> and <a href="#message-queue">Design a message queue</a>.</dd>
+    <dt>Idempotency</dt><dd>Doing the same request twice has the same effect as doing it once. Needed because clients retry. See <a href="#blocks-async">Building blocks 3</a>.</dd>
+    <dt>Fan-out</dt><dd>One event spreading to many receivers. In feeds: one post reaching every follower&rsquo;s timeline.</dd>
+    <dt>Timeline</dt><dd>The precomputed list of post IDs that will appear in one user&rsquo;s feed.</dd>
+    <dt>Hydration</dt><dd>Turning a list of IDs into full objects (text, author name, like counts) by fetching each one.</dd>
+    <dt>QPS / RPS</dt><dd>Queries (requests) per second. See <a href="#numbers-and-estimation">Numbers and estimation</a>.</dd>
+    <dt>p50 / p99</dt><dd>Percentile latency. p99 = 200 ms means 99 of every 100 requests finish within 200 ms. See <a href="#numbers-and-estimation">Numbers and estimation</a>.</dd>
+    <dt>Snowflake ID</dt><dd>A 64-bit ID that starts with a timestamp, so sorting IDs sorts by time. See <a href="#unique-id-generator">Design a unique ID generator</a>.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="news-feed--ch3" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">03</div><div class="ch-label">Requirements</div><h2>What we must build, how well, and what we skip</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The clarifying questions to ask first, with the assumed answers</li><li>Functional requirements (what it does) and non-functional ones (how fast, how available)</li><li>What HLD Arena&rsquo;s HLD-402 adds, and what is out of scope</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/social-media-feed/#requirements">Read · HLD 8.6 Requirements</a></div>
+
+  <p>In an interview, never start drawing. Start by asking questions. Each answer changes the design. The handbook&rsquo;s six questions and assumed answers:</p>
+  <div class="tbl"><table>
+    <tr><th>Question</th><th>Assumed answer</th><th>Why it matters</th></tr>
+    <tr><td>What shape is the follower distribution?</td><td>Power law. Median user ~300 followers; the top 0.01% have 50M&ndash;237M+ (the largest account had about 237M in 2026).</td><td>Decides whether pure push can work. It cannot.</td></tr>
+    <tr><td>Chronological or ranked?</td><td>An ML-ranked main tab (&ldquo;For You&rdquo;) plus a chronological &ldquo;Following&rdquo; tab.</td><td>Ranking adds a whole pipeline (<a href="#news-feed--ch10">chapter 10</a>).</td></tr>
+    <tr><td>Multi-region?</td><td>Yes, active-active in 3+ regions. Eventual consistency is fine for feed reads.</td><td>Rules out synchronous cross-region reads.</td></tr>
+    <tr><td>How real-time?</td><td>Posts reach followers within 5 s for push-eligible authors; within 30 s for celebrity posts (at the next refresh).</td><td>Sets the fan-out lag budget.</td></tr>
+    <tr><td>Content types?</td><td>Text, images, video links, reposts. Media bytes are served by a CDN, never inline in the feed payload.</td><td>Keeps feed responses small. Media is the <a href="#photo-sharing">photo-sharing lesson</a>.</td></tr>
+    <tr><td>Personalisation scope?</td><td>Both in-network (people you follow) and out-of-network (recommended posts from people you do not follow).</td><td>Adds recommendation candidate sources.</td></tr>
+  </table></div>
+
+  <h3>Functional requirements</h3>
+  <ul>
+    <li><b>Create a post</b>: text plus references to media; a distributed ID is generated; the post is stored durably.</li>
+    <li><b>Home feed</b>: a ranked list of about 50 posts per page, with <b>cursor-based pagination</b> (the client says &ldquo;give me posts older than this one&rdquo;), mixing in-network and out-of-network posts.</li>
+    <li><b>Following feed</b>: reverse-chronological posts from followed accounts only.</li>
+    <li><b>Engagement actions</b>: like, reply, repost, bookmark. They are also signals for the ranker.</li>
+    <li><b>Real-time delivery</b>: new posts appear without the user pulling to refresh.</li>
+  </ul>
+
+  <h3>Non-functional requirements</h3>
+  <div class="tbl"><table>
+    <tr><th>Property</th><th>Target</th><th>In plain words</th></tr>
+    <tr><td>Load</td><td>500M daily active users (DAU); 100K posts/s write; 5M feed reads/s at peak</td><td>Peak is when everyone is awake and something big is happening.</td></tr>
+    <tr><td>Latency</td><td>Following tab p50 &lt; 200 ms, p99 &lt; 500 ms; ranked For You tab p99 &lt; 3,000 ms</td><td>The ranked tab is allowed to be slower because it does far more work.</td></tr>
+    <tr><td>Availability</td><td>99.99% read path, 99.9% write path</td><td>Reading the feed matters more than posting; 99.99% allows about 52 minutes of downtime a year.</td></tr>
+    <tr><td>Consistency</td><td>Eventual for feed reads; read-your-writes for your own posts, via sticky routing</td><td>Your friends may see your post a few seconds late; you must see it at once.</td></tr>
+    <tr><td>Durability</td><td>No post loss; 11 nines storage durability</td><td>99.999999999%: you would expect to lose about one object in 100 billion per year.</td></tr>
+  </table></div>
+  <p>The 52 minutes comes from: 1 year = 525,600 minutes; 0.01% of that = 525,600 &times; 0.0001 &asymp; 52.6 minutes.</p>
+
+  <h3>What HLD Arena&rsquo;s HLD-402 adds</h3>
+  <p>The Arena problem (solved in <a href="#news-feed--ch18">chapter 18</a>) uses the same product at 85,000 read / 6,000 write RPS (peak 220,000 / 15,000), with a p99 of 95 ms, 99.6% availability and a $8,500/month budget. It stresses two things harder:</p>
+  <ul>
+    <li><b>FR-3 read-after-write</b>: authors and active readers must never be served a stale cache that was not invalidated. Any stale window longer than <b>15 seconds</b> fails.</li>
+    <li><b>FR-4 graceful degradation</b>: when storage tail latency spikes 8&times;, the system must slow down gracefully, without <b>retry storms</b> (clients and services retrying so much that they knock the system over).</li>
+  </ul>
+
+  <h3>Out of scope</h3>
+  <ul>
+    <li>Storing and resizing images and video (see <a href="#photo-sharing">photo sharing</a> and <a href="#video-streaming">video streaming</a>).</li>
+    <li>Direct messages and chat (see <a href="#chat-system">chat system</a>).</li>
+    <li>Push notifications to phones (see <a href="#notification-system">notification system</a>).</li>
+    <li>Search, ads auctions and the full recommender (touched in <a href="#news-feed--ch10">chapter 10</a>; the recommender is its own lesson: <a href="#recommendation-system">recommendation system</a>).</li>
+  </ul>
+  <div class="note interview"><span class="k">Interview angle</span><p>Say out loud: &ldquo;I will assume a power-law follower graph, a ranked tab and a chronological tab, eventual consistency for others&rsquo; posts and read-your-writes for my own, and I will leave media and DMs out of scope.&rdquo; That one sentence shows you know where the hard parts are.</p></div>
+</section>
+
+
+<section class="chapter" id="news-feed--ch4" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">04</div><div class="ch-label">Estimates</div><h2>Back-of-the-envelope numbers, worked</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Post QPS, fan-out writes, feed reads, the read:write ratio</li><li>Timeline cache size and number of Redis nodes</li><li>Storage per year, bandwidth, and the cost of ranking</li><li>Two places where the handbook&rsquo;s table does not add up, and the corrected numbers</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/social-media-feed/#capacity-estimation">Read · HLD 8.6 Capacity estimation</a></div>
+  <p>Estimates tell you which part of the system is big. You do not need exact numbers, only the right order of magnitude. A day has 86,400 seconds; round it to 100,000 when you are in a hurry. (Method: <a href="#numbers-and-estimation">Numbers and estimation</a>.)</p>
+
+  <h3>Writes: posts per second</h3>
+  <ol class="steps">
+    <li>500M DAU &times; 2 posts per user per day = <b>1 billion posts/day</b>.</li>
+    <li>1,000,000,000 &divide; 86,400 s &asymp; <b>11,600 posts/s on average</b>.</li>
+    <li>Traffic is not flat. The handbook assumes peaks of about 10&times; average: 11,600 &times; 10 &asymp; 116,000. Round to a design target of <b>100K posts/s at peak</b>.</li>
+  </ol>
+
+  <h3>Fan-out writes</h3>
+  <p>If every post is pushed to every follower: 100,000 posts/s &times; 300 followers (median, non-celebrity) = <b>30 million timeline writes per second</b>. This is why the write side is not &ldquo;small&rdquo; even though posts are rare: each post is amplified 300 times.</p>
+
+  <h3>Reads: feed opens per second</h3>
+  <ol class="steps">
+    <li>500M DAU &times; 50 feed opens per day = 25 billion opens/day.</li>
+    <li>25,000,000,000 &divide; 86,400 &asymp; <b>289,000 reads/s on average</b>.</li>
+    <li>The handbook uses a peak factor of about 17&times;: 289,000 &times; 17 &asymp; 4.9M. Round to <b>5M feed reads/s at peak</b>.</li>
+    <li>Read:write ratio = 5,000,000 &divide; 100,000 = <b>50:1</b>. It matches Twitter&rsquo;s 2013 ratio (300,000 &divide; 6,000 = 50).</li>
+  </ol>
+
+  <h3>Timeline cache size</h3>
+  <ol class="steps">
+    <li>Each timeline keeps the newest <b>800 entries</b> (Twitter&rsquo;s cap). An entry is a post ID plus a little metadata, about 30 bytes.</li>
+    <li>800 &times; 30 B = 24,000 B = <b>24 KB per user</b>. Add data-structure overhead and call it about 30 KB.</li>
+    <li>Only <b>active</b> users get a cached timeline. Assume 200M of them: 200,000,000 &times; 30 KB = 6,000,000,000 KB = <b>6 TB</b>.</li>
+    <li>With 32 GB of memory per Redis node: 6 TB &divide; 32 GB = 6,000 &divide; 32 &asymp; <b>188 primary nodes</b>. The handbook rounds this to &ldquo;about 200 nodes&rdquo;. If you keep one replica of each, you run roughly twice as many machines (~380).</li>
+  </ol>
+
+  <h3>Post storage per year (corrected)</h3>
+  <p>A post&rsquo;s text and metadata average about 500 bytes. Use the <em>average</em> rate, not the peak, for storage, because storage accumulates over the whole year:</p>
+  <ol class="steps">
+    <li>1 billion posts/day &times; 365 days = 365 billion posts/year.</li>
+    <li>365,000,000,000 &times; 500 B = 182,500,000,000,000 B &asymp; <b>183 TB/year</b> of raw post data.</li>
+    <li>Stored 3 times for safety (replication factor 3): 183 &times; 3 &asymp; <b>550 TB/year</b> on disk.</li>
+  </ol>
+  <div class="note careful"><span class="k">Watch out</span><p>The handbook&rsquo;s table lists <b>15 TB/year</b> and gives the formula &ldquo;100K/s &times; 86,400 &times; 365 &times; 500 B&rdquo;. That formula actually gives about 1.58 PB (it uses the peak rate all year), and neither number matches 15 TB. The average-rate answer above, about 183 TB raw, is the one to defend. In an interview, saying &ldquo;I use average rates for storage and peak rates for capacity&rdquo; is a senior signal.</p></div>
+
+  <h3>Bandwidth</h3>
+  <ul>
+    <li><b>Feed responses</b> (assumed): 50 posts &times; about 1 KB each (text, author, counts, media URLs) = 50 KB per page. At peak: 5M &times; 50 KB = 250 GB/s (about 2 Tbps) leaving the feed service. On average: 289,000 &times; 50 KB &asymp; 14.5 GB/s. Compression (gzip or similar) cuts this by several times; media bytes go through the CDN and are not counted here.</li>
+    <li><b>Post ingest</b>: 100,000 &times; 500 B = 50 MB/s. Tiny. The write side is expensive because of fan-out, not because of bytes.</li>
+  </ul>
+
+  <h3>Ranking compute</h3>
+  <p>Twitter reported its ranking pipeline running about <b>5 billion times a day</b>, with one Heavy Ranker call per feed load. 5,000,000,000 &divide; 86,400 &asymp; 57,900 runs/s. The handbook quotes about 220 CPU-seconds per execution; if that figure is per run, 57,900 &times; 220 &asymp; 12.7 million CPU-seconds of work every second. Whatever the exact accounting, the lesson is clear: ranking, not storage, is the compute bill of a modern feed.</p>
+
+  <h3>The summary table</h3>
+  <div class="tbl"><table>
+    <tr><th>Metric</th><th>Value</th><th>How we got it</th></tr>
+    <tr><td>Post writes (peak)</td><td>100K/s</td><td>500M &times; 2 / 86,400 &asymp; 11.6K avg, &times;~10 peak</td></tr>
+    <tr><td>Fan-out writes (push)</td><td>30M/s</td><td>100K &times; 300 followers</td></tr>
+    <tr><td>Feed reads (peak)</td><td>5M/s</td><td>500M &times; 50 / 86,400 &asymp; 289K avg, &times;~17 peak</td></tr>
+    <tr><td>Read:write</td><td>50:1</td><td>5M / 100K</td></tr>
+    <tr><td>Timeline per user</td><td>24 KB (~30 KB with overhead)</td><td>800 &times; 30 B</td></tr>
+    <tr><td>Timeline cache total</td><td>6 TB (~190 Redis primaries of 32 GB)</td><td>200M active &times; 30 KB</td></tr>
+    <tr><td>Post storage</td><td>~183 TB/yr raw, ~550 TB with 3 copies</td><td>1B/day &times; 365 &times; 500 B (handbook table says 15 TB; see note)</td></tr>
+    <tr><td>Feed egress</td><td>~250 GB/s peak, ~14.5 GB/s avg, before compression</td><td>reads &times; 50 KB (assumed page size)</td></tr>
+    <tr><td>Ranking runs</td><td>~5B/day &asymp; 57.9K/s</td><td>Twitter&rsquo;s reported figure</td></tr>
+  </table></div>
+  <p>One more number from the handbook: celebrity fan-out. Ten posts from accounts with 50M+ followers each would add 10 &times; 50M = <b>500 million writes</b> in a burst. That burst, not the average, is what forces the hybrid design.</p>
+  <div class="note tip"><span class="k">Rule of thumb</span><p>For capacity (servers, cache ops) use the peak. For storage and monthly cost use the average. Label every number you did not measure as an assumption.</p></div>
+</section>
+
+
+<section class="chapter" id="news-feed--ch5" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">05</div><div class="ch-label">API</div><h2>API design: five endpoints and a cursor</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The endpoints for posting, reading two feeds, liking and a profile page</li><li>Why the post endpoint takes an <b>Idempotency-Key</b></li><li>How <b>cursor pagination</b> works and why it beats page numbers for feeds</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/social-media-feed/#api-design">Read · HLD 8.6 API design</a></div>
+  <p>An API is the menu of requests clients can make. Keep it small. These are the handbook&rsquo;s endpoints, with the HLD Arena names shown where they differ.</p>
+
+  <div class="term">
+    <p class="does"><span class="tag">Create a post</span>The app sends the text and the IDs of media it already uploaded. The server returns the new post&rsquo;s ID. If the phone retries because the network dropped, the same key means the post is not created twice.</p>
+    <div class="code"><pre><code>POST /v1/posts
+Idempotency-Key: 7b1e0c2a-4f3e-4c55-9d1a-2a6f9e1c0b11
+Content-Type: application/json
+
+{ "text": "Shipping day!", "media_ids": ["m_81f2"] }
+
+201 Created
+{ "id": "1780234567890001", "created_at": "2026-12-05T09:30:00Z" }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>Idempotency-Key</dt><dd>a random UUID the client makes once per post attempt. The server stores key &rarr; post ID for a day; a repeat with the same key returns the stored answer instead of a second post (see <a href="#blocks-async">idempotency</a>)</dd>
+      <dt>media_ids</dt><dd>references only. The bytes went to object storage earlier, through the photo pipeline (<a href="#photo-sharing">photo sharing</a>)</dd>
+      <dt>"id"</dt><dd>a 64-bit Snowflake ID, sent as a string because JavaScript numbers lose precision above 2<sup>53</sup></dd>
+    </dl>
+    <p class="result"><b>So:</b> posting is a small, fast, safe-to-retry call. The heavy work (fan-out) happens later, in the background. HLD Arena names this <code>POST /posts</code> (FR-1).</p>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Read the feeds</span>Two tabs, same shape. The client asks for 50 posts; the answer includes a cursor to ask for the next 50.</p>
+    <div class="code"><pre><code>GET /v1/feed/for-you?cursor=1780234567889500&amp;limit=50
+200 OK
+{ "posts": [ { "id": "1780234567890001", "author": {...}, "text": "...",
+               "media": [...], "like_count": 4521, "liked_by_me": false }, ... ],
+  "next_cursor": "1780234567889500" }
+
+GET /v1/feed/following?cursor=&lt;snowflake_id&gt;&amp;limit=50
+200 OK
+{ "posts": [...], "next_cursor": "..." }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>for-you</dt><dd>the ranked tab: in-network plus recommended posts, ordered by a model</dd>
+      <dt>following</dt><dd>reverse-chronological, followed accounts only</dd>
+      <dt>cursor</dt><dd>opaque to the client; inside, it is the last Snowflake ID seen. &ldquo;Give me posts older than this one.&rdquo;</dd>
+      <dt>limit=50</dt><dd>one screen-and-a-bit of posts; keeps responses around 50 KB</dd>
+    </dl>
+    <p class="result"><b>So:</b> HLD Arena calls the read <code>GET /timeline/{user_id}</code> (FR-2). In a real API the user comes from the auth token, not the URL, so one user cannot read another&rsquo;s private timeline.</p>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Engage and browse</span>Liking a post and reading one person&rsquo;s profile page.</p>
+    <div class="code"><pre><code>POST /v1/posts/{id}/like
+200 OK  { "liked": true, "like_count": 4521 }
+
+GET /v1/users/{id}/posts?cursor=...&amp;limit=20
+200 OK  { "posts": [...], "next_cursor": "..." }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>/like</dt><dd>idempotent by nature: liking twice still leaves one like (store <code>(user_id, post_id)</code> as a unique pair)</dd>
+      <dt>/users/{id}/posts</dt><dd>the author&rsquo;s own posts. This is exactly what the pull path reads for celebrities</dd>
+    </dl>
+    <p class="result"><b>So:</b> likes and replies also flow into the event log as ranking signals (<a href="#news-feed--ch13">chapter 13</a>).</p>
+  </div>
+
+  <h3>Why a cursor, not page numbers</h3>
+  <p>With <code>?page=3</code>, the server skips the first 100 posts. But new posts keep arriving at the top. Between your page 2 and page 3, ten new posts push everything down, and you see ten posts twice. A <b>cursor</b> says &ldquo;older than post 1780234567889500&rdquo;. New posts at the top do not move that boundary, so you never see duplicates, and the database can jump straight to the boundary with an index instead of counting past skipped rows.</p>
+  <div class="note interview"><span class="k">Interview angle</span><p>Mention three things about the API without being asked: an idempotency key on writes, cursor pagination on reads, and media as references (never bytes) in the feed payload.</p></div>
+</section>
+
+
+<section class="chapter" id="news-feed--ch6" style="--hue:var(--c6)">
+  <div class="ch-head"><div class="ch-num">06</div><div class="ch-label">Data model</div><h2>Data model: posts, the follow graph, timelines and IDs</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The four kinds of data and where each lives</li><li>The Snowflake ID bit layout and why feeds love it</li><li>Partition keys: why the follow graph is stored twice</li><li>Why the Redis score must not be the full 64-bit ID</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/social-media-feed/#data-model">Read · HLD 8.6 Data model</a></div>
+
+  <p>There are four kinds of data. Each has a different access pattern, so each gets a different store.</p>
+  <div class="compare">
+    <div style="--hue:var(--c6)"><h4>Posts</h4><p>The source of truth. Written once, read by ID billions of times. A wide-column / key-value store partitioned by <code>post_id</code> (Twitter used Manhattan).</p></div>
+    <div style="--hue:var(--c4)"><h4>Follow graph</h4><p>Who follows whom. Read in both directions: &ldquo;whom do I follow?&rdquo; and &ldquo;who follows this author?&rdquo;. Stored twice, once per direction.</p></div>
+    <div style="--hue:var(--c1)"><h4>Timelines</h4><p>Precomputed lists of post IDs per active user. Pure cache: Redis sorted sets, capped at 800 entries.</p></div>
+    <div style="--hue:var(--c9)"><h4>Engagements</h4><p>Likes, replies, reposts, impressions. Huge volume; flows through Kafka into counters and the ML feature store.</p></div>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Schema</span>The posts table and the follow graph, as in the handbook (pseudo-SQL for a wide-column store), plus the reverse index the fan-out needs.</p>
+    <div class="code"><pre><code>-- Posts: wide-column / KV store, partitioned by post_id
+table posts (
+  post_id     bigint primary key,   -- Snowflake ID (time-sortable)
+  author_id   bigint,
+  text        text,
+  media_ids   list&lt;uuid&gt;,
+  created_at  timestamp,            -- derived from the Snowflake bits
+  is_deleted  boolean default false -- soft delete: filter on read
+)
+
+-- "Whom do I follow?"  partitioned by follower_id
+table follows (
+  follower_id bigint,
+  followee_id bigint,
+  created_at  timestamp,
+  primary key (follower_id, followee_id)
+)
+
+-- "Who follows this author?"  partitioned by followee_id (for fan-out)
+table followers (
+  followee_id bigint,
+  follower_id bigint,
+  primary key (followee_id, follower_id)
+)
+
+-- Per-author recent posts (the pull path reads this for celebrities)
+table posts_by_author (
+  author_id bigint,
+  post_id   bigint,                 -- clustering key, newest first
+  primary key (author_id, post_id)
+) with clustering order by (post_id desc)
+
+-- Timeline cache (Redis sorted set per ACTIVE user)
+-- key:    timeline:{user_id}
+-- member: post_id      score: Snowflake timestamp bits (ms)
+-- cap:    800 entries, trim the oldest</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>post_id primary key</dt><dd>every read of a post is &ldquo;get by ID&rdquo;, so partitioning by ID spreads load evenly across nodes</dd>
+      <dt>is_deleted</dt><dd>a <b>soft delete</b>: we never chase a deleted post through 100M timelines; we drop it when assembling a feed (<a href="#news-feed--ch11">chapter 11</a>)</dd>
+      <dt>follows / followers</dt><dd>the same edge stored in both directions. Each table answers one question with a single partition read. The cost: two writes per follow, kept in step through the event log</dd>
+      <dt>posts_by_author</dt><dd>an author&rsquo;s recent posts in one partition, newest first. The handbook&rsquo;s diagram pulls celebrity posts from the posts store; this table (my addition) is what makes that pull one cheap read</dd>
+      <dt>score = timestamp bits</dt><dd>Redis scores are 64-bit floating-point numbers, which hold integers exactly only up to 2<sup>53</sup>. A full Snowflake ID is bigger, so two IDs could get the same score. The 41-bit millisecond timestamp fits easily</dd>
+    </dl>
+    <p class="result"><b>So:</b> the store for each kind of data is picked by how it is read. That sentence is the heart of every data-model answer.</p>
+  </div>
+
+  <h3>The Snowflake ID</h3>
+  <p>Every post needs a unique ID, created on many machines at once without asking a central server. Twitter&rsquo;s <b>Snowflake</b> scheme packs three things into 64 bits:</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 190" role="img" aria-label="Snowflake ID bit layout: 1 sign bit, 41 bits timestamp, 10 bits machine ID, 12 bits sequence">
+      <text x="20" y="24" class="d-th">64-BIT SNOWFLAKE ID</text>
+      <rect x="20" y="50" width="10" height="56" class="d-box"/>
+      <rect x="30" y="50" width="410" height="56" rx="4" class="d-soft"/>
+      <rect x="440" y="50" width="100" height="56" rx="4" class="d-box"/>
+      <rect x="540" y="50" width="120" height="56" rx="4" class="d-box"/>
+      <text x="235" y="76" text-anchor="middle" class="d-tb">timestamp: 41 bits</text>
+      <text x="235" y="96" text-anchor="middle" class="d-ts">milliseconds since a custom epoch (2010-11-04)</text>
+      <text x="490" y="76" text-anchor="middle" class="d-tb">machine</text>
+      <text x="490" y="96" text-anchor="middle" class="d-ts">10 bits</text>
+      <text x="600" y="76" text-anchor="middle" class="d-tb">sequence</text>
+      <text x="600" y="96" text-anchor="middle" class="d-ts">12 bits</text>
+      <text x="25" y="126" text-anchor="middle" class="d-tm">0</text>
+      <text x="25" y="142" text-anchor="middle" class="d-ts">sign</text>
+      <text x="235" y="132" text-anchor="middle" class="d-ts">2^41 ms &#8776; 69.7 years of IDs</text>
+      <text x="490" y="132" text-anchor="middle" class="d-ts">1,024 machines</text>
+      <text x="600" y="132" text-anchor="middle" class="d-ts">4,096 per ms</text>
+      <text x="340" y="172" text-anchor="middle" class="d-ts">Sorting IDs sorts posts by time. One machine can mint 4,096 &#215; 1,000 &#8776; 4.1M IDs per second.</text>
+    </svg>
+    <figcaption>The high bits are the time, so a bigger ID is a newer post. That makes &ldquo;posts older than ID X&rdquo; a simple range scan, and it is why the cursor can be just an ID.</figcaption>
+  </figure>
+  <p>Worked numbers: 2<sup>41</sup> = 2,199,023,255,552 milliseconds &divide; (1,000 &times; 86,400 &times; 365.25) &asymp; <b>69.7 years</b> before the timestamp runs out. 2<sup>12</sup> = 4,096 IDs per millisecond per machine &times; 1,000 ms = about <b>4 million IDs/s per machine</b>, with no coordination. A 64-bit ID is half the size of a 128-bit UUID, which matters when 200M timelines each hold 800 of them. The full design, including clock skew, is in <a href="#unique-id-generator">Design a unique ID generator</a>.</p>
+
+  <h3>Where each piece lives (partitioning)</h3>
+  <figure class="figure">
+    <svg viewBox="0 0 680 300" role="img" aria-label="Three stores and their partition keys: posts by post_id, follow graph in two directions, timelines by user_id in Redis hash slots">
+      <text x="110" y="24" text-anchor="middle" class="d-th">POSTS STORE</text>
+      <text x="340" y="24" text-anchor="middle" class="d-th">FOLLOW GRAPH</text>
+      <text x="570" y="24" text-anchor="middle" class="d-th">TIMELINE CACHE</text>
+      <rect x="20" y="40" width="180" height="56" rx="10" class="d-soft"/><text x="110" y="64" text-anchor="middle" class="d-tb">partition 1</text><text x="110" y="84" text-anchor="middle" class="d-ts">hash(post_id) range A</text>
+      <rect x="20" y="108" width="180" height="56" rx="10" class="d-soft"/><text x="110" y="132" text-anchor="middle" class="d-tb">partition 2</text><text x="110" y="152" text-anchor="middle" class="d-ts">hash(post_id) range B</text>
+      <rect x="20" y="176" width="180" height="56" rx="10" class="d-soft"/><text x="110" y="200" text-anchor="middle" class="d-tb">partition N</text><text x="110" y="220" text-anchor="middle" class="d-ts">3 replicas each</text>
+      <rect x="250" y="40" width="180" height="90" rx="10" class="d-box"/><text x="340" y="66" text-anchor="middle" class="d-tb">follows</text><text x="340" y="88" text-anchor="middle" class="d-ts">key: follower_id</text><text x="340" y="108" text-anchor="middle" class="d-ts">&#8220;whom do I follow?&#8221;</text>
+      <rect x="250" y="142" width="180" height="90" rx="10" class="d-box"/><text x="340" y="168" text-anchor="middle" class="d-tb">followers</text><text x="340" y="190" text-anchor="middle" class="d-ts">key: followee_id</text><text x="340" y="210" text-anchor="middle" class="d-ts">&#8220;who follows author X?&#8221;</text>
+      <rect x="480" y="40" width="180" height="56" rx="10" class="d-soft"/><text x="570" y="64" text-anchor="middle" class="d-tb">Redis shard 1</text><text x="570" y="84" text-anchor="middle" class="d-ts">timeline:{user} slots</text>
+      <rect x="480" y="108" width="180" height="56" rx="10" class="d-soft"/><text x="570" y="132" text-anchor="middle" class="d-tb">Redis shard 2</text><text x="570" y="152" text-anchor="middle" class="d-ts">primary + replica</text>
+      <rect x="480" y="176" width="180" height="56" rx="10" class="d-soft"/><text x="570" y="200" text-anchor="middle" class="d-tb">~190 shards</text><text x="570" y="220" text-anchor="middle" class="d-ts">32 GB each, 6 TB total</text>
+      <text x="110" y="262" text-anchor="middle" class="d-ts">read by: hydration</text>
+      <text x="340" y="262" text-anchor="middle" class="d-ts">read by: feed svc / fan-out</text>
+      <text x="570" y="262" text-anchor="middle" class="d-ts">read by: every feed open</text>
+      <text x="340" y="290" text-anchor="middle" class="d-ts">Each store is split by the key its most common query uses.</text>
+    </svg>
+    <figcaption>Partition keys follow the queries. The follow graph is stored twice so that both questions are single-partition reads. Redis Cluster maps each key to one of 16,384 hash slots, and slots to shards.</figcaption>
+  </figure>
+
+  <h3>Why these databases</h3>
+  <ul>
+    <li><b>Posts in a wide-column / KV store</b> (Cassandra, Manhattan, DynamoDB): the access pattern is &ldquo;get by key&rdquo; and &ldquo;newest N for this author&rdquo;, at enormous volume, with no joins. These stores scale writes horizontally and replicate across regions. Twitter replaced Cassandra with its own <b>Manhattan</b> in 2014; Manhattan stores &ldquo;all core nouns&rdquo; (tweets, users, DMs) and openly trades consistency for latency.</li>
+    <li><b>Timelines in Redis</b>: sorted sets give &ldquo;insert with a score&rdquo; and &ldquo;newest N&rdquo; in microseconds. A timeline can be rebuilt from the posts and graph, so losing one is an inconvenience, not data loss.</li>
+    <li><b>Follow graph</b>: a sharded relational or KV store works; at Meta scale a dedicated graph cache (<b>TAO</b>, serving over a billion reads a second) sits in front.</li>
+  </ul>
+  <p>The handbook&rsquo;s entity diagram: a <b>user</b> authors many <b>posts</b>, follows many users, and has many cached <b>timeline entries</b>; each timeline entry references one post; each post receives many <b>engagements</b>. Timeline entries are the precomputed cache that makes reads O(1).</p>
+</section>
+
+
+<section class="chapter" id="news-feed--ch7" style="--hue:var(--c7)">
+  <div class="ch-head"><div class="ch-num">07</div><div class="ch-label">Architecture</div><h2>High-level architecture and the life of a request</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The boxes: post service, Kafka, fan-out workers, timeline cache, feed service, ranker</li><li>The write path step by step</li><li>The read path for both tabs, step by step</li><li>A sequence diagram of one post and one feed open</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/social-media-feed/#high-level-architecture">Read · HLD 8.6 Architecture</a></div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 380" role="img" aria-label="Feed architecture: write lane on top, shared stores in the middle, read lane at the bottom">
+      <defs><marker id="nf-a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="10" y="14" class="d-th">WRITE PATH</text>
+      <text x="10" y="292" class="d-th">READ PATH</text>
+      <rect x="10" y="22" width="90" height="46" rx="10" class="d-box"/><text x="55" y="50" text-anchor="middle" class="d-tb">Author</text>
+      <rect x="10" y="302" width="90" height="46" rx="10" class="d-box"/><text x="55" y="330" text-anchor="middle" class="d-tb">Reader</text>
+      <rect x="120" y="22" width="100" height="326" rx="12" class="d-box"/>
+      <text x="170" y="170" text-anchor="middle" class="d-tb">Load</text>
+      <text x="170" y="188" text-anchor="middle" class="d-tb">balancer</text>
+      <text x="170" y="208" text-anchor="middle" class="d-ts">+ API gateway</text>
+      <rect x="245" y="22" width="105" height="46" rx="10" class="d-soft"/><text x="297" y="50" text-anchor="middle" class="d-tb">Post service</text>
+      <rect x="375" y="22" width="90" height="46" rx="10" class="d-soft"/><text x="420" y="50" text-anchor="middle" class="d-tb">Kafka</text>
+      <rect x="490" y="22" width="110" height="46" rx="10" class="d-soft"/><text x="545" y="50" text-anchor="middle" class="d-tb">Fan-out</text>
+      <rect x="245" y="160" width="105" height="50" rx="10" class="d-box"/><text x="297" y="182" text-anchor="middle" class="d-tb">Posts store</text><text x="297" y="200" text-anchor="middle" class="d-ts">KV, by post_id</text>
+      <rect x="375" y="160" width="90" height="50" rx="10" class="d-box"/><text x="420" y="182" text-anchor="middle" class="d-tb">Earlybird</text><text x="420" y="200" text-anchor="middle" class="d-ts">search index</text>
+      <rect x="490" y="160" width="110" height="50" rx="10" class="d-box"/><text x="545" y="182" text-anchor="middle" class="d-tb">Redis</text><text x="545" y="200" text-anchor="middle" class="d-ts">timelines</text>
+      <rect x="615" y="160" width="80" height="50" rx="10" class="d-box"/><text x="655" y="190" text-anchor="middle" class="d-tb">GraphJet</text>
+      <rect x="615" y="302" width="80" height="46" rx="10" class="d-box"/><text x="655" y="322" text-anchor="middle" class="d-tb">Heavy</text><text x="655" y="339" text-anchor="middle" class="d-tb">ranker</text>
+      <rect x="245" y="296" width="355" height="58" rx="12" class="d-soft"/>
+      <text x="422" y="320" text-anchor="middle" class="d-tb">Feed service (Home Mixer)</text>
+      <text x="422" y="340" text-anchor="middle" class="d-ts">merge &#183; hydrate &#183; rank &#183; filter &#183; mix ads</text>
+      <line x1="100" y1="45" x2="118" y2="45" class="d-line" marker-end="url(#nf-a1)"/>
+      <line x1="220" y1="45" x2="243" y2="45" class="d-line" marker-end="url(#nf-a1)"/>
+      <line x1="350" y1="45" x2="373" y2="45" class="d-line" marker-end="url(#nf-a1)"/>
+      <line x1="465" y1="45" x2="488" y2="45" class="d-line" marker-end="url(#nf-a1)"/>
+      <line x1="297" y1="68" x2="297" y2="158" class="d-line" marker-end="url(#nf-a1)"/>
+      <line x1="420" y1="68" x2="420" y2="158" class="d-line" marker-end="url(#nf-a1)"/>
+      <line x1="545" y1="68" x2="545" y2="158" class="d-hue" marker-end="url(#nf-a1)"/>
+      <text x="304" y="110" class="d-ts">persist</text>
+      <text x="427" y="110" class="d-ts">index</text>
+      <text x="552" y="104" class="d-ts">ZADD per</text>
+      <text x="552" y="120" class="d-ts">follower</text>
+      <text x="552" y="136" class="d-ts">(skip celebs)</text>
+      <line x1="100" y1="325" x2="118" y2="325" class="d-line" marker-end="url(#nf-a1)"/>
+      <line x1="220" y1="325" x2="243" y2="325" class="d-line" marker-end="url(#nf-a1)"/>
+      <line x1="297" y1="296" x2="297" y2="212" class="d-line" marker-end="url(#nf-a1)"/>
+      <line x1="420" y1="296" x2="420" y2="212" class="d-line" marker-end="url(#nf-a1)"/>
+      <line x1="545" y1="296" x2="545" y2="212" class="d-hue" marker-end="url(#nf-a1)"/>
+      <line x1="600" y1="310" x2="648" y2="212" class="d-line" marker-end="url(#nf-a1)"/>
+      <line x1="600" y1="325" x2="613" y2="325" class="d-line" marker-end="url(#nf-a1)"/>
+      <text x="304" y="250" class="d-ts">hydrate +</text>
+      <text x="304" y="266" class="d-ts">celeb pull</text>
+      <text x="427" y="258" class="d-ts">in-network</text>
+      <text x="552" y="258" class="d-ts">ZRANGE</text>
+    </svg>
+    <figcaption>Write path (top): the post is persisted, logged to Kafka, indexed, and pushed into followers&rsquo; Redis timelines by fan-out workers, skipping celebrities. Read path (bottom): the feed service reads the timeline, pulls celebrity posts, adds out-of-network candidates (GraphJet), hydrates, scores with the Heavy Ranker and returns about 50 posts.</figcaption>
+  </figure>
+
+  <h3>The write path, step by step</h3>
+  <ol class="steps">
+    <li><b>Author posts.</b> The app calls <code>POST /v1/posts</code> with an Idempotency-Key. The <a href="#blocks-traffic">load balancer</a> and API gateway authenticate and rate-limit, then route to a post service instance.</li>
+    <li><b>Persist.</b> The post service mints a Snowflake ID, writes the post to the posts store (and to <code>posts_by_author</code>), and appends a <code>PostCreated</code> event to Kafka.</li>
+    <li><b>Own timeline (read-your-writes).</b> It also inserts the post into the author&rsquo;s own Redis timeline straight away, so the author sees it on the next refresh even before fan-out runs.</li>
+    <li><b>Return.</b> 201 with the ID. From the author&rsquo;s view the post is done. Everything after this is &ldquo;fire and forget&rdquo;.</li>
+    <li><b>Fan-out.</b> Fan-out workers consume the event, look up the author&rsquo;s follower list, check the celebrity threshold, and, for normal authors, pipeline a <code>ZADD</code> into the timeline of each <em>active</em> follower (logged in within 30 days). Celebrities are skipped.</li>
+    <li><b>Index.</b> The same event feeds the <b>Earlybird</b> real-time search index, which later supplies in-network candidates for the ranked tab.</li>
+  </ol>
+
+  <h3>The read path, Following tab</h3>
+  <ol class="steps">
+    <li>The reader calls <code>GET /v1/feed/following</code>.</li>
+    <li>The feed service reads the newest 50 IDs from <code>timeline:{user}</code> (about 5 ms).</li>
+    <li>It reads recent posts of the few celebrities this user follows (one small cached list per celebrity) and merges by time.</li>
+    <li>It <b>hydrates</b>: one multi-get to the post cache / posts store for the 50 bodies.</li>
+    <li>It drops posts marked deleted and returns them newest first. The handbook quotes p99 of about <b>100 ms</b> for this tab.</li>
+  </ol>
+
+  <h3>The read path, For You tab</h3>
+  <ol class="steps">
+    <li>The feed service (Twitter&rsquo;s <b>Home Mixer</b>) gathers about 1,500 <b>candidates</b>: the precomputed timeline, celebrity posts, Earlybird in-network results, and out-of-network results from GraphJet and other sources.</li>
+    <li>It <b>hydrates features</b>: about 6,000 numbers per candidate (author, engagement so far, your history with this author&hellip;).</li>
+    <li>The <b>Heavy Ranker</b> scores every candidate.</li>
+    <li>Visibility filters, diversity rules (not ten posts from one author in a row) and ads are applied; about 50 posts are returned. Pipeline p99: <b>3,000 ms</b>.</li>
+  </ol>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 380" role="img" aria-label="Sequence diagram: one post being written and fanned out, then one following-feed read">
+      <defs><marker id="nf-a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="5" y="10" width="80" height="34" rx="8" class="d-box"/><text x="45" y="32" text-anchor="middle" class="d-tb">Client</text>
+      <rect x="105" y="10" width="80" height="34" rx="8" class="d-soft"/><text x="145" y="32" text-anchor="middle" class="d-tb">Post svc</text>
+      <rect x="205" y="10" width="80" height="34" rx="8" class="d-box"/><text x="245" y="32" text-anchor="middle" class="d-tb">Posts KV</text>
+      <rect x="305" y="10" width="80" height="34" rx="8" class="d-soft"/><text x="345" y="32" text-anchor="middle" class="d-tb">Kafka</text>
+      <rect x="405" y="10" width="80" height="34" rx="8" class="d-soft"/><text x="445" y="32" text-anchor="middle" class="d-tb">Fan-out</text>
+      <rect x="505" y="10" width="80" height="34" rx="8" class="d-box"/><text x="545" y="32" text-anchor="middle" class="d-tb">Redis</text>
+      <rect x="605" y="10" width="90" height="34" rx="8" class="d-soft"/><text x="650" y="32" text-anchor="middle" class="d-tb">Feed svc</text>
+      <line x1="45" y1="44" x2="45" y2="370" class="d-line d-dash"/>
+      <line x1="145" y1="44" x2="145" y2="370" class="d-line d-dash"/>
+      <line x1="245" y1="44" x2="245" y2="370" class="d-line d-dash"/>
+      <line x1="345" y1="44" x2="345" y2="370" class="d-line d-dash"/>
+      <line x1="445" y1="44" x2="445" y2="370" class="d-line d-dash"/>
+      <line x1="545" y1="44" x2="545" y2="370" class="d-line d-dash"/>
+      <line x1="650" y1="44" x2="650" y2="370" class="d-line d-dash"/>
+      <text x="95" y="72" text-anchor="middle" class="d-ts">POST /posts</text>
+      <line x1="45" y1="78" x2="143" y2="78" class="d-hue" marker-end="url(#nf-a2)"/>
+      <text x="195" y="98" text-anchor="middle" class="d-ts">write post</text>
+      <line x1="145" y1="104" x2="243" y2="104" class="d-line" marker-end="url(#nf-a2)"/>
+      <text x="395" y="124" text-anchor="middle" class="d-ts">ZADD author&#8217;s own timeline</text>
+      <line x1="145" y1="130" x2="543" y2="130" class="d-line" marker-end="url(#nf-a2)"/>
+      <text x="300" y="150" text-anchor="middle" class="d-ts">PostCreated</text>
+      <line x1="145" y1="156" x2="343" y2="156" class="d-line" marker-end="url(#nf-a2)"/>
+      <text x="95" y="176" text-anchor="middle" class="d-ts">201 {id}</text>
+      <line x1="145" y1="182" x2="47" y2="182" class="d-line d-dash" marker-end="url(#nf-a2)"/>
+      <text x="395" y="202" text-anchor="middle" class="d-ts">consume</text>
+      <line x1="345" y1="208" x2="443" y2="208" class="d-line" marker-end="url(#nf-a2)"/>
+      <text x="495" y="228" text-anchor="middle" class="d-ts">ZADD &#215; N</text>
+      <line x1="445" y1="234" x2="543" y2="234" class="d-hue" marker-end="url(#nf-a2)"/>
+      <line x1="10" y1="254" x2="690" y2="254" class="d-line d-dash"/>
+      <text x="350" y="272" text-anchor="middle" class="d-th">LATER: A FOLLOWER OPENS THE FEED</text>
+      <text x="245" y="292" text-anchor="middle" class="d-ts">GET /feed/following</text>
+      <line x1="45" y1="298" x2="648" y2="298" class="d-hue" marker-end="url(#nf-a2)"/>
+      <text x="598" y="316" text-anchor="middle" class="d-ts">ZRANGE &#8230; 50</text>
+      <line x1="650" y1="322" x2="547" y2="322" class="d-line" marker-end="url(#nf-a2)"/>
+      <text x="450" y="340" text-anchor="middle" class="d-ts">multi-get post bodies</text>
+      <line x1="650" y1="346" x2="247" y2="346" class="d-line" marker-end="url(#nf-a2)"/>
+      <text x="150" y="362" text-anchor="middle" class="d-ts">200 {posts}</text>
+      <line x1="650" y1="366" x2="47" y2="366" class="d-line d-dash" marker-end="url(#nf-a2)"/>
+    </svg>
+    <figcaption>The author waits only for the first five steps. Fan-out runs after the 201 has been returned; the follower&rsquo;s later feed open is a cache read plus one multi-get.</figcaption>
+  </figure>
+  <div class="note key"><span class="k">Remember this</span><p>The write path ends at Kafka from the author&rsquo;s point of view. The read path for the Following tab is two cache operations. Everything clever in this design is about keeping those two facts true when one author has 100 million followers.</p></div>
+</section>
+
+
+<section class="chapter" id="news-feed--ch8" style="--hue:var(--c8)">
+  <div class="ch-head"><div class="ch-num">08</div><div class="ch-label">Deep dive 1</div><h2>Fan-out: push, pull or hybrid</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Push (fan-out on write): how it works, and the 50-billion-writes problem</li><li>Pull (fan-out on read): how it works, and the 50-billion-queries problem</li><li>The hybrid Twitter ran for a decade, with worker pseudocode</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/social-media-feed/#deep-dive-1-fan-out-strategy-push-vs-pull-vs-hybrid">Read · HLD 8.6 Deep dive 1</a></div>
+  <p>This is the single most important decision in a feed. It sets how much each write costs, how fast each read is, how much cache you need, and how complicated the code becomes.</p>
+
+  <figure class="figure">
+    <svg viewBox="0 0 690 300" role="img" aria-label="Three panels comparing push, pull and hybrid fan-out">
+      <defs><marker id="nf-a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="115" y="20" text-anchor="middle" class="d-th">PUSH</text>
+      <text x="345" y="20" text-anchor="middle" class="d-th">PULL</text>
+      <text x="575" y="20" text-anchor="middle" class="d-th">HYBRID</text>
+      <rect x="65" y="34" width="100" height="36" rx="8" class="d-soft"/><text x="115" y="57" text-anchor="middle" class="d-tb">Author</text>
+      <rect x="20" y="150" width="44" height="36" rx="6" class="d-box"/><text x="42" y="173" text-anchor="middle" class="d-tm">TL</text>
+      <rect x="70" y="150" width="44" height="36" rx="6" class="d-box"/><text x="92" y="173" text-anchor="middle" class="d-tm">TL</text>
+      <rect x="120" y="150" width="44" height="36" rx="6" class="d-box"/><text x="142" y="173" text-anchor="middle" class="d-tm">TL</text>
+      <rect x="170" y="150" width="44" height="36" rx="6" class="d-box"/><text x="192" y="173" text-anchor="middle" class="d-tm">TL</text>
+      <line x1="115" y1="70" x2="44" y2="148" class="d-hue" marker-end="url(#nf-a3)"/>
+      <line x1="115" y1="70" x2="93" y2="148" class="d-hue" marker-end="url(#nf-a3)"/>
+      <line x1="115" y1="70" x2="141" y2="148" class="d-hue" marker-end="url(#nf-a3)"/>
+      <line x1="115" y1="70" x2="190" y2="148" class="d-hue" marker-end="url(#nf-a3)"/>
+      <rect x="65" y="230" width="100" height="36" rx="8" class="d-box"/><text x="115" y="253" text-anchor="middle" class="d-tb">Reader</text>
+      <line x1="92" y1="186" x2="108" y2="228" class="d-line" marker-end="url(#nf-a3)"/>
+      <text x="115" y="290" text-anchor="middle" class="d-ts">write = followers, read = 1</text>
+      <rect x="250" y="60" width="44" height="36" rx="6" class="d-box"/><text x="272" y="83" text-anchor="middle" class="d-tm">A1</text>
+      <rect x="300" y="60" width="44" height="36" rx="6" class="d-box"/><text x="322" y="83" text-anchor="middle" class="d-tm">A2</text>
+      <rect x="350" y="60" width="44" height="36" rx="6" class="d-box"/><text x="372" y="83" text-anchor="middle" class="d-tm">A3</text>
+      <rect x="400" y="60" width="44" height="36" rx="6" class="d-box"/><text x="422" y="83" text-anchor="middle" class="d-tm">A4</text>
+      <text x="345" y="48" text-anchor="middle" class="d-ts">authors&#8217; own post lists</text>
+      <rect x="295" y="230" width="100" height="36" rx="8" class="d-soft"/><text x="345" y="253" text-anchor="middle" class="d-tb">Reader</text>
+      <line x1="345" y1="230" x2="274" y2="98" class="d-hue" marker-end="url(#nf-a3)"/>
+      <line x1="345" y1="230" x2="323" y2="98" class="d-hue" marker-end="url(#nf-a3)"/>
+      <line x1="345" y1="230" x2="370" y2="98" class="d-hue" marker-end="url(#nf-a3)"/>
+      <line x1="345" y1="230" x2="420" y2="98" class="d-hue" marker-end="url(#nf-a3)"/>
+      <text x="345" y="290" text-anchor="middle" class="d-ts">write = 1, read = accounts followed</text>
+      <rect x="475" y="34" width="90" height="36" rx="8" class="d-soft"/><text x="520" y="57" text-anchor="middle" class="d-tb">Normal</text>
+      <rect x="585" y="34" width="95" height="36" rx="8" class="d-soft"/><text x="632" y="57" text-anchor="middle" class="d-tb">Celebrity</text>
+      <rect x="475" y="130" width="40" height="36" rx="6" class="d-box"/><text x="495" y="153" text-anchor="middle" class="d-tm">TL</text>
+      <rect x="525" y="130" width="40" height="36" rx="6" class="d-box"/><text x="545" y="153" text-anchor="middle" class="d-tm">TL</text>
+      <rect x="590" y="130" width="90" height="36" rx="6" class="d-box"/><text x="635" y="153" text-anchor="middle" class="d-ts">recent posts</text>
+      <line x1="520" y1="70" x2="497" y2="128" class="d-hue" marker-end="url(#nf-a3)"/>
+      <line x1="520" y1="70" x2="543" y2="128" class="d-hue" marker-end="url(#nf-a3)"/>
+      <line x1="632" y1="70" x2="634" y2="128" class="d-line" marker-end="url(#nf-a3)"/>
+      <rect x="520" y="230" width="110" height="36" rx="8" class="d-box"/><text x="575" y="253" text-anchor="middle" class="d-tb">Reader</text>
+      <line x1="560" y1="230" x2="548" y2="168" class="d-line" marker-end="url(#nf-a3)"/>
+      <line x1="595" y1="230" x2="628" y2="168" class="d-line" marker-end="url(#nf-a3)"/>
+      <text x="575" y="208" text-anchor="middle" class="d-ts">merge</text>
+      <text x="575" y="290" text-anchor="middle" class="d-ts">push the 99%, pull the 0.01%</text>
+    </svg>
+    <figcaption>Push does the work when a post is written. Pull does it when a feed is read. The hybrid pushes for normal authors and lets readers pull the few celebrities they follow, merging the two at read time.</figcaption>
+  </figure>
+
+  <h3>Push: fan-out on write</h3>
+  <p>On each post, write one timeline entry per follower. Twitter kept the newest <b>800 entries</b> per active user in Redis sorted sets. The read is then O(1): one cache fetch, p50 around <b>5 ms</b>.</p>
+  <p>The failure: one post from a 100M-follower account is 100M writes. Worked: 100 such accounts &times; 5 posts a day &times; 100M followers = 100 &times; 5 &times; 100,000,000 = <b>50 billion writes a day</b>, caused by about 0.0002% of authors. Worse, those writes sit in the same queue as everyone else&rsquo;s, so normal users&rsquo; posts arrive minutes late.</p>
+
+  <h3>Pull: fan-out on read</h3>
+  <p>On each feed open, query every followed account&rsquo;s recent posts and merge. Writes cost nothing extra, and deletes are free (a deleted post simply is not found).</p>
+  <p>The failure: a user who follows 10,000 accounts causes 10,000 queries per feed open. Worked: 5M feed reads/s &times; 10,000 = <b>50 billion queries per second</b> downstream (taking that heavy follower as the case to plan for). No database cluster does that.</p>
+
+  <h3>Hybrid: what Twitter ran for a decade</h3>
+  <p>Push for authors below a follower threshold (estimated in the low millions). Pull for authors above it. Merge at read time. In Raffi Krikorian&rsquo;s 2013 talk, the rule for accounts like Taylor Swift&rsquo;s was simply: stop fanning them out and merge their timeline in at read time. The pull side is cheap because celebrity posts have extreme <b>cache locality</b>: millions of readers ask for the same few posts, so one cached copy serves them all.</p>
+
+  <div class="term">
+    <p class="does"><span class="tag">Fan-out worker</span>Pseudocode for a worker that consumes <code>PostCreated</code> events. Normal authors are pushed to active followers in pipelined batches; celebrities write one entry to their own recent-posts list.</p>
+    <div class="code"><pre><code>CELEB_THRESHOLD = 1_000_000        # tunable; see chapter 9
+TIMELINE_CAP    = 800
+
+def on_post_created(evt):                    # evt = {post_id, author_id, ts_ms}
+    if follower_count(evt.author_id) &gt;= CELEB_THRESHOLD:
+        r.zadd(f"celeb:{evt.author_id}", {evt.post_id: evt.ts_ms})
+        r.zremrangebyrank(f"celeb:{evt.author_id}", 0, -201)   # keep 200
+        return                                                 # no fan-out
+
+    for page in followers(evt.author_id, page_size=5_000):     # followers table
+        pipe = r.pipeline(transaction=False)
+        for uid in page:
+            if not is_active(uid):          # skip users idle &gt; 30 days
+                continue
+            key = f"timeline:{uid}"
+            pipe.zadd(key, {evt.post_id: evt.ts_ms})           # idempotent
+            pipe.zremrangebyrank(key, 0, -(TIMELINE_CAP + 1))  # trim oldest
+        pipe.execute()
+    commit_offset(evt)                      # only after all pages are done</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>follower_count &ge; threshold</dt><dd>the hybrid switch. One write instead of millions</dd>
+      <dt>page_size=5_000</dt><dd>fan-out runs in chunks, so one big author does not hold a worker for minutes; chunks can also be spread over many workers</dd>
+      <dt>is_active(uid)</dt><dd>skip dormant users. If 30&ndash;40% of accounts are idle, that is 30&ndash;40% of fan-out writes saved</dd>
+      <dt>zadd is idempotent</dt><dd>adding the same member twice leaves one member. If the worker crashes and Kafka redelivers the event, the result is the same: safe to retry</dd>
+      <dt>pipeline</dt><dd>sends thousands of commands in one network round trip instead of one trip each</dd>
+      <dt>commit_offset last</dt><dd>&ldquo;at-least-once&rdquo; processing: crash before the commit and the event is replayed, which is fine because every step is idempotent</dd>
+    </dl>
+    <p class="result"><b>So:</b> push costs are bounded by the threshold, retries are harmless, and dormant users cost nothing.</p>
+  </div>
+
+  <h3>Choosing the threshold</h3>
+  <p>The threshold is a product and cost decision. Set it <b>too low</b> and readers have many celebrities to pull at read time, so reads get slower. Set it <b>too high</b> and semi-popular accounts cause fan-out storms. Twitter never published its number, but the logic is: the threshold sits where one more fan-out write costs more than the extra read-time pulls it would save across all of that author&rsquo;s followers&rsquo; feed opens. The next chapter works this out with numbers.</p>
+  <div class="note interview"><span class="k">Interview angle</span><p>Do not say &ldquo;I would use push&rdquo; or &ldquo;I would use pull&rdquo;. Say: &ldquo;Push for most, pull for celebrities, merge at read. The threshold is tunable and can be raised during an overload.&rdquo; Then show the arithmetic.</p></div>
+</section>
+
+
+<section class="chapter" id="news-feed--ch9" style="--hue:var(--c9)">
+  <div class="ch-head"><div class="ch-num">09</div><div class="ch-label">Deep dive 1b</div><h2>The celebrity threshold, worked with numbers</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The handbook&rsquo;s exercise: how much write load do the top 1,000 accounts cause?</li><li>Why the threshold is set by <b>bursts</b>, not by averages</li><li>Arriving at &ldquo;about 3 million followers&rdquo; from first principles</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/social-media-feed/#exercise">Read · HLD 8.6 Exercise</a></div>
+  <p><b>The setup.</b> 500M DAU. The fan-out cluster can sustain <b>50M Redis writes/s</b>. The top 1,000 accounts average 80M followers and post 5 times a day. Everyone else averages 2 posts a day and 300 followers.</p>
+
+  <h3>(a) Load from the top 1,000 accounts</h3>
+  <ol class="steps">
+    <li>1,000 &times; 80,000,000 &times; 5 = <b>400 billion writes a day</b>.</li>
+    <li>400,000,000,000 &divide; 86,400 &asymp; <b>4.6M writes/s</b>, sustained.</li>
+    <li>At a 3&times; peak: 4.6M &times; 3 &asymp; 13.8M writes/s. That is 13.8 &divide; 50 &asymp; <b>28% of the whole cluster</b>, from 0.0002% of users.</li>
+  </ol>
+
+  <h3>(b) Budget left for everyone else</h3>
+  <ol class="steps">
+    <li>50M &minus; 4.6M = 45.4M writes/s left.</li>
+    <li>Normal users: 499M &times; 2 &times; 300 = 299.4 billion writes/day &divide; 86,400 &asymp; <b>3.5M writes/s</b>. At 3&times; peak, about 10.4M/s. Well inside 45.4M.</li>
+  </ol>
+
+  <h3>(c) So where is the threshold?</h3>
+  <p>First try, using averages: say no single account may use more than 0.1% of the cluster, which is 50,000 writes/s. An account posting 5 times a day with N followers causes N &times; 5 &divide; 86,400 writes/s. Set that equal to 50,000: N = 50,000 &times; 86,400 &divide; 5 = <b>864 million</b>. Larger than any real account. So averages are not what hurts.</p>
+  <p>Second try, using a burst: what hurts is one post that must be delivered <em>now</em>. Say we want any single post fanned out within 60 seconds, using at most that same 50,000 writes/s. Then N &divide; 60 = 50,000, so N = <b>3 million</b>. That matches the industry estimate that the threshold sits &ldquo;in the low millions&rdquo;.</p>
+  <div class="note key"><span class="k">Remember this</span><p>The threshold comes from the delivery-time target for one post, not from daily totals. A 3M-follower account at 50K writes/s needs 60 s to fan out; a 100M-follower account would need 100,000,000 &divide; 50,000 = 2,000 s, over half an hour. That is why celebrities are pulled.</p></div>
+  <div class="note tip"><span class="k">Operational lever</span><p>Because the threshold is just a number in config, operators can <b>lower</b> it during a mega-event (so more authors skip fan-out and are pulled instead) to drain a lagging queue. See <a href="#news-feed--ch15">chapter 15</a>.</p></div>
+</section>
+
+
+<section class="chapter" id="news-feed--ch10" style="--hue:var(--c10)">
+  <div class="ch-head"><div class="ch-num">10</div><div class="ch-label">Deep dive 2</div><h2>The ML ranking pipeline</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why feeds stopped being chronological</li><li>The two-phase pattern: cheap <b>candidate generation</b>, then an expensive <b>ranker</b></li><li>Twitter&rsquo;s four candidate sources, the 48M-parameter Heavy Ranker, and the real SLOs</li><li>The <b>two-tower</b> retrieval model in plain words</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/social-media-feed/#deep-dive-2-ml-ranking-pipeline">Read · HLD 8.6 Deep dive 2</a></div>
+  <p>&ldquo;Newest first&rdquo; is fair but often boring: the best post of the day can be buried under twenty mediocre ones. Facebook retired its hand-tuned <b>EdgeRank</b> formula around 2011 in favour of machine learning, and has run multi-task neural networks over thousands of features since at least 2021. Twitter open-sourced its own pipeline in March 2023.</p>
+  <div class="story"><p>A newspaper editor cannot read every one of the 100,000 stories filed today. Junior editors each skim a pile and pass up their best few; together that is 1,500 stories. The chief editor reads those 1,500 carefully and picks the 50 for the front page. Cheap filtering first, expensive judgement only on the shortlist.</p></div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 270" role="img" aria-label="Ranking funnel: four candidate sources feed 1,500 candidates, then feature hydration, Heavy Ranker, filters and ads, returning about 50 posts">
+      <defs><marker id="nf-a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="20" width="155" height="38" rx="8" class="d-box"/><text x="87" y="44" text-anchor="middle" class="d-t">Earlybird (~50%)</text>
+      <rect x="10" y="70" width="155" height="38" rx="8" class="d-box"/><text x="87" y="94" text-anchor="middle" class="d-t">GraphJet / UTEG</text>
+      <rect x="10" y="120" width="155" height="38" rx="8" class="d-box"/><text x="87" y="144" text-anchor="middle" class="d-t">Tweet-Mixer</text>
+      <rect x="10" y="170" width="155" height="38" rx="8" class="d-box"/><text x="87" y="194" text-anchor="middle" class="d-t">Follow-rec (FRS)</text>
+      <line x1="165" y1="39" x2="198" y2="90" class="d-line" marker-end="url(#nf-a4)"/>
+      <line x1="165" y1="89" x2="198" y2="104" class="d-line" marker-end="url(#nf-a4)"/>
+      <line x1="165" y1="139" x2="198" y2="124" class="d-line" marker-end="url(#nf-a4)"/>
+      <line x1="165" y1="189" x2="198" y2="138" class="d-line" marker-end="url(#nf-a4)"/>
+      <rect x="200" y="70" width="105" height="88" rx="10" class="d-soft"/><text x="252" y="104" text-anchor="middle" class="d-tb">~1,500</text><text x="252" y="124" text-anchor="middle" class="d-ts">candidates</text>
+      <line x1="305" y1="114" x2="323" y2="114" class="d-line" marker-end="url(#nf-a4)"/>
+      <rect x="325" y="78" width="100" height="72" rx="10" class="d-soft"/><text x="375" y="102" text-anchor="middle" class="d-tb">Features</text><text x="375" y="122" text-anchor="middle" class="d-ts">~6,000 per</text><text x="375" y="138" text-anchor="middle" class="d-ts">candidate</text>
+      <line x1="425" y1="114" x2="443" y2="114" class="d-line" marker-end="url(#nf-a4)"/>
+      <rect x="445" y="84" width="100" height="60" rx="10" class="d-fill"/><text x="495" y="108" text-anchor="middle" class="d-tw">Heavy</text><text x="495" y="126" text-anchor="middle" class="d-tw">Ranker</text>
+      <line x1="545" y1="114" x2="563" y2="114" class="d-line" marker-end="url(#nf-a4)"/>
+      <rect x="565" y="90" width="105" height="48" rx="10" class="d-soft"/><text x="617" y="110" text-anchor="middle" class="d-tb">Filters, ads</text><text x="617" y="128" text-anchor="middle" class="d-ts">&#8594; ~50 posts</text>
+      <text x="495" y="166" text-anchor="middle" class="d-ts">48M params</text>
+      <text x="495" y="182" text-anchor="middle" class="d-ts">10 outputs</text>
+      <text x="617" y="158" text-anchor="middle" class="d-ts">visibility,</text>
+      <text x="617" y="174" text-anchor="middle" class="d-ts">diversity, fatigue</text>
+      <line x1="200" y1="232" x2="670" y2="232" class="d-line"/>
+      <text x="435" y="252" text-anchor="middle" class="d-ts">whole pipeline: p99 warn 2,800 ms, critical 3,000 ms</text>
+      <text x="87" y="232" text-anchor="middle" class="d-th">CHEAP</text>
+      <text x="87" y="252" text-anchor="middle" class="d-ts">retrieval</text>
+    </svg>
+    <figcaption>Two-phase ranking. Four cheap sources nominate about 1,500 posts; only those are hydrated and scored by the expensive model; rules and ads finish the page.</figcaption>
+  </figure>
+
+  <h3>The four candidate sources</h3>
+  <ol class="steps">
+    <li><b>Earlybird, in-network (~50% of the final feed).</b> A real-time search index (built on Lucene) over recent posts by accounts you follow.</li>
+    <li><b>UTEG / GraphJet, out-of-network.</b> Graph-based collaborative filtering: &ldquo;people similar to you engaged with this&rdquo;.</li>
+    <li><b>Tweet-Mixer, out-of-network.</b> Content-based retrieval through <b>SimClusters</b>: 145,000 interest communities, refreshed every 3 weeks.</li>
+    <li><b>Follow-Recommendation Service.</b> Top posts from accounts you might want to follow.</li>
+  </ol>
+
+  <h3>The Heavy Ranker</h3>
+  <p>A neural network of about <b>48 million parameters</b> that outputs <b>10 probabilities</b> per candidate: will you like it, reply, repost, click the profile, watch the video, and so on. A final score combines them with weights. It is served by <b>Navi</b>, a Rust model-serving framework, runs about 5 billion times a day, and the handbook quotes about 220 CPU-seconds per execution.</p>
+  <p>The production numbers, from the open-sourced <code>ForYouProductPipelineConfig.scala</code>: p99 latency warns at <b>2,800 ms</b> and is critical at <b>3,000 ms</b>; success rate warns below <b>99.9%</b>; throughput warns at <b>70,000 QPS</b> and is critical at <b>80,000 QPS</b>.</p>
+  <div class="note careful"><span class="k">p99 honesty</span><p>The famous &ldquo;5 ms&rdquo; Twitter number is the <b>p50</b> of the 2013 Timeline Service (one Redis read). The ranked For You pipeline&rsquo;s p99 is <b>3,000 ms</b>. Mixing them up in an interview is a common, visible mistake.</p></div>
+
+  <h3>Two-tower retrieval, in plain words</h3>
+  <p>How do you find &ldquo;posts this user might like&rdquo; among 100 million without scoring them all? Train two small networks. The <b>user tower</b> turns a user into a list of numbers (an <b>embedding</b>, say 128 numbers). The <b>item tower</b> turns a post into a list of the same length. They are trained so that if a user liked a post, the two lists point in a similar direction. At serving time, every post&rsquo;s embedding is precomputed and stored in an <b>approximate nearest neighbour</b> (ANN) index such as FAISS or ScaNN. One user embedding goes in; the top-K most similar posts come out in under 10 ms across a 100M-item catalogue.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 210" role="img" aria-label="Two-tower model: a user tower and an item tower produce embeddings compared by similarity inside an ANN index">
+      <defs><marker id="nf-a5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="30" width="140" height="44" rx="8" class="d-box"/><text x="90" y="57" text-anchor="middle" class="d-t">user features</text>
+      <rect x="20" y="130" width="140" height="44" rx="8" class="d-box"/><text x="90" y="157" text-anchor="middle" class="d-t">post features</text>
+      <rect x="200" y="30" width="120" height="44" rx="8" class="d-soft"/><text x="260" y="57" text-anchor="middle" class="d-tb">user tower</text>
+      <rect x="200" y="130" width="120" height="44" rx="8" class="d-soft"/><text x="260" y="157" text-anchor="middle" class="d-tb">item tower</text>
+      <line x1="160" y1="52" x2="198" y2="52" class="d-line" marker-end="url(#nf-a5)"/>
+      <line x1="160" y1="152" x2="198" y2="152" class="d-line" marker-end="url(#nf-a5)"/>
+      <rect x="360" y="30" width="110" height="44" rx="8" class="d-box"/><text x="415" y="57" text-anchor="middle" class="d-tm">[0.2, -0.7, &#8230;]</text>
+      <rect x="360" y="130" width="110" height="44" rx="8" class="d-box"/><text x="415" y="157" text-anchor="middle" class="d-tm">[0.3, -0.6, &#8230;]</text>
+      <line x1="320" y1="52" x2="358" y2="52" class="d-line" marker-end="url(#nf-a5)"/>
+      <line x1="320" y1="152" x2="358" y2="152" class="d-line" marker-end="url(#nf-a5)"/>
+      <rect x="510" y="70" width="155" height="64" rx="10" class="d-fill"/><text x="587" y="98" text-anchor="middle" class="d-tw">ANN index</text><text x="587" y="118" text-anchor="middle" class="d-tw">top-K similar</text>
+      <line x1="470" y1="52" x2="508" y2="88" class="d-hue" marker-end="url(#nf-a5)"/>
+      <line x1="470" y1="152" x2="508" y2="118" class="d-line d-dash" marker-end="url(#nf-a5)"/>
+      <text x="415" y="22" text-anchor="middle" class="d-ts">computed per request</text>
+      <text x="415" y="196" text-anchor="middle" class="d-ts">precomputed offline for every post</text>
+    </svg>
+    <figcaption>Two-tower retrieval: post embeddings are computed ahead of time and indexed; at request time only the user embedding is computed, then the index returns the nearest posts in milliseconds.</figcaption>
+  </figure>
+  <div class="note careful"><span class="k">Common mistake</span><p>Running the heavy model on every post from every account a user follows. A user following 10,000 accounts would trigger 10,000 heavy scorings per feed open. The production pattern is always cheap retrieval (~1,500 candidates) first, heavy model second.</p></div>
+  <p>The full recommender (feature stores, training, real-time feedback) is its own lesson: <a href="#recommendation-system">Design a recommendation system</a>.</p>
+</section>
+
+
+<section class="chapter" id="news-feed--ch11" style="--hue:var(--c11)">
+  <div class="ch-head"><div class="ch-num">11</div><div class="ch-label">Deep dive 3</div><h2>The timeline cache, deletes and cold users</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The exact Redis commands behind a timeline</li><li>The read-time merge of pushed and pulled posts, in pseudocode</li><li>Soft delete and filter on read</li><li>Warming up a user who has been away for 30+ days</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/social-media-feed/#deep-dive-3-read-path-timeline-cache-and-cold-user-warm-up">Read · HLD 8.6 Deep dive 3</a></div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Redis</span>The four commands a timeline needs: add a post, trim to 800, read the newest 50, read the next page below a cursor.</p>
+    <div class="code"><pre><code># add post 1780234567890001 (timestamp bits = 424373142012) to user 42
+ZADD timeline:42 424373142012 1780234567890001
+
+# keep only the newest 800 (ranks 0..-801 are the oldest extras)
+ZREMRANGEBYRANK timeline:42 0 -801
+
+# newest 50, highest score first   (older form: ZREVRANGE timeline:42 0 49)
+ZRANGE timeline:42 0 49 REV
+
+# next page: scores strictly below the cursor's timestamp
+ZRANGE timeline:42 (424373140000 -inf BYSCORE REV LIMIT 0 50</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>ZADD key score member</dt><dd>adds (or updates) one member; O(log N) per the Redis docs, so it stays fast at 800 members</dd>
+      <dt>ZREMRANGEBYRANK 0 -801</dt><dd>rank 0 is the lowest score (oldest). Removing ranks 0 through &minus;801 leaves exactly the top 800</dd>
+      <dt>ZRANGE &hellip; REV</dt><dd>reads from the highest score down. The handbook&rsquo;s <code>ZREVRANGE timeline:{id} 0 49</code> does the same; newer Redis versions prefer <code>ZRANGE &hellip; REV</code></dd>
+      <dt>(424373140000</dt><dd>the &ldquo;(&rdquo; means &ldquo;strictly less than&rdquo;, so the cursor post itself is not repeated</dd>
+    </dl>
+    <p class="result"><b>So:</b> a Following-tab read is one <code>ZRANGE</code> (about 5 ms end to end in Twitter&rsquo;s numbers) plus one multi-get to hydrate the bodies.</p>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Read merge</span>Pseudocode for the Following tab: pushed timeline plus pulled celebrities, merged by time, hydrated, deleted posts dropped.</p>
+    <div class="code"><pre><code>def following_feed(user_id, cursor_ts=float("inf"), limit=50):
+    pushed = r.zrange(f"timeline:{user_id}", f"({cursor_ts}", "-inf",
+                      byscore=True, desc=True, offset=0, num=limit, withscores=True)
+    pulled = []
+    for celeb in celebs_followed(user_id):              # usually a handful
+        pulled += r.zrange(f"celeb:{celeb}", f"({cursor_ts}", "-inf",
+                           byscore=True, desc=True, offset=0, num=limit, withscores=True)
+
+    merged = heapq.nlargest(limit, set(pushed + pulled), key=lambda m: m[1])
+    posts  = post_cache.mget([pid for pid, _ in merged])  # misses -&gt; posts store
+    visible = [p for p in posts if p and not p.is_deleted and allowed(user_id, p)]
+    next_cursor = merged[-1][1] if merged else None
+    return visible, next_cursor</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>celebs_followed</dt><dd>the list of above-threshold accounts this user follows; small and cached</dd>
+      <dt>heapq.nlargest</dt><dd>keeps the 50 newest across all sources without sorting everything</dd>
+      <dt>not p.is_deleted</dt><dd>filter on read: deleted posts vanish at assembly time</dd>
+      <dt>allowed(...)</dt><dd>visibility checks: blocks, mutes, country rules</dd>
+    </dl>
+    <p class="result"><b>So:</b> the merge is the &ldquo;correctness footgun&rdquo; the handbook warns about. Paging, dedup and the cursor must work across two sources, and it is easy to skip or repeat posts at page boundaries if both sources do not use the same cursor rule.</p>
+  </div>
+
+  <h3>Deletes: soft delete, filter on read</h3>
+  <p>When a celebrity deletes a post that was pushed (or a normal author deletes one that reached 5,000 timelines), you could remove it from every timeline. That is a write storm the size of the original fan-out. Instead, set <code>is_deleted = true</code> on the one authoritative row and let feed assembly drop it. The stale ID sits harmlessly in Redis until it is trimmed out of the 800. This has been standard since Twitter&rsquo;s early Redis days.</p>
+
+  <h3>Cold users: warming up a timeline on return</h3>
+  <p>Fan-out skips users who have not logged in for 30+ days, so their timeline is empty (or expired). When such a user comes back:</p>
+  <ol class="steps">
+    <li>Fetch the user&rsquo;s follow list.</li>
+    <li>Query each followed account&rsquo;s recent posts, bounded to the last 7 days (<code>posts_by_author</code> makes each a single-partition read).</li>
+    <li>Merge, rank, and write the result into <code>timeline:{user}</code>.</li>
+    <li>Serve the first feed from this freshly built timeline; from now on, fan-out keeps it updated.</li>
+  </ol>
+  <p>This is a one-time pull. It takes longer (1&ndash;3 seconds) but happens once per comeback, and the saving is large: if 40% of registered users are dormant, skipping them removes 40% of all fan-out writes.</p>
+  <div class="note tip"><span class="k">Senior detail</span><p>Show a spinner-free experience on comeback by returning the first page from the on-demand pull immediately and filling the cache in the background, and use <a href="#distributed-cache">request coalescing</a> so a user who taps refresh five times does not start five rebuilds.</p></div>
+</section>
+
+
+<section class="chapter" id="news-feed--ch12" style="--hue:var(--c12)">
+  <div class="ch-head"><div class="ch-num">12</div><div class="ch-label">Deep dive 3b</div><h2>Consistency, multi-region and hot keys</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why the feed is eventually consistent, and how authors still see their own posts</li><li>Active-active regions and what replication lag means for feeds</li><li>The viral-post <b>hot key</b>: one Redis shard getting 1M+ requests a second, and three fixes</li></ul></div>
+  <h3>Eventual consistency, plus read-your-writes</h3>
+  <p>If your friend sees your post 3 seconds after you published it, nobody notices. If <em>you</em> refresh and your post is missing, you think it failed and post it again. So the feed is <b>eventually consistent</b> for others&rsquo; posts and <b>read-your-writes</b> for your own. Two ways to get the second guarantee:</p>
+  <ul>
+    <li><b>Write your own timeline synchronously</b> (step 3 of the write path), and keep a short &ldquo;my recent posts&rdquo; list that the read path always merges in for the author.</li>
+    <li><b>Sticky routing</b>: for a short window after you write, route your reads to the same region (or replica) that took the write, so replication lag cannot hide it. The handbook names sticky routing explicitly.</li>
+  </ul>
+  <div class="note careful"><span class="k">Common mistake</span><p>Treating the feed as strongly consistent. Synchronous cross-region reads blow the sub-second budget; a round trip between continents alone is often 100+ ms. Manhattan explicitly trades consistency for latency, and so should you.</p></div>
+  <p>The model behind this choice is <a href="#blocks-data">CAP and PACELC</a>: during a partition you choose availability; in normal operation you choose low latency over strict consistency.</p>
+
+  <h3>Multi-region</h3>
+  <p>Run the stack active-active in 3+ regions. Posts replicate asynchronously between regions; timelines are rebuilt per region from the replicated event log. If a region&rsquo;s Redis cluster fails, readers fail over to the replica cluster (async replication lag about 100 ms), or degrade to building the Following tab from the Earlybird index directly (<a href="#news-feed--ch15">chapter 15</a>).</p>
+
+  <h3>Hot keys: the viral post</h3>
+  <p>The hybrid moves celebrity work to read time, and that creates a new problem: one viral celebrity post can draw <b>1M+ requests a second</b> to the single Redis shard holding its body. One shard cannot serve that. The handbook&rsquo;s three fixes, which stack:</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 270" role="img" aria-label="Hot-key mitigation: in-process LRU in each feed server, replicated copies of the hot key across shards, and CDN edge cache">
+      <defs><marker id="nf-a6" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="90" y="22" text-anchor="middle" class="d-th">1M+ READS/S</text>
+      <rect x="20" y="40" width="140" height="44" rx="8" class="d-box"/><text x="90" y="67" text-anchor="middle" class="d-tb">Feed server 1</text>
+      <rect x="20" y="110" width="140" height="44" rx="8" class="d-box"/><text x="90" y="137" text-anchor="middle" class="d-tb">Feed server 2</text>
+      <rect x="20" y="180" width="140" height="44" rx="8" class="d-box"/><text x="90" y="207" text-anchor="middle" class="d-tb">Feed server N</text>
+      <rect x="170" y="44" width="70" height="36" rx="6" class="d-soft"/><text x="205" y="67" text-anchor="middle" class="d-tm">LRU</text>
+      <rect x="170" y="114" width="70" height="36" rx="6" class="d-soft"/><text x="205" y="137" text-anchor="middle" class="d-tm">LRU</text>
+      <rect x="170" y="184" width="70" height="36" rx="6" class="d-soft"/><text x="205" y="207" text-anchor="middle" class="d-tm">LRU</text>
+      <rect x="330" y="40" width="160" height="40" rx="8" class="d-soft"/><text x="410" y="65" text-anchor="middle" class="d-tm">post:99#0 (shard 3)</text>
+      <rect x="330" y="95" width="160" height="40" rx="8" class="d-soft"/><text x="410" y="120" text-anchor="middle" class="d-tm">post:99#1 (shard 8)</text>
+      <rect x="330" y="150" width="160" height="40" rx="8" class="d-soft"/><text x="410" y="175" text-anchor="middle" class="d-tm">post:99#2 (shard 14)</text>
+      <rect x="330" y="205" width="160" height="40" rx="8" class="d-soft"/><text x="410" y="230" text-anchor="middle" class="d-tm">post:99#7 (shard 21)</text>
+      <line x1="240" y1="62" x2="328" y2="60" class="d-line" marker-end="url(#nf-a6)"/>
+      <line x1="240" y1="132" x2="328" y2="170" class="d-line" marker-end="url(#nf-a6)"/>
+      <line x1="240" y1="202" x2="328" y2="225" class="d-line" marker-end="url(#nf-a6)"/>
+      <rect x="530" y="95" width="140" height="80" rx="10" class="d-box"/><text x="600" y="124" text-anchor="middle" class="d-tb">CDN edge</text><text x="600" y="144" text-anchor="middle" class="d-ts">post body JSON,</text><text x="600" y="160" text-anchor="middle" class="d-ts">media bytes</text>
+      <text x="205" y="250" text-anchor="middle" class="d-ts">1. in-process cache</text>
+      <text x="410" y="264" text-anchor="middle" class="d-ts">2. hot key copied to K shards</text>
+      <text x="600" y="200" text-anchor="middle" class="d-ts">3. edge cache</text>
+    </svg>
+    <figcaption>Layered hot-key defence. Most requests stop at the per-server LRU; misses pick one of K copies at random; public post bodies and media can be served from the CDN edge.</figcaption>
+  </figure>
+  <ol class="steps">
+    <li><b>In-process LRU</b> for the top-N hot posts in every feed server, with a short TTL (say 1&ndash;2 s). With 500 feed servers, a post read 1M times a second costs Redis at most about 500 &divide; 1 s = 500 reads a second (one refresh per server per second).</li>
+    <li><b>Shadow-replicate hot keys</b> across shards: store <code>post:99#0</code> to <code>post:99#7</code> on different shards and have readers pick one at random. Load per shard drops 8&times;.</li>
+    <li><b>CDN-edge cache</b> the post body (for public posts) and all media.</li>
+  </ol>
+  <p>For scale: Twitter&rsquo;s cache tier handled about <b>320 million packets a second</b> and over <b>120 GB/s</b> across hundreds of clusters (2017). The general cache patterns (stampedes, eviction) are in <a href="#distributed-cache">Design a distributed cache</a>.</p>
+</section>
+
+
+<section class="chapter" id="news-feed--ch13" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">13</div><div class="ch-label">Deep dive 4</div><h2>Engagement logging and the feedback loop</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why every like and scroll-past must flow back to training</li><li><b>Candidate-source attribution</b> and per-source quality metrics</li><li>Daily retraining vs TikTok&rsquo;s online training; filter bubbles and exploration</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/social-media-feed/#deep-dive-4-engagement-logging-for-ranker-retraining">Read · HLD 8.6 Deep dive 4</a></div>
+  <p>The ranker is only as good as its training data. Every user action has to be logged: impression (it was shown), like, reply, repost, <b>dwell time</b> (how long you looked), scroll-past, hide, report. Crucially, each served post carries a tag naming which source nominated it (Earlybird, GraphJet, Tweet-Mixer, FRS), and that tag travels with the engagement event.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 250" role="img" aria-label="Engagement feedback loop: user events go through Kafka to near-real-time aggregation and an offline feature store, which feed source quotas and model retraining">
+      <defs><marker id="nf-a7" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="100" width="90" height="44" rx="8" class="d-box"/><text x="55" y="127" text-anchor="middle" class="d-tb">User</text>
+      <rect x="130" y="100" width="110" height="44" rx="8" class="d-soft"/><text x="185" y="120" text-anchor="middle" class="d-tb">Logger</text><text x="185" y="136" text-anchor="middle" class="d-ts">event + source tag</text>
+      <rect x="270" y="100" width="80" height="44" rx="8" class="d-soft"/><text x="310" y="127" text-anchor="middle" class="d-tb">Kafka</text>
+      <rect x="380" y="30" width="140" height="44" rx="8" class="d-box"/><text x="450" y="50" text-anchor="middle" class="d-tb">Real-time agg</text><text x="450" y="66" text-anchor="middle" class="d-ts">per-source metrics</text>
+      <rect x="380" y="170" width="140" height="44" rx="8" class="d-box"/><text x="450" y="190" text-anchor="middle" class="d-tb">Feature store</text><text x="450" y="206" text-anchor="middle" class="d-ts">offline</text>
+      <rect x="550" y="30" width="120" height="44" rx="8" class="d-box"/><text x="610" y="50" text-anchor="middle" class="d-tb">Source quotas</text><text x="610" y="66" text-anchor="middle" class="d-ts">in Home Mixer</text>
+      <rect x="550" y="170" width="120" height="44" rx="8" class="d-box"/><text x="610" y="190" text-anchor="middle" class="d-tb">Retraining</text><text x="610" y="206" text-anchor="middle" class="d-ts">daily / weekly</text>
+      <rect x="550" y="100" width="120" height="44" rx="8" class="d-fill"/><text x="610" y="127" text-anchor="middle" class="d-tw">Heavy Ranker</text>
+      <line x1="100" y1="122" x2="128" y2="122" class="d-line" marker-end="url(#nf-a7)"/>
+      <line x1="240" y1="122" x2="268" y2="122" class="d-line" marker-end="url(#nf-a7)"/>
+      <line x1="350" y1="114" x2="378" y2="60" class="d-line" marker-end="url(#nf-a7)"/>
+      <line x1="350" y1="130" x2="378" y2="184" class="d-line" marker-end="url(#nf-a7)"/>
+      <line x1="520" y1="52" x2="548" y2="52" class="d-line" marker-end="url(#nf-a7)"/>
+      <line x1="520" y1="192" x2="548" y2="192" class="d-line" marker-end="url(#nf-a7)"/>
+      <line x1="610" y1="170" x2="610" y2="146" class="d-hue" marker-end="url(#nf-a7)"/>
+      <path d="M 670 122 L 676 122 L 676 238 L 55 238 L 55 146" class="d-hue d-dash" marker-end="url(#nf-a7)"/>
+      <text x="330" y="232" text-anchor="middle" class="d-ts">ranked feed shown to the user</text>
+    </svg>
+    <figcaption>The loop closes in two speeds: fast per-source metrics adjust how many candidates each source may nominate; slower retraining updates the ranker&rsquo;s weights.</figcaption>
+  </figure>
+  <ul>
+    <li><b>Per-source quality.</b> If GraphJet&rsquo;s candidates keep getting less engagement than Earlybird&rsquo;s, the system cuts GraphJet&rsquo;s quota.</li>
+    <li><b>Two speeds.</b> Events flow through Kafka to a near-real-time aggregation layer and to an offline feature store. Offline retraining runs daily or weekly. TikTok&rsquo;s <b>Monolith</b> goes further: online training with &ldquo;collisionless&rdquo; embedding tables updates the model within minutes as users swipe. Twitter&rsquo;s SimClusters refresh every 3 weeks: slower, but more stable.</li>
+    <li><b>Filter bubbles.</b> If the ranker only learns from posts it already ranked highly, it narrows to a small set of content. Instagram&rsquo;s <b>Constrained Exploration</b> system deliberately injects content from outside the strict follow graph, while bounding how much relevance it is allowed to lose.</li>
+  </ul>
+  <div class="note interview"><span class="k">Interview angle</span><p>If asked &ldquo;how do you know the ranker is good?&rdquo;, answer: log impressions and engagements with the candidate-source tag, compare sources online, A/B test model versions, and keep a small exploration slice so the training data does not collapse onto what the model already likes.</p></div>
+</section>
+
+
+<section class="chapter" id="news-feed--ch14" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">14</div><div class="ch-label">Real world</div><h2>Real systems: Twitter, TikTok, Bluesky, LinkedIn, Threads</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Twitter&rsquo;s path from the Fanout Service (2013) to Home Mixer (2023)</li><li>Why a 25&times; traffic spike did not take Twitter down in 2013</li><li>Two very different designs: TikTok (recommendation-first) and Bluesky (algorithms as a marketplace)</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/social-media-feed/#real-world-example">Read · HLD 8.6 Real-world example</a></div>
+
+  <h3>Twitter / X, 2013 to 2023</h3>
+  <ul>
+    <li><b>2013:</b> 300,000 timeline reads/s against 6,000 tweet writes/s. The <b>Fanout Service</b> pushed tweet IDs into Redis timelines (Twitter&rsquo;s Redis-based &ldquo;Haplo&rdquo;) for active users, capped at 800 entries. Celebrity accounts skipped fan-out and were merged at read time. The High Scalability write-up of the talk also notes that each timeline was stored on 3 Redis machines, and that delivery to 1M followers took a median of about 3.5 s.</li>
+    <li><b>2013-08-03, &ldquo;Castle in the Sky&rdquo;:</b> a TV broadcast in Japan produced <b>143,199 tweets per second</b>, about 25&times; the steady 5,700, with no outage. The rewrite from Ruby on Rails to the JVM (Finagle) had just landed; the 2010 World Cup had caused repeated brief outages on the old stack. Lesson: the right fan-out design is necessary but not enough. You also need a runtime that absorbs 25&times; spikes.</li>
+    <li><b>2014:</b> <b>Manhattan</b> replaced Cassandra as Twitter&rsquo;s multi-tenant, eventually consistent KV store, later serving tweets, users and DMs. The cache tier reached 320M packets/s and 120 GB/s by 2017.</li>
+    <li><b>March 2023:</b> Twitter open-sourced &ldquo;the-algorithm&rdquo; and revealed that the Fanout Service had been retired for the For You tab. <b>Earlybird</b> (a search index) now supplies in-network candidates at read time, and <b>Home Mixer</b> orchestrates sourcing, feature hydration, Heavy Ranker scoring via Navi, visibility filtering, author diversity and ad mixing. In other words, Twitter moved from hybrid push/pull to a pull-from-an-index design for the ranked tab.</li>
+  </ul>
+
+  <h3>Contrasts worth knowing</h3>
+  <div class="compare">
+    <div style="--hue:var(--c1)"><h4>TikTok: recommendation-first</h4><p>The follow graph is a weak signal. Candidates come from content embeddings and very recent engagement. <b>Monolith</b> trains online with collisionless hash embeddings, so the model adapts in minutes instead of weeks. No per-user timeline to materialise.</p></div>
+    <div style="--hue:var(--c9)"><h4>Bluesky: algorithms as a marketplace</h4><p>On the AT Protocol, third-party <b>feed generators</b> read the public <b>firehose</b> (300&ndash;700 events/s in aggregate), output ranked lists of post URIs, and users subscribe to them like playlists. Bluesky grew from 25.94M to 41.41M users during 2025, with 1.41B posts that year.</p></div>
+    <div style="--hue:var(--c4)"><h4>LinkedIn: FollowFeed</h4><p>Indexes activities through Kafka (1.4 trillion messages a day across 1,400+ brokers, 2016) with per-vertical first-pass rankers before a final ranker.</p></div>
+    <div style="--hue:var(--c6)"><h4>Meta Threads: reuse</h4><p>Built from existing parts: ZippyDB (KV), Async (serverless fan-out), TAO (graph) and Instagram&rsquo;s follow graph for instant cold start. Shipped by a small team in five months.</p></div>
+  </div>
+  <div class="note key"><span class="k">Remember this</span><p>Graph-first feeds (Twitter, Instagram, LinkedIn) materialise or index per-user candidates from the follow graph. Recommendation-first feeds (TikTok) start from content and treat follows as one signal. Open-protocol feeds (Bluesky) separate data, indexing and ranking into independent services.</p></div>
+</section>
+
+
+<section class="chapter" id="news-feed--ch15" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">15</div><div class="ch-label">Scale &amp; failure</div><h2>Scaling and failure modes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What breaks first at 10&times;, 100&times; and 1,000&times; load</li><li>Three failure modes and how the system survives each</li><li>Security and abuse in a feed</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/social-media-feed/#scaling-and-failure-modes">Read · HLD 8.6 Scaling and failure modes</a></div>
+
+  <h3>Growing the load</h3>
+  <div class="tbl"><table>
+    <tr><th>Load</th><th>What breaks</th><th>What to do</th></tr>
+    <tr><td>10&times; (5B DAU equivalent)</td><td>The Redis timeline cache saturates (6 TB becomes 60 TB).</td><td><b>Tier the cache</b>: hot users in Redis, warm users in an SSD-backed cache, cold users rebuilt on demand. Shard fan-out workers by author-ID range to parallelise fan-out next to celebrities.</td></tr>
+    <tr><td>100&times;</td><td>The Heavy Ranker: 50 billion ranking calls a day; compute cost dominates even on GPUs.</td><td>Add a <b>light ranker</b> distilled from the heavy one; send only its top 200 to the full model. Two-stage distillation cuts compute 5&ndash;10&times;.</td></tr>
+    <tr><td>1,000&times;</td><td>Per-user origin work itself.</td><td>CDN-first: pre-render personalised feed pages at the edge for the most engaged users; the origin becomes a slow fallback. Here TikTok&rsquo;s model has an edge: no per-user state to materialise.</td></tr>
+  </table></div>
+
+  <h3>Failure modes</h3>
+  <figure class="figure">
+    <svg viewBox="0 0 680 270" role="img" aria-label="Three failure modes with detection, response and recovery">
+      <text x="85" y="22" text-anchor="middle" class="d-th">FAILURE</text>
+      <text x="255" y="22" text-anchor="middle" class="d-th">DETECT</text>
+      <text x="430" y="22" text-anchor="middle" class="d-th">RESPOND</text>
+      <text x="600" y="22" text-anchor="middle" class="d-th">RECOVER</text>
+      <rect x="10" y="36" width="150" height="62" rx="10" class="d-soft"/><text x="85" y="62" text-anchor="middle" class="d-tb">Regional Redis</text><text x="85" y="82" text-anchor="middle" class="d-tb">cluster down</text>
+      <rect x="180" y="36" width="150" height="62" rx="10" class="d-box"/><text x="255" y="62" text-anchor="middle" class="d-ts">errors, empty or</text><text x="255" y="80" text-anchor="middle" class="d-ts">stale feeds</text>
+      <rect x="350" y="36" width="160" height="62" rx="10" class="d-box"/><text x="430" y="58" text-anchor="middle" class="d-ts">fail over to replica</text><text x="430" y="74" text-anchor="middle" class="d-ts">(~100 ms lag); Following</text><text x="430" y="90" text-anchor="middle" class="d-ts">tab from Earlybird</text>
+      <rect x="530" y="36" width="140" height="62" rx="10" class="d-box"/><text x="600" y="62" text-anchor="middle" class="d-ts">rebuild timelines</text><text x="600" y="80" text-anchor="middle" class="d-ts">from Kafka log</text>
+      <rect x="10" y="114" width="150" height="62" rx="10" class="d-soft"/><text x="85" y="140" text-anchor="middle" class="d-tb">Heavy Ranker</text><text x="85" y="160" text-anchor="middle" class="d-tb">timeouts</text>
+      <rect x="180" y="114" width="150" height="62" rx="10" class="d-box"/><text x="255" y="140" text-anchor="middle" class="d-ts">p99 above the</text><text x="255" y="158" text-anchor="middle" class="d-ts">3,000 ms critical</text>
+      <rect x="350" y="114" width="160" height="62" rx="10" class="d-box"/><text x="430" y="138" text-anchor="middle" class="d-ts">circuit breaker opens;</text><text x="430" y="156" text-anchor="middle" class="d-ts">serve unranked timeline</text>
+      <rect x="530" y="114" width="140" height="62" rx="10" class="d-box"/><text x="600" y="138" text-anchor="middle" class="d-ts">shrink candidates</text><text x="600" y="156" text-anchor="middle" class="d-ts">1,500 &#8594; 500</text>
+      <rect x="10" y="192" width="150" height="62" rx="10" class="d-soft"/><text x="85" y="218" text-anchor="middle" class="d-tb">Fan-out lag</text><text x="85" y="238" text-anchor="middle" class="d-tb">(mega-event)</text>
+      <rect x="180" y="192" width="150" height="62" rx="10" class="d-box"/><text x="255" y="218" text-anchor="middle" class="d-ts">Kafka consumer</text><text x="255" y="236" text-anchor="middle" class="d-ts">lag &gt; 60 s</text>
+      <rect x="350" y="192" width="160" height="62" rx="10" class="d-box"/><text x="430" y="216" text-anchor="middle" class="d-ts">lower the celebrity</text><text x="430" y="234" text-anchor="middle" class="d-ts">threshold: pull more</text>
+      <rect x="530" y="192" width="140" height="62" rx="10" class="d-box"/><text x="600" y="216" text-anchor="middle" class="d-ts">workers drain the</text><text x="600" y="234" text-anchor="middle" class="d-ts">backlog in minutes</text>
+    </svg>
+    <figcaption>Each failure has a cheaper degraded mode: replica or index instead of the primary cache, unranked instead of ranked, pull instead of push.</figcaption>
+  </figure>
+  <ol class="steps">
+    <li><b>Regional Redis cluster failure.</b> Impact: everyone in that region sees stale or empty feeds. Response: fail over to the replica cluster (async replication lag about 100 ms). Degraded mode: build the Following tab from the Earlybird index directly; slower, no precomputed timeline. Recovery: rebuild timelines by replaying the Kafka event log.</li>
+    <li><b>Heavy Ranker timeout cascade.</b> Impact: the For You tab errors or falls back to chronological. Detection: p99 above the 3,000 ms critical line. Response: a <b>circuit breaker</b> on the ranker (after enough failures, stop calling it for a while) and serve unranked candidates from the timeline cache. Recovery: shed load by shrinking the candidate pool from 1,500 to 500 until the ranker recovers.</li>
+    <li><b>Fan-out worker lag during a mega-event.</b> Impact: normal authors&rsquo; posts delayed by minutes. Detection: Kafka consumer lag above 60 s. Response: change the celebrity threshold so that more authors skip fan-out and are pulled instead. Recovery: workers drain the backlog and timelines catch up within minutes.</li>
+  </ol>
+  <div class="note careful"><span class="k">A wording trap</span><p>The handbook says to temporarily &ldquo;raise&rdquo; the celebrity threshold so that more authors skip fan-out. If the threshold is a follower count (&ldquo;push only below N followers&rdquo;), skipping more authors means <b>lowering</b> N. Say what you mean in the interview: &ldquo;I move more authors to the pull path.&rdquo;</p></div>
+
+  <h3>Security and abuse</h3>
+  <ul>
+    <li><b>Authorisation on reads</b>: the timeline endpoint takes the user from the auth token; private accounts&rsquo; posts are checked at hydration (<code>allowed(user, post)</code>).</li>
+    <li><b>Rate limits</b> on posting and following at the gateway stop spam bots from creating fan-out storms (<a href="#rate-limiter">Design a rate limiter</a>).</li>
+    <li><b>Moderation in two layers</b> (handbook follow-up 4): a light classifier before ranking keeps violating posts out of candidate pools; visibility filtering after ranking removes borderline content based on viewer country, age and preferences.</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="news-feed--ch16" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">16</div><div class="ch-label">Trade-offs</div><h2>Trade-offs and common mistakes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Six feed architectures compared: pros, cons, when to use</li><li>The one trade-off to say out loud</li><li>Six mistakes interviewers listen for</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/social-media-feed/#trade-offs">Read · HLD 8.6 Trade-offs</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/social-media-feed/#common-pitfalls">Read · HLD 8.6 Pitfalls</a></div>
+  <div class="tbl"><table>
+    <tr><th>Choice</th><th>Why (pros)</th><th>What we give up</th><th>When to use / alternative</th></tr>
+    <tr><td>Fan-out on write (push)</td><td>O(1) reads, p50 ~5 ms; simple assembly</td><td>Write amp = follower count; celebrities break it; deletes are expensive</td><td>Bounded follower counts, small apps. Not alone at scale</td></tr>
+    <tr><td>Fan-out on read (pull)</td><td>Zero write amp; deletes free; federation-friendly</td><td>Read cost = follow count; impossible at 5M reads/s</td><td>Federated systems (Bluesky, Mastodon). Not alone at scale</td></tr>
+    <tr><td><b>Hybrid push + pull</b> (our pick)</td><td>O(1) reads most of the time; bounded write amp; celebrity cache locality</td><td>Two code paths; merge-at-read correctness traps; threshold tuning</td><td>Heavy-tailed follow graphs with celebrities</td></tr>
+    <tr><td>Rec-first pull (TikTok)</td><td>Decoupled from the follow graph; online learning reacts in minutes</td><td>Huge embedding infrastructure; hard cold start; no natural Following tab</td><td>When discovery matters more than social ties; for a discovery tab</td></tr>
+    <tr><td>TAO graph cache (Meta)</td><td>Unified objects + associations; 1B+ reads/s</td><td>Massive engineering investment; write amp on association lists</td><td>Planet-scale graph reads; for the graph layer</td></tr>
+    <tr><td>Feed-generator marketplace (Bluesky)</td><td>Users choose their algorithm; no lock-in</td><td>Quality varies; unclear economics for operators</td><td>Decentralised / open protocols</td></tr>
+  </table></div>
+  <div class="note key"><span class="k">The one trade-off</span><p><b>Write amplification versus read latency.</b> Push minimises read latency and maximises write cost; pull does the opposite. The hybrid is the only design that survives a power-law follower distribution at platform scale, which is why Twitter, Instagram and LinkedIn all converged on a variant of it.</p></div>
+
+  <h3>Common mistakes</h3>
+  <div class="note careful"><span class="k">Pure push at platform scale</span><p>One 100M-follower post becomes 100M writes, and smaller authors&rsquo; posts queue behind it for minutes. The hybrid is mandatory once top accounts pass a few million followers.</p></div>
+  <div class="note careful"><span class="k">Cascade-deleting timeline entries</span><p>Purging a post from 100M timelines is a write storm. Soft delete the authoritative row and filter at read time.</p></div>
+  <div class="note careful"><span class="k">Heavy model on every follow-graph candidate</span><p>A user following 10,000 accounts would trigger 10,000 heavy scorings per feed open. Retrieve ~1,500 cheaply first, then score.</p></div>
+  <div class="note careful"><span class="k">Treating the feed as strongly consistent</span><p>Synchronous cross-region reads blow the latency budget. Eventual consistency plus read-your-writes for the author.</p></div>
+  <div class="note careful"><span class="k">Ignoring the hot key</span><p>A viral celebrity post sends 1M+ QPS to one Redis shard. Replicate hot keys across shards, edge-cache the body, keep an in-process LRU.</p></div>
+  <div class="note careful"><span class="k">Fanning out to dormant users</span><p>Writing to the timelines of people who have not logged in for months wastes 30&ndash;40% of fan-out capacity. Use a 30-day active window and warm up on return.</p></div>
+</section>
+
+
+<section class="chapter" id="news-feed--ch17" style="--hue:var(--c6)">
+  <div class="ch-head"><div class="ch-num">17</div><div class="ch-label">Follow-ups</div><h2>The handbook&rsquo;s follow-up questions and key takeaways</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Seven follow-up questions with model answers</li><li>The six takeaways to memorise</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/social-media-feed/#follow-up-questions">Read · HLD 8.6 Follow-up questions</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/social-media-feed/#key-takeaways">Read · HLD 8.6 Key takeaways</a></div>
+  <details class="q"><summary>How do you sync the feed position across devices?</summary><div><p>Store the last-seen cursor (a Snowflake ID) per user per device in a small KV store and resume from it. Do not try real-time cross-device read-position sync: it causes consistency headaches for little user value. Most platforms keep each device&rsquo;s position independent.</p></div></details>
+  <details class="q"><summary>How do you cold-start a brand-new user with no follows?</summary><div><p>Start with a popularity feed (trending posts, curated accounts). Ask for topic interests during onboarding to seed the recommender. After 10&ndash;20 engagements the ranker has enough signal to personalise. Threads bootstrapped instantly by reusing the Instagram follow graph.</p></div></details>
+  <details class="q"><summary>How do you insert ads without hurting the feed?</summary><div><p>Reserve fixed slots (for example positions 3, 8, 15). Run the ad ranker in parallel with the organic ranker. A pacing layer caps ads at 1 per 5 organic posts. Ads compete on a blended score (bid &times; predicted engagement), capped to avoid ad fatigue.</p></div></details>
+  <details class="q"><summary>Where does content moderation sit in the pipeline?</summary><div><p>Two layers: a lightweight classifier before ranking keeps violating content out of candidate pools (blocks distribution); visibility filtering after ranking removes borderline content based on viewer context (country, age, preferences). Twitter&rsquo;s pipeline has a dedicated Visibility stage after ranking.</p></div></details>
+  <details class="q"><summary>How would you build a group feed (Facebook Groups)?</summary><div><p>It is a bounded fan-out problem: groups are usually under 1M members, so pure push works. Partition timeline caches by <code>(group_id, user_id)</code>. Ranking is simpler (recency plus engagement inside the group). The hard part is managing notification volume, not fan-out.</p></div></details>
+  <details class="q"><summary>How did Threads launch so fast?</summary><div><p>Architectural reuse: ZippyDB for KV, Async for serverless fan-out, TAO for the graph, and Instagram&rsquo;s follow graph for cold start. A small team shipped in five months; infrastructure teams got two days&rsquo; notice before launch.</p></div></details>
+  <details class="q"><summary>How does Bluesky rank feeds in a federated model?</summary><div><p>The AT Protocol separates Personal Data Servers (data), Relays (aggregation), AppViews (indexing) and Feed Generators (algorithms). Generators are third-party services that read the firehose and return ranked URI lists; users subscribe to them like playlists. The platform does not own the algorithm.</p></div></details>
+
+  <h3>Key takeaways</h3>
+  <ol class="steps">
+    <li><b>50:1 read-heavy.</b> Optimise reads first, then bound write amplification.</li>
+    <li><b>Hybrid fan-out is mandatory.</b> Pure push fails on celebrities; pure pull fails at platform read QPS.</li>
+    <li><b>Two-phase ranking is non-negotiable.</b> ~1,500 cheap candidates, then the expensive model.</li>
+    <li><b>p99 honesty.</b> For You p99 is 3,000 ms; 5 ms is the 2013 Timeline Service p50.</li>
+    <li><b>Soft delete + filter on read.</b> Never cascade deletes through timelines.</li>
+    <li><b>Skip dormant users.</b> A 30-day active window saves 30&ndash;40% of fan-out.</li>
+  </ol>
+</section>
+
+
+<section class="chapter" id="news-feed--ch18" style="--hue:var(--c7)">
+  <div class="ch-head"><div class="ch-num">18</div><div class="ch-label">HLD Arena</div><h2>Solve it on HLD Arena: HLD-402</h2></div>
+  <div class="arena">
+    <span class="k">HLD Arena · HLD-402 · Expert · Messaging &amp; Fan-out · 2,000 points</span>
+    <p><b>Global Real-Time Social Timeline Feed.</b> Design a global timeline read/write architecture that handles <b>220K+ RPS</b> of feed fetches, celebrity hot-key skew, read-after-write consistency, and downstream storage brownouts, under a <b>$8,500/month</b> budget. Relevant practice for <b>Meta</b> and <b>LinkedIn</b>. 7 test cases (3 sample + 4 hidden). Problem page: <a href="https://www.hldarena.com/problems/celebrity-social-feed">hldarena.com/problems/celebrity-social-feed</a>.</p>
+    <p><b>Our solution &mdash; written for these notes, not HLD Arena&rsquo;s official editorial.</b></p>
+  </div>
+  <div class="learn"><b>In this chapter</b><ul><li>(a) The spec in plain words &middot; (b) every sample case, the scale specs and the three waves &middot; (c) our architecture with Arena&rsquo;s component names</li><li>(d) Sizing for each case and the peak &middot; (e) latency budget and availability maths &middot; (f) chaos faults and FR mapping</li><li>(g) A cost table that fits the $8,500 cap &middot; (h) a ready-to-paste write-up</li></ul></div>
+  <div class="note key"><span class="k">How HLD Arena grades this</span><p>Its <a href="https://www.hldarena.com/rules">rules page</a> splits every problem 60/40. <b>60% is the write-up</b>: A1 functional-requirement coverage (22.5%), A2 plain-English explanation (10.5%), A3 data model, keys and partitioning (10.5%), A4 consistency and failure handling (9%), A5 one-to-one diagram/write-up alignment with sizing (7.5%). <b>40% is the simulation</b>: B1 p99 latency (11%), B2 throughput and burst (11%), B3 resilience and availability (9%), B4 monthly cost (6%), B5 topology clarity (3%). For this Expert problem that is 1,200 + 800 of 2000 points. AC needs all seven waves to pass; otherwise the first failing verdict is reported (<code>INVALID_TOPOLOGY</code>, <code>WA_FUNCTIONAL</code>, <code>WA_CONSISTENCY</code>, <code>TLE_LATENCY_SLO</code>, <code>AVAILABILITY_BREACH</code>, <code>MLE_OVER_BUDGET</code>). Each opt-in hint you reveal costs 5% of the maximum marks.</p></div>
+
+  <h3>(a) The spec, restated</h3>
+  <div class="tbl"><table>
+    <tr><th>Item</th><th>What it says</th><th>In plain words</th></tr>
+    <tr><td>FR-1</td><td><code>POST /posts</code> publishes a new post from author <code>user_id</code></td><td>Create a post (our <a href="#news-feed--ch5">chapter 5</a>).</td></tr>
+    <tr><td>FR-2</td><td><code>GET /timeline/{user_id}</code> fetches the ranked recent feed</td><td>Read a user&rsquo;s feed, newest and best first.</td></tr>
+    <tr><td>FR-3</td><td>Read-after-write: authors and active readers must not get stale, un-invalidated caches</td><td>Your own post shows up at once; online followers see it quickly.</td></tr>
+    <tr><td>FR-4</td><td>Degrade gracefully, without cascading retry storms, when storage tail latency spikes 8&times;</td><td>When the database gets slow, get a bit worse, do not fall over.</td></tr>
+    <tr><td>Consistency</td><td>Read-after-write required; stale un-invalidated cache windows over 15 s fail verification</td><td>Any cache that can hold old data must be refreshed or invalidated within 15 s.</td></tr>
+    <tr><td>SLO</td><td>p99 &le; 95 ms, availability &ge; 99.6% (the smoke test allows 190 ms)</td><td>Tight: there is no room for a remote ML ranker on the hot path.</td></tr>
+    <tr><td>Budget</td><td>Estimated cluster and egress cost &le; <b>$8,500/month</b></td><td>The fleet has to be lean as well as fast.</td></tr>
+    <tr><td>Scale</td><td>Baseline 85,000 read / 6,000 write RPS; &ldquo;breaking news&rdquo; peak 220,000 / 15,000; active working set <b>64 GB</b> of hot timelines and celebrity posts</td><td>The hot data fits in memory on a modest cache cluster.</td></tr>
+    <tr><td>Public hints</td><td>(1) buffer write spikes with a partitioned Queue/Stream and shard storage on <b>salted</b> <code>user_id</code>; (2) Multi-AZ sync/quorum replicas, circuit breakers, exponential backoff and connection pooling for Wave 3</td><td>Our design uses all of these.</td></tr>
+  </table></div>
+
+  <h3>(b) Test cases and waves</h3>
+  <div class="tbl"><table>
+    <tr><th>Case</th><th>Read RPS</th><th>Write RPS</th><th>Key skew</th><th>Chaos fault</th><th>Pass criteria</th></tr>
+    <tr><td>Sample 1 &middot; Smoke &amp; API contract</td><td>2,000</td><td>400</td><td>Uniform (low)</td><td>None</td><td>p99 &le; 190 ms; avail &ge; 99.6%; valid Client &rarr; Compute &rarr; Storage topology</td></tr>
+    <tr><td>Sample 2 &middot; Baseline steady state</td><td>85,000</td><td>6,000</td><td>Normal production skew</td><td>None</td><td>p99 &le; 95 ms; avail &ge; 99.6%</td></tr>
+    <tr><td>Sample 3 &middot; Monthly budget gate</td><td>85,000</td><td>6,000</td><td>Baseline provisioned cost</td><td>None (cost audit)</td><td>p99 &le; 95 ms; avail &ge; 99.6%; cost &le; $8,500/mo</td></tr>
+  </table></div>
+  <p>Each sample runs for 20 s. The full scenario is three 20-second <b>waves</b>, which is what the 4 hidden cases most likely exercise (our <b>inference</b>; their exact contents are not public):</p>
+  <div class="tbl"><table>
+    <tr><th>Wave</th><th>Time</th><th>Type</th><th>Load we plan for</th><th>What it tests</th></tr>
+    <tr><td>1 &middot; Diurnal feed reads &amp; posts</td><td>0&ndash;20 s</td><td>baseline</td><td>85K read / 6K write</td><td>Steady p99 and cost</td></tr>
+    <tr><td>2 &middot; Breaking event skew</td><td>20&ndash;40 s</td><td>burst + skew</td><td>220K read / 15K write = 235K RPS, celebrity hot keys</td><td>Hot keys, fan-out backlog, headroom</td></tr>
+    <tr><td>3 &middot; Storage latency gray degradation</td><td>40&ndash;60 s</td><td>chaos</td><td>baseline load, storage tail latency &times;8</td><td>FR-4: no retry storm, p99 still &le; 95 ms</td></tr>
+  </table></div>
+  <p>Twenty seconds is far too short for autoscaling to react, so <b>one provisioned fleet must pass every wave</b>. That fleet must also fit the budget gate measured at baseline.</p>
+
+  <h3>(c) Our architecture</h3>
+  <figure class="figure">
+    <svg viewBox="0 0 700 400" role="img" aria-label="HLD-402 solution topology using HLD Arena component names">
+      <defs><marker id="nf-a8" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="96" width="80" height="40" rx="8" class="d-box"/><text x="50" y="121" text-anchor="middle" class="d-tb">DNS</text>
+      <rect x="10" y="180" width="80" height="44" rx="8" class="d-soft"/><text x="50" y="207" text-anchor="middle" class="d-tb">Client</text>
+      <rect x="10" y="280" width="80" height="50" rx="8" class="d-box"/><text x="50" y="301" text-anchor="middle" class="d-tb">Edge CDN</text><text x="50" y="319" text-anchor="middle" class="d-ts">media</text>
+      <line x1="50" y1="180" x2="50" y2="138" class="d-line" marker-end="url(#nf-a8)"/>
+      <line x1="50" y1="224" x2="50" y2="278" class="d-line" marker-end="url(#nf-a8)"/>
+      <rect x="112" y="166" width="90" height="72" rx="10" class="d-box"/><text x="157" y="198" text-anchor="middle" class="d-tb">Load</text><text x="157" y="216" text-anchor="middle" class="d-tb">Balancer</text>
+      <line x1="90" y1="202" x2="110" y2="202" class="d-hue" marker-end="url(#nf-a8)"/>
+      <rect x="222" y="166" width="108" height="72" rx="10" class="d-box"/><text x="276" y="190" text-anchor="middle" class="d-tb">API Gateway</text><text x="276" y="208" text-anchor="middle" class="d-ts">auth &#183; limits</text><text x="276" y="224" text-anchor="middle" class="d-ts">retry budget</text>
+      <line x1="202" y1="202" x2="220" y2="202" class="d-hue" marker-end="url(#nf-a8)"/>
+      <rect x="355" y="36" width="130" height="50" rx="10" class="d-soft"/><text x="420" y="58" text-anchor="middle" class="d-tb">Post Service</text><text x="420" y="76" text-anchor="middle" class="d-ts">FR-1, FR-3</text>
+      <rect x="355" y="126" width="130" height="44" rx="10" class="d-box"/><text x="420" y="153" text-anchor="middle" class="d-tb">Queue / Stream</text>
+      <rect x="355" y="208" width="130" height="50" rx="10" class="d-soft"/><text x="420" y="230" text-anchor="middle" class="d-tb">Fan-out Workers</text><text x="420" y="248" text-anchor="middle" class="d-ts">push &lt; threshold</text>
+      <rect x="355" y="304" width="130" height="56" rx="10" class="d-soft"/><text x="420" y="326" text-anchor="middle" class="d-tb">Timeline Service</text><text x="420" y="346" text-anchor="middle" class="d-ts">FR-2, FR-4</text>
+      <line x1="330" y1="190" x2="353" y2="72" class="d-hue" marker-end="url(#nf-a8)"/>
+      <line x1="330" y1="222" x2="353" y2="320" class="d-hue" marker-end="url(#nf-a8)"/>
+      <line x1="420" y1="86" x2="420" y2="124" class="d-line" marker-end="url(#nf-a8)"/>
+      <line x1="420" y1="170" x2="420" y2="206" class="d-line" marker-end="url(#nf-a8)"/>
+      <rect x="535" y="30" width="155" height="66" rx="10" class="d-box"/><text x="612" y="54" text-anchor="middle" class="d-tb">NoSQL / KV</text><text x="612" y="72" text-anchor="middle" class="d-ts">posts, by_author,</text><text x="612" y="88" text-anchor="middle" class="d-ts">follows, followers</text>
+      <rect x="535" y="180" width="155" height="112" rx="10" class="d-fill"/><text x="612" y="202" text-anchor="middle" class="d-tw">Cache</text><text x="612" y="220" text-anchor="middle" class="d-tw">Redis Cluster</text><text x="612" y="242" text-anchor="middle" class="d-tw">timelines</text><text x="612" y="260" text-anchor="middle" class="d-tw">celeb lists</text><text x="612" y="278" text-anchor="middle" class="d-tw">post bodies</text>
+      <rect x="535" y="320" width="155" height="50" rx="10" class="d-box"/><text x="612" y="342" text-anchor="middle" class="d-tb">Lock / Consensus</text><text x="612" y="360" text-anchor="middle" class="d-ts">Snowflake worker IDs</text>
+      <line x1="485" y1="58" x2="533" y2="58" class="d-line" marker-end="url(#nf-a8)"/>
+      <line x1="485" y1="78" x2="533" y2="196" class="d-line" marker-end="url(#nf-a8)"/>
+      <line x1="485" y1="234" x2="533" y2="234" class="d-hue" marker-end="url(#nf-a8)"/>
+      <line x1="485" y1="320" x2="533" y2="268" class="d-hue" marker-end="url(#nf-a8)"/>
+      <line x1="485" y1="306" x2="560" y2="98" class="d-line d-dash" marker-end="url(#nf-a8)"/>
+      <text x="350" y="388" text-anchor="middle" class="d-ts">solid: hot path &#183; dashed: KV fallback on cache miss, 25 ms deadline, behind a circuit breaker</text>
+    </svg>
+    <figcaption>HLD-402 topology in Arena&rsquo;s vocabulary. Posts are persisted and logged first; fan-out pushes into Redis timelines; the timeline service serves almost entirely from Redis and touches the KV store only on misses, with a deadline and a breaker.</figcaption>
+  </figure>
+  <div class="tbl"><table>
+    <tr><th>Arena component</th><th>Our use</th></tr>
+    <tr><td>Client</td><td>Mobile / web app; sends Idempotency-Key on posts; honours <code>Retry-After</code> with jittered exponential backoff.</td></tr>
+    <tr><td>DNS</td><td>Latency-based routing to the nearest healthy region; health-checked failover.</td></tr>
+    <tr><td>Edge CDN</td><td>Media bytes only. Timelines are personal and must stay fresh, so they are not edge-cached.</td></tr>
+    <tr><td>Load Balancer</td><td>L7, spread over 3 availability zones (AZs); health checks drop dead nodes in seconds.</td></tr>
+    <tr><td>API Gateway</td><td>Self-hosted Envoy tier: auth (local JWT check), per-user rate limits, a 95 ms request deadline stamped on every call, a global <b>retry budget</b>, connection pooling to the services, and shedding of low-priority calls (next-page prefetch) first.</td></tr>
+    <tr><td>Service &times; 3</td><td><b>Post Service</b> (writes), <b>Fan-out Workers</b> (Kafka consumers, also persist posts to KV), <b>Timeline Service</b> (reads, merge, light ranking). Stateless.</td></tr>
+    <tr><td>Queue / Stream</td><td>Kafka topic <code>post-created</code>, 24 partitions keyed by <code>author_id</code>, replication factor 3 across AZs, <code>acks=all</code>, <code>min.insync.replicas=2</code>. Buffers write spikes (hint 1).</td></tr>
+    <tr><td>Cache</td><td>Redis Cluster, 8 shards, each a primary plus a replica in another AZ: <code>timeline:{user}</code> sorted sets (cap 800), <code>celeb:{author}</code> lists, <code>post:{id}</code> bodies (write-through). Holds the 64 GB working set.</td></tr>
+    <tr><td>NoSQL / KV</td><td>Cassandra-style store, RF 3 with one replica per AZ, quorum writes. Tables <code>posts</code>, <code>posts_by_author</code> keyed on <b>salted</b> author id, <code>follows</code>, <code>followers</code>.</td></tr>
+    <tr><td>Lock / Consensus</td><td>Small etcd cluster: leases that hand out unique Snowflake machine IDs to Post Service nodes.</td></tr>
+    <tr><td>Not used</td><td>SQL DB, Search Index, Object Store. The media pipeline is the <a href="#photo-sharing">photo-sharing lesson</a>. Dropped to stay inside the budget.</td></tr>
+  </table></div>
+  <p><b>How they connect.</b> Write: Client &rarr; DNS &rarr; LB &rarr; Gateway &rarr; Post Service &rarr; Kafka (<code>acks=all</code>) + Redis (post body and the author&rsquo;s own timeline) &rarr; 201. Kafka &rarr; Fan-out Workers &rarr; Redis timelines of active followers, and &rarr; KV (durable copy). Read: Client &rarr; LB &rarr; Gateway &rarr; Timeline Service &rarr; Redis &rarr; light rank &rarr; response; KV only on cache misses.</p>
+  <div class="note key"><span class="k">Log-first writes</span><p>A post counts as published once Kafka has it on at least 2 brokers in different AZs and Redis has the body. Writing it to KV happens a moment later, in a consumer. That keeps the write path short (and inside 95 ms at p99) even when KV is slow, and it is exactly the &ldquo;buffer write spikes through a partitioned stream&rdquo; pattern from hint 1.</p></div>
+  <p><b>Salted keys.</b> A celebrity&rsquo;s posts all share one author id, so a plain <code>posts_by_author</code> partition would be a hot spot. The partition key becomes <code>(author_id, salt)</code> with <code>salt = post_id mod 4</code> for authors above the celebrity threshold (1 for everyone else). A celebrity&rsquo;s writes and reads spread over 4 partitions; reading their recent posts means 4 small parallel reads instead of 1 hot one.</p>
+
+  <h3>(d) Sizing</h3>
+  <p>Assumptions (all <b>assumed</b>, none measured; replace them with the Arena sandbox&rsquo;s per-node figures if it shows them):</p>
+  <ul>
+    <li>A1: a Timeline Service node with 8 vCPU serves <b>16,000 RPS</b> of cache-hit reads (about 0.5 ms of CPU per request).</li>
+    <li>A2: a Post Service node with 4 vCPU handles <b>6,000 writes/s</b> (Kafka produce + 2 Redis writes).</li>
+    <li>A3: a Redis primary sustains <b>150,000 ops/s</b> with pipelining at sub-millisecond p99.</li>
+    <li>A4: <b>F = 40</b> timeline inserts per post: the average number of <em>active</em> followers below the celebrity threshold. This is the most sensitive number. If F were 300, Redis writes would be 7.5&times; higher, and you would lower the celebrity threshold (move more authors to pull) to stay in budget.</li>
+    <li>A5: a Fan-out Worker with 4 vCPU drives <b>100,000 Redis ops/s</b> through pipelines; trims run on every 10th insert.</li>
+    <li>A6: each Timeline Service node caches hot post bodies and celebrity lists in process; about <b>70%</b> of body lookups hit there.</li>
+    <li>A7: a KV node absorbs <b>40,000 replica writes/s</b> and serves misses at p99 &asymp; 8 ms when healthy.</li>
+    <li>A8: an Envoy gateway node with 4 vCPU proxies <b>50,000 RPS</b>.</li>
+  </ul>
+  <div class="tbl"><table>
+    <tr><th>Component (one fleet)</th><th>Sample 1: 2K r / 400 w</th><th>Samples 2&ndash;3, Wave 1: 85K r / 6K w</th><th>Wave 2 peak: 220K r / 15K w</th><th>Provisioned</th></tr>
+    <tr><td>API Gateway (50K RPS each)</td><td>2.4K &divide; 300K = 1%</td><td>91K &divide; 300K = 30%</td><td>235K &divide; 300K = 78%</td><td><b>6</b> &times; 4 vCPU</td></tr>
+    <tr><td>Timeline Service (16K each)</td><td>2K &divide; 256K &lt; 1%</td><td>85K &divide; 256K = 33%</td><td>220K &divide; 256K = 86%</td><td><b>16</b> &times; 8 vCPU</td></tr>
+    <tr><td>Post Service (6K each)</td><td>400 &divide; 18K = 2%</td><td>6K &divide; 18K = 33%</td><td>15K &divide; 18K = 83%</td><td><b>3</b> &times; 4 vCPU</td></tr>
+    <tr><td>Fan-out Redis writes (F = 40, +10% trims)</td><td>400 &times; 44 = 17.6K ops/s</td><td>6K &times; 44 = 264K ops/s</td><td>15K &times; 44 = 660K wanted; workers cap at 400K + trims = 440K</td><td>&mdash;</td></tr>
+    <tr><td>Fan-out Workers (100K ops/s each)</td><td>18%</td><td>264K &divide; 400K = 66%</td><td>100% (backlog builds, see below)</td><td><b>4</b> &times; 4 vCPU</td></tr>
+    <tr><td>Redis read ops (1 ZRANGE + 0.3 body multi-get)</td><td>2.6K</td><td>85K &times; 1.3 = 110K</td><td>220K &times; 1.3 = 286K</td><td>&mdash;</td></tr>
+    <tr><td>Redis load per shard (8 shards &times; 150K)</td><td>20K &divide; 8 = 2.5K (2%)</td><td>374K &divide; 8 = 47K (31%)</td><td>726K &divide; 8 = 91K (61%)</td><td><b>8 shards &times; 2 = 16</b> nodes</td></tr>
+    <tr><td>Redis memory</td><td colspan="3">64 GB working set &divide; 8 shards = 8 GB per shard, on 16 GB nodes (half free for fragmentation and replication buffers). Replicas in another AZ.</td><td>16 &times; 16 GB</td></tr>
+    <tr><td>Kafka</td><td>400 msg/s</td><td>6K msg/s (~6 MB/s)</td><td>15K msg/s (~15 MB/s)</td><td><b>3</b> brokers, 24 partitions (0.6 MB/s each at peak), RF 3</td></tr>
+    <tr><td>NoSQL / KV writes (2 tables &times; RF 3)</td><td>2.4K/s</td><td>36K/s &divide; 3 nodes = 12K each</td><td>90K/s &divide; 3 = 30K each (75% of A7)</td><td><b>3</b> nodes, one per AZ</td></tr>
+  </table></div>
+  <p><b>The Wave 2 fan-out backlog, worked.</b> Fan-out wants 15,000 &times; 40 = 600,000 inserts/s but the workers deliver 400,000. The backlog grows by 200,000 inserts per second for 20 s: 4,000,000 inserts. At 400,000/s that backlog is <b>10 s</b> of lag at the end of the wave, inside the 15 s staleness limit. After the wave, spare capacity of 400K &minus; 240K = 160K/s drains it in 4M &divide; 160K = 25 s. If lag ever passes 12 s, the threshold drops automatically, so more authors are pulled at read time instead (<a href="#news-feed--ch15">chapter 15</a>).</p>
+  <p><b>Celebrity hot keys in Wave 2.</b> Say 30% of reads include one celebrity&rsquo;s list: 0.3 &times; 220,000 = 66,000 reads/s on one key, 44% of a shard by itself. Each Timeline Service node caches that list in process for 1 s, so Redis sees at most 16 nodes &times; 1 read/s = <b>16 reads/s</b> for it. A 1 s cache is far inside the 15 s limit. Hot post bodies get the same treatment, and very hot keys are also copied to 8 shards (<code>post:{id}#0..#7</code>).</p>
+  <p><b>Sample 1</b> runs on the same fleet at under 2% load, so it passes trivially. Submitting a design sized only for Sample 1 would fail Samples 2&ndash;3 and every wave.</p>
+
+  <h3>(e) Latency budget and availability</h3>
+  <div class="tbl"><table>
+    <tr><th>Hop (read, GET /timeline)</th><th>p99 healthy</th><th>p99 in Wave 3 (storage &times;8)</th><th>Note</th></tr>
+    <tr><td>Client &rarr; LB network (in region)</td><td>8 ms</td><td>8 ms</td><td>assumed</td></tr>
+    <tr><td>Load Balancer</td><td>1 ms</td><td>1 ms</td><td></td></tr>
+    <tr><td>API Gateway (local JWT, rate limit, pooled connection)</td><td>3 ms</td><td>3 ms</td><td></td></tr>
+    <tr><td>Timeline Service CPU (merge, dedupe)</td><td>8 ms</td><td>8 ms</td><td></td></tr>
+    <tr><td>Redis: timeline ZRANGE</td><td>2 ms</td><td>2 ms</td><td>cache is not affected by the storage fault</td></tr>
+    <tr><td>Celebrity lists (in process)</td><td>1 ms</td><td>1 ms</td><td></td></tr>
+    <tr><td>Post bodies (in process / Redis multi-get)</td><td>3 ms</td><td>3 ms</td><td></td></tr>
+    <tr><td>KV for misses (parallel)</td><td>10 ms</td><td>25 ms cap</td><td>healthy p99 8 ms &times; 8 = 64 ms, so a <b>25 ms deadline</b> cuts it; missing posts are skipped</td></tr>
+    <tr><td>Light ranking (in process, ~200 candidates)</td><td>10 ms</td><td>10 ms</td><td>no remote Heavy Ranker</td></tr>
+    <tr><td>Serialize + compress</td><td>3 ms</td><td>3 ms</td><td></td></tr>
+    <tr><td>Network back to client</td><td>8 ms</td><td>8 ms</td><td></td></tr>
+    <tr><td><b>Total (sum of p99s, pessimistic)</b></td><td><b>57 ms</b></td><td><b>72 ms</b></td><td>target 95 ms: <b>38 / 23 ms</b> of headroom</td></tr>
+  </table></div>
+  <p>Summing every hop&rsquo;s p99 overstates the true p99, because not every hop is slow on the same request. At Wave 2&rsquo;s 86% Timeline Service CPU, queueing adds a few milliseconds to the service hop; the 23&ndash;38 ms of headroom covers it. <b>Write path</b> (log-first): LB 1 + gateway 3 + service 3 + Kafka <code>acks=all</code> across AZs 10 + Redis writes 2 + network 16 = <b>35 ms</b>. It does not touch KV, so Wave 3 does not change it.</p>
+  <p><b>Availability.</b> Target 99.6% allows 0.4% of requests to fail: at 85,000 RPS that is 340 failures a second. The read path in series (component figures are <b>assumed</b> for multi-node, multi-AZ deployments):</p>
+  <div class="term">
+    <p class="does"><span class="tag">Maths</span>Availability of components in series multiplies.</p>
+    <div class="code"><pre><code>DNS 0.9999 x LB 0.9999 x Gateway 0.9999 x Timeline svc 0.9999 x Redis 0.9995
+= 0.9999^4 x 0.9995
+= 0.99960 x 0.9995
+= 0.99910   -&gt;  99.91%  &gt;=  99.6% target</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>Redis 0.9995</dt><dd>the weakest link: a primary failure costs a few seconds until its replica in another AZ is promoted. In that window, reads use the replica, and the KV store covers misses</dd>
+      <dt>KV not in series</dt><dd>reads touch KV only on misses, and have a fallback (skip the post). A KV brownout costs quality, not availability</dd>
+    </dl>
+    <p class="result"><b>So:</b> about 0.3 percentage points of margin, which Wave 3 must not use up. Hence the deadlines and the breaker in (f).</p>
+  </div>
+
+  <h3>(f) Surviving the chaos faults</h3>
+  <h4>Wave 3: storage tail latency &times;8 (FR-4)</h4>
+  <ol class="steps">
+    <li><b>Deadlines everywhere.</b> The gateway stamps a 95 ms deadline; each hop gets its own slice (KV calls 25 ms). A call past its slice is abandoned, not waited on.</li>
+    <li><b>Circuit breaker on KV.</b> When the KV timeout rate passes 20% over 5 s, the breaker opens: the Timeline Service stops calling KV for 5 s and serves what Redis has, then lets a few probe calls through (half-open).</li>
+    <li><b>Retry budget plus exponential backoff.</b> Services may retry at most 10% of their traffic, once, with jittered exponential backoff. The gateway sheds with <code>503</code> + <code>Retry-After</code>, and clients back off. Retries can add at most 10% load, never 3&times;, so no storm.</li>
+    <li><b>Connection pooling and bulkheads.</b> KV calls use their own small, capped pool, so slow KV calls cannot use up the connections and threads that serve cache hits (hint 2).</li>
+    <li><b>Log-first writes.</b> Posts are durable in Kafka (2+ AZs) and visible from Redis; the KV persister just falls behind and catches up after the wave, so <code>POST /posts</code> is unaffected.</li>
+    <li><b>Quorum replicas.</b> KV uses RF 3 across AZs with quorum writes. A single slow replica does not block a quorum (hint 2).</li>
+  </ol>
+  <h4>Wave 2: breaking-event skew</h4>
+  <ol class="steps">
+    <li>Authors above the threshold are not fanned out; their posts go to <code>celeb:{author}</code> and salted KV partitions.</li>
+    <li>Celebrity lists and hot post bodies are cached in each Timeline Service process for 1 s; very hot keys are copied to 8 shards.</li>
+    <li>The fan-out backlog stays under 10 s (worked above); the threshold drops automatically if it nears 12 s.</li>
+  </ol>
+  <h4>Node and AZ loss</h4>
+  <ul>
+    <li>Node: LB health checks remove a dead service node within seconds; Redis promotes the replica (which lives in another AZ); Kafka moves partition leadership.</li>
+    <li>AZ: at baseline every tier runs at 33% or less. Losing one AZ of three raises that to about 50%, which is fine. A full AZ loss <em>during</em> the Wave 2 peak would overload the Timeline Service (86% &divide; 2/3 &gt; 100%); the gateway would then shed prefetch traffic first. Covering that case as well would roughly double the read fleet and break the budget, so we state it as an accepted risk.</li>
+  </ul>
+  <h4>Read-after-write and the 15 s rule (FR-3)</h4>
+  <ul>
+    <li>The author&rsquo;s post is written to <code>post:{id}</code> and <code>timeline:{author}</code> <b>synchronously</b>, before the 201.</li>
+    <li>Timelines are updated in place by fan-out and are never cached as rendered pages; timeline responses are <code>Cache-Control: private, no-store</code>.</li>
+    <li>In-process caches live at most 1 s (celebrity lists) or 10 s (post bodies, which never change). Deletes and edits publish an invalidation message on Redis pub/sub, so every node drops the body at once; the 10 s TTL is a backstop inside 15 s.</li>
+    <li>Fan-out lag: p99 under 5 s in Wave 1, at most 10 s in Wave 2 (worked above), with an automatic pull fallback at 12 s.</li>
+  </ul>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>How we satisfy it</th></tr>
+    <tr><td>FR-1 POST /posts</td><td>Post Service: Snowflake ID (machine ID leased through Lock / Consensus), idempotency key, Kafka append (<code>acks=all</code>), Redis write-through, then 201; a consumer persists the post to KV under salted keys.</td></tr>
+    <tr><td>FR-2 GET /timeline/{user_id}</td><td>Timeline Service: Redis timeline + celebrity lists, merge, hydrate (in process &rarr; Redis &rarr; KV with a deadline), light rank, cursor pagination.</td></tr>
+    <tr><td>FR-3 Read-after-write</td><td>Synchronous own-timeline insert; no rendered-page caches; in-process caches &le; 10 s with pub/sub invalidation; fan-out lag &le; 10 s at peak with an automatic pull fallback.</td></tr>
+    <tr><td>FR-4 Graceful degradation</td><td>Deadlines, KV circuit breaker, 10% retry budget with exponential backoff, pooled and bulkheaded connections, log-first writes, quorum replicas, 503 + Retry-After shedding.</td></tr>
+  </table></div>
+
+  <h3>(g) Cost: fitting the $8,500 cap</h3>
+  <p>HLD Arena does not use cloud list prices. It computes the bill deterministically from the boxes on the whiteboard, with the schedule on its <a href="https://www.hldarena.com/rules">rules page</a>: <b>total = &Sigma; component cost + network egress</b>, and a total over the cap fails the run with <code>MLE_OVER_BUDGET</code>. Every box has a Small / Medium / Large unit price. <b>Queue / Stream</b> = unit &times; max(instances, &lceil;partitions &divide; 8&rceil;) &times; (1 + min(2, replicas)); <b>Cache</b> = (unit &times; nodes + $3 per GB above 8 GB per node) &times; (1 + replicas); <b>SQL</b> and <b>NoSQL</b> = unit &times; shards &times; (1 + replicas) &times; instances; every other box = unit &times; instances. Multi-AZ multiplies a box by 1.05 when it has redundancy (instances &gt; 1 or replicas &ge; 1) and by 1.30 when it stands alone; auto-scaling adds a 25% burst pool. Egress is $55 per 10K average RPS ($32 with an Edge CDN). <b>Only two inputs are our assumptions:</b> the tier each box maps to (about 2 vCPU, or a cache node up to ~16 GB, = Small; 4 vCPU = Medium; 8 vCPU = Large; a load balancer or gateway by its load per instance) and the average RPS used for egress (the budget case&rsquo;s read + write load).</p>
+  <div class="tbl"><table>
+    <tr><th>Box</th><th>Size &rarr; tier (assumed)</th><th>Arena formula</th><th>$/month</th></tr>
+    <tr><td>DNS</td><td>1 node &rarr; Small</td><td>$25 &times; 1 = $25</td><td>$25</td></tr>
+    <tr><td>Edge CDN (media only)</td><td>1 instance &rarr; Small</td><td>$75 &times; 1 = $75</td><td>$75</td></tr>
+    <tr><td>Load Balancer</td><td>3 instances, one per AZ; ~78K RPS each at the 235K peak &rarr; Medium</td><td>$80 &times; 3 = $240</td><td>$240</td></tr>
+    <tr><td>API Gateway (Envoy)</td><td>6 &times; 4 vCPU &rarr; Medium</td><td>$115 &times; 6 = $690</td><td>$690</td></tr>
+    <tr><td>Service: Timeline</td><td>16 &times; 8 vCPU &rarr; Large</td><td>$195 &times; 16 = $3,120</td><td>$3,120</td></tr>
+    <tr><td>Service: Post</td><td>3 &times; 4 vCPU &rarr; Medium</td><td>$95 &times; 3 = $285</td><td>$285</td></tr>
+    <tr><td>Service: Fan-out Workers</td><td>4 &times; 4 vCPU &rarr; Medium</td><td>$95 &times; 4 = $380</td><td>$380</td></tr>
+    <tr><td>Cache (Redis Cluster)</td><td>8 shards &times; 16 GB (2 vCPU class) &rarr; Small; 1 replica each</td><td>($65 &times; 8 + 8 GB &times; 8 &times; $3) &times; (1 + 1) = $1,424</td><td>$1,424</td></tr>
+    <tr><td>Queue / Stream (Kafka)</td><td>3 brokers (size not stated) &rarr; Small; 24 partitions; RF 3 = 2 replicas</td><td>$60 &times; max(3, &lceil;24 &divide; 8&rceil;) &times; (1 + 2) = $60 &times; 3 &times; 3 = $540</td><td>$540</td></tr>
+    <tr><td>NoSQL / KV</td><td>3 NVMe nodes, one per AZ &rarr; Medium; RF 3 = 1 shard &times; (1 + 2)</td><td>$210 &times; 1 &times; (1 + 2) &times; 1 = $630</td><td>$630</td></tr>
+    <tr><td>Lock / Consensus (etcd)</td><td>3 &times; 1 vCPU &rarr; Small</td><td>$55 &times; 3 = $165</td><td>$165</td></tr>
+    <tr><td>Multi-AZ multiplier</td><td>1.05&times;: every regional box is redundant; none on DNS or Edge CDN</td><td>$7,474 &times; 0.05</td><td>$373.70</td></tr>
+    <tr><td>Network egress</td><td>average 91,000 RPS (assumed = budget case read + write); Edge CDN on the diagram</td><td>9.1 &times; $32 per 10K RPS</td><td>$291.20</td></tr>
+    <tr><td><b>Total</b></td><td colspan="2">components $7,574 + multiplier $373.70 + egress $291.20</td><td><b>$8,238.90</b> vs cap $8,500 ($261.10 under)</td></tr>
+  </table></div>
+  <p><b>What changed and why.</b> With the original 48 Kafka partitions, the queue costs &lceil;48 &divide; 8&rceil; = 6 units: $60 &times; 6 &times; 3 = $1,080, and the total is <b>$8,806</b>, $306 <b>over</b> the $8,500 cap (<code>MLE_OVER_BUDGET</code>). We cut the topic to <b>24 partitions</b>: &lceil;24 &divide; 8&rceil; = 3 = the broker count, so the queue drops to $540 and the total to <b>$8,239</b>, $261 under the cap. The peak write stream is only ~15 MB/s, so 24 partitions carry ~0.6 MB/s each, and the 4 fan-out workers still get 6 partitions apiece. Nothing on the read path changes, so the 95 ms p99 and 99.6% availability budgets in (e) still hold. Egress uses the $32 Edge CDN rate because a CDN is on the diagram; it serves media only, so if the grader charged the no-CDN rate ($55) the total would be $8,448, still under the cap. (An earlier version of this table used assumed 1-year committed cloud prices and came to $8,025 before egress.)</p>
+  <ul>
+    <li><b>Biggest lever: the Timeline Service</b> (16 Large nodes, $3,120, ~38% of the bill). Keep its per-request CPU tiny: no remote ranker, in-process caches, compact responses (IDs plus short bodies, compressed; media through the CDN).</li>
+    <li><b>Redis memory</b> is sized to the stated 64 GB working set: 16 GB nodes pay a $3/GB surcharge above 8 GB ($192 per copy of the cluster). Halving the timeline cap from 800 to 400 roughly halves timeline memory; 8 GB nodes would then save $384 &times; 1.05 &asymp; $403.</li>
+    <li><b>Do not run a managed per-request API gateway</b>: on a real cloud bill, priced per million requests, 85,000 RPS is about 220 billion requests a month, far beyond the cap. That is why the gateway is a self-hosted Envoy tier.</li>
+    <li><b>Dropped</b>: Heavy Ranker, Search Index, SQL DB and cross-region replicas (Multi-Region would multiply every box by 2.35).</li>
+    <li><b>Honest caveat</b>: real internet egress for 85,000 feed pages a second would cost far more than the $291 above. Arena prices egress per 10K average RPS, not per GB, so the table fits its gate, not a real cloud invoice.</li>
+  </ul>
+
+  <h3>(h) Ready-to-paste write-up</h3>
+  <div class="term">
+    <p class="does"><span class="tag">Paste into HLD Arena</span>A compact design description naming every FR.</p>
+    <div class="code"><pre><code>### Architecture
+Client -&gt; DNS (latency routing, health-checked failover) -&gt; Load Balancer (L7, 3 AZs)
+-&gt; API Gateway (6 self-hosted Envoy nodes: JWT auth, per-user rate limits, 95 ms
+request deadline, 10% retry budget, pooled connections, 503 + Retry-After shedding)
+-&gt; stateless Services:
+- Post Service (FR-1, 3 nodes): POST /posts with Idempotency-Key. Snowflake ID
+  (machine IDs leased from Lock / Consensus, etcd). Appends PostCreated to Queue /
+  Stream (Kafka, 24 partitions keyed by author_id, RF 3 across AZs, acks=all),
+  writes the body to Cache (post:{id}) and inserts into timeline:{author}, then 201.
+  Log-first: a consumer persists the post to NoSQL / KV (RF 3, quorum, one replica
+  per AZ; posts_by_author keyed on salted author_id, salt = post_id mod 4 for
+  celebrities).
+- Fan-out Workers (4 nodes): consume Kafka; for authors below the celebrity
+  threshold, pipeline ZADD into timeline:{follower} for active followers (cap 800,
+  trim every 10th insert). Celebrities write only celeb:{author}. ZADD is
+  idempotent; offsets are committed after each batch (at-least-once is safe).
+- Timeline Service (FR-2, 16 nodes): GET /timeline/{user_id}: ZRANGE the timeline
+  (newest 50 below the cursor) + followed celebrities' lists (in-process, 1 s),
+  merge, hydrate bodies (in-process -&gt; Redis -&gt; KV with a 25 ms deadline), drop
+  soft-deleted posts, light in-process ranking, return posts + next_cursor.
+Cache = Redis Cluster, 8 shards x (primary + replica in another AZ), 16 GB nodes,
+holding the 64 GB hot working set. Edge CDN serves media only.
+
+### Read-after-write (FR-3)
+The author's post is in post:{id} and timeline:{author} before the 201. Timelines
+are updated in place, never cached as rendered pages (private, no-store).
+In-process caches: celebrity lists 1 s; immutable bodies 10 s with Redis pub/sub
+invalidation, so no un-invalidated cache lives longer than 10 s (&lt; 15 s).
+Fan-out lag &lt; 5 s at baseline and &lt;= 10 s at the 235K peak; at 12 s the threshold
+drops automatically so more authors are pulled at read time.
+
+### Degradation under 8x storage tail latency (FR-4, Wave 3)
+Per-hop deadlines (KV 25 ms), a KV circuit breaker (opens at 20% timeouts over
+5 s, half-open after 5 s), a 10% retry budget with jittered exponential backoff,
+pooled and bulkheaded KV connections, serve from Redis and skip missing posts,
+log-first writes (Kafka + Redis), quorum replicas across AZs. No retry storms.
+
+### Hot keys (Wave 2)
+Hybrid push/pull: celebrities skip fan-out. Celebrity lists and hot bodies are
+cached in-process for 1 s (16 reads/s to Redis per hot key); very hot keys are
+copied to 8 shards; salted KV partitions spread celebrity storage.
+
+### Sizing (assumed per-node figures; one fleet for every wave)
+Baseline 85K r / 6K w: Timeline 33%, Post 33%, Workers 66%, Redis 47K ops/s per
+shard (31%). Peak 220K r / 15K w: Timeline 86%, Post 83%, Redis 91K ops/s per
+shard (61%); fan-out backlog &lt;= 10 s, drains in about 25 s. Sample 1 is &lt; 2%.
+
+### Latency, availability, cost
+Read p99 ~57 ms healthy, ~72 ms in Wave 3 (target 95 ms). Write p99 ~35 ms.
+Availability ~0.9999^4 x 0.9995 = 99.91% (target 99.6%).
+Cost (HLD Arena formula, Multi-AZ) $8,238.90/month (cap $8,500): DNS $25, Edge CDN
+$75, LB 3 x medium $240, API Gateway 6 x medium $690, Timeline 16 x large $3,120, Post 3 x
+medium $285, Fan-out 4 x medium $380, Redis 8 x small 16 GB + replicas $1,424, Kafka 3 x
+small, 24 partitions, RF 3 $540, KV medium x (1+2) $630, etcd 3 x small $165, Multi-AZ
+$373.70, egress 91K RPS x $32/10K (Edge CDN) $291.20.</code></pre><button class="copy" type="button">Copy</button></div>
+    <p class="result"><b>So:</b> every FR is named, every sample case and wave has a number, the fleet fits the cap, and every figure is either derived or labelled as assumed.</p>
+  </div>
+</section>
+
+
+<section class="chapter" id="news-feed--ch19" style="--hue:var(--c8)">
+  <div class="ch-head"><div class="ch-num">19</div><div class="ch-label">Interview</div><h2>Interview playbook</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>A minute-by-minute plan for 45 minutes</li><li>What to draw first</li><li>Twelve likely follow-ups with model answers</li></ul></div>
+  <p>The general framework is in <a href="#how-to-approach">How to approach a design question</a>. Here it is applied to feeds.</p>
+  <div class="tbl"><table>
+    <tr><th>Minutes</th><th>Do</th><th>Say</th></tr>
+    <tr><td>0&ndash;5</td><td>Clarify</td><td>Follower distribution? Ranked or chronological? Multi-region? Freshness target? Media in scope?</td></tr>
+    <tr><td>5&ndash;10</td><td>Estimate</td><td>100K posts/s, 5M reads/s, 50:1, 30M fan-out writes/s, 6 TB of timelines.</td></tr>
+    <tr><td>10&ndash;15</td><td>API + data model</td><td>POST with idempotency key; cursor pagination; posts by post_id, graph stored both ways, Redis sorted sets.</td></tr>
+    <tr><td>15&ndash;25</td><td>Draw the architecture</td><td>Write path to Kafka; fan-out workers; timeline cache; feed service; read path.</td></tr>
+    <tr><td>25&ndash;38</td><td>Deep dives</td><td>Push vs pull vs hybrid with the threshold maths; then ranking (two-phase) or hot keys, whichever the interviewer leans into.</td></tr>
+    <tr><td>38&ndash;45</td><td>Failures + trade-offs</td><td>Redis loss, ranker timeouts, fan-out lag; soft delete; dormant users; the write-amp vs read-latency trade-off.</td></tr>
+  </table></div>
+  <p><b>What to draw first:</b> two horizontal lanes. Top lane: client &rarr; post service &rarr; Kafka &rarr; fan-out &rarr; Redis timelines. Bottom lane: client &rarr; feed service &rarr; Redis &rarr; posts store. Then add the celebrity pull arrow. That picture already shows you understand the core.</p>
+
+  <h3>Likely follow-ups</h3>
+  <details class="q"><summary>Why not just pull for everyone? It is simpler.</summary><div><p>A reader who follows 10,000 accounts would cost 10,000 queries per open; at 5M opens/s that is tens of billions of queries a second. Pull works for celebrities only because millions of readers share the same few posts, so caching makes it cheap.</p></div></details>
+  <details class="q"><summary>Where exactly do you set the celebrity threshold?</summary><div><p>From the delivery-time target: with a per-account budget of 50K writes/s and a 60 s delivery goal, N = 50,000 &times; 60 = 3M followers. Make it configurable and lower it during overloads.</p></div></details>
+  <details class="q"><summary>A user follows 300 celebrities. Does your read path still work?</summary><div><p>Reading 300 celebrity lists per open is expensive. Options: cap the per-request celebrity merge (take the most-engaged-with 50), cache each celebrity list in-process for a second, or treat such users specially by materialising a &ldquo;celebrity digest&rdquo; timeline for them every few seconds.</p></div></details>
+  <details class="q"><summary>How do you guarantee I see my own post right after posting?</summary><div><p>Insert it into my own timeline synchronously before returning 201, merge a short &ldquo;my recent posts&rdquo; list on read, and use sticky routing to the region that took the write for a short window.</p></div></details>
+  <details class="q"><summary>A post is deleted. What happens to the 5 million timelines that hold it?</summary><div><p>Nothing. The post is soft-deleted in the store and filtered out at assembly time; the stale ID ages out of the 800-entry cap. Proactive purge would be a second fan-out storm.</p></div></details>
+  <details class="q"><summary>What happens when a fan-out worker crashes halfway through a post?</summary><div><p>The Kafka offset is committed only after the whole batch, so the event is redelivered. ZADD is idempotent, so the followers who already got it are unaffected and the rest get it now.</p></div></details>
+  <details class="q"><summary>How do you store timelines more cheaply at 10&times; scale?</summary><div><p>Tier them: hot users in Redis, warm users on an SSD-backed cache, cold users rebuilt on demand. Lower the cap. Store compact IDs (64-bit) not JSON.</p></div></details>
+  <details class="q"><summary>The ranker is slow today. What does the user see?</summary><div><p>A circuit breaker opens and the feed falls back to the chronological timeline from Redis; the candidate pool shrinks from 1,500 to 500 until latency recovers. The user sees a slightly less personalised feed, not an error.</p></div></details>
+  <details class="q"><summary>Why Kafka between the post service and fan-out?</summary><div><p>It decouples the author&rsquo;s latency from fan-out cost, absorbs spikes (Castle in the Sky was 25&times; steady state), lets many consumers (fan-out, search indexing, notifications, analytics) read the same event, and can be replayed to rebuild timelines after a cache loss.</p></div></details>
+  <details class="q"><summary>How would you make the feed real-time without the user pulling to refresh?</summary><div><p>Keep a WebSocket or SSE connection per online user; when fan-out inserts into an online user&rsquo;s timeline, also publish a small &ldquo;new posts available&rdquo; event to the connection server holding that user. Show a banner, and fetch on tap. (Connection servers are covered in <a href="#chat-system">the chat lesson</a>.)</p></div></details>
+  <details class="q"><summary>Why is the Redis score not the Snowflake ID itself?</summary><div><p>Redis scores are doubles, exact only up to 2<sup>53</sup>. A 64-bit ID can exceed that and two posts could collide. The 41-bit timestamp fits exactly; the post ID is the member.</p></div></details>
+  <details class="q"><summary>How do you know the new ranking model is better?</summary><div><p>Online A/B tests on engagement and long-term retention, with candidate-source attribution logged on every impression, plus an exploration slice so training data does not narrow to what the old model liked.</p></div></details>
+</section>
+
+
+<section class="chapter" id="news-feed--sources" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">A</div><div class="ch-label">Appendix</div><h2>Sources, part by part</h2></div>
+  <p>Every source used for this lesson, section by section, with where each part is covered here.</p>
+  <div class="vtools"><span>1 case study · 1 HLD Arena problem</span></div>
+  <div class="vids">
+
+  <details class="vdet" style="--hue:var(--c5)">
+    <summary><span class="vnum">1</span><span class="vtitle"><b>8.6 Design a Social Media Feed (Twitter / Instagram / LinkedIn)</b><small>HLD Handbook · case study · advanced · CC BY-SA 4.0</small></span></summary>
+    <div class="vbody">
+      <p>A complete case study of the home feed: the 50:1 read asymmetry, hybrid push/pull fan-out and the celebrity problem, two-phase ML ranking (Twitter&rsquo;s Home Mixer and Heavy Ranker), the Redis timeline cache, cold-user warm-up, engagement logging, Twitter&rsquo;s 2013&ndash;2023 history, and contrasts with TikTok, Bluesky, LinkedIn, Meta and Threads.</p>
+      <p class="vk">Key takeaways</p>
+      <ul><li>Optimise reads first; bound write amplification with a follower threshold</li><li>Cheap candidate generation (~1,500), then an expensive ranker; For You p99 is 3,000 ms</li><li>Soft delete + filter on read; skip dormant users; warm up cold users on return</li></ul>
+      <div class="tbl"><table><tr><th>Section</th><th>What it covers</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/social-media-feed/">TL;DR</a></td><td>50:1, hybrid fan-out, Fanout Service retired in 2023</td><td><a href="#news-feed--ch1">Ch 1</a>, <a href="#news-feed--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/social-media-feed/#learning-objectives">Learning objectives</a></td><td>Six skills the case study targets</td><td>&ldquo;In this chapter&rdquo; boxes throughout</td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/social-media-feed/#intuition">Intuition</a></td><td>Newspaper analogy; three pressures</td><td><a href="#news-feed--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/social-media-feed/#clarifying-questions">Clarifying questions</a></td><td>Six questions and assumptions</td><td><a href="#news-feed--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/social-media-feed/#functional-requirements">Functional / non-functional</a></td><td>Post, feeds, engagement, real-time; load, latency, availability, consistency, durability</td><td><a href="#news-feed--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/social-media-feed/#capacity-estimation">Capacity estimation</a></td><td>QPS, fan-out, cache, storage, ranking; key ratios</td><td><a href="#news-feed--ch4">Ch 4</a> (storage corrected)</td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/social-media-feed/#api-design">API design</a></td><td>Five endpoints, Snowflake cursors</td><td><a href="#news-feed--ch5">Ch 5</a>, <a href="#news-feed--ch6">Ch 6</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/social-media-feed/#data-model">Data model</a></td><td>posts, timeline sorted sets, follows + reverse index, ER diagram</td><td><a href="#news-feed--ch6">Ch 6</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/social-media-feed/#high-level-architecture">High-level architecture</a></td><td>Write path, For You and Following read paths</td><td><a href="#news-feed--ch7">Ch 7</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/social-media-feed/#deep-dive-1-fan-out-strategy-push-vs-pull-vs-hybrid">Deep dive 1: fan-out</a></td><td>Push, pull, hybrid, threshold</td><td><a href="#news-feed--ch8">Ch 8</a>, <a href="#news-feed--ch9">Ch 9</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/social-media-feed/#deep-dive-2-ml-ranking-pipeline">Deep dive 2: ranking</a></td><td>Four sources, Heavy Ranker, SLOs, two-tower</td><td><a href="#news-feed--ch10">Ch 10</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/social-media-feed/#deep-dive-3-read-path-timeline-cache-and-cold-user-warm-up">Deep dive 3: read path</a></td><td>ZREVRANGE, hydration, cold users, hot keys</td><td><a href="#news-feed--ch11">Ch 11</a>, <a href="#news-feed--ch12">Ch 12</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/social-media-feed/#deep-dive-4-engagement-logging-for-ranker-retraining">Deep dive 4: engagement logging</a></td><td>Source attribution, Kafka pipeline, Monolith, constrained exploration</td><td><a href="#news-feed--ch13">Ch 13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/social-media-feed/#real-world-example">Real-world example</a></td><td>Twitter 2013&ndash;2023, Castle in the Sky, Manhattan, TikTok, Bluesky</td><td><a href="#news-feed--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/social-media-feed/#trade-offs">Trade-offs</a></td><td>Six approaches; LinkedIn FollowFeed; Meta ranking</td><td><a href="#news-feed--ch16">Ch 16</a>, <a href="#news-feed--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/social-media-feed/#scaling-and-failure-modes">Scaling and failure modes</a></td><td>10&times;/100&times;/1,000&times;; Redis, ranker, fan-out lag</td><td><a href="#news-feed--ch15">Ch 15</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/social-media-feed/#common-pitfalls">Common pitfalls</a></td><td>Six warnings</td><td><a href="#news-feed--ch16">Ch 16</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/social-media-feed/#follow-up-questions">Follow-up questions</a></td><td>Seven questions</td><td><a href="#news-feed--ch17">Ch 17</a>, <a href="#news-feed--ch15">Ch 15</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/social-media-feed/#exercise">Exercise</a></td><td>Celebrity threshold calculation</td><td><a href="#news-feed--ch9">Ch 9</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/social-media-feed/#key-takeaways">Key takeaways</a></td><td>Six takeaways</td><td><a href="#news-feed--ch17">Ch 17</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/social-media-feed/#further-reading">Further reading</a></td><td>Krikorian talk, the-algorithm, TAO, Monolith, Threads, Snowflake</td><td><a href="#news-feed--refs">Appendix D</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/social-media-feed/#flashcards">Flashcards</a></td><td>Ten Q&amp;A cards</td><td><a href="#news-feed--quiz">Appendix C</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+
+  <details class="vdet" style="--hue:var(--c7)">
+    <summary><span class="vnum">2</span><span class="vtitle"><b>HLD-402 · Global Real-Time Social Timeline Feed</b><small>HLD Arena · Expert · Messaging &amp; Fan-out · practice problem</small></span></summary>
+    <div class="vbody">
+      <p>A practice problem graded by simulated load: a global timeline at 220K+ RPS with celebrity skew, read-after-write within 15 s, 8&times; storage brownouts, p99 &le; 95 ms and a $8,500/month budget. Solved in full in <a href="#news-feed--ch18">chapter 18</a> with our own design (HLD Arena&rsquo;s paid editorial was not used).</p>
+      <p class="vk">Spec items</p>
+      <div class="tbl"><table><tr><th>Item</th><th>Content</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/celebrity-social-feed">Summary</a></td><td>220K+ RPS, hot keys, read-after-write, brownouts</td><td><a href="#news-feed--ch18">Ch 18 (a)</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/celebrity-social-feed">Consistency model</a></td><td>Read-after-write; &gt;15 s stale windows fail</td><td><a href="#news-feed--ch18">Ch 18 (f)</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/celebrity-social-feed">Companies</a></td><td>Meta, LinkedIn</td><td><a href="#news-feed--ch18">Ch 18</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/celebrity-social-feed">FR-1 &hellip; FR-4</a></td><td>POST /posts, GET /timeline, read-after-write, graceful degradation</td><td><a href="#news-feed--ch18">Ch 18 (a), (f)</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/celebrity-social-feed">Sample 1</a></td><td>2,000 r / 400 w, uniform, healthy; p99 &le; 190 ms, &ge; 99.6%, valid topology</td><td><a href="#news-feed--ch18">Ch 18 (b), (d)</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/celebrity-social-feed">Sample 2</a></td><td>85,000 r / 6,000 w, normal skew; p99 &le; 95 ms, &ge; 99.6%</td><td><a href="#news-feed--ch18">Ch 18 (b), (d), (e)</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/celebrity-social-feed">Sample 3</a></td><td>Same load; budget gate &le; $8,500/month (ours $8,239 on Arena&rsquo;s formula, after cutting Kafka to 24 partitions)</td><td><a href="#news-feed--ch18">Ch 18 (g)</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/celebrity-social-feed">Scale specs</a></td><td>Baseline 85K/6K; peak 220K/15K; 64 GB working set; 8&times; storage gray latency in Wave 3</td><td><a href="#news-feed--ch18">Ch 18 (a), (d)</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/celebrity-social-feed">SLO and budget</a></td><td>p99 &le; 95 ms; availability &ge; 99.6%; $8,500/month</td><td><a href="#news-feed--ch18">Ch 18 (e), (g)</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/celebrity-social-feed">Waves</a></td><td>Baseline (0&ndash;20 s), breaking-event skew 235K RPS (20&ndash;40 s), storage gray degradation (40&ndash;60 s)</td><td><a href="#news-feed--ch18">Ch 18 (b), (f)</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/celebrity-social-feed">Hidden cases #4&ndash;#7</a></td><td>7 cases in total; contents not public; planned from the waves</td><td><a href="#news-feed--ch18">Ch 18 (b)</a> (inferred)</td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/celebrity-social-feed">Public hints</a></td><td>Partitioned stream for write spikes, salted user_id sharding; quorum replicas, breakers, backoff, pooling</td><td><a href="#news-feed--ch18">Ch 18 (c), (f)</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/celebrity-social-feed">Max points</a></td><td>2,000</td><td><a href="#news-feed--ch18">Ch 18</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/celebrity-social-feed">Related problems</a></td><td>HLD-310 E2EE messaging, HLD-320 stock ticker, HLD-317 CRDT canvas</td><td><a href="#chat-system">Chat lesson</a>, <a href="#stock-exchange">stock exchange</a>, <a href="#collaborative-editing">collaborative editing</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+  </div>
+</section>
+
+
+<section class="chapter" id="news-feed--words" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">B</div><div class="ch-label">Appendix</div><h2>Word list</h2></div>
+  <dl class="glossary">
+    <dt>Active user</dt><dd>Someone who logged in within the last 30 days; only they receive fan-out writes.</dd>
+    <dt>ANN index</dt><dd>Approximate nearest neighbour index (FAISS, ScaNN): finds the most similar vectors fast.</dd>
+    <dt>At-least-once</dt><dd>A message may be processed more than once, never zero times; safe when steps are idempotent.</dd>
+    <dt>Bulkhead</dt><dd>A separate pool of threads or connections so one slow dependency cannot exhaust everything.</dd>
+    <dt>Candidate generation</dt><dd>The cheap first phase of ranking that nominates ~1,500 posts.</dd>
+    <dt>Celebrity threshold</dt><dd>The follower count above which an author is pulled instead of pushed.</dd>
+    <dt>Circuit breaker</dt><dd>Stops calling a failing dependency for a while, then probes it before resuming.</dd>
+    <dt>Cold user</dt><dd>A returning user whose timeline cache is empty and must be rebuilt.</dd>
+    <dt>Cursor pagination</dt><dd>&ldquo;Give me items older than X&rdquo; instead of page numbers; no duplicates when new items arrive.</dd>
+    <dt>Dwell time</dt><dd>How long a user looks at a post; a ranking signal.</dd>
+    <dt>Earlybird</dt><dd>Twitter&rsquo;s real-time search index; supplies in-network candidates.</dd>
+    <dt>Embedding</dt><dd>A list of numbers that represents a user or item so similar things are close together.</dd>
+    <dt>Fan-out on write / push</dt><dd>Copy a post ID into every follower&rsquo;s timeline when it is written.</dd>
+    <dt>Fan-out on read / pull</dt><dd>Gather followed authors&rsquo; posts when a feed is read.</dd>
+    <dt>Filter on read</dt><dd>Dropping deleted or hidden posts when assembling a feed rather than deleting them everywhere.</dd>
+    <dt>Heavy Ranker</dt><dd>Twitter&rsquo;s ~48M-parameter neural network producing 10 engagement probabilities.</dd>
+    <dt>Home Mixer</dt><dd>Twitter&rsquo;s service that orchestrates the For You pipeline.</dd>
+    <dt>Hot key</dt><dd>One cache key receiving far more traffic than others (a viral post).</dd>
+    <dt>Hybrid fan-out</dt><dd>Push for most authors, pull for celebrities, merge at read time.</dd>
+    <dt>Hydration</dt><dd>Fetching full objects for a list of IDs.</dd>
+    <dt>Idempotency key</dt><dd>A client-made ID that lets the server recognise a retried request.</dd>
+    <dt>Manhattan</dt><dd>Twitter&rsquo;s eventually consistent KV store that replaced Cassandra in 2014.</dd>
+    <dt>Read amplification</dt><dd>One read causing many lookups.</dd>
+    <dt>Read-your-writes</dt><dd>A user always sees their own changes immediately.</dd>
+    <dt>Retry budget</dt><dd>A cap on retries as a share of traffic (for example 10%) to prevent retry storms.</dd>
+    <dt>Retry storm</dt><dd>Retries multiplying load on an already slow system until it collapses.</dd>
+    <dt>SimClusters</dt><dd>Twitter&rsquo;s 145,000 interest communities used for out-of-network retrieval.</dd>
+    <dt>Snowflake ID</dt><dd>64-bit ID: 41 bits time, 10 bits machine, 12 bits sequence.</dd>
+    <dt>Soft delete</dt><dd>Marking a row deleted instead of removing it.</dd>
+    <dt>Sorted set</dt><dd>Redis type keeping members ordered by a numeric score.</dd>
+    <dt>Sticky routing</dt><dd>Sending a user&rsquo;s requests to the same region or replica for a while.</dd>
+    <dt>Timeline</dt><dd>The cached list of post IDs for one user&rsquo;s feed.</dd>
+    <dt>Two-tower model</dt><dd>Separate user and item networks whose embeddings are compared for retrieval.</dd>
+    <dt>Write amplification</dt><dd>One write causing many writes.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="news-feed--quiz" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">C</div><div class="ch-label">Appendix</div><h2>Check yourself</h2></div>
+  <details class="q"><summary>What read:write ratio did Twitter report in 2013, and what does it imply?</summary><div><p>50:1 (300,000 timeline reads/s vs 6,000 tweets/s). Optimise the read path first; accept extra work at write time to make reads cheap.</p></div></details>
+  <details class="q"><summary>Why does pure fan-out on write fail at platform scale?</summary><div><p>A 100M-follower account creates 100M timeline writes per post, saturating the cache tier and delaying everyone else&rsquo;s posts in the same queue.</p></div></details>
+  <details class="q"><summary>Describe the hybrid strategy in one sentence.</summary><div><p>Push timeline entries for authors below a follower threshold (low millions), skip fan-out for celebrities, and pull and merge their posts at read time before ranking.</p></div></details>
+  <details class="q"><summary>A fan-out budget of 50K writes/s per account and a 60 s delivery target. What threshold follows?</summary><div><p>N = 50,000 &times; 60 = 3,000,000 followers.</p></div></details>
+  <details class="q"><summary>What is the p99 of Twitter&rsquo;s For You pipeline, and where does &ldquo;5 ms&rdquo; come from?</summary><div><p>3,000 ms (critical alert; warn at 2,800 ms). 5 ms is the p50 of the 2013 Timeline Service&rsquo;s single Redis read.</p></div></details>
+  <details class="q"><summary>How many candidates are scored per For You request, from which sources?</summary><div><p>About 1,500, from Earlybird (in-network, ~50%), UTEG/GraphJet, Tweet-Mixer (SimClusters) and the Follow-Recommendation Service; scored by a ~48M-parameter Heavy Ranker with 10 outputs.</p></div></details>
+  <details class="q"><summary>How are post deletes handled?</summary><div><p>Soft delete in the authoritative store; filter at feed assembly; never purge timeline entries proactively.</p></div></details>
+  <details class="q"><summary>What replaced Twitter&rsquo;s Fanout Service in 2023?</summary><div><p>Earlybird supplies in-network candidates at read time inside Home Mixer, removing the push path for the For You tab.</p></div></details>
+  <details class="q"><summary>Why is a Snowflake ID good for feeds, and why not use it as the Redis score?</summary><div><p>It is time-sortable without coordination, so cursors and range scans are trivial. Redis scores are doubles, exact only to 2<sup>53</sup>; use the 41-bit timestamp as score and the ID as member.</p></div></details>
+  <details class="q"><summary>How does TikTok&rsquo;s feed differ from Twitter&rsquo;s?</summary><div><p>Recommendation-first: the follow graph is a weak signal, candidates come from content embeddings, and Monolith trains online so the model adapts in minutes rather than weeks.</p></div></details>
+  <details class="q"><summary>Why skip dormant users, and what happens when they return?</summary><div><p>They rarely read soon, so skipping them saves 30&ndash;40% of fan-out. On return, a one-time pull of the last 7 days rebuilds the timeline (1&ndash;3 s, once).</p></div></details>
+  <details class="q"><summary>Compute the timeline cache for 200M active users at 800 entries &times; 30 B plus overhead.</summary><div><p>800 &times; 30 B = 24 KB, ~30 KB with overhead; 200M &times; 30 KB = 6 TB; 6 TB &divide; 32 GB &asymp; 188 Redis primaries.</p></div></details>
+  <details class="q"><summary>In HLD-402, how do you stop a retry storm when storage latency jumps 8&times;?</summary><div><p>Per-hop deadlines, a circuit breaker on KV, a 10% retry budget with jittered backoff, bulkheaded pools, 503 + Retry-After shedding, serve from Redis, and log-first writes.</p></div></details>
+  <details class="q"><summary>HLD-402&rsquo;s Wave 2 wants 600K fan-out inserts/s but workers deliver 400K. How much lag builds in 20 s, and is it allowed?</summary><div><p>Backlog grows 200K/s &times; 20 s = 4M inserts; at 400K/s that is 10 s of lag, inside the 15 s limit. It drains afterwards at 160K/s spare capacity in about 25 s.</p></div></details>
+  <details class="q"><summary>How does your HLD-402 design keep every cache inside the 15 s staleness limit?</summary><div><p>Timelines are updated in place (no rendered-page caches); the author&rsquo;s post is inserted synchronously; in-process caches live &le; 1 s (lists) or 10 s (immutable bodies, invalidated by pub/sub); fan-out lag is kept under 5 s with an automatic pull fallback.</p></div></details>
+</section>
+
+
+<section class="chapter" id="news-feed--refs" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">D</div><div class="ch-label">Appendix</div><h2>References</h2></div>
+  <ol class="refs">
+    <li><a href="https://hld.handbook.academy/curriculum/case-studies/social-media-feed/">8.6 Design a Social Media Feed (Twitter / Instagram / LinkedIn)</a><small>HLD Handbook · case study · CC BY-SA 4.0 · source of chapters 1&ndash;17</small></li>
+    <li><a href="https://www.hldarena.com/problems/celebrity-social-feed">HLD-402 · Global Real-Time Social Timeline Feed</a><small>HLD Arena · problem spec · chapter 18 (solution is our own)</small></li>
+    <li><a href="https://highscalability.com/the-architecture-twitter-uses-to-deal-with-150m-active-users/">The Architecture Twitter Uses to Deal with 150M Active Users</a><small>High Scalability · write-up of Raffi Krikorian&rsquo;s &ldquo;Timelines at Scale&rdquo; · 300K/6K QPS, 800-entry cap, 30-day window</small></li>
+    <li><a href="https://github.com/twitter/the-algorithm">twitter/the-algorithm</a><small>GitHub · Home Mixer, Earlybird, UTEG/GraphJet, tweet-mixer, FRS, Navi, SimClusters</small></li>
+    <li><a href="https://github.com/twitter/the-algorithm/blob/main/home-mixer/server/src/main/scala/com/twitter/home_mixer/product/for_you/ForYouProductPipelineConfig.scala">ForYouProductPipelineConfig.scala</a><small>GitHub · alert thresholds: p99 2,800 / 3,000 ms, success 99.9%, throughput 70K / 80K</small></li>
+    <li><a href="https://redis.io/docs/latest/develop/data-types/sorted-sets/">Redis sorted sets</a><small>Redis docs · ZADD O(log N), ranges, ranks</small></li>
+    <li><a href="https://docs.x.com/resources/fundamentals/x-ids">X IDs</a><small>X developer docs · Snowflake IDs are time-ordered; JavaScript&rsquo;s 53-bit limit; use string IDs</small></li>
+  </ol>
+</section>
+<p class="origin">Notes made from the HLD Handbook case study 8.6 (CC BY-SA 4.0; paraphrased, with corrections noted) and the HLD Arena problem HLD-402 spec, written for complete beginners. The HLD Arena solution is our own, not the official editorial. All credit for the original material goes to its authors. <a href="#topic-social">Back to Topic 2</a> ·</p>
+</main>
+</html>

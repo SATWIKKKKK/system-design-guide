@@ -1,0 +1,1448 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Design a food-delivery app (DoorDash/Swiggy)</title>
+<!-- Loaded into ../index.html. Adapted from https://coderraj07.github.io/system-design-notes/ondemand/food-delivery.html by coderraj07, CC BY-SA 4.0 -->
+<main>
+
+
+<section class="chapter" id="food-delivery--ch1" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">01</div><div class="ch-label">The problem</div><h2>What a food-delivery app does, and why it is hard</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The three sides of the marketplace: customer, merchant, courier</li><li>Why &ldquo;send the nearest courier&rdquo; breaks at dinner rush</li><li>The one idea that unlocks the design: wait a little, then decide for everyone</li><li>How this lesson builds on ride-hailing</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/food-delivery/#intuition">Read · HLD 8.21 Intuition</a></div>
+
+  <p>A <b>food-delivery app</b> lets a hungry <b>customer</b> order from a restaurant (the <b>merchant</b>), and sends a <b>courier</b> (DoorDash calls them <b>Dashers</b>) to carry the food. Each side has its own app: the customer app, the merchant tablet or point-of-sale (<b>POS</b>) system, and the courier app.</p>
+  <p>This is a <b>three-sided marketplace</b>. In <a href="#ride-hailing">ride-hailing</a> there were two sides (rider and driver). The third side changes a lot: the restaurant controls how long cooking takes, and the platform cannot see the kitchen. Every event must reach three apps, and every failure hurts three groups of people.</p>
+
+  <div class="story"><p>A pizza shop with one phone and one delivery driver is easy: the customer calls, the cook starts, the driver waits, the driver delivers. Now picture 50 restaurants, 20 drivers and 200 orders at once inside 5 km at 7:30 p.m. If you always send the nearest free driver the moment an order arrives, Driver A crosses town to Restaurant X while Driver B, finishing a drop-off 100 metres from Restaurant X, becomes free 30 seconds later. Meanwhile Restaurant Y has two orders ready at the same moment, and you sent two different drivers instead of one driver carrying both.</p></div>
+
+  <h3>The insight that unlocks the design</h3>
+  <p><b>Hold new orders in a buffer for 10 to 30 seconds, then solve one global assignment across all waiting orders and all available couriers together.</b> That is called <b>buffered batch dispatch</b>. DoorDash reports 15 to 30% efficiency gains from it in dense markets, at the cost of 10 to 30 seconds of extra assignment time.</p>
+
+  <h3>Why it is hard</h3>
+  <ol class="steps">
+    <li><b>The food has a freshness clock.</b> Send a courier too early and they stand around waiting; too late and the food goes cold.</li>
+    <li><b>The merchant controls prep time</b>, which the platform only sees indirectly. Prep time is the biggest source of ETA error.</li>
+    <li><b>Three blast radii.</b> Every order event fans out to three apps plus several back-end services. One slow shared service (payments, notifications) can hurt everyone at once.</li>
+    <li><b>Correctness matters.</b> Two couriers must never be sent to the same pickup, and a customer must never see &ldquo;Delivered&rdquo; flip back to &ldquo;Picked up&rdquo;.</li>
+    <li><b>Scale.</b> DoorDash handles more than 2 billion orders a year on 1,000+ microservices that serve 80 million+ requests per second at peak.</li>
+  </ol>
+  <div class="note key"><span class="k">The big trade-off</span><p>Buffered batch dispatch (wait 10 to 30 s, solve globally) versus greedy first-come-first-served (assign immediately). Greedy is right where orders are sparse; batching is right where 50 orders arrive in the same 30 seconds. Production systems run both and switch per area based on live density.</p></div>
+  <p>If you have not read it yet, the <a href="#ride-hailing">ride-hailing lesson</a> covers the two-sided baseline (location ingestion, H3, matching, surge) in more depth. This lesson adds the third side, the prep-time constraint and batching.</p>
+</section>
+
+
+<section class="chapter" id="food-delivery--ch2" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">02</div><div class="ch-label">Vocabulary</div><h2>Words you need first</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Each building block in one or two plain sentences, with a link to learn more</li></ul></div>
+  <dl class="glossary">
+    <dt>API gateway / service mesh</dt><dd>The gateway is the front door for app requests. A <b>service mesh</b> is a layer of small proxies (DoorDash uses Envoy) next to every service that handles retries, timeouts and routing between services in one consistent way. See <a href="#blocks-traffic">Building blocks 1</a>.</dd>
+    <dt>Load balancer</dt><dd>Spreads requests over many copies of a service and skips dead ones. See <a href="#blocks-traffic">Building blocks 1</a>.</dd>
+    <dt>Cache</dt><dd>A fast in-memory copy (Redis) of data read often, such as a menu or an order&rsquo;s status. See <a href="#blocks-traffic">Building blocks 1</a> and <a href="#distributed-cache">Design a distributed cache</a>.</dd>
+    <dt>Event bus / stream</dt><dd>A durable log of events (Kafka). The order service writes &ldquo;order placed&rdquo;; dispatch, ETA, fraud and the apps all read it. See <a href="#blocks-async">Building blocks 3</a> and <a href="#message-queue">Design a message queue</a>.</dd>
+    <dt>Partition key</dt><dd>The field that decides which partition (and so which machine) an item goes to. Using <code>order_id</code> keeps every event of one order in order. See <a href="#blocks-data">Building blocks 2</a>.</dd>
+    <dt>Replication and failover</dt><dd>Keeping copies on several machines and switching to a copy when the main one dies. See <a href="#blocks-data">Building blocks 2</a>.</dd>
+    <dt>Read-after-write consistency</dt><dd>After you change something, your next read shows the change, never the old value. See <a href="#blocks-data">Building blocks 2</a>.</dd>
+    <dt>State machine</dt><dd>A fixed list of states (placed, prepping, picked up, delivered&hellip;) and the allowed moves between them.</dd>
+    <dt>Compare-and-set (CAS)</dt><dd>&ldquo;Change this value only if it is still what I last saw.&rdquo; The basic tool for making sure only one courier wins a claim.</dd>
+    <dt>Idempotency</dt><dd>Repeating a request has no extra effect, so retries are safe. See <a href="#blocks-async">Building blocks 3</a>.</dd>
+    <dt>WebSocket / push</dt><dd>Ways for the server to send updates to an app without the app asking repeatedly. See <a href="#blocks-async">Building blocks 3</a>.</dd>
+    <dt>H3 cell</dt><dd>A numbered hexagon on the map, used to find nearby couriers quickly. Explained in the <a href="#ride-hailing">ride-hailing lesson</a> and <a href="#proximity-service">proximity service</a>.</dd>
+    <dt>MIP</dt><dd>Mixed-integer program: a maths optimisation where some answers must be whole numbers (assign courier 7 to order 12: yes or no). Solved by tools like Gurobi.</dd>
+    <dt>p99 latency</dt><dd>99% of requests are faster than this. See <a href="#numbers-and-estimation">Numbers and estimation</a>.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="food-delivery--ch3" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">03</div><div class="ch-label">Scope</div><h2>Requirements: what we build and what we skip</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Clarifying questions and our assumptions</li><li>Functional and non-functional requirements</li><li>What is out of scope</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/food-delivery/#requirements">Read · HLD 8.21 Requirements</a></div>
+
+  <div class="tbl"><table>
+    <tr><th>Question</th><th>Assumption</th><th>Why it matters</th></tr>
+    <tr><td>How many sides?</td><td>Three: customer orders, merchant prepares, courier delivers. Each has its own app or tablet.</td><td>Every event fans out to three parties.</td></tr>
+    <tr><td>Batched (stacked) deliveries?</td><td>Yes: one courier may carry two orders from the same or nearby restaurants.</td><td>Matching becomes many-orders-to-one-courier.</td></tr>
+    <tr><td>Dispatch latency budget?</td><td>10 to 30 s buffer window for batching; the solver itself p99 under 2 s.</td><td>Sets how often the dispatcher runs.</td></tr>
+    <tr><td>Restaurant POS integration?</td><td>Yes: about 75% of marketplace orders flow through a POS integration (Toast, Square, NCR).</td><td>Gives real &ldquo;food ready&rdquo; times for the prep model.</td></tr>
+    <tr><td>Consistency for order state?</td><td>Strong for state transitions (ordered per <code>order_id</code> in Kafka); eventual for courier GPS.</td><td>Status must never go backwards; dots on a map may lag.</td></tr>
+    <tr><td>Multi-region?</td><td>One dispatcher per region to keep state bounded; no cross-region dispatch.</td><td>Regions are independent shards.</td></tr>
+  </table></div>
+
+  <h3>Functional requirements</h3>
+  <ol>
+    <li>The customer places an order and sees a <b>composite ETA</b> (prep + travel) before checkout.</li>
+    <li>The dispatcher assigns a courier, possibly stacked with another order, within the buffer window.</li>
+    <li>The merchant receives the order on tablet or POS and marks &ldquo;food ready&rdquo; when cooking is done.</li>
+    <li>The courier gets navigation, picks up and delivers, with a photo for contactless drop-off.</li>
+    <li>All three parties see real-time state changes: placed, prepping, picked up, en route, delivered.</li>
+  </ol>
+  <p>The Arena problems add concrete contracts: update and read an order&rsquo;s state with read-after-write and no stale regressions (HLD-207), and atomically claim an order for exactly one courier, release claims, and stay correct during a database failover (HLD-324). See <a href="#food-delivery--ch16">chapter 16</a> and <a href="#food-delivery--ch17">chapter 17</a>.</p>
+
+  <h3>Non-functional requirements</h3>
+  <div class="tbl"><table>
+    <tr><th>Quality</th><th>Target</th><th>Plain meaning</th></tr>
+    <tr><td>Load</td><td>2B+ orders/year; peak ~20K orders/minute at dinner; 80M+ requests/s system-wide</td><td>Order writes are modest; internal traffic is huge.</td></tr>
+    <tr><td>Latency</td><td>Composite ETA p99 &lt; 200 ms; dispatch solver p99 &lt; 2 s per window</td><td>The checkout page must not wait on ML.</td></tr>
+    <tr><td>Availability</td><td>99.9% for the order path; fall back to greedy dispatch rather than refuse</td><td>About 43 minutes of downtime a month (0.1% &times; 43,200 min).</td></tr>
+    <tr><td>Consistency</td><td>Per-order event ordering via Kafka partition key; eventual for courier GPS</td><td>Events of one order are never reordered.</td></tr>
+    <tr><td>Durability</td><td>Orders survive the loss of any single availability zone</td><td>Replicate across zones before acknowledging.</td></tr>
+  </table></div>
+
+  <h3>Out of scope</h3>
+  <ul>
+    <li>Restaurant search and menus beyond a mention (Elasticsearch + Redis); see <a href="#search-autocomplete">search autocomplete</a> for typeahead.</li>
+    <li>Payment processing internals: see <a href="#payment-system">Design a payment system</a>.</li>
+    <li>Turn-by-turn routing: see <a href="#google-maps">Design Google Maps</a>.</li>
+    <li>Training the ML models (we call them as services).</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="food-delivery--ch4" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">04</div><div class="ch-label">Numbers</div><h2>Back-of-the-envelope estimates</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Orders per second, average and peak (and a source figure we check)</li><li>Courier GPS traffic</li><li>Event fan-out: the 8&times; write amplification</li><li>Storage</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/food-delivery/#capacity-estimation">Read · HLD 8.21 Capacity Estimation</a><a class="watch" href="#numbers-and-estimation">Foundations · estimation</a></div>
+
+  <h3>Orders</h3>
+  <ul>
+    <li>Orders per year: 2 billion+ (DoorDash 2024).</li>
+    <li>Per day: 2,000,000,000 &divide; 365 &asymp; <b>5.5 million</b>. Per minute on average: 5,500,000 &divide; 1,440 &asymp; 3,800. Per second: 5,500,000 &divide; 86,400 &asymp; <b>64 orders/s</b>.</li>
+    <li>Peak: the handbook uses <b>~20,000 orders/minute</b> at dinner rush, which is 20,000 &divide; 60 &asymp; <b>333 orders/s</b>. It labels this &ldquo;3.6&times; average&rdquo;; our check says 20,000 &divide; 3,800 &asymp; 5.2&times; (3.6&times; would be about 13,700/minute). Use 20K/minute as the planning peak; it is the safer, larger number.</li>
+  </ul>
+
+  <h3>Courier GPS</h3>
+  <ul>
+    <li>Active couriers: about 500,000; each sends a location every 2 seconds.</li>
+    <li>500,000 &divide; 2 = <b>250,000 updates/s</b>. At ~100 bytes each: 25 MB/s. That is one fifth of the ride-hailing firehose, handled the same way (stream + in-memory index).</li>
+  </ul>
+
+  <h3>Events and amplification</h3>
+  <p>The handbook counts <b>8&times; write amplification</b>: each order state transition fans out to 3 apps + 5 back-end services (dispatch, ETA, payments, fraud, notifications). Worked:</p>
+  <ul>
+    <li>An order has about 6 transitions (placed, accepted, prepping, ready, picked up, delivered).</li>
+    <li>Peak: 333 orders/s &times; 6 transitions &asymp; 2,000 transitions/s; &times; 8 deliveries &asymp; <b>16,000 event deliveries/s</b> from order state alone.</li>
+    <li>System-wide traffic is far larger: DoorDash cites <b>80M+ requests/s</b> at peak across all services (menus, search, ETAs, GPS, internal calls).</li>
+    <li>ETA predictions: about <b>100,000/s</b> (every order plus periodic refreshes, and every store card shown while browsing).</li>
+  </ul>
+
+  <h3>Storage</h3>
+  <div class="tbl"><table>
+    <tr><th>Item</th><th>Value</th><th>Working</th></tr>
+    <tr><td>Order record</td><td>~1.5 KB</td><td>Cart items + addresses + metadata</td></tr>
+    <tr><td>Per day</td><td>~8.2 GB</td><td>5.5M &times; 1.5 KB = 8.25 GB</td></tr>
+    <tr><td>5 years</td><td>~15 TB</td><td>8.2 GB &times; 365 &times; 5 &asymp; 15,000 GB (about 45 TB with 3 replicas)</td></tr>
+  </table></div>
+
+  <h3>Key ratios</h3>
+  <ul>
+    <li>~75% of orders come through a POS integration and so give ground-truth &ldquo;food ready&rdquo; times.</li>
+    <li>~30% of deliveries in dense markets are <b>stacked</b> (two orders on one courier trip).</li>
+  </ul>
+  <div class="note tip"><span class="k">What the numbers tell us</span><p>Order writes are tiny (hundreds per second) but each one fans out widely and must be correct, so a strongly consistent store plus an event bus. GPS is a medium firehose, so a stream into memory. ML calls are frequent, so cache features and keep models off the checkout critical path where possible.</p></div>
+</section>
+
+
+<section class="chapter" id="food-delivery--ch5" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">05</div><div class="ch-label">Contract</div><h2>API design</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The five calls the three apps make</li><li>Why the merchant&rsquo;s &ldquo;ready&rdquo; is a webhook and &ldquo;delivered&rdquo; carries an idempotency key</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/food-delivery/#api-design">Read · HLD 8.21 API Design</a></div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Customer</span>Place an order. The response already carries an ETA computed before checkout.</p>
+    <div class="code"><pre><code>POST /v1/orders
+{ "customer_id": "uuid", "restaurant_id": "uuid",
+  "items": [{"sku": "margherita", "qty": 2}],
+  "address": {"lat": 37.7749, "lng": -122.4194, "note": "ring 3B"} }
+
+201 Created
+{ "order_id": "uuid", "eta_minutes": 32, "status": "placed" }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>eta_minutes</dt><dd>the composite ETA from <a href="#food-delivery--ch9">chapter 9</a>. It should match what the customer saw on the store card (the multitask-learning point).</dd>
+      <dt>status: placed</dt><dd>the first state of the order state machine.</dd>
+    </dl>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Customer</span>Read the order: status, courier and the refreshed ETA.</p>
+    <div class="code"><pre><code>GET /v1/orders/{order_id}
+
+200 OK
+{ "status": "en_route", "courier": {"first_name": "Sam", "lat": 37.776, "lng": -122.418},
+  "eta_updated": 28 }</code></pre><button class="copy" type="button">Copy</button></div>
+    <p class="result"><b>Note:</b> apps either poll this or subscribe over a WebSocket. Polling every few seconds by millions of hungry customers is exactly the load in HLD-207.</p>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Merchant</span>&ldquo;Food is ready&rdquo;, usually sent by the restaurant&rsquo;s POS system as a webhook.</p>
+    <div class="code"><pre><code>POST /v1/orders/{order_id}/ready
+204 No Content</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>webhook</dt><dd>the POS calls our URL when the cook taps &ldquo;ready&rdquo;. These timestamps are the ground truth the prep-time model learns from.</dd>
+    </dl>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Courier</span>Report position, every 2 seconds.</p>
+    <div class="code"><pre><code>POST /v1/couriers/{id}/location
+{ "lat": 37.7749, "lng": -122.4194, "heading": 180, "speed_mps": 5.2 }
+204 No Content</code></pre><button class="copy" type="button">Copy</button></div>
+    <p class="result"><b>Rate limit:</b> 1 update per 2 seconds per courier; extra pings are dropped server-side.</p>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Courier</span>Mark delivered, with a photo for contactless drop-off. Retries must not double-pay or double-notify.</p>
+    <div class="code"><pre><code>POST /v1/orders/{order_id}/delivered
+Idempotency-Key: 3b9f...
+{ "photo_url": "s3://bucket/proof/abc.jpg", "signature": null }
+
+200 OK
+{ "status": "delivered", "tip_eligible": true }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>Idempotency-Key</dt><dd>if the courier&rsquo;s phone resends after a timeout, the server returns the saved first response.</dd>
+      <dt>photo_url</dt><dd>uploaded first to object storage; the API only stores the link.</dd>
+    </dl>
+  </div>
+  <p><b>Pagination:</b> order history uses a cursor: <code>?before=&lt;order_id&gt;&amp;limit=50</code>.</p>
+</section>
+
+
+<section class="chapter" id="food-delivery--ch6" style="--hue:var(--c6)">
+  <div class="ch-head"><div class="ch-num">06</div><div class="ch-label">Storage</div><h2>Data model</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Orders, courier locations and restaurants, and where each lives</li><li>Why order_id is the partition key</li><li>A version column that keeps state from going backwards</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/food-delivery/#data-model">Read · HLD 8.21 Data Model</a></div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Schema</span>The handbook&rsquo;s three tables: orders (Cassandra, by order_id), courier locations (in-memory geo index backed by Kafka), restaurants (Elasticsearch for search, Redis for hot menus).</p>
+    <div class="code"><pre><code>-- Order store (Cassandra, partitioned by order_id)
+table orders (
+  order_id      uuid PRIMARY KEY,
+  customer_id   uuid,
+  restaurant_id uuid,
+  courier_id    uuid,
+  status        enum(placed, accepted, prepping, ready,
+                     picked_up, en_route, delivered, cancelled),
+  items         json,
+  pickup_cell   bigint,     -- H3 res 9
+  dropoff_cell  bigint,     -- H3 res 9
+  eta_seconds   int,
+  created_at    timestamp,
+  delivered_at  timestamp
+)
+
+-- Courier location (in-memory geo index, backed by Kafka)
+table courier_locations (
+  courier_id uuid, cell_id bigint,  -- H3 res 9
+  lat double, lng double, heading smallint, speed_mps float,
+  updated_at timestamp,
+  partition_key: cell_id
+)
+
+-- Restaurant catalog (Elasticsearch for search + Redis for hot menus)
+table restaurants (
+  restaurant_id  uuid PRIMARY KEY,
+  name           text,
+  cuisine_tags   list&lt;text&gt;,
+  h3_cell        bigint,
+  avg_prep_min   float,
+  pos_integrated boolean
+)</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>order_id as key</dt><dd>every read and write names one order, so hashing the id spreads load evenly, and Kafka keyed by the same id keeps each order&rsquo;s events in order.</dd>
+      <dt>pickup_cell / dropoff_cell</dt><dd>precomputed H3 cells, so the dispatcher can find nearby couriers and batchable orders without geometry maths.</dd>
+      <dt>avg_prep_min, pos_integrated</dt><dd>inputs to the prep-time model; POS-integrated merchants give exact &ldquo;ready&rdquo; times.</dd>
+    </dl>
+  </div>
+
+  <h3>One column we add: version</h3>
+  <p>The handbook&rsquo;s table has a <code>status</code> column. For the Arena problems we add two more: <code>version int</code> (increments on every transition) and <code>claim_version</code> (increments on every courier claim or release). They make two promises cheap to keep: <b>state never goes backwards</b> (a write with an older version is ignored) and <b>only one courier wins</b> (a claim succeeds only if the version it saw is still current).</p>
+
+  <h3>Which database?</h3>
+  <div class="compare">
+    <div><h4>Handbook: Cassandra</h4><p>Huge write volume, simple key lookups, multi-zone replication, and lightweight transactions (Paxos-based compare-and-set) if needed. Good for the full order history at DoorDash scale.</p></div>
+    <div><h4>Arena designs: SQL</h4><p>HLD-207 needs read-after-write and HLD-324 needs strict compare-and-set during failover. A relational database with a synchronous standby (or a consensus-replicated SQL database) gives those guarantees in the plainest way. At a few thousand writes per second it is easily big enough; shard by <code>order_id</code> later.</p></div>
+  </div>
+  <p>Background on picking stores: <a href="#blocks-data">Building blocks 2</a>.</p>
+</section>
+
+
+<section class="chapter" id="food-delivery--ch7" style="--hue:var(--c7)">
+  <div class="ch-head"><div class="ch-num">07</div><div class="ch-label">Big picture</div><h2>High-level architecture and the life of an order</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Every box and its job</li><li>Write path (placing an order), read path (watching it), async path (dispatching it)</li><li>A sequence diagram of one order end to end</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/food-delivery/#high-level-architecture">Read · HLD 8.21 High-Level Architecture</a></div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 410" role="img" aria-label="Customer app, courier app and merchant POS call an Envoy-based API gateway; order service and location service publish to Kafka; dispatcher, ETA and fraud consume Kafka; dispatcher uses the H3 index and feature store and sends assignments to couriers; order service writes Cassandra and calls payments">
+      <defs><marker id="fd-a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="65" y="22" text-anchor="middle" class="d-th">CLIENTS</text>
+      <rect x="10" y="40" width="110" height="50" rx="10" class="d-box"/><text x="65" y="62" text-anchor="middle" class="d-tb">Customer app</text><text x="65" y="80" text-anchor="middle" class="d-ts">HTTPS</text>
+      <rect x="10" y="160" width="110" height="50" rx="10" class="d-box"/><text x="65" y="182" text-anchor="middle" class="d-tb">Courier app</text><text x="65" y="200" text-anchor="middle" class="d-ts">gRPC GPS / 2 s</text>
+      <rect x="10" y="280" width="110" height="50" rx="10" class="d-box"/><text x="65" y="302" text-anchor="middle" class="d-tb">Merchant POS</text><text x="65" y="320" text-anchor="middle" class="d-ts">webhook</text>
+      <rect x="150" y="140" width="100" height="90" rx="12" class="d-soft"/><text x="200" y="174" text-anchor="middle" class="d-tb">API</text><text x="200" y="192" text-anchor="middle" class="d-tb">gateway</text><text x="200" y="212" text-anchor="middle" class="d-ts">Envoy mesh</text>
+      <line x1="120" y1="70" x2="168" y2="138" class="d-line" marker-end="url(#fd-a1)"/><line x1="120" y1="185" x2="148" y2="185" class="d-line" marker-end="url(#fd-a1)"/><line x1="120" y1="300" x2="168" y2="232" class="d-line" marker-end="url(#fd-a1)"/>
+      <text x="340" y="22" text-anchor="middle" class="d-th">SERVICES</text>
+      <rect x="285" y="60" width="110" height="50" rx="10" class="d-soft"/><text x="340" y="90" text-anchor="middle" class="d-tb">Order service</text>
+      <rect x="285" y="240" width="110" height="50" rx="10" class="d-soft"/><text x="340" y="270" text-anchor="middle" class="d-tb">Location svc</text>
+      <line x1="250" y1="160" x2="290" y2="112" class="d-line" marker-end="url(#fd-a1)"/><line x1="250" y1="210" x2="290" y2="240" class="d-line" marker-end="url(#fd-a1)"/>
+      <rect x="430" y="150" width="90" height="70" rx="12" class="d-fill"/><text x="475" y="180" text-anchor="middle" class="d-tw">Kafka</text><text x="475" y="200" text-anchor="middle" class="d-tw">event bus</text>
+      <line x1="395" y1="95" x2="440" y2="148" class="d-line" marker-end="url(#fd-a1)"/><line x1="395" y1="262" x2="440" y2="222" class="d-line" marker-end="url(#fd-a1)"/>
+      <rect x="560" y="40" width="130" height="50" rx="10" class="d-soft"/><text x="625" y="62" text-anchor="middle" class="d-tb">DeepRed</text><text x="625" y="80" text-anchor="middle" class="d-ts">dispatcher</text>
+      <rect x="560" y="160" width="130" height="50" rx="10" class="d-box"/><text x="625" y="190" text-anchor="middle" class="d-tb">ETA service</text>
+      <rect x="560" y="230" width="130" height="50" rx="10" class="d-box"/><text x="625" y="260" text-anchor="middle" class="d-tb">Fraud rules</text>
+      <line x1="520" y1="165" x2="565" y2="92" class="d-line" marker-end="url(#fd-a1)"/><line x1="520" y1="185" x2="558" y2="185" class="d-line" marker-end="url(#fd-a1)"/><line x1="520" y1="205" x2="562" y2="245" class="d-line" marker-end="url(#fd-a1)"/>
+      <rect x="560" y="110" width="60" height="34" rx="8" class="d-box"/><text x="590" y="132" text-anchor="middle" class="d-tm">H3</text>
+      <rect x="630" y="110" width="60" height="34" rx="8" class="d-box"/><text x="660" y="132" text-anchor="middle" class="d-tm">features</text>
+      <line x1="610" y1="90" x2="595" y2="108" class="d-line" marker-end="url(#fd-a1)"/><line x1="640" y1="90" x2="655" y2="108" class="d-line" marker-end="url(#fd-a1)"/>
+      <line x1="660" y1="160" x2="660" y2="146" class="d-line" marker-end="url(#fd-a1)"/>
+      <rect x="285" y="340" width="110" height="50" rx="10" class="d-box"/><text x="340" y="370" text-anchor="middle" class="d-tb">Cassandra</text>
+      <rect x="430" y="340" width="110" height="50" rx="10" class="d-box"/><text x="485" y="370" text-anchor="middle" class="d-tb">Payments</text>
+      <path d="M300 110 C230 200, 250 300, 320 338" class="d-line" marker-end="url(#fd-a1)"/>
+      <path d="M380 110 C420 220, 450 300, 470 338" class="d-line" marker-end="url(#fd-a1)"/>
+      <path d="M625 40 L625 32 L136 32 L136 172 L124 172" class="d-hue d-dash" marker-end="url(#fd-a1)"/><text x="440" y="50" text-anchor="middle" class="d-th">offer pushed to courier</text>
+    </svg>
+    <figcaption>Redrawn from the handbook. Every order event fans out from Kafka to dispatch, ETA and fraud (and to the three apps), which is why one slow shared service can cascade to all three sides.</figcaption>
+  </figure>
+
+  <h3>Write path: placing an order</h3>
+  <ol class="steps">
+    <li>The customer app calls <code>POST /v1/orders</code> through the API gateway.</li>
+    <li>The order service saves the order to Cassandra and calls payments to authorise the card.</li>
+    <li>It publishes <code>order.placed</code> to Kafka, partitioned by <code>order_id</code>, and returns the pre-computed ETA.</li>
+    <li>The dispatcher consumes the event and puts the order into the buffer for the next matching window.</li>
+  </ol>
+  <h3>Read path: watching the order</h3>
+  <ol class="steps">
+    <li>The courier app receives offers by push notification.</li>
+    <li>The customer app polls <code>GET /v1/orders/{id}</code> or subscribes over a WebSocket for state changes.</li>
+    <li>The merchant tablet gets the order through its POS integration or a Kafka consumer.</li>
+  </ol>
+  <h3>Async path: dispatch</h3>
+  <ol class="steps">
+    <li>Every 10 to 30 seconds the dispatcher runs a matching window.</li>
+    <li>It queries the H3 index for nearby couriers, scores candidates with the ETA service and ML models, and solves the assignment.</li>
+    <li>It pushes offers to the chosen couriers. On acceptance, the order moves on and every party is notified.</li>
+  </ol>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 430" role="img" aria-label="Sequence: customer places order, order service publishes to Kafka, dispatcher buffers and offers to courier, merchant marks ready, courier picks up and delivers, each state change notifies the customer">
+      <defs><marker id="fd-a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="10" width="95" height="34" rx="8" class="d-box"/><text x="57" y="32" text-anchor="middle" class="d-tb">Customer</text>
+      <rect x="125" y="10" width="95" height="34" rx="8" class="d-box"/><text x="172" y="32" text-anchor="middle" class="d-tb">Order svc</text>
+      <rect x="240" y="10" width="95" height="34" rx="8" class="d-box"/><text x="287" y="32" text-anchor="middle" class="d-tb">Kafka</text>
+      <rect x="355" y="10" width="95" height="34" rx="8" class="d-box"/><text x="402" y="32" text-anchor="middle" class="d-tb">Dispatcher</text>
+      <rect x="470" y="10" width="95" height="34" rx="8" class="d-box"/><text x="517" y="32" text-anchor="middle" class="d-tb">Merchant</text>
+      <rect x="590" y="10" width="100" height="34" rx="8" class="d-box"/><text x="640" y="32" text-anchor="middle" class="d-tb">Courier</text>
+      <line x1="57" y1="44" x2="57" y2="420" class="d-line d-dash"/><line x1="172" y1="44" x2="172" y2="420" class="d-line d-dash"/><line x1="287" y1="44" x2="287" y2="420" class="d-line d-dash"/><line x1="402" y1="44" x2="402" y2="420" class="d-line d-dash"/><line x1="517" y1="44" x2="517" y2="420" class="d-line d-dash"/><line x1="640" y1="44" x2="640" y2="420" class="d-line d-dash"/>
+      <line x1="57" y1="70" x2="168" y2="70" class="d-hue" marker-end="url(#fd-a2)"/><text x="112" y="64" text-anchor="middle" class="d-ts">POST /orders</text>
+      <line x1="172" y1="96" x2="283" y2="96" class="d-hue" marker-end="url(#fd-a2)"/><text x="228" y="90" text-anchor="middle" class="d-ts">order.placed</text>
+      <line x1="172" y1="118" x2="61" y2="118" class="d-line" marker-end="url(#fd-a2)"/><text x="112" y="112" text-anchor="middle" class="d-ts">201 + ETA</text>
+      <line x1="287" y1="140" x2="513" y2="140" class="d-line" marker-end="url(#fd-a2)"/><text x="460" y="134" text-anchor="middle" class="d-ts">order to tablet / POS</text>
+      <line x1="287" y1="162" x2="398" y2="162" class="d-line" marker-end="url(#fd-a2)"/><text x="345" y="156" text-anchor="middle" class="d-ts">consume</text>
+      <rect x="352" y="172" width="100" height="40" rx="8" class="d-soft"/><text x="402" y="188" text-anchor="middle" class="d-ts">buffer 10–30 s,</text><text x="402" y="204" text-anchor="middle" class="d-ts">solve MIP</text>
+      <line x1="402" y1="232" x2="636" y2="232" class="d-hue" marker-end="url(#fd-a2)"/><text x="520" y="226" text-anchor="middle" class="d-ts">offer (push)</text>
+      <line x1="640" y1="256" x2="406" y2="256" class="d-line" marker-end="url(#fd-a2)"/><text x="520" y="250" text-anchor="middle" class="d-ts">accept (claim)</text>
+      <line x1="517" y1="290" x2="176" y2="290" class="d-line" marker-end="url(#fd-a2)"/><text x="345" y="284" text-anchor="middle" class="d-ts">ready (webhook)</text>
+      <line x1="640" y1="320" x2="176" y2="320" class="d-line" marker-end="url(#fd-a2)"/><text x="400" y="314" text-anchor="middle" class="d-ts">picked up</text>
+      <line x1="640" y1="350" x2="176" y2="350" class="d-line" marker-end="url(#fd-a2)"/><text x="400" y="344" text-anchor="middle" class="d-ts">delivered + photo (idempotent)</text>
+      <line x1="172" y1="384" x2="61" y2="384" class="d-line d-dash" marker-end="url(#fd-a2)"/><text x="112" y="378" text-anchor="middle" class="d-ts">push each state</text>
+      <text x="350" y="412" text-anchor="middle" class="d-ts">every transition is also published to Kafka and fanned out to all three apps</text>
+    </svg>
+    <figcaption>One order&rsquo;s life. The only intentional delay is the dispatch buffer; every state change becomes an event that reaches all three parties.</figcaption>
+  </figure>
+</section>
+
+
+<section class="chapter" id="food-delivery--ch8" style="--hue:var(--c8)">
+  <div class="ch-head"><div class="ch-num">08</div><div class="ch-label">Deep dive 1</div><h2>Dispatch: buffered batch matching (DeepRed)</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>DoorDash&rsquo;s three-layer dispatcher: candidates, ML scoring, optimisation</li><li>The four actions each window: assign, stack, delay, reassign</li><li>Stacking and reassignment trade-offs, including the legal side</li><li>The handbook&rsquo;s stacked-order exercise, solved</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/food-delivery/#dispatch-algorithm-buffered-batch-matching-deepred">Read · HLD 8.21 Dispatch</a><a class="watch" href="https://doordash.engineering/2021/08/17/using-ml-and-optimization-to-solve-doordashs-dispatch-problem/">DoorDash: dispatch with ML and optimisation</a></div>
+
+  <p>The dispatcher is not &ldquo;find the nearest courier&rdquo;. Uber Eats states the core tension well: dispatch too early and the courier waits while food is prepared; dispatch too late and the food goes cold. DoorDash&rsquo;s dispatcher, <b>DeepRed</b>, has three layers.</p>
+
+  <ol class="steps">
+    <li><b>Candidate generation.</b> For each new order, find couriers in a k-ring of 7 cells at H3 resolution 9 around the restaurant (the handbook calls this ~1 to 1.5 km; the area maths in the <a href="#ride-hailing">ride-hailing lesson</a> suggests k = 7 reaches nearer 2 km). Also find other open orders at the same or nearby restaurants that could share a courier.</li>
+    <li><b>ML scoring.</b> For each (order, courier) pair, run four models: prep-time prediction, travel time (including parking), the courier&rsquo;s probability of accepting, and a variance estimator. The score trades delivery speed against courier efficiency and explicitly penalises high-variance stacked routes.</li>
+    <li><b>Optimisation.</b> Put all candidate pairs from the buffer window into a <b>mixed-integer program</b> (solved with Gurobi) that maximises total marketplace utility. The solver may choose a single offer, a stacked offer, or <b>strategic delay</b> (wait because a better courier is about to free up).</li>
+  </ol>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 360" role="img" aria-label="Decision flow: a new order compares the best current offer against the expected next window; if the next window wins, delay; otherwise check if it can be batched with a nearby open order, then stack or assign single. Separately, an in-flight slow courier is reassigned only if a closer idle courier exists and the delay exceeds a threshold">
+      <defs><marker id="fd-a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="30" width="130" height="44" rx="10" class="d-box"/><text x="85" y="57" text-anchor="middle" class="d-tb">New order</text>
+      <polygon points="270,20 370,52 270,84 170,52" class="d-soft"/><text x="270" y="48" text-anchor="middle" class="d-ts">best offer now vs</text><text x="270" y="64" text-anchor="middle" class="d-ts">next window?</text>
+      <line x1="150" y1="52" x2="168" y2="52" class="d-line" marker-end="url(#fd-a3)"/>
+      <rect x="430" y="30" width="140" height="44" rx="10" class="d-box"/><text x="500" y="50" text-anchor="middle" class="d-tb">Delay dispatch</text><text x="500" y="66" text-anchor="middle" class="d-ts">10–30 s</text>
+      <line x1="370" y1="52" x2="428" y2="52" class="d-line" marker-end="url(#fd-a3)"/><text x="399" y="44" text-anchor="middle" class="d-ts">next</text>
+      <polygon points="270,110 370,142 270,174 170,142" class="d-soft"/><text x="270" y="138" text-anchor="middle" class="d-ts">batchable with a</text><text x="270" y="154" text-anchor="middle" class="d-ts">nearby open order?</text>
+      <line x1="270" y1="84" x2="270" y2="108" class="d-line" marker-end="url(#fd-a3)"/><text x="278" y="100" class="d-ts">now</text>
+      <rect x="430" y="100" width="140" height="44" rx="10" class="d-fill"/><text x="500" y="120" text-anchor="middle" class="d-tw">Stack offer</text><text x="500" y="136" text-anchor="middle" class="d-tw">2 pickups</text>
+      <line x1="370" y1="135" x2="428" y2="125" class="d-line" marker-end="url(#fd-a3)"/><text x="399" y="122" text-anchor="middle" class="d-ts">yes</text>
+      <rect x="430" y="160" width="140" height="44" rx="10" class="d-box"/><text x="500" y="187" text-anchor="middle" class="d-tb">Single offer</text>
+      <line x1="370" y1="150" x2="428" y2="176" class="d-line" marker-end="url(#fd-a3)"/><text x="399" y="176" text-anchor="middle" class="d-ts">no</text>
+      <rect x="20" y="250" width="130" height="50" rx="10" class="d-box"/><text x="85" y="272" text-anchor="middle" class="d-tb">In-flight</text><text x="85" y="290" text-anchor="middle" class="d-tb">slow courier</text>
+      <polygon points="270,240 370,275 270,310 170,275" class="d-soft"/><text x="270" y="270" text-anchor="middle" class="d-ts">closer idle courier</text><text x="270" y="286" text-anchor="middle" class="d-ts">AND delay &gt; threshold?</text>
+      <line x1="150" y1="275" x2="168" y2="275" class="d-line" marker-end="url(#fd-a3)"/>
+      <rect x="430" y="230" width="200" height="44" rx="10" class="d-box"/><text x="530" y="250" text-anchor="middle" class="d-tb">Reassign</text><text x="530" y="266" text-anchor="middle" class="d-ts">+ partial pay to first courier</text>
+      <line x1="370" y1="268" x2="428" y2="256" class="d-bad" marker-end="url(#fd-a3)"/><text x="399" y="252" text-anchor="middle" class="d-ts">yes</text>
+      <rect x="430" y="290" width="200" height="44" rx="10" class="d-box"/><text x="530" y="317" text-anchor="middle" class="d-tb">Keep assignment</text>
+      <line x1="370" y1="284" x2="428" y2="308" class="d-line" marker-end="url(#fd-a3)"/><text x="399" y="308" text-anchor="middle" class="d-ts">no</text>
+    </svg>
+    <figcaption>Redrawn from the handbook. Each window the dispatcher chooses among assign, stack, delay and reassign. The non-greedy choices (delay, stack, reassign) bring the efficiency gains, and also the complexity and the legal risk.</figcaption>
+  </figure>
+
+  <h3>Strategic delay, worked</h3>
+  <p>Order 1&rsquo;s food will be ready in 15 minutes. Courier A is free now, 6 minutes away. Courier B finishes a drop-off in 1 minute and will then be 2 minutes away. Greedy sends A at once: A arrives at minute 6 and stands at the counter for 9 minutes. Batching waits one window (about 30 s) and sees that B will free up: B is offered Order 1, arrives around minute 3.5, still well before the food is ready, so Order 1&rsquo;s ETA does not change at all. Meanwhile Order 2 arrives elsewhere in that window, and A, still free, is the only courier near it. The dispatcher &ldquo;delays&rdquo; only when the expected value of the next window beats the best offer available now.</p>
+
+  <h3>Stacking and reassignment</h3>
+  <ul>
+    <li><b>Stacking</b> works in dense urban grids: a courier picking up Order A at Restaurant X detours to collect Order B at nearby Restaurant Y. DoorDash describes it as slightly delaying delivery to give Dashers more earning opportunities. About 30% of dense-market deliveries are stacked.</li>
+    <li><b>Reassignment</b> (taking an order away from a slow courier) is contentious: it cuts that courier&rsquo;s earnings. DoorDash&rsquo;s <b>$16.75M settlement with the New York Attorney General</b> over tip handling shows that opaque pay changes invite regulators. Rules: reassign only when the courier is clearly delayed (N standard deviations beyond predicted travel), pay a partial-trip fee, disclose the policy, and cap reassignments per courier per day.</li>
+  </ul>
+
+  <div class="term">
+    <p class="does"><span class="tag">Pseudo-code</span>One dispatch window. The real system solves a MIP; this shows the shape.</p>
+    <div class="code"><pre><code>every WINDOW seconds (10-30, shorter when sparse):
+    orders   = buffer.drain() + still_unassigned
+    couriers = idle_or_finishing_soon(region)
+    options  = []
+    for o in orders:
+        for c in h3_candidates(o.pickup_cell, k=7, couriers):
+            options.append(single(o, c, score=utility(o, c)))
+        for o2 in batchable(o, k=3):                    # same/nearby restaurant
+            for c in h3_candidates(o.pickup_cell, k=7, couriers):
+                options.append(stack(o, o2, c, score=utility_stacked(o, o2, c)))
+        options.append(delay(o, score=expected_next_window(o)))
+    plan = solve_mip(options,                            # Gurobi in production
+                     each_order_at_most_once=True,
+                     each_courier_at_most_once=True)
+    for offer in plan.offers:
+        push_offer(offer, ttl=30)                        # courier claims it (ch 17)</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>utility()</dt><dd>combines predicted delivery time, courier efficiency, acceptance probability and a variance penalty.</dd>
+      <dt>delay(o)</dt><dd>&ldquo;doing nothing this window&rdquo; is an explicit option with a score.</dd>
+      <dt>push_offer(..., ttl=30)</dt><dd>the courier has a limited time to claim; the claim must be atomic (<a href="#food-delivery--ch17">chapter 17</a>).</dd>
+    </dl>
+  </div>
+
+  <h3>Exercise: a stacked order</h3>
+  <p><b>Scenario (handbook):</b> a courier is picking up Order A at Restaurant X. Order B is at Restaurant Y, 200 m away, and B&rsquo;s customer is 500 m from A&rsquo;s customer. Design the stacked flow: constraints, pricing and customer communication.</p>
+  <ol class="steps">
+    <li><b>Constraints.</b> Restaurant Y must be within k = 3 of X at resolution 9 (the handbook says ~500 m). The predicted extra delay for A&rsquo;s customer must be under 8 minutes. B&rsquo;s food must be ready within 5 minutes of A&rsquo;s pickup, or the courier waits too long. The courier&rsquo;s detour stays under about 1 km.</li>
+    <li><b>Scoring.</b> Compare <code>utility(A alone) + utility(B alone)</code> with <code>utility(A stacked) + utility(B stacked)</code>. Stack when the saved courier-minutes outweigh the added customer delay.</li>
+    <li><b>Pricing.</b> The courier gets base pay for both orders plus a stacking bonus (say $2 to $4).</li>
+    <li><b>Communication.</b> A&rsquo;s customer sees &ldquo;Your courier is picking up a nearby order&rdquo; and an updated ETA. Hiding the stack erodes trust.</li>
+    <li><b>Decline.</b> If the courier declines the stack, B goes back into the buffer for the next window, with no penalty for the courier.</li>
+    <li><b>Trade-off accepted.</b> A arrives 3 to 8 minutes later; the courier earns more, the platform&rsquo;s cost per delivery falls, and B is assigned sooner than waiting for a new courier.</li>
+  </ol>
+</section>
+
+
+<section class="chapter" id="food-delivery--ch9" style="--hue:var(--c9)">
+  <div class="ch-head"><div class="ch-num">09</div><div class="ch-label">Deep dive 2</div><h2>The composite ETA: kitchen + driver + wait + road</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The four parts of a delivery ETA, worked with numbers</li><li>Why kitchen prep is the hardest part (censored labels)</li><li>DoorDash&rsquo;s 2024 mixture-of-experts model and its loss functions</li><li>Keeping the ETA consistent between browsing and checkout</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/food-delivery/#composite-eta-kitchen--driver--wait--road">Read · HLD 8.21 Composite ETA</a><a class="watch" href="https://careersatdoordash.com/blog/deep-learning-for-smarter-eta-predictions/">DoorDash: deep learning ETA</a></div>
+
+  <p>The customer sees one number (&ldquo;32 min&rdquo;), but it is the sum of four pieces, each with its own model:</p>
+  <ol>
+    <li><b>Kitchen prep time</b> (the hardest: only partly observable).</li>
+    <li><b>Courier travel to the merchant</b> (routing plus parking).</li>
+    <li><b>Wait at the merchant</b> (pickup logistics: finding the bag, the counter queue).</li>
+    <li><b>Merchant to customer</b> (routing plus parking at drop-off).</li>
+  </ol>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 290" role="img" aria-label="Timeline of an order: kitchen prep from minute 0 to 15; courier dispatched at minute 7 travels 8 minutes and arrives at 15; pickup wait 2 minutes; merchant to customer 12 minutes; delivered at 29">
+      <defs><marker id="fd-a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <line x1="140" y1="240" x2="680" y2="240" class="d-line" marker-end="url(#fd-a4)"/>
+      <text x="140" y="262" text-anchor="middle" class="d-tm">0</text><text x="266" y="262" text-anchor="middle" class="d-tm">7</text><text x="410" y="262" text-anchor="middle" class="d-tm">15</text><text x="446" y="262" text-anchor="middle" class="d-tm">17</text><text x="662" y="262" text-anchor="middle" class="d-tm">29 min</text>
+      <text x="20" y="62" class="d-tb">1 Kitchen prep</text>
+      <rect x="140" y="44" width="270" height="28" rx="6" class="d-fill"/><text x="275" y="63" text-anchor="middle" class="d-tw">15 min (hidden from us)</text>
+      <text x="20" y="110" class="d-tb">2 To merchant</text>
+      <rect x="266" y="92" width="144" height="28" rx="6" class="d-soft"/><text x="338" y="111" text-anchor="middle" class="d-t">8 min</text>
+      <line x1="266" y1="84" x2="266" y2="230" class="d-line d-dash"/><text x="262" y="140" text-anchor="end" class="d-ts">dispatch at 7 = 15 &minus; 8</text>
+      <text x="20" y="158" class="d-tb">3 Wait / pickup</text>
+      <rect x="410" y="140" width="36" height="28" rx="6" class="d-soft"/><text x="428" y="186" text-anchor="middle" class="d-ts">2</text>
+      <text x="20" y="214" class="d-tb">4 To customer</text>
+      <rect x="446" y="196" width="216" height="28" rx="6" class="d-soft"/><text x="554" y="215" text-anchor="middle" class="d-t">12 min</text>
+    </svg>
+    <figcaption>A worked composite ETA. ETA = max(prep, dispatch delay + travel to merchant) + pickup + travel to customer = max(15, 7 + 8) + 2 + 12 = 29 minutes. Dispatching at minute 7 makes the courier arrive exactly when the food is ready: neither waiting nor letting the food cool.</figcaption>
+  </figure>
+
+  <h3>Why kitchen prep is hard: censored labels</h3>
+  <p>The platform sees &ldquo;courier arrived&rdquo; and &ldquo;courier picked up&rdquo;, but usually not &ldquo;food ready&rdquo;. If the courier arrived at minute 10 and the food had been ready since minute 5, the real prep time was 5 minutes, but the data says the bag left at minute 10. Training a model on &ldquo;pickup time = prep time&rdquo; teaches it that kitchens are slower than they are. The observed time is only a <b>bound</b> on the truth, not the truth: such a label is called <b>censored</b>. The handbook calls it right-censored and says arrival is treated as a bound rather than a ground-truth label; DoorDash applies <b>censored regression</b>, which trains on the inequality instead of pretending the bound is exact. POS integration (about 75% of orders) gives real &ldquo;ready&rdquo; timestamps and removes the problem for those orders, which is why the handbook calls POS integration a strategic moat.</p>
+
+  <h3>The 2024 model</h3>
+  <ul>
+    <li>An <b>MLP-gated mixture of experts</b>: three parallel encoders (a deep network, a cross network and a transformer over 5-minute rolling time-series features), mixed by a small gating network.</li>
+    <li>It predicts a <b>distribution</b>, not a single number: delivery time as a Weibull distribution fitted with interval regression. That gives both a best guess and a confidence range.</li>
+    <li>Result: a <b>20% relative accuracy improvement</b> over their tree-based baseline.</li>
+    <li>For long-tail events (storms, big games), an <b>asymmetric loss</b> that punishes &ldquo;late&rdquo; more than &ldquo;early&rdquo; improved on-time percentage by 10%. Customers forgive early food; they do not forgive late food.</li>
+  </ul>
+
+  <h3>Same number at browse and checkout</h3>
+  <p>Customers see an ETA on the store card while browsing and again at checkout. When separate models produced different numbers, trust collapsed (&ldquo;it said 25, now it says 40&rdquo;). DoorDash fixed this with <b>sequential multitask training</b>: train the checkout task first, freeze the shared layers, then fine-tune the browsing head on top.</p>
+
+  <div class="term">
+    <p class="does"><span class="tag">Python</span>An asymmetric loss in two lines: being late costs three times more than being early.</p>
+    <div class="code"><pre><code>def asymmetric_mse(pred, actual, late_weight=3.0):
+    err = actual - pred                     # positive = we were late
+    return (late_weight if err &gt; 0 else 1.0) * err ** 2</code></pre><button class="copy" type="button">Copy</button></div>
+    <p class="result"><b>Effect:</b> the model learns to pad its estimate a little when uncertain, so more orders arrive on or before the promised time.</p>
+  </div>
+</section>
+
+
+<section class="chapter" id="food-delivery--ch10" style="--hue:var(--c10)">
+  <div class="ch-head"><div class="ch-num">10</div><div class="ch-label">Deep dive 3</div><h2>H3 for candidate retrieval and content discovery</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why DoorDash chose H3 resolution 9</li><li>How the merchant&rsquo;s k-ring produces candidate couriers</li><li>Grouping stores by hexagon to cut fan-out 200&ndash;500&times;</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/food-delivery/#geospatial-indexing-h3-for-candidate-retrieval">Read · HLD 8.21 Geospatial indexing</a><a class="watch" href="https://doordash.engineering/2022/06/28/taming-content-discovery-scaling-challenges-with-hexagons-and-elasticsearch/">DoorDash: hexagons and Elasticsearch</a></div>
+
+  <p>DoorDash chose <b>H3 resolution 9</b> (~0.1 km&sup2; cells, ~201 m average edge) as, in its words, the empirical optimal balance between computational complexity and approximation effectiveness. The reasons are the same as in <a href="#ride-hailing">ride-hailing</a>: hexagons approximate a circle (matching &ldquo;delivery radius&rdquo; semantics), and every hexagon has 6 equidistant neighbours, so a k-ring expands uniformly. S2&rsquo;s square cells have edge and corner neighbours, which distorts radius queries. The handbook&rsquo;s building-block chapter on geospatial indexing compares them in depth; see also <a href="#blocks-async">Building blocks 3</a>.</p>
+
+  <h3>Candidate retrieval</h3>
+  <ol class="steps">
+    <li>The courier location stream updates each courier&rsquo;s current cell (exactly as the ride-hailing ingestion pipeline does).</li>
+    <li>The dispatch query takes the <b>merchant&rsquo;s cell</b> and its k-ring (k = 7: 3 &times; 7 &times; 8 + 1 = 169 cells) and collects couriers in those cells.</li>
+    <li>That candidate list goes to ML scoring. Batching candidates (other orders nearby) naturally sit inside the same ring.</li>
+  </ol>
+
+  <h3>Content discovery: fetch per hexagon, not per store</h3>
+  <p>Beyond dispatch, DoorDash groups stores by hexagon for campaign (promotion) lookups. Instead of fetching campaigns for every store a customer might see, it fetches them per hex and shares the result for all stores in that hex.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 280" role="img" aria-label="Left: per-store lookups, one request per store, hundreds of requests. Right: per-hex lookups, one request per hexagon covering many stores">
+      <defs><marker id="fd-a5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="170" y="22" text-anchor="middle" class="d-th">BEFORE: ONE LOOKUP PER STORE</text>
+      <text x="530" y="22" text-anchor="middle" class="d-th">AFTER: ONE LOOKUP PER HEX</text>
+      <rect x="20" y="110" width="90" height="50" rx="10" class="d-soft"/><text x="65" y="140" text-anchor="middle" class="d-tb">Feed</text>
+      <rect x="230" y="40" width="110" height="26" rx="6" class="d-box"/><text x="285" y="58" text-anchor="middle" class="d-tm">store 1</text>
+      <rect x="230" y="74" width="110" height="26" rx="6" class="d-box"/><text x="285" y="92" text-anchor="middle" class="d-tm">store 2</text>
+      <rect x="230" y="108" width="110" height="26" rx="6" class="d-box"/><text x="285" y="126" text-anchor="middle" class="d-tm">store 3</text>
+      <rect x="230" y="142" width="110" height="26" rx="6" class="d-box"/><text x="285" y="160" text-anchor="middle" class="d-tm">…</text>
+      <rect x="230" y="176" width="110" height="26" rx="6" class="d-box"/><text x="285" y="194" text-anchor="middle" class="d-tm">store 400</text>
+      <line x1="110" y1="125" x2="228" y2="53" class="d-line" marker-end="url(#fd-a5)"/><line x1="110" y1="130" x2="228" y2="87" class="d-line" marker-end="url(#fd-a5)"/><line x1="110" y1="135" x2="228" y2="121" class="d-line" marker-end="url(#fd-a5)"/><line x1="110" y1="140" x2="228" y2="155" class="d-line" marker-end="url(#fd-a5)"/><line x1="110" y1="145" x2="228" y2="189" class="d-line" marker-end="url(#fd-a5)"/>
+      <text x="170" y="240" text-anchor="middle" class="d-ts">hundreds of cache / DB reads per feed load</text>
+      <rect x="380" y="110" width="90" height="50" rx="10" class="d-soft"/><text x="425" y="140" text-anchor="middle" class="d-tb">Feed</text>
+      <polygon points="610,80 640,97 640,131 610,148 580,131 580,97" class="d-fill"/><text x="610" y="118" text-anchor="middle" class="d-tw">hex A</text>
+      <polygon points="610,160 640,177 640,211 610,228 580,211 580,177" class="d-box"/><text x="610" y="198" text-anchor="middle" class="d-tm">hex B</text>
+      <line x1="470" y1="130" x2="576" y2="114" class="d-hue" marker-end="url(#fd-a5)"/><line x1="470" y1="140" x2="576" y2="194" class="d-hue" marker-end="url(#fd-a5)"/>
+      <text x="660" y="100" class="d-ts">250</text><text x="660" y="116" class="d-ts">stores</text>
+      <text x="660" y="184" class="d-ts">150</text><text x="660" y="200" class="d-ts">stores</text>
+      <text x="530" y="260" text-anchor="middle" class="d-ts">a few reads; 200&times; fewer (dense), 500&times; (sparse)</text>
+    </svg>
+    <figcaption>Fan-out reduction from grouping by hexagon. DoorDash measured 200&times; fewer lookups in dense markets and 500&times; in non-dense ones, saving about 50% of Cassandra/Redis cost and about 75% of Kubernetes hosting for that service.</figcaption>
+  </figure>
+  <div class="note tip"><span class="k">General lesson</span><p>When many items share a property that depends only on location, key the cache by location cell, not by item. One read then serves every item in the cell.</p></div>
+</section>
+
+
+<section class="chapter" id="food-delivery--ch11" style="--hue:var(--c11)">
+  <div class="ch-head"><div class="ch-num">11</div><div class="ch-label">Deep dive 4</div><h2>The three-sided order state machine</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Every order state, and which side triggers each move</li><li>Guarding transitions so state never goes backwards</li><li>Getting each event to three apps without losing or reordering it</li><li>Polling vs push, with numbers</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/food-delivery/#high-level-architecture">Read · HLD 8.21 Architecture</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/food-delivery/#key-takeaways">Read · Key takeaways</a></div>
+
+  <p>The handbook&rsquo;s learning objective: coordinate a state machine where every event fans out to three parties. This chapter turns that into concrete rules, which the two Arena problems then test.</p>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 300" role="img" aria-label="Order states: placed, accepted, prepping, ready on the top row; picked up, en route, delivered on the bottom row; cancelled reachable from placed, accepted and prepping. Labels show which party triggers each move">
+      <defs><marker id="fd-a6" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="15" y="60" width="120" height="44" rx="22" class="d-soft"/><text x="75" y="87" text-anchor="middle" class="d-tb">placed</text>
+      <rect x="190" y="60" width="120" height="44" rx="22" class="d-soft"/><text x="250" y="87" text-anchor="middle" class="d-tb">accepted</text>
+      <rect x="365" y="60" width="120" height="44" rx="22" class="d-soft"/><text x="425" y="87" text-anchor="middle" class="d-tb">prepping</text>
+      <rect x="540" y="60" width="140" height="44" rx="22" class="d-soft"/><text x="610" y="87" text-anchor="middle" class="d-tb">ready</text>
+      <line x1="135" y1="82" x2="188" y2="82" class="d-line" marker-end="url(#fd-a6)"/><text x="162" y="52" text-anchor="middle" class="d-ts">merchant</text>
+      <line x1="310" y1="82" x2="363" y2="82" class="d-line" marker-end="url(#fd-a6)"/><text x="337" y="52" text-anchor="middle" class="d-ts">merchant</text>
+      <line x1="485" y1="82" x2="538" y2="82" class="d-line" marker-end="url(#fd-a6)"/><text x="512" y="52" text-anchor="middle" class="d-ts">POS / tablet</text>
+      <rect x="540" y="190" width="140" height="44" rx="22" class="d-soft"/><text x="610" y="217" text-anchor="middle" class="d-tb">picked_up</text>
+      <line x1="610" y1="104" x2="610" y2="188" class="d-line" marker-end="url(#fd-a6)"/><text x="618" y="150" class="d-ts">courier</text>
+      <rect x="365" y="190" width="120" height="44" rx="22" class="d-soft"/><text x="425" y="217" text-anchor="middle" class="d-tb">en_route</text>
+      <line x1="540" y1="212" x2="487" y2="212" class="d-line" marker-end="url(#fd-a6)"/><text x="513" y="252" text-anchor="middle" class="d-ts">courier</text>
+      <rect x="190" y="190" width="120" height="44" rx="22" class="d-fill"/><text x="250" y="217" text-anchor="middle" class="d-tw">delivered</text>
+      <line x1="365" y1="212" x2="312" y2="212" class="d-line" marker-end="url(#fd-a6)"/><text x="338" y="252" text-anchor="middle" class="d-ts">courier + photo</text>
+      <rect x="15" y="190" width="120" height="44" rx="22" class="d-box"/><text x="75" y="217" text-anchor="middle" class="d-tb">cancelled</text>
+      <line x1="75" y1="104" x2="75" y2="188" class="d-bad d-dash" marker-end="url(#fd-a6)"/>
+      <path d="M250 104 C250 150, 110 150, 100 186" class="d-bad d-dash" marker-end="url(#fd-a6)"/>
+      <path d="M425 104 C425 160, 130 150, 120 186" class="d-bad d-dash" marker-end="url(#fd-a6)"/>
+      <text x="75" y="252" text-anchor="middle" class="d-ts">customer / merchant</text>
+      <text x="350" y="285" text-anchor="middle" class="d-ts">courier assignment (offer &rarr; claim) runs alongside, from accepted until picked_up</text>
+    </svg>
+    <figcaption>The order states from the handbook&rsquo;s schema, with the party that triggers each move. Moves only go forward; cancellation is allowed until the food is ready (after that it becomes a refund flow).</figcaption>
+  </figure>
+
+  <h3>Rule 1: guard every transition</h3>
+  <p>A transition is valid only from an allowed previous state. Write it as one conditional update, so two racing requests cannot both succeed and a late, duplicated &ldquo;picked_up&rdquo; can never overwrite &ldquo;delivered&rdquo;.</p>
+  <div class="term">
+    <p class="does"><span class="tag">SQL</span>A guarded transition with a version number (Postgres). It succeeds only if the order is still in an allowed earlier state.</p>
+    <div class="code"><pre><code>UPDATE orders
+   SET status = 'delivered', version = version + 1, delivered_at = now()
+ WHERE order_id = $1
+   AND status IN ('picked_up', 'en_route')       -- allowed predecessors
+RETURNING version;
+-- 1 row: success, publish event with this version
+-- 0 rows: already delivered (idempotent retry -&gt; return current state)
+--         or invalid move (-&gt; 409 Conflict)</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>status IN (...)</dt><dd>the state machine lives in the WHERE clause; the database enforces it atomically.</dd>
+      <dt>version + 1</dt><dd>a counter that only goes up. Caches and apps keep the highest version they have seen and ignore anything older.</dd>
+    </dl>
+  </div>
+
+  <h3>Rule 2: ordered, reliable fan-out</h3>
+  <ul>
+    <li><b>Order per order.</b> Kafka keyed by <code>order_id</code> keeps every event of one order in one partition, in order. That is the handbook&rsquo;s consistency model: per-order event ordering via the partition key.</li>
+    <li><b>Never lose an event.</b> Writing to the database and then to Kafka can fail in between. Use a <b>transactional outbox</b>: in the same database transaction as the update, insert the event into an <code>outbox</code> table; a relay publishes outbox rows to Kafka and marks them sent. See <a href="#message-queue">Design a message queue</a>.</li>
+    <li><b>Duplicates are fine.</b> The relay may publish twice. Consumers keep the last version per order and drop events with a version they have already applied.</li>
+  </ul>
+
+  <h3>Rule 3: read-after-write for the person who acted</h3>
+  <p>When the courier taps &ldquo;delivered&rdquo;, their next screen must show &ldquo;delivered&rdquo;, and the customer must not see the old state afterwards. So reads of order status come from the primary database or from a cache that was updated <i>before</i> the write was acknowledged, never from a lagging read replica. <a href="#food-delivery--ch16">Chapter 16</a> builds exactly this.</p>
+
+  <h3>Polling vs push, worked</h3>
+  <ul>
+    <li>Assume 1 million active orders at dinner peak, each customer app polling every 10 s: 1,000,000 &divide; 10 = <b>100,000 reads/s</b>, almost all returning &ldquo;nothing changed&rdquo;.</li>
+    <li>With push: about 2,000 transitions/s (chapter 4) &times; 3 apps = <b>6,000 messages/s</b>, each carrying real news.</li>
+    <li>So keep a persistent connection (WebSocket, or mobile push notifications when the app is in the background) and let polling be a slow fallback (every 30 to 60 s). See real-time options in <a href="#blocks-async">Building blocks 3</a> and the <a href="#notification-system">notification system</a> lesson.</li>
+  </ul>
+  <div class="note key"><span class="k">Remember this</span><p>Three-sided marketplaces cost more than two-sided ones: every event fans out to three parties and every failure has three blast radii. Design for about 8&times; write amplification per state transition.</p></div>
+</section>
+
+
+<section class="chapter" id="food-delivery--ch12" style="--hue:var(--c12)">
+  <div class="ch-head"><div class="ch-num">12</div><div class="ch-label">Growth</div><h2>Scaling and bottlenecks</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What breaks at 10&times;, 100&times; and 1000&times;, and the fixes</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/food-delivery/#scaling-and-failure-modes">Read · HLD 8.21 Scaling</a></div>
+  <div class="tbl"><table>
+    <tr><th>Load</th><th>What breaks</th><th>Fix</th></tr>
+    <tr><td><b>10&times;</b> (20B orders/year)</td><td>The MIP solver: Gurobi solve time grows badly with the number of candidates</td><td>Sub-shard dispatch by H3 super-cell (resolution 7); run an independent solver per shard; use ruin-and-recreate heuristics instead of exact MIP for the largest windows</td></tr>
+    <tr><td><b>100&times;</b> (200B orders/year)</td><td>Kafka partitioned by <code>order_id</code> is not enough for the event fan-out</td><td>Tiered Kafka clusters per metro; edge-local dispatch that escalates to regional only when local supply is exhausted; routing tables pre-computed and cached per cell</td></tr>
+    <tr><td><b>1000&times;</b></td><td>Any central real-time layer</td><td>Fully edge-local dispatch with gossip-based supply sharing between neighbouring cells; the centre does settlement and analytics only</td></tr>
+  </table></div>
+  <p>Solver maths shows why sharding works: an exact solver over N orders and M couriers considers roughly N &times; M pairs. One big city window with 2,000 orders and 3,000 couriers is 6 million pairs. Split into 20 resolution-7 shards of 100 orders and 150 couriers each: 20 &times; 15,000 = 300,000 pairs, 20&times; fewer, and each shard runs in parallel. The price: a courier just across a shard border is invisible, the same zone-border problem as the 1970s dispatch office in the ride-hailing lesson. Overlapping shard edges or a second pass for unmatched orders reduces it.</p>
+  <p>Other hot spots: the order database (shard by <code>order_id</code> hash; every order operation touches one shard), popular restaurants (a viral store gets hundreds of orders a minute; its menu and ETA features must be cached), and dinner-time read storms from polling (use push, chapter 11).</p>
+</section>
+
+
+<section class="chapter" id="food-delivery--ch13" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">13</div><div class="ch-label">Resilience</div><h2>Failures, security and abuse</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The 2021 retry storm and the service mesh that fixed it</li><li>The May 2022 outage and how DoorDash made it right</li><li>Data breaches, fraud, fake deliveries and tipping abuse</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/food-delivery/#scaling-and-failure-modes">Read · HLD 8.21 Failure modes</a><a class="watch" href="https://blog.bytebytego.com/p/how-doordash-moved-to-a-service-mesh">DoorDash service mesh (ByteByteGo)</a></div>
+
+  <h3>Retry storm cascade (2021)</h3>
+  <p>In mid-2021 DoorDash&rsquo;s payment service slowed down. Every service that called it retried; every service that called <i>those</i> services retried too. Retries multiplied load on an already struggling service, and the failure cascaded across 1,000+ microservices for more than two hours.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 300" role="img" aria-label="Without a mesh, three layers each retrying three times turn one request into 27 calls to the slow payment service. With a mesh, retry budgets, adaptive concurrency and outlier detection keep calls near one">
+      <defs><marker id="fd-a7" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="170" y="22" text-anchor="middle" class="d-th">WITHOUT A MESH: 3 &times; 3 &times; 3 = 27</text>
+      <text x="530" y="22" text-anchor="middle" class="d-th">WITH ENVOY MESH</text>
+      <rect x="20" y="50" width="100" height="40" rx="8" class="d-box"/><text x="70" y="75" text-anchor="middle" class="d-t">App API</text>
+      <rect x="20" y="120" width="100" height="40" rx="8" class="d-box"/><text x="70" y="145" text-anchor="middle" class="d-t">Order svc</text>
+      <rect x="20" y="190" width="100" height="40" rx="8" class="d-box"/><text x="70" y="215" text-anchor="middle" class="d-t">Checkout</text>
+      <rect x="200" y="190" width="120" height="40" rx="8" class="d-soft"/><text x="260" y="215" text-anchor="middle" class="d-tb">Payments (slow)</text>
+      <line x1="70" y1="90" x2="70" y2="118" class="d-bad" marker-end="url(#fd-a7)"/><text x="80" y="108" class="d-tm">&times;3</text>
+      <line x1="70" y1="160" x2="70" y2="188" class="d-bad" marker-end="url(#fd-a7)"/><text x="80" y="178" class="d-tm">&times;9</text>
+      <line x1="120" y1="210" x2="198" y2="210" class="d-bad" marker-end="url(#fd-a7)"/><text x="159" y="202" text-anchor="middle" class="d-tm">&times;27</text>
+      <text x="170" y="266" text-anchor="middle" class="d-ts">each layer retries 3 times on timeout:</text>
+      <text x="170" y="284" text-anchor="middle" class="d-ts">the slow service gets 27&times; its normal load</text>
+      <rect x="380" y="50" width="100" height="40" rx="8" class="d-box"/><text x="430" y="75" text-anchor="middle" class="d-t">App API</text>
+      <rect x="380" y="120" width="100" height="40" rx="8" class="d-box"/><text x="430" y="145" text-anchor="middle" class="d-t">Order svc</text>
+      <rect x="380" y="190" width="100" height="40" rx="8" class="d-box"/><text x="430" y="215" text-anchor="middle" class="d-t">Checkout</text>
+      <rect x="560" y="190" width="120" height="40" rx="8" class="d-soft"/><text x="620" y="215" text-anchor="middle" class="d-tb">Payments (slow)</text>
+      <line x1="430" y1="90" x2="430" y2="118" class="d-good" marker-end="url(#fd-a7)"/>
+      <line x1="430" y1="160" x2="430" y2="188" class="d-good" marker-end="url(#fd-a7)"/>
+      <line x1="480" y1="210" x2="558" y2="210" class="d-good" marker-end="url(#fd-a7)"/><text x="519" y="202" text-anchor="middle" class="d-tm">&asymp;1.1&times;</text>
+      <text x="500" y="76" class="d-ts">retry budget &le; 10%</text>
+      <text x="500" y="146" class="d-ts">adaptive concurrency</text>
+      <text x="560" y="266" text-anchor="middle" class="d-ts">outlier detection ejects bad hosts;</text>
+      <text x="560" y="284" text-anchor="middle" class="d-ts">excess requests fail fast instead of piling up</text>
+    </svg>
+    <figcaption>Why per-team retry policies are dangerous. Retries at every layer multiply; a shared mesh enforces one budget, limits in-flight requests to what the service can handle, and removes unhealthy instances.</figcaption>
+  </figure>
+  <p>The fix was a custom <b>Envoy-based service mesh</b>, built by about 2 engineers in 3 months, with adaptive concurrency (limit in-flight requests based on measured latency) and outlier detection (temporarily eject hosts that return errors). DoorDash rejected Istio for its operational burden and Linkerd2 for missing features, and wrote its own xDS control plane. The handbook&rsquo;s point: with three sides, every shared dependency has three times the callers, so a mesh is table stakes.</p>
+
+  <h3>System-wide outage (12 May 2022)</h3>
+  <p>For about 3.5 hours couriers could not accept deliveries, customers could not order, and merchants cooked food that was never picked up. DoorDash refunded customers, paid merchants for cancelled orders, and removed low courier ratings from that window. Lesson: a three-sided outage needs a three-sided recovery plan, decided in advance.</p>
+
+  <h3>Degraded modes</h3>
+  <ul>
+    <li><b>Solver slow or down:</b> fall back to greedy nearest-courier dispatch (the handbook: degrade rather than refuse).</li>
+    <li><b>ETA model down:</b> use a static prep time by cuisine plus routing time; show a wider range.</li>
+    <li><b>Payments slow:</b> authorise asynchronously with idempotency keys; never let checkout retries multiply (see <a href="#payment-system">payment system</a>).</li>
+  </ul>
+
+  <h3>Security, fraud and abuse</h3>
+  <ul>
+    <li><b>Breaches.</b> In 2019, 4.9 million customers, couriers and merchants had data stolen through a third-party provider, including about 100,000 driver-licence numbers. In 2022 customer records were exposed through the Twilio/&ldquo;Oktapus&rdquo; phishing campaign (DoorDash said a small percentage of users). Lessons: least privilege for vendors, phishing-resistant multi-factor authentication, encrypt sensitive identifiers.</li>
+    <li><b>Fake deliveries and refund abuse.</b> Photo confirmation at drop-off, with computer vision checking the photo matches the address.</li>
+    <li><b>Account sharing and impostor couriers.</b> Real-time selfie re-verification against a government ID; more than 100,000 couriers re-verify every week.</li>
+    <li><b>Real-time fraud rules engine</b> at ingress, returning allow / restrict / step-up decisions; velocity checks on merchant self-onboarding to catch fake merchants.</li>
+    <li><b>Tip gaming.</b> Tips are shown to couriers before delivery (to encourage acceptance) and settled after (so customers can adjust). Couriers can cherry-pick high-tip orders, so fold the tip into the dispatch score and boost base pay on low-tip orders. Never withhold tips (the $16.75M settlement lesson).</li>
+    <li><b>Basics.</b> Rate limits on every endpoint (see <a href="#rate-limiter">rate limiter</a>), proxy phone numbers between parties, and only share a customer&rsquo;s address with the assigned courier.</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="food-delivery--ch14" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">14</div><div class="ch-label">Judgement</div><h2>Trade-offs and common mistakes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The handbook&rsquo;s design-decision table, rewritten as choice / why / cost / alternative</li><li>Six pitfalls to avoid</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/food-delivery/#design-decisions">Read · HLD 8.21 Design decisions</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/food-delivery/#common-pitfalls">Read · Common pitfalls</a></div>
+  <div class="tbl"><table>
+    <tr><th>Choice</th><th>Why</th><th>What we give up</th><th>Alternative (when to use it)</th></tr>
+    <tr><td>Buffered batch dispatch</td><td>15&ndash;30% efficiency gain in dense markets</td><td>10&ndash;30 s added assignment latency</td><td>FCFS: simple, fair-feeling, lowest latency; for low-volume or early-stage markets</td></tr>
+    <tr><td>Stacked deliveries</td><td>Courier earnings up, marginal cost down</td><td>Customer ETA risk; harder communication</td><td>Single deliveries where orders rarely overlap</td></tr>
+    <tr><td>Reassignment with clear policy</td><td>Best outcome for the long tail of late orders</td><td>Pay disputes; regulatory risk</td><td>No reassignment: simple contract, but stranded orders; for small, reliable markets</td></tr>
+    <tr><td>Composite ETA (kitchen + road)</td><td>Explainable; improve each part separately</td><td>More pipelines, models and on-call</td><td>One end-to-end ETA model: one pipeline, opaque errors; for early stage, pre-POS</td></tr>
+    <tr><td>Dynamic prep time from POS signals</td><td>Accurate when instrumented</td><td>Needs Toast/Square/NCR integrations</td><td>Static prep time by cuisine: easy, wrong at peak; a fallback for new merchants</td></tr>
+    <tr><td>H3 for proximity</td><td>Hexagon approximates a circle; one neighbour class</td><td>12 pentagons; approximate containment</td><td>S2: exact containment, Google-scale tested; for parcel/polygon containment</td></tr>
+    <tr><td>Strongly consistent order state</td><td>No double claims, no regressions</td><td>Writes pay a synchronous replica round trip</td><td>Eventual consistency: only for GPS and ETA refreshes</td></tr>
+  </table></div>
+  <p>The biggest meta-decision is <b>greedy vs buffered dispatch</b>: greedy for sparse markets (rural, late night) where the next order may be minutes away; buffered where 50 orders arrive in the same 30-second window. Production runs both and switches per H3 cell on live density.</p>
+
+  <h3>Common mistakes</h3>
+  <div class="compare">
+    <div><h4>Ride-hailing plus a restaurant</h4><p>Ignoring that the merchant controls prep time leads to couriers sent too early (they wait) or too late (food goes cold).</p></div>
+    <div><h4>Retry storms on shared services</h4><p>Every shared dependency has 3&times; the callers. Without a mesh with adaptive concurrency, one slow service takes down everything.</p></div>
+    <div><h4>Opaque reassignment</h4><p>Disclose the policy, pay partial-trip fees, cap reassignments per courier per day.</p></div>
+    <div><h4>Underestimating prep</h4><p>Labels are censored; training on &ldquo;arrival = ready&rdquo; pollutes the model. Use censored regression and POS timestamps.</p></div>
+    <div><h4>ETA jumps at checkout</h4><p>Different models for browse and checkout disagree. Use multitask learning with shared layers.</p></div>
+    <div><h4>Contaminated A/B tests</h4><p>Couriers in treatment and control compete for the same orders. Use switchback tests over region-time slots.</p></div>
+  </div>
+</section>
+
+
+<section class="chapter" id="food-delivery--ch15" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">15</div><div class="ch-label">Reality check</div><h2>DoorDash in the real world</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Scale numbers worth quoting</li><li>Infrastructure: microservices and the mesh</li><li>Switchback experiments and the POS moat</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/food-delivery/#real-world-example">Read · HLD 8.21 Real-World Example</a><a class="watch" href="https://careersatdoordash.com/blog/switchback-tests-and-randomized-experimentation-under-network-effects-at-doordash/">DoorDash: switchback tests</a></div>
+  <div class="tbl"><table>
+    <tr><th>Metric</th><th>Value</th></tr>
+    <tr><td>FY2024 revenue</td><td>$10.72B (+24% year on year); ~$60B in merchant sales enabled; $18B+ in Dasher earnings</td></tr>
+    <tr><td>FY2025</td><td>Q4: 903M orders (+32%), $4.0B revenue (+38%); full-year revenue $13.7B</td></tr>
+    <tr><td>US market share</td><td>60.7% by December 2024 (Earnest Analytics card-panel data)</td></tr>
+    <tr><td>Couriers</td><td>More than 8 million people dashed in 2024</td></tr>
+    <tr><td>Infrastructure</td><td>1,000+ microservices on ~2,000 Kubernetes nodes behind a custom Envoy mesh; 80M+ requests/s at peak</td></tr>
+  </table></div>
+
+  <h3>Experiments under network effects</h3>
+  <p>A normal A/B test splits users randomly. In a marketplace, units interact: a courier in the treatment group who takes an order means a courier in control cannot. The groups contaminate each other. DoorDash uses <b>switchback testing</b>: randomise region-time units (&ldquo;Manhattan, Thursday 12:00&ndash;12:30&rdquo;) so a whole area runs one variant at a time, and runs many such experiments at once, with cluster-robust standard errors and post-hoc regression to reduce variance.</p>
+
+  <h3>POS integration as a moat</h3>
+  <p>About three in four marketplace orders flow through a POS integration (Toast, Square, NCR, Checkmate, Otter, Deliverect). Toast&rsquo;s two-way integration drops DoorDash orders straight into the restaurant&rsquo;s existing tablet workflow. That gives the prep model ground-truth &ldquo;food ready&rdquo; timestamps, which platforms relying on manual taps do not get.</p>
+
+  <h3>Key takeaways from the handbook</h3>
+  <ul>
+    <li>Three-sided marketplaces cost more: design for 8&times; amplification per transition.</li>
+    <li>Buffered batch dispatch beats FCFS above a density threshold: hold 10&ndash;30 s, solve globally, gain 15&ndash;30%.</li>
+    <li>Kitchen prep is the hardest ETA component: partly observable, censored, the largest error source.</li>
+    <li>H3 resolution 9 is the production choice for delivery dispatch.</li>
+    <li>Reassignment is a product feature that tests your legal guardrails.</li>
+    <li>A service mesh is not optional at marketplace scale.</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="food-delivery--ch16" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">16</div><div class="ch-label">Practice</div><h2>Solve it on HLD Arena: HLD-207 live order &amp; courier status</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The HLD-207 spec: all three sample cases, the 109k RPS dinner peak and the $5,400 budget</li><li>A write-through cache that can never show an older state</li><li>Surviving a primary database crash mid-rush without stale regressions</li><li>Sizing, a cost table, latency and availability maths, and a ready-to-paste write-up</li></ul></div>
+
+  <div class="arena">
+    <span class="k">HLD Arena · HLD-207 · Medium · 1,000 points · Geo &amp; Telemetry</span>
+    <p><b>Live Food Delivery Order &amp; Courier Status.</b> Build the order lifecycle and live courier-ETA backend that dinner-rush apps refresh constantly, where state changes must show up instantly and accurately.</p>
+    <ul>
+      <li><b>FR-1</b> <code>PUT /orders/{order_id}/state</code>: update kitchen prep, pickup and courier milestone state.</li>
+      <li><b>FR-2</b> <code>GET /orders/{order_id}</code>: polled by customers watching the live order stage and ETA.</li>
+      <li><b>FR-3</b> <code>PATCH</code> &amp; <code>DELETE /orders/{order_id}/state</code>: update, cancel or delete orders and immediately invalidate or update cached state (read-after-write).</li>
+      <li><b>FR-4</b> Transitions (for example Picked Up &rarr; Delivered) must be visible immediately, with no stale cached regressions.</li>
+    </ul>
+    <p><b>Scale:</b> baseline lunch load 34,000 reads/s + 5,000 state writes/s; Friday dinner peak 95,000 reads/s + 14,000 writes/s; active working set 22 GB of in-flight orders; fault scenario: the primary order database crashes mid-rush. <b>SLO:</b> p99 &le; 45 ms, availability &ge; 99.5%. <b>Budget:</b> $5,400/month. <b>Consistency:</b> read-after-write for status transitions; automatic replica failover on node crash. <b>Relevant practice for:</b> Uber, DoorDash. <a href="https://www.hldarena.com/problems/food-delivery-tracking">Open the problem</a>.</p>
+  </div>
+  <div class="note interview"><span class="k">Label</span><p>Our solution &mdash; written for these notes, not HLD Arena&rsquo;s official editorial.</p></div>
+
+  <h3>Test cases</h3>
+  <p>Seven cases: three samples and four hidden. The run has three 20-second waves; wave rows come from the public wave names, and how the hidden cases use them is <b>our inference</b>.</p>
+  <div class="tbl"><table>
+    <tr><th>Case</th><th>Read RPS</th><th>Write RPS</th><th>Key skew</th><th>Chaos fault</th><th>Pass criteria</th></tr>
+    <tr><td><b>1 · Smoke &amp; API contract</b></td><td>2,000</td><td>400</td><td>Uniform (low skew)</td><td>None</td><td>p99 &le; 90 ms; &ge; 99.5%; valid Client &rarr; Compute &rarr; Storage path</td></tr>
+    <tr><td><b>2 · Baseline steady state</b></td><td>34,000</td><td>5,000</td><td>Normal production skew</td><td>None</td><td>p99 &le; 45 ms; &ge; 99.5%</td></tr>
+    <tr><td><b>3 · Monthly budget gate</b></td><td>34,000</td><td>5,000</td><td>Baseline provisioned cost</td><td>None (cost audit)</td><td>p99 &le; 45 ms; &ge; 99.5%; cluster + egress &le; $5,400/month</td></tr>
+    <tr><td>Wave 1 (hidden, inferred)</td><td>34,000</td><td>5,000</td><td>Lunchtime status checks</td><td>None</td><td>p99 &le; 45 ms</td></tr>
+    <tr><td>Wave 2 (hidden, inferred)</td><td>95,000</td><td>14,000</td><td>Friday dinner ETA polls (109k RPS)</td><td>None</td><td>p99 &le; 45 ms; &ge; 99.5%</td></tr>
+    <tr><td>Wave 3 (hidden, inferred)</td><td>~34,000&ndash;95,000</td><td>~5,000&ndash;14,000</td><td>As above</td><td>Primary order DB crash</td><td>No stale reads; availability held</td></tr>
+  </table></div>
+
+  <h3>Our design in one breath</h3>
+  <p>The <b>SQL DB</b> is the source of truth: Postgres split into 8 shards by a salted hash of <code>order_id</code>, each a primary plus a synchronous standby, with automatic failover by Patroni using etcd as the <b>Lock / Consensus</b> store. A stateless <b>Order State Service</b> applies guarded, versioned transitions in SQL, then writes the new state <i>through</i> to the <b>Cache</b> (Redis) with a version check before answering. GETs read the cache and fall back to the shard (primary, or its synchronous standby), never to a lagging async replica. A change-data-capture relay streams committed changes to the push service that notifies the three apps.</p>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 380" role="img" aria-label="HLD-207 topology: client, DNS, load balancer, API gateway, order state service; synchronous writes to eight Postgres shards each with a synchronous standby and etcd; write-through to Redis; change data capture relay to a push service">
+      <defs><marker id="fd-a8" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="160" width="85" height="56" rx="10" class="d-box"/><text x="52" y="184" text-anchor="middle" class="d-tb">Client</text><text x="52" y="204" text-anchor="middle" class="d-ts">3 apps</text>
+      <rect x="10" y="70" width="85" height="44" rx="10" class="d-box"/><text x="52" y="97" text-anchor="middle" class="d-tb">DNS</text>
+      <line x1="52" y1="158" x2="52" y2="116" class="d-line d-dash" marker-end="url(#fd-a8)"/>
+      <rect x="120" y="160" width="90" height="56" rx="10" class="d-box"/><text x="165" y="184" text-anchor="middle" class="d-tb">Load</text><text x="165" y="204" text-anchor="middle" class="d-tb">Balancer</text>
+      <rect x="235" y="160" width="90" height="56" rx="10" class="d-box"/><text x="280" y="184" text-anchor="middle" class="d-tb">API</text><text x="280" y="204" text-anchor="middle" class="d-tb">Gateway</text>
+      <line x1="95" y1="188" x2="118" y2="188" class="d-line" marker-end="url(#fd-a8)"/><line x1="210" y1="188" x2="233" y2="188" class="d-line" marker-end="url(#fd-a8)"/>
+      <rect x="350" y="150" width="120" height="76" rx="12" class="d-soft"/><text x="410" y="176" text-anchor="middle" class="d-tb">Order State</text><text x="410" y="194" text-anchor="middle" class="d-tb">Service</text><text x="410" y="214" text-anchor="middle" class="d-ts">stateless, autoscaled</text>
+      <line x1="325" y1="188" x2="348" y2="188" class="d-line" marker-end="url(#fd-a8)"/>
+      <rect x="510" y="30" width="180" height="86" rx="12" class="d-fill"/><text x="600" y="54" text-anchor="middle" class="d-tw">SQL DB: 8 shards</text><text x="600" y="76" text-anchor="middle" class="d-tw">primary + sync</text><text x="600" y="98" text-anchor="middle" class="d-tw">source of truth</text>
+      <line x1="460" y1="150" x2="530" y2="118" class="d-hue" marker-end="url(#fd-a8)"/><text x="470" y="128" text-anchor="end" class="d-th">1 guarded txn</text>
+      <rect x="560" y="132" width="130" height="34" rx="8" class="d-box"/><text x="625" y="154" text-anchor="middle" class="d-tm">etcd (Patroni)</text>
+      <rect x="510" y="190" width="180" height="56" rx="12" class="d-soft"/><text x="600" y="214" text-anchor="middle" class="d-tb">Cache (Redis)</text><text x="600" y="234" text-anchor="middle" class="d-ts">3 primaries, versioned</text>
+      <line x1="470" y1="204" x2="508" y2="212" class="d-hue" marker-end="url(#fd-a8)"/><text x="489" y="264" text-anchor="middle" class="d-th">2 write-through</text>
+      <rect x="350" y="290" width="120" height="56" rx="10" class="d-box"/><text x="410" y="314" text-anchor="middle" class="d-tb">CDC relay</text><text x="410" y="334" text-anchor="middle" class="d-ts">reads the WAL</text>
+      <path d="M690 80 C700 200, 520 330, 472 320" class="d-line d-dash" marker-end="url(#fd-a8)"/>
+      <rect x="120" y="290" width="200" height="56" rx="10" class="d-box"/><text x="220" y="314" text-anchor="middle" class="d-tb">Push service</text><text x="220" y="334" text-anchor="middle" class="d-ts">notify 3 apps; ETA updates</text>
+      <line x1="350" y1="318" x2="322" y2="318" class="d-line d-dash" marker-end="url(#fd-a8)"/>
+      <text x="165" y="40" text-anchor="middle" class="d-ts">Not used: Edge CDN, NoSQL,</text>
+      <text x="165" y="58" text-anchor="middle" class="d-ts">Search Index, Object Store;</text>
+      <text x="600" y="372" text-anchor="middle" class="d-ts">Queue / Stream: optional (budget)</text>
+    </svg>
+    <figcaption>Our HLD-207 topology. Purple arrows are the synchronous write: (1) guarded transaction on the order&rsquo;s shard, committed on primary and synchronous standby, (2) version-checked write-through to Redis, then reply. Dashed = asynchronous fan-out from the database log.</figcaption>
+  </figure>
+
+  <h3>Sharding with a salt</h3>
+  <p>Each order lives on shard <code>hash(SALT + order_id) mod 64</code> &rarr; one of 64 virtual buckets, and buckets map to the 8 physical shards. The salt (a fixed secret string) stops anyone from crafting ids that all land on one shard; 64 buckets let us move buckets to new shards later without rehashing every order. Every operation on an order touches exactly one shard, so there are no cross-shard transactions. Background: <a href="#blocks-data">sharding</a>.</p>
+
+  <h3>The no-regression rule, in code</h3>
+  <p>Every cached order carries the <code>version</code> from the database. The cache accepts a write only if its version is higher than what it holds. Out-of-order writes, slow readers repopulating the cache and duplicate events cannot move the state backwards.</p>
+  <div class="term">
+    <p class="does"><span class="tag">Lua</span>A Redis script: write the order view only if the incoming version is newer.</p>
+    <div class="code"><pre><code>-- KEYS[1] = order:{id}   ARGV = version, state, eta, updated_at, ttl
+local cur = tonumber(redis.call('HGET', KEYS[1], 'version') or '-1')
+if tonumber(ARGV[1]) &lt;= cur then
+  return 0                                   -- stale write: ignore
+end
+redis.call('HSET', KEYS[1], 'version', ARGV[1], 'state', ARGV[2],
+           'eta', ARGV[3], 'updated_at', ARGV[4])
+redis.call('EXPIRE', KEYS[1], ARGV[5])
+return 1</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>Lua script</dt><dd>Redis runs the whole script atomically; no other command interleaves between the read and the write.</dd>
+      <dt>version &lt;= cur</dt><dd>older or equal versions are dropped. This single line enforces FR-4 inside the cache.</dd>
+    </dl>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Python</span>FR-1 write path and FR-2 read path in the Order State Service.</p>
+    <div class="code"><pre><code>ALLOWED = {"accepted": ["placed"], "prepping": ["accepted"], "ready": ["prepping"],
+           "picked_up": ["ready"], "en_route": ["picked_up"],
+           "delivered": ["picked_up", "en_route"],
+           "cancelled": ["placed", "accepted", "prepping"]}
+
+def put_state(order_id, new_state):
+    db = shard_for(order_id)                           # salted hash -&gt; one shard
+    row = db.fetchone("""UPDATE orders SET status=%s, version=version+1, updated_at=now()
+                         WHERE order_id=%s AND status = ANY(%s)
+                         RETURNING version, status, eta_seconds""",
+                      (new_state, order_id, ALLOWED[new_state]))
+    if row is None:
+        cur = db.fetchone("SELECT version, status FROM orders WHERE order_id=%s", (order_id,))
+        if cur and cur.status == new_state:
+            return cur                                 # idempotent retry
+        raise Conflict(cur)                            # 409: invalid move
+    # committed on primary + synchronous standby (remote_apply)
+    try:
+        cache.set_if_newer(f"order:{{{order_id}}}", row, ttl=3600)  # the Lua above
+    except CacheError:
+        cache.delete_quietly(f"order:{{{order_id}}}")  # next read goes to the DB
+    return row
+
+def get_order(order_id):
+    try:
+        v = cache.hgetall(f"order:{{{order_id}}}")
+        if v:
+            return v
+    except CacheError:
+        pass                                           # cache node down: bypass
+    row = shard_for(order_id).read_primary_or_sync_standby(order_id)
+    cache.set_if_newer(f"order:{{{order_id}}}", row, ttl=3600)
+    return row</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>status = ANY(allowed)</dt><dd>the state machine from <a href="#food-delivery--ch11">chapter 11</a>, enforced by the database in one atomic statement.</dd>
+      <dt>remote_apply</dt><dd>Postgres&rsquo;s <code>synchronous_commit = remote_apply</code>: the commit returns only after the standby has <i>applied</i> it, so the standby can serve read-after-write reads too.</dd>
+      <dt>write-through before replying</dt><dd>the caller&rsquo;s next GET sees the new state: read-after-write.</dd>
+      <dt>delete on cache error</dt><dd>if the cache cannot be updated, remove the key so the next read goes to the database instead of serving an old value.</dd>
+      <dt>never an async replica</dt><dd>async replicas can lag by seconds; they are not used for status reads at all.</dd>
+    </dl>
+  </div>
+  <p><b>Events:</b> instead of an outbox table (which would double the writes), a <b>change-data-capture</b> relay reads each shard&rsquo;s write-ahead log and forwards committed order changes, with their versions, to the push service. Consumers drop versions they have already applied. <b>FR-3:</b> <code>PATCH</code> updates non-state fields (address note, ETA override) with the same version bump and write-through. <code>DELETE</code> either cancels (a guarded transition to <code>cancelled</code>) or, for a privacy erasure, deletes the row and writes a short-lived <b>tombstone</b> <code>{deleted: true, version: n+1}</code> to the cache, so a slow reader cannot put the old order back.</p>
+
+  <h3>Sizing per test case</h3>
+  <p>Assumptions (labelled): a 2-vCPU pod ~2,000 RPS of these requests at ~60% CPU; a 2-vCPU/8 GB Postgres primary ~4,000 single-row updates/s and ~10,000 primary-key reads/s; a Redis primary ~60,000 commands/s; cache hit rate ~95% (a customer polls the same order many times between transitions, and each transition refreshes the cache).</p>
+  <div class="tbl"><table>
+    <tr><th>Item</th><th>Case 1 (2.4k RPS)</th><th>Cases 2&ndash;3 baseline (39k RPS)</th><th>Wave 2 peak (109k RPS)</th></tr>
+    <tr><td>Service pods (RPS &divide; 2,000, &times;1.5 for AZ loss)</td><td>2 &rarr; deploy 3</td><td>20 &rarr; <b>30</b></td><td>55 (autoscaled)</td></tr>
+    <tr><td>SQL writes per shard (writes &divide; 8)</td><td>50/s</td><td>625/s (16%)</td><td>1,750/s (44%)</td></tr>
+    <tr><td>SQL reads per shard (misses &divide; 8)</td><td>small</td><td>34,000 &times; 5% &divide; 8 &asymp; 210/s</td><td>95,000 &times; 5% &divide; 8 &asymp; 600/s</td></tr>
+    <tr><td>Hit rate needed to protect SQL</td><td>none</td><td>&ge; 0% (all 34k could hit 8 shards at 4,250/s each)</td><td>&ge; 58% (keeps misses &le; 40,000/s, half of total read capacity)</td></tr>
+    <tr><td>Redis commands/s (reads + write-throughs)</td><td>2,400</td><td>39,000 &rarr; 13,000 per primary</td><td>109,000 &rarr; 36,000 per primary (60%)</td></tr>
+    <tr><td>Redis memory (22 GB working set)</td><td colspan="3">22 GB &divide; 3 primaries &asymp; 7.3 GB each on 13 GB nodes</td></tr>
+  </table></div>
+
+  <h3>Cost table for the $5,400 budget gate (Case 3)</h3>
+  <div class="note key"><span class="k">How HLD Arena grades this</span><p>The judge is deterministic (no LLM). <b>60%</b> of the marks come from the write-up: A1 FR coverage (22.5%), A2 plain-English explanation (10.5%), A3 data model, keys and partitioning (10.5%), A4 consistency and failure handling (9%), A5 one-to-one diagram and write-up with sizing for every box (7.5%). <b>40%</b> comes from simulating the drawn diagram over 3 sample and 4 hidden waves: B1 p50/p99 latency (11%), B2 throughput and burst goodput (11%), B3 resilience and availability (9%), B4 monthly cost efficiency (6%), B5 topology clarity (3%). A total above the budget cap returns <code>MLE_OVER_BUDGET</code>, and each opt-in hint you reveal costs 5% of the marks. Source: the <a href="https://www.hldarena.com/rules">HLD Arena rules page</a>.</p></div>
+  <p>Below, the design is priced with the formula published on the <a href="https://www.hldarena.com/rules">HLD Arena rules page</a>, not with cloud list prices: total = the cost of every drawn box + network egress. Each box has a Small / Medium / Large unit price and a scaling rule: compute, gateways, load balancers, object stores and locks cost unit &times; instances; a queue costs unit &times; max(instances, &lceil;partitions &divide; 8&rceil;) &times; (1 + min(2, replicas)); a cache costs (unit &times; nodes + $3 per GB above 8 GB a node) &times; (1 + replicas); a database costs unit &times; shards &times; (1 + replicas) &times; instances. Multi-AZ adds &times;1.05 to a redundant box and &times;1.30 to a standalone one. Egress is $55 per 10,000 average RPS ($32 behind an Edge CDN). Only the inputs are ours, and they are <b>assumptions</b>:</p>
+  <ul>
+    <li><b>Tier mapping:</b> Small &asymp; 2 vCPU / 8 GB, Medium &asymp; 4 vCPU / 16 GB, Large &asymp; 8 vCPU or 32 GB, by whichever the box needs more of. Caches stay Small and pay the $3/GB surcharge for memory instead. Kafka with RF 3 counts as 2 replicas.</li>
+    <li><b>Multi-AZ</b> is applied box by box (our reading of the rule); DNS (flat per node) and the Edge CDN (global edge, 1.0&times;) get no multiplier.</li>
+    <li><b>Auto-scaling:</b> a tier that grows between baseline and peak is drawn at its baseline count and marked auto-scaling, which the rules price at +25% (&ldquo;burst pool&rdquo;). The rules do not say how fast the simulator adds capacity; drawing the peak fleet statically instead would cost <b>$6,120</b>, over the cap, which is why the hint&rsquo;s advice to autoscale rather than provision static peak compute matters here.</li>
+    <li><b>Egress</b> uses the Sample 3 load (read + write RPS) as the monthly average.</li>
+  </ul>
+  <div class="tbl"><table>
+    <tr><th>Box</th><th>Tier &times; count (assumed)</th><th>HLD Arena formula, worked</th><th>$/month</th></tr>
+    <tr><td>DNS</td><td>Small &times; 1</td><td>1 &times; $25</td><td>$25</td></tr>
+    <tr><td>Load Balancer</td><td>Medium &times; 1 (managed, standalone)</td><td>1 &times; $80 &times; 1.30 Multi-AZ</td><td>$104</td></tr>
+    <tr><td>API Gateway</td><td>Small &times; 5 drawn (count assumed), auto-scales to 12</td><td>5 &times; $50 &times; 1.25 auto-scaling &times; 1.05 Multi-AZ</td><td>$328</td></tr>
+    <tr><td>Service: Order State</td><td>Small (2 vCPU) &times; 30 drawn, auto-scales to 55</td><td>30 &times; $45 &times; 1.25 auto-scaling &times; 1.05 Multi-AZ</td><td>$1,772</td></tr>
+    <tr><td>SQL DB</td><td>Small (2 vCPU, 8 GB): 8 shards, 1 sync standby each</td><td>$115 &times; 8 shards &times; (1 + 1) &times; 1 &times; 1.05 Multi-AZ</td><td>$1,932</td></tr>
+    <tr><td>Lock / Consensus</td><td>Small &times; 3 (etcd)</td><td>3 &times; $55 &times; 1.05 Multi-AZ</td><td>$173</td></tr>
+    <tr><td>Cache</td><td>Small &times; 3 primaries of 13 GB (7.3 GB used), no replicas</td><td>($65 &times; 3 + 15 GB &times; $3) &times; (1 + 0) &times; 1.05 Multi-AZ</td><td>$252</td></tr>
+    <tr><td>Service: CDC relay</td><td>Small &times; 2 (count assumed)</td><td>2 &times; $45 &times; 1.05 Multi-AZ</td><td>$95</td></tr>
+    <tr><td>Service: Push service</td><td>Small &times; 2 (count assumed)</td><td>2 &times; $45 &times; 1.05 Multi-AZ</td><td>$95</td></tr>
+    <tr><td>Network egress</td><td>average goodput 39,000 RPS (assumed = Sample 3)</td><td>39,000 avg RPS &divide; 10,000 &times; $55</td><td>$215</td></tr>
+    <tr><td><b>Total</b></td><td colspan="2">cap $5,400: under by $409 (92% of the cap)</td><td><b>$4,991</b></td></tr>
+  </table></div>
+  <p><b>Result.</b> The old list-price table said ~$5,100, just under the cap. By HLD Arena&rsquo;s formula the drawn design costs <b>$4,991</b>, 92% of the $5,400 cap, so <b>no design change is needed</b>, but the margin is thin and it rests on auto-scaling: drawing the 55-pod peak fleet statically would cost $6,120. The two budget decisions from before still carry the design. <b>No Redis replicas:</b> the cache only holds data derived from the database, so losing a node just means misses (and an empty node can never hold a stale value, which also removes the &ldquo;replica promoted with old data&rdquo; risk). <b>No Kafka:</b> the CDC relay feeds the push service directly; add a Queue / Stream later if more consumers appear (3 Small brokers with 24 partitions would add $567 and break the cap). The CDC relay and the push service are now drawn and billed as their own boxes (2 Small nodes each, assumed) instead of being folded into the pod count, and the API Gateway fleet (5 Small nodes, assuming 10,000 requests/s each, auto-scaling to 12) is priced explicitly.</p>
+
+  <h3>p99 latency budget (target 45 ms; 90 ms for Case 1)</h3>
+  <div class="tbl"><table>
+    <tr><th>Hop</th><th>GET (cache hit)</th><th>GET (miss)</th><th>PUT state</th></tr>
+    <tr><td>Client &rarr; Load Balancer</td><td>5 ms</td><td>5 ms</td><td>5 ms</td></tr>
+    <tr><td>Load Balancer + API Gateway</td><td>7 ms</td><td>7 ms</td><td>7 ms</td></tr>
+    <tr><td>Service logic</td><td>2 ms</td><td>2 ms</td><td>3 ms</td></tr>
+    <tr><td>Redis</td><td>2 ms</td><td>2 + 2 ms</td><td>2 ms (Lua)</td></tr>
+    <tr><td>Postgres</td><td>&mdash;</td><td>5 ms (PK read)</td><td>14 ms (update + standby apply across AZs)</td></tr>
+    <tr><td>Return path</td><td>5 ms</td><td>5 ms</td><td>5 ms</td></tr>
+    <tr><td><b>Total p99 (assumed)</b></td><td><b>~21 ms</b></td><td><b>~28 ms</b></td><td><b>~36 ms</b></td></tr>
+  </table></div>
+
+  <h3>Availability maths (target 99.5%)</h3>
+  <ul>
+    <li>Steady state, writes: Load Balancer 99.99% &times; gateway 99.99% &times; pods 99.99% &times; shard HA 99.95% &asymp; <b>99.92%</b>. Reads are better: cache and database back each other up (1 &minus; 0.0005 &times; 0.0005 &asymp; 99.99997% for that pair), about 99.97% end to end.</li>
+    <li>Wave 3 (one shard&rsquo;s primary crashes): writes are 5,000 &divide; 39,000 &asymp; 13% of requests; one shard holds 1/8 of them; failover takes ~12 s (assumed Patroni TTL 10 s + loop 2 s) of the 60 s run. Failed share &asymp; 13% &times; 1/8 &times; 12/60 &asymp; <b>0.32%</b> &rarr; ~99.68% for the run, above 99.5%. With only 2 shards it would be 1.3% and fail: <b>more, smaller shards shrink the blast radius</b>.</li>
+  </ul>
+
+  <h3>Surviving each chaos fault</h3>
+  <div class="compare">
+    <div><h4>Wave 3: primary order DB crash</h4><ol><li>Patroni on that shard sees the leader key in etcd expire (~10 s) and promotes the synchronous standby, which has applied every acknowledged commit.</li><li>Writes for that shard&rsquo;s orders return <code>503 Retry-After: 1</code> for ~12 s; apps retry with backoff (PUTs are idempotent).</li><li>Reads keep working: cache hits are already current; misses read the standby, which is read-after-write safe because of <code>remote_apply</code>.</li><li>The other 7 shards never notice.</li></ol></div>
+    <div><h4>Redis node crash</h4><ol><li>Redis Cluster runs with <code>cluster-require-full-coverage no</code>, so the other nodes keep serving.</li><li>Reads for the dead node&rsquo;s keys fail fast and bypass to the database (~13,000 reads/s spread over 8 shards).</li><li>The node restarts empty and refills with correct versions. No stale value can appear, because there was no replica to promote.</li></ol></div>
+    <div><h4>Wave 2: dinner peak</h4><ol><li>Pods autoscale from 30 to 55.</li><li>Redis and Postgres were sized for the peak (60% and 44%).</li><li>Polling dominates; push notifications reduce it if clients support them.</li></ol></div>
+    <div><h4>AZ loss / brownout</h4><ol><li>Pods at 1.5&times; need over 3 AZs; each standby is in a different AZ from its primary.</li><li>Pooled connections, 20 ms cache deadline (then bypass), 60 ms database deadline with a circuit breaker: requests fail fast instead of queueing.</li></ol></div>
+  </div>
+
+  <h3>FR coverage</h3>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>How we meet it</th></tr>
+    <tr><td>FR-1 PUT state</td><td>Guarded, versioned UPDATE on the order&rsquo;s shard (synchronous standby, remote_apply), then version-checked write-through to Redis; idempotent retries; 409 for invalid moves</td></tr>
+    <tr><td>FR-2 GET order</td><td>Redis hash (state, version, ETA) &rarr; on miss, shard primary or synchronous standby &rarr; repopulate with version check</td></tr>
+    <tr><td>FR-3 PATCH / DELETE</td><td>Same versioned path; cancel = guarded transition; delete = row delete + higher-version tombstone in cache; immediate write-through or invalidation</td></tr>
+    <tr><td>FR-4 no regressions</td><td>Monotonic versions; cache accepts only newer versions; reads never from async replicas; no cache replicas to promote with old data</td></tr>
+  </table></div>
+
+  <h3>Cost-awareness</h3>
+  <ul>
+    <li>Keep the GET response small (state, ETA, version, courier position: ~250 B) and send ETA changes by push where possible. A real cloud bills egress per GB (about $1,100/month for 22 TB at an assumed $0.05/GB); HLD Arena&rsquo;s formula bills it per average RPS ($215 here), so on the Arena it is fewer polls, not smaller replies, that save money.</li>
+    <li>Do not add async read replicas for status reads: they cannot serve read-after-write and cost money.</li>
+    <li>CDC instead of an outbox table halves database writes, which is what lets 8 small shards carry the 14,000 writes/s peak.</li>
+  </ul>
+
+  <h3>Ready-to-paste write-up</h3>
+  <pre><code>### Architecture
+Client -&gt; DNS -&gt; Load Balancer -&gt; API Gateway -&gt; Order State Service (stateless, 30 pods
+baseline over 3 AZs, autoscaled to 55 at the 109k RPS peak)
+  -&gt; SQL DB: Postgres, 8 shards by hash(SALT + order_id) via 64 virtual buckets; each shard =
+     primary + synchronous standby (synchronous_commit = remote_apply); Patroni failover with
+     etcd as Lock/Consensus. orders(order_id PK, status, version, eta, courier_pos, updated_at).
+  -&gt; Cache: Redis Cluster, 3 primaries (22 GB working set), no replicas (derived data);
+     hash order:{id} {state, version, eta}; Lua set-if-newer.
+  -&gt; CDC relay (reads each shard's WAL) -&gt; push service notifying customer, merchant, courier.
+
+### Functional requirements
+- FR-1 PUT /orders/{id}/state: UPDATE ... SET status, version = version+1 WHERE status IN
+  (allowed predecessors) RETURNING version; commit on primary + sync standby; then set-if-newer
+  write-through to Redis (delete key on cache error). Retries idempotent; invalid moves 409.
+- FR-2 GET /orders/{id}: Redis hit, else shard primary or sync standby + set-if-newer repopulate.
+- FR-3 PATCH/DELETE: same versioned path; cancel = guarded transition; delete writes a
+  higher-version tombstone so stale readers cannot resurrect the order.
+- FR-4 no stale regressions: monotonic versions; cache rejects older versions; never read async
+  replicas; no cache replica promotion.
+
+### Capacity (assumed 2,000 RPS/pod, 4k writes/s per small Postgres primary, 60k cmds/s Redis)
+Baseline 39k RPS: 30 pods; 625 writes/s per shard; ~13k Redis cmds/s per primary.
+Peak 109k RPS: 55 pods; 1,750 writes/s per shard (44%); ~36k cmds/s per Redis primary (60%).
+
+### Latency, availability, cost
+p99: GET ~21 ms hit / ~28 ms miss; PUT ~36 ms (target 45 ms).
+Steady ~99.92% writes / ~99.97% reads; Wave 3 shard crash costs ~0.32% of requests -&gt; ~99.68%.
+Cost by the HLD Arena formula ~$4,991/month (Order State 30 Small pods auto-scaling $1,772,
+API Gateway 5 Small auto-scaling $328, Postgres 8 Small shards x 2 $1,932, etcd $173, Redis
+3 x 13 GB $252, CDC relay 2 + push 2 Small $190, LB $104, DNS $25, egress 39k RPS $215)
+&lt;= $5,400.</code></pre>
+</section>
+
+
+<section class="chapter" id="food-delivery--ch17" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">17</div><div class="ch-label">Practice</div><h2>Solve it on HLD Arena: HLD-324 three-sided state machine &amp; courier claim lock</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The HLD-324 spec: three sample cases, the 132k RPS Friday peak, RPO = 0 and the $8,300 budget</li><li>An atomic compare-and-set claim in SQL, and why a Redis lock is not enough</li><li>Why two couriers still cannot win during a primary failover</li><li>Sizing, a cost table, latency and availability maths, and a ready-to-paste write-up</li></ul></div>
+
+  <div class="arena">
+    <span class="k">HLD Arena · HLD-324 · Hard · 1,500 points · Transactions &amp; Locking</span>
+    <p><b>Three-Sided Food Delivery State Machine &amp; Dasher Offer Lock.</b> Build DoorDash / Uber Eats&rsquo; real-time dispatch coordinator that keeps customer checkout, kitchen prep state and exclusive courier offer claims in sync.</p>
+    <ul>
+      <li><b>FR-1</b> <code>POST /deliveries/{order_id}/claim</code>: atomically assign the order to exactly one courier within the offer TTL.</li>
+      <li><b>FR-2</b> <code>GET /deliveries/{order_id}/state</code>: serve the live order state machine to the diner, the merchant tablet and the courier.</li>
+      <li><b>FR-3</b> <code>DELETE /deliveries/{order_id}/claim</code>: release cancelled or expired leases/holds atomically and immediately refresh cached availability.</li>
+      <li><b>FR-4</b> Two couriers must <b>never</b> hold the same order at once, even during a primary database failover.</li>
+    </ul>
+    <p><b>Scale:</b> afternoon 40,000 status reads/s + 7,000 state/claim writes/s; Friday dinner rush 108,000 reads/s + 24,000 concurrent claim/state writes/s; active working set 24 GB of in-flight delivery state machines and courier locks. <b>Consistency gate:</b> strict serializable courier assignment and RPO = 0 failover (no acknowledged claim may be lost). <b>SLO:</b> p99 &le; 105 ms, availability &ge; 99.4%. <b>Budget:</b> $8,300/month. <b>Relevant practice for:</b> Uber, DoorDash, Amazon. <b>Related:</b> HLD-301 flash-sale tickets, HLD-401 equity order gateway, HLD-302 hotel overbooking. <a href="https://www.hldarena.com/problems/doordash-three-way-dispatch">Open the problem</a>.</p>
+  </div>
+  <div class="note interview"><span class="k">Label</span><p>Our solution &mdash; written for these notes, not HLD Arena&rsquo;s official editorial.</p></div>
+
+  <h3>Test cases</h3>
+  <p>Seven cases: three samples and four hidden. Wave rows come from the public wave names; how the hidden cases use them is <b>our inference</b>.</p>
+  <div class="tbl"><table>
+    <tr><th>Case</th><th>Read RPS</th><th>Write RPS</th><th>Key skew</th><th>Chaos fault</th><th>Pass criteria</th></tr>
+    <tr><td><b>1 · Smoke &amp; API contract</b></td><td>2,000</td><td>400</td><td>Uniform (low skew)</td><td>None</td><td>p99 &le; 210 ms; &ge; 99.4%; valid Client &rarr; Compute &rarr; Storage path</td></tr>
+    <tr><td><b>2 · Baseline steady state</b></td><td>40,000</td><td>7,000</td><td>Normal production skew</td><td>None</td><td>p99 &le; 105 ms; &ge; 99.4%</td></tr>
+    <tr><td><b>3 · Monthly budget gate</b></td><td>40,000</td><td>7,000</td><td>Baseline provisioned cost</td><td>None (cost audit)</td><td>p99 &le; 105 ms; &ge; 99.4%; cluster + egress &le; $8,300/month</td></tr>
+    <tr><td>Wave 1 (hidden, inferred)</td><td>40,000</td><td>7,000</td><td>Steady lunch/afternoon dispatch</td><td>None</td><td>p99 &le; 105 ms</td></tr>
+    <tr><td>Wave 2 (hidden, inferred)</td><td>108,000</td><td>24,000</td><td>Friday 7 PM peak (132k RPS); hot orders raced by several couriers</td><td>None</td><td>p99 &le; 105 ms; never a double claim</td></tr>
+    <tr><td>Wave 3 (hidden, inferred)</td><td>~40,000&ndash;108,000</td><td>~7,000&ndash;24,000</td><td>As above</td><td>Primary dispatch shard crash</td><td>RPO = 0; no double claim; availability held</td></tr>
+  </table></div>
+
+  <h3>Our design in one breath</h3>
+  <p>The claim is a single conditional <code>UPDATE</code> (an atomic <b>compare-and-set</b>) on the order&rsquo;s row in the <b>SQL DB</b>: Postgres split into 8 shards by salted <code>order_id</code>, each a primary with two standbys, of which one is always <b>synchronous</b>, and Patroni in <code>synchronous_mode_strict</code> with etcd as <b>Lock / Consensus</b>. Only a standby holding every acknowledged commit can be promoted, and an isolated old primary cannot commit anything. A stateless <b>Dispatch State Service</b> runs the claim, then writes the new state through to a version-checked <b>Cache</b> (Redis) that serves the three apps&rsquo; GETs. CDC streams committed changes into a <b>Queue / Stream</b> (Kafka) for the dispatcher and push notifications. The cache is never used to decide who wins.</p>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 380" role="img" aria-label="HLD-324 topology: client, load balancer, API gateway, dispatch state service; claims go to one of eight Postgres shards with a primary, a synchronous standby and a second standby, managed by Patroni and etcd; state written through to Redis; CDC into Kafka for the dispatcher and push">
+      <defs><marker id="fd-a9" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="160" width="85" height="56" rx="10" class="d-box"/><text x="52" y="184" text-anchor="middle" class="d-tb">Client</text><text x="52" y="204" text-anchor="middle" class="d-ts">3 apps</text>
+      <rect x="10" y="70" width="85" height="44" rx="10" class="d-box"/><text x="52" y="97" text-anchor="middle" class="d-tb">DNS</text>
+      <line x1="52" y1="158" x2="52" y2="116" class="d-line d-dash" marker-end="url(#fd-a9)"/>
+      <rect x="120" y="160" width="90" height="56" rx="10" class="d-box"/><text x="165" y="184" text-anchor="middle" class="d-tb">Load</text><text x="165" y="204" text-anchor="middle" class="d-tb">Balancer</text>
+      <rect x="235" y="160" width="90" height="56" rx="10" class="d-box"/><text x="280" y="184" text-anchor="middle" class="d-tb">API</text><text x="280" y="204" text-anchor="middle" class="d-tb">Gateway</text>
+      <line x1="95" y1="188" x2="118" y2="188" class="d-line" marker-end="url(#fd-a9)"/><line x1="210" y1="188" x2="233" y2="188" class="d-line" marker-end="url(#fd-a9)"/>
+      <rect x="350" y="150" width="120" height="76" rx="12" class="d-soft"/><text x="410" y="176" text-anchor="middle" class="d-tb">Dispatch State</text><text x="410" y="194" text-anchor="middle" class="d-tb">Service</text><text x="410" y="214" text-anchor="middle" class="d-ts">stateless, autoscaled</text>
+      <line x1="325" y1="188" x2="348" y2="188" class="d-line" marker-end="url(#fd-a9)"/>
+      <text x="600" y="20" text-anchor="middle" class="d-th">ONE OF 8 SHARDS</text>
+      <rect x="510" y="30" width="85" height="50" rx="10" class="d-fill"/><text x="552" y="52" text-anchor="middle" class="d-tw">primary</text><text x="552" y="70" text-anchor="middle" class="d-tw">AZ-a</text>
+      <rect x="605" y="30" width="85" height="50" rx="10" class="d-soft"/><text x="647" y="52" text-anchor="middle" class="d-tb">sync</text><text x="647" y="70" text-anchor="middle" class="d-ts">AZ-b</text>
+      <rect x="605" y="90" width="85" height="40" rx="10" class="d-box"/><text x="647" y="115" text-anchor="middle" class="d-ts">standby AZ-c</text>
+      <line x1="595" y1="55" x2="603" y2="55" class="d-hue" marker-end="url(#fd-a9)"/>
+      <rect x="510" y="90" width="85" height="40" rx="10" class="d-box"/><text x="552" y="115" text-anchor="middle" class="d-tm">etcd</text>
+      <line x1="460" y1="150" x2="520" y2="82" class="d-hue" marker-end="url(#fd-a9)"/><text x="466" y="118" text-anchor="end" class="d-th">1 CAS claim</text>
+      <rect x="510" y="180" width="180" height="56" rx="12" class="d-soft"/><text x="600" y="204" text-anchor="middle" class="d-tb">Cache (Redis)</text><text x="600" y="224" text-anchor="middle" class="d-ts">4 primaries, versioned</text>
+      <line x1="470" y1="200" x2="508" y2="204" class="d-hue" marker-end="url(#fd-a9)"/><text x="489" y="254" text-anchor="middle" class="d-th">2 write-through</text>
+      <rect x="350" y="290" width="120" height="56" rx="10" class="d-box"/><text x="410" y="314" text-anchor="middle" class="d-tb">CDC relay</text><text x="410" y="334" text-anchor="middle" class="d-ts">reads the WAL</text>
+      <path d="M690 108 C698 220, 520 330, 472 320" class="d-line d-dash" marker-end="url(#fd-a9)"/>
+      <rect x="510" y="300" width="180" height="56" rx="10" class="d-box"/><text x="600" y="324" text-anchor="middle" class="d-tb">Queue / Stream</text><text x="600" y="344" text-anchor="middle" class="d-ts">Kafka &rarr; dispatcher, push</text>
+      <line x1="470" y1="326" x2="508" y2="326" class="d-line d-dash" marker-end="url(#fd-a9)"/>
+      <text x="200" y="300" text-anchor="middle" class="d-ts">Not used: Edge CDN, NoSQL / KV,</text>
+      <text x="200" y="318" text-anchor="middle" class="d-ts">Search Index, Object Store.</text>
+      <text x="200" y="336" text-anchor="middle" class="d-ts">The cache never decides a claim.</text>
+    </svg>
+    <figcaption>Our HLD-324 topology. The claim is decided in exactly one place: the order&rsquo;s row on its shard&rsquo;s primary, committed only when the synchronous standby in another AZ has it too.</figcaption>
+  </figure>
+
+  <h3>The claim: compare-and-set in one statement</h3>
+  <div class="story"><p>Think of a single key hanging on a hook at the restaurant counter. Whoever lifts it first gets the delivery; the second hand finds an empty hook. The database row is the hook, and the conditional UPDATE is &ldquo;lift the key only if it is still there&rdquo;.</p></div>
+  <div class="term">
+    <p class="does"><span class="tag">SQL</span>FR-1: claim the order only if it is still offered to this courier and the offer has not expired. Exactly one concurrent caller can get a row back.</p>
+    <div class="code"><pre><code>UPDATE deliveries
+   SET state            = 'CLAIMED',
+       courier_id       = $courier,
+       claim_version    = claim_version + 1,
+       version          = version + 1,
+       lease_expires_at = now() + interval '20 minutes'
+ WHERE order_id         = $order
+   AND state            = 'OFFERED'
+   AND $courier         = ANY (offered_to)
+   AND offer_expires_at &gt; now()
+RETURNING claim_version, version;</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>WHERE state = 'OFFERED'</dt><dd>the &ldquo;compare&rdquo; part. After the first courier wins, the state is CLAIMED and the condition is false for everyone else.</dd>
+      <dt>row lock + re-check</dt><dd>if two UPDATEs arrive together, Postgres makes the second wait for the first to commit, then <b>re-evaluates the WHERE clause</b> on the new row version (documented behaviour even at the default Read Committed level). The loser sees 0 rows.</dd>
+      <dt>offered_to, offer_expires_at</dt><dd>only couriers who were actually offered the order, and only within the offer TTL (FR-1).</dd>
+      <dt>claim_version</dt><dd>returned to the winning courier as a <b>fencing token</b>. Every later action (arrived, picked up, release) must carry it; a stale token is rejected.</dd>
+    </dl>
+    <p class="result"><b>Outcomes:</b> 1 row &rarr; 200 with the token. 0 rows &rarr; read the row: if <code>courier_id</code> is this courier, it was a retry of a claim that already succeeded (return 200, idempotent); otherwise 409 &ldquo;already claimed&rdquo; or 410 &ldquo;offer expired&rdquo;.</p>
+  </div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 330" role="img" aria-label="Two couriers race to claim the same order. Courier A's update takes the row lock and commits on primary and sync standby. Courier B's update waits, re-checks the condition, finds state CLAIMED and gets zero rows, so B receives 409">
+      <defs><marker id="fd-a10" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="10" width="110" height="34" rx="8" class="d-box"/><text x="65" y="32" text-anchor="middle" class="d-tb">Courier A</text>
+      <rect x="150" y="10" width="110" height="34" rx="8" class="d-box"/><text x="205" y="32" text-anchor="middle" class="d-tb">Courier B</text>
+      <rect x="320" y="10" width="140" height="34" rx="8" class="d-fill"/><text x="390" y="32" text-anchor="middle" class="d-tw">Shard primary</text>
+      <rect x="540" y="10" width="140" height="34" rx="8" class="d-soft"/><text x="610" y="32" text-anchor="middle" class="d-tb">Sync standby</text>
+      <line x1="65" y1="44" x2="65" y2="320" class="d-line d-dash"/><line x1="205" y1="44" x2="205" y2="320" class="d-line d-dash"/><line x1="390" y1="44" x2="390" y2="320" class="d-line d-dash"/><line x1="610" y1="44" x2="610" y2="320" class="d-line d-dash"/>
+      <line x1="65" y1="70" x2="386" y2="70" class="d-hue" marker-end="url(#fd-a10)"/><text x="300" y="64" text-anchor="middle" class="d-ts">UPDATE … WHERE OFFERED</text>
+      <line x1="205" y1="92" x2="386" y2="92" class="d-line" marker-end="url(#fd-a10)"/><text x="300" y="108" text-anchor="middle" class="d-ts">same UPDATE, 2 ms later</text>
+      <rect x="400" y="118" width="130" height="40" rx="8" class="d-soft"/><text x="465" y="135" text-anchor="middle" class="d-ts">A holds row lock;</text><text x="465" y="151" text-anchor="middle" class="d-ts">B waits</text>
+      <line x1="390" y1="176" x2="606" y2="176" class="d-hue" marker-end="url(#fd-a10)"/><text x="498" y="170" text-anchor="middle" class="d-ts">WAL for A&rsquo;s commit</text>
+      <line x1="610" y1="198" x2="394" y2="198" class="d-line" marker-end="url(#fd-a10)"/><text x="498" y="214" text-anchor="middle" class="d-ts">applied (ack)</text>
+      <line x1="390" y1="236" x2="69" y2="236" class="d-good" marker-end="url(#fd-a10)"/><text x="230" y="230" text-anchor="middle" class="d-ts">1 row: CLAIMED, token 7</text>
+      <rect x="400" y="248" width="150" height="40" rx="8" class="d-box"/><text x="475" y="265" text-anchor="middle" class="d-ts">B re-checks WHERE:</text><text x="475" y="281" text-anchor="middle" class="d-ts">state is CLAIMED</text>
+      <line x1="390" y1="306" x2="209" y2="306" class="d-bad" marker-end="url(#fd-a10)"/><text x="300" y="300" text-anchor="middle" class="d-ts">0 rows &rarr; 409</text>
+    </svg>
+    <figcaption>A claim race on one order. The row lock serialises the two updates; A is told &ldquo;yes&rdquo; only after the synchronous standby in another AZ has applied the commit, so the win survives a crash of the primary.</figcaption>
+  </figure>
+
+  <h3>Why not a Redis lock (SETNX)?</h3>
+  <p>A Redis lock is fast, but Redis replicates <b>asynchronously</b>. If the primary acknowledges courier A&rsquo;s lock and crashes before the replica receives it, the promoted replica has no lock and courier B can take it: two couriers drive to the same pickup, exactly what FR-4 forbids. Redis&rsquo;s own documentation says even <code>WAIT</code> does not make it strongly consistent. Use the cache for reads; decide claims in a store with synchronous, consensus-managed replication.</p>
+
+  <h3>FR-4: why failover cannot create a second winner</h3>
+  <ol class="steps">
+    <li><b>Every acknowledged claim is on two machines.</b> With <code>synchronous_commit = remote_apply</code> and Patroni&rsquo;s strict synchronous mode, a commit returns only after the synchronous standby has applied it. Patroni never switches synchronous replication off, so the primary would rather block than commit alone. RPO = 0.</li>
+    <li><b>Only a complete standby can be promoted.</b> Patroni promotes only a standby it knows has all committed transactions (it records which node is synchronous in etcd).</li>
+    <li><b>The old primary is fenced.</b> If it is cut off rather than dead, it loses its leader key in etcd and demotes itself (a watchdog reboots it if it hangs). Even before that, it cannot commit: every commit waits for an ack from a standby that now follows the new primary.</li>
+    <li><b>Unknown outcomes become known.</b> Patroni&rsquo;s docs note a rare case where a transaction can still be lost (a session cancelled while waiting for the standby). A courier whose claim call timed out simply retries: the retry either finds <code>courier_id</code> = them (they won) or a clear 409. The app only shows &ldquo;You got it&rdquo; after a 200.</li>
+    <li><b>Fencing tokens catch the rest.</b> Pickup and release must present the current <code>claim_version</code>; anything stale is refused.</li>
+  </ol>
+  <p>Each shard keeps <b>two</b> standbys so that losing the synchronous one does not block writes: Patroni makes the other standby synchronous.</p>
+
+  <h3>FR-3: releasing claims and expired offers</h3>
+  <div class="term">
+    <p class="does"><span class="tag">SQL</span>Release a claim (courier cancels) only if the caller still holds it; and sweep expired offers without two sweepers fighting.</p>
+    <div class="code"><pre><code>-- DELETE /deliveries/{order_id}/claim   (fenced by the token)
+UPDATE deliveries
+   SET state = 'READY_FOR_DISPATCH', courier_id = NULL,
+       claim_version = claim_version + 1, version = version + 1
+ WHERE order_id = $order AND courier_id = $courier
+   AND claim_version = $token AND state = 'CLAIMED'
+RETURNING version;
+
+-- expiry sweeper, every second, on each shard
+WITH expired AS (
+  SELECT order_id FROM deliveries
+   WHERE state = 'OFFERED' AND offer_expires_at &lt; now()
+   ORDER BY offer_expires_at
+   LIMIT 500
+   FOR UPDATE SKIP LOCKED)
+UPDATE deliveries d
+   SET state = 'READY_FOR_DISPATCH', offered_to = '{}', version = d.version + 1
+  FROM expired e WHERE d.order_id = e.order_id
+RETURNING d.order_id, d.version;</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>claim_version = $token</dt><dd>a courier who already lost the claim (for example after reassignment) cannot release someone else&rsquo;s.</dd>
+      <dt>FOR UPDATE SKIP LOCKED</dt><dd>lock the expired rows, skipping any row another transaction (a claim in flight, another sweeper) already holds. No waiting, no double processing.</dd>
+      <dt>RETURNING version</dt><dd>the new version is written through to the cache immediately (&ldquo;refresh cached availability&rdquo;) and published by CDC so the dispatcher re-offers the order.</dd>
+    </dl>
+  </div>
+
+  <h3>FR-2: one read path for three apps</h3>
+  <p>The diner, the merchant tablet and the courier all read <code>GET /deliveries/{order_id}/state</code>. After every committed change the service writes the new state through to Redis with the same set-if-newer Lua script as HLD-207 (<a href="#food-delivery--ch16">chapter 16</a>), so the cache never moves backwards. Misses read the shard primary or its synchronous standby (read-after-write safe with <code>remote_apply</code>). Each app gets the view it needs (courier details for the diner, prep state for the courier) from the same versioned record.</p>
+
+  <h3>Hot orders</h3>
+  <p>A hot <code>order_id</code> is one offered to several couriers who all tap at once. Keep the race small: the dispatcher offers to at most 3 couriers. Each claim holds the row lock for about one commit (~12 ms), so the third courier in line waits ~24 ms extra, well inside 105 ms. As a cheap pre-check, the service reads the cached state first and answers 409 without touching the database if the order is already CLAIMED; the database still makes the final decision.</p>
+
+  <h3>Sizing per test case</h3>
+  <p>Assumptions (labelled): a 2-vCPU pod ~2,000 RPS at ~60% CPU; a 2-vCPU/8 GB Postgres primary ~4,000 single-row conditional updates/s; a Redis primary ~60,000 commands/s; cache hit rate ~95%.</p>
+  <div class="tbl"><table>
+    <tr><th>Item</th><th>Case 1 (2.4k RPS)</th><th>Cases 2&ndash;3 baseline (47k RPS)</th><th>Wave 2 peak (132k RPS)</th></tr>
+    <tr><td>Service pods (RPS &divide; 2,000, &times;1.5 for AZ loss)</td><td>2 &rarr; deploy 3</td><td>24 &rarr; <b>36</b></td><td>66 (autoscaled)</td></tr>
+    <tr><td>SQL writes per shard (writes &divide; 8)</td><td>50/s</td><td>875/s (22%)</td><td>3,000/s (75%)</td></tr>
+    <tr><td>SQL reads per shard (5% misses &divide; 8)</td><td>small</td><td>250/s</td><td>675/s</td></tr>
+    <tr><td>Redis commands/s (reads + write-throughs)</td><td>2,400</td><td>47,000 &rarr; ~12,000 per primary</td><td>132,000 &rarr; 33,000 per primary (55%)</td></tr>
+    <tr><td>Redis memory (24 GB working set)</td><td colspan="3">24 GB &divide; 4 primaries = 6 GB each on 13 GB nodes</td></tr>
+    <tr><td>Kafka (CDC events)</td><td>400/s</td><td>7,000/s</td><td>24,000/s &times; ~300 B = 7 MB/s &rarr; 24 partitions, 3 brokers</td></tr>
+  </table></div>
+  <p>The database is the one tier sized for the peak, because shards cannot be added in seconds: 8 shards keep the Friday peak at 75% of the assumed write capacity.</p>
+
+  <h3>Cost table for the $8,300 budget gate (Case 3)</h3>
+  <div class="note key"><span class="k">How HLD Arena grades this</span><p>The judge is deterministic (no LLM). <b>60%</b> of the marks come from the write-up: A1 FR coverage (22.5%), A2 plain-English explanation (10.5%), A3 data model, keys and partitioning (10.5%), A4 consistency and failure handling (9%), A5 one-to-one diagram and write-up with sizing for every box (7.5%). <b>40%</b> comes from simulating the drawn diagram over 3 sample and 4 hidden waves: B1 p50/p99 latency (11%), B2 throughput and burst goodput (11%), B3 resilience and availability (9%), B4 monthly cost efficiency (6%), B5 topology clarity (3%). A total above the budget cap returns <code>MLE_OVER_BUDGET</code>, and each opt-in hint you reveal costs 5% of the marks. Source: the <a href="https://www.hldarena.com/rules">HLD Arena rules page</a>.</p></div>
+  <p>Below, the design is priced with the formula published on the <a href="https://www.hldarena.com/rules">HLD Arena rules page</a>, not with cloud list prices: total = the cost of every drawn box + network egress. Each box has a Small / Medium / Large unit price and a scaling rule: compute, gateways, load balancers, object stores and locks cost unit &times; instances; a queue costs unit &times; max(instances, &lceil;partitions &divide; 8&rceil;) &times; (1 + min(2, replicas)); a cache costs (unit &times; nodes + $3 per GB above 8 GB a node) &times; (1 + replicas); a database costs unit &times; shards &times; (1 + replicas) &times; instances. Multi-AZ adds &times;1.05 to a redundant box and &times;1.30 to a standalone one. Egress is $55 per 10,000 average RPS ($32 behind an Edge CDN). Only the inputs are ours, and they are <b>assumptions</b>:</p>
+  <ul>
+    <li><b>Tier mapping:</b> Small &asymp; 2 vCPU / 8 GB, Medium &asymp; 4 vCPU / 16 GB, Large &asymp; 8 vCPU or 32 GB, by whichever the box needs more of. Caches stay Small and pay the $3/GB surcharge for memory instead. Kafka with RF 3 counts as 2 replicas.</li>
+    <li><b>Multi-AZ</b> is applied box by box (our reading of the rule); DNS (flat per node) and the Edge CDN (global edge, 1.0&times;) get no multiplier.</li>
+    <li><b>Auto-scaling:</b> a tier that grows between baseline and peak is drawn at its baseline count and marked auto-scaling, which the rules price at +25% (&ldquo;burst pool&rdquo;). The rules do not say how fast the simulator adds capacity; drawing the peak fleet statically instead would cost <b>$8,364</b>, over the cap, which is why the hint&rsquo;s advice to autoscale rather than provision static peak compute matters here.</li>
+    <li><b>Egress</b> uses the Sample 3 load (read + write RPS) as the monthly average.</li>
+  </ul>
+  <div class="tbl"><table>
+    <tr><th>Box</th><th>Tier &times; count (assumed)</th><th>HLD Arena formula, worked</th><th>$/month</th></tr>
+    <tr><td>DNS</td><td>Small &times; 1</td><td>1 &times; $25</td><td>$25</td></tr>
+    <tr><td>Load Balancer</td><td>Medium &times; 1 (managed, standalone)</td><td>1 &times; $80 &times; 1.30 Multi-AZ</td><td>$104</td></tr>
+    <tr><td>API Gateway</td><td>Small &times; 6 drawn (count assumed), auto-scales to 15</td><td>6 &times; $50 &times; 1.25 auto-scaling &times; 1.05 Multi-AZ</td><td>$394</td></tr>
+    <tr><td>Service: Dispatch State</td><td>Small (2 vCPU) &times; 36 drawn, auto-scales to 66</td><td>36 &times; $45 &times; 1.25 auto-scaling &times; 1.05 Multi-AZ</td><td>$2,126</td></tr>
+    <tr><td>SQL DB</td><td>Small (2 vCPU, 8 GB): 8 shards, 2 standbys each</td><td>$115 &times; 8 shards &times; (1 + 2) &times; 1 &times; 1.05 Multi-AZ</td><td>$2,898</td></tr>
+    <tr><td>Lock / Consensus</td><td>Small &times; 3 (etcd)</td><td>3 &times; $55 &times; 1.05 Multi-AZ</td><td>$173</td></tr>
+    <tr><td>Cache</td><td>Small &times; 4 primaries of 13 GB (6 GB used), no replicas</td><td>($65 &times; 4 + 20 GB &times; $3) &times; (1 + 0) &times; 1.05 Multi-AZ</td><td>$336</td></tr>
+    <tr><td>Service: CDC relay</td><td>Small &times; 2 (count assumed)</td><td>2 &times; $45 &times; 1.05 Multi-AZ</td><td>$95</td></tr>
+    <tr><td>Queue / Stream</td><td>Small &times; 3 brokers, 24 partitions, RF 3</td><td>$60 &times; max(3, &lceil;24/8&rceil;) &times; (1 + 2) = $60 &times; 3 &times; 3 &times; 1.05 Multi-AZ</td><td>$567</td></tr>
+    <tr><td>Network egress</td><td>average goodput 47,000 RPS (assumed = Sample 3)</td><td>47,000 avg RPS &divide; 10,000 &times; $55</td><td>$259</td></tr>
+    <tr><td><b>Total</b></td><td colspan="2">cap $8,300: under by $1,323 (84% of the cap)</td><td><b>$6,977</b></td></tr>
+  </table></div>
+  <p><b>Result.</b> The old list-price table said ~$7,240. By HLD Arena&rsquo;s formula the drawn design costs <b>$6,977</b>, 84% of the $8,300 cap, so <b>no design change is needed</b>. The database is the largest line ($2,898) because the formula prices every standby at the shard&rsquo;s tier: the second standby per shard costs $966 (8 &times; $115 &times; 1.05), not the old $680. The pods are drawn at 36 and auto-scale to 66; drawing the peak fleet statically would cost $8,364, just over the cap. The CDC relay is its own box (2 Small nodes, assumed), and the API Gateway fleet (6 Small nodes, assuming 10,000 requests/s each, auto-scaling to 15) is priced explicitly.</p>
+
+  <h3>p99 latency budget (target 105 ms; 210 ms for Case 1)</h3>
+  <div class="tbl"><table>
+    <tr><th>Hop</th><th>GET state (hit)</th><th>POST claim</th><th>POST claim, 3-way race (last in line)</th></tr>
+    <tr><td>Client &rarr; Load Balancer</td><td>5 ms</td><td>5 ms</td><td>5 ms</td></tr>
+    <tr><td>Load Balancer + API Gateway</td><td>7 ms</td><td>7 ms</td><td>7 ms</td></tr>
+    <tr><td>Service logic (+ cache pre-check)</td><td>2 ms</td><td>4 ms</td><td>4 ms</td></tr>
+    <tr><td>Postgres conditional UPDATE + standby apply across AZs</td><td>&mdash;</td><td>14 ms</td><td>14 ms + 2 &times; 12 ms waiting</td></tr>
+    <tr><td>Redis write-through / read</td><td>2 ms</td><td>2 ms</td><td>2 ms</td></tr>
+    <tr><td>Return path</td><td>5 ms</td><td>5 ms</td><td>5 ms</td></tr>
+    <tr><td><b>Total p99 (assumed)</b></td><td><b>~21 ms</b></td><td><b>~37 ms</b></td><td><b>~61 ms</b></td></tr>
+  </table></div>
+
+  <h3>Availability maths (target 99.4%)</h3>
+  <ul>
+    <li>Steady state: 0.9999 (LB) &times; 0.9999 (gateway) &times; 0.9999 (pods) &times; 0.9995 (shard HA) &asymp; <b>99.92%</b> for claims; reads ~99.97% because cache and database back each other up.</li>
+    <li>Wave 3 (one shard primary crashes): writes are 7,000 &divide; 47,000 &asymp; 15% of requests; one shard holds 1/8 of them; failover ~12 s of the 60 s run. Failed share &asymp; 15% &times; 1/8 &times; 12/60 &asymp; <b>0.37%</b> &rarr; ~99.6%, above 99.4%. Reads for that shard keep working from the cache and the synchronous standby.</li>
+  </ul>
+
+  <h3>Surviving each chaos fault</h3>
+  <div class="compare">
+    <div><h4>Wave 3: primary dispatch shard crash</h4><ol><li>The primary stops renewing its etcd leader key; after ~10 s Patroni promotes the synchronous standby, which has every acknowledged claim (RPO = 0).</li><li>The second standby becomes the new synchronous replica, so writes are not blocked.</li><li>Claims for that shard return 503 for ~12 s; couriers retry with backoff; retries resolve to &ldquo;you won&rdquo; or 409, never to a second winner.</li><li>GETs keep working from the cache and the standby.</li></ol></div>
+    <div><h4>Network partition of the old primary</h4><ol><li>It cannot reach the standby, so its commits hang instead of succeeding.</li><li>It loses the etcd leader key and demotes itself; the watchdog reboots it if needed.</li><li>No claim is acknowledged on both sides.</li></ol></div>
+    <div><h4>Wave 2: Friday peak</h4><ol><li>Pods autoscale from 36 to 66.</li><li>Shards run at 75% of assumed write capacity; Redis at 55%.</li><li>Offer fan-out capped at 3 couriers keeps row-lock queues short.</li></ol></div>
+    <div><h4>Redis node or AZ loss</h4><ol><li>A dead cache node only causes misses (reads bypass to the shard); it cannot affect claims.</li><li>Each shard&rsquo;s three nodes sit in three AZs; pods run at 1.5&times; need. Circuit breakers, backoff and pooled connections stop retry storms.</li></ol></div>
+  </div>
+
+  <h3>FR coverage</h3>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>How we meet it</th></tr>
+    <tr><td>FR-1 claim</td><td>One conditional UPDATE (state = OFFERED, courier in offered_to, offer not expired) on the order&rsquo;s shard; committed on primary + synchronous standby; fencing token returned; idempotent retries</td></tr>
+    <tr><td>FR-2 state for three apps</td><td>Version-checked write-through Redis view; misses read primary or synchronous standby; per-role projection of one record</td></tr>
+    <tr><td>FR-3 release / expiry</td><td>Fenced UPDATE back to READY_FOR_DISPATCH; per-shard sweeper with FOR UPDATE SKIP LOCKED for expired offers; immediate cache write-through and CDC event</td></tr>
+    <tr><td>FR-4 never two couriers</td><td>Row-level CAS in one place; synchronous_mode_strict + remote_apply (RPO = 0); promotion only of a complete standby; old primary fenced by etcd and unable to commit alone; Redis never decides claims</td></tr>
+  </table></div>
+
+  <h3>Cost-awareness</h3>
+  <ul>
+    <li>The second standby per shard ($966 by the HLD Arena formula) buys write availability when a synchronous standby dies; drop it only if the budget forces you, and accept that strict mode then blocks that shard&rsquo;s writes until a standby returns.</li>
+    <li>No Redis replicas: the cache is derived and never decides claims.</li>
+    <li>A consensus-replicated SQL database (CockroachDB-style, Raft per range) is a valid alternative with the same guarantees and simpler failover, usually at a higher price per write.</li>
+  </ul>
+
+  <h3>Ready-to-paste write-up</h3>
+  <pre><code>### Architecture
+Client -&gt; DNS -&gt; Load Balancer -&gt; API Gateway -&gt; Dispatch State Service (stateless, 36 pods
+baseline over 3 AZs, autoscaled to 66 at the 132k RPS peak)
+  -&gt; SQL DB: Postgres, 8 shards by hash(SALT + order_id); each shard = primary + 2 standbys in
+     3 AZs, one always synchronous (synchronous_commit = remote_apply), Patroni
+     synchronous_mode_strict with etcd as Lock/Consensus (RPO = 0, fenced failover).
+     deliveries(order_id PK, state, courier_id, offered_to, offer_expires_at, claim_version,
+     version, lease_expires_at).
+  -&gt; Cache: Redis Cluster, 4 primaries (24 GB working set), no replicas; set-if-newer view.
+  -&gt; CDC relay -&gt; Queue/Stream (Kafka) -&gt; dispatcher re-offers, push to diner/merchant/courier.
+
+### Functional requirements
+- FR-1 POST /deliveries/{id}/claim: UPDATE deliveries SET state='CLAIMED', courier_id=$c,
+  claim_version+1 WHERE order_id=$o AND state='OFFERED' AND $c = ANY(offered_to) AND
+  offer_expires_at &gt; now() RETURNING claim_version. 1 row = win (fencing token); 0 rows =
+  idempotent success if courier_id = $c, else 409/410. Offers fan out to at most 3 couriers.
+- FR-2 GET /deliveries/{id}/state: Redis view (versioned, never regresses); misses read
+  primary or sync standby; one record projected for diner, merchant tablet and courier.
+- FR-3 DELETE /deliveries/{id}/claim: fenced UPDATE (courier_id and claim_version must match)
+  back to READY_FOR_DISPATCH; sweeper releases expired offers with FOR UPDATE SKIP LOCKED;
+  cache write-through and CDC event immediately.
+- FR-4 never two couriers: single-row CAS; commit acknowledged only after the synchronous
+  standby applied it; only a complete standby is promoted; an isolated old primary cannot
+  commit; timed-out claims resolve by retry; Redis never decides a claim.
+
+### Capacity (assumed 2,000 RPS/pod, 4k conditional updates/s per small Postgres primary)
+Baseline 47k RPS: 36 pods; 875 writes/s per shard. Peak 132k RPS: 66 pods; 3,000 writes/s
+per shard (75%); Redis 33k cmds/s per primary (55%).
+
+### Latency, availability, cost
+p99: GET ~21 ms; claim ~37 ms; 3-way race ~61 ms (target 105 ms).
+Steady ~99.92%; Wave 3 shard crash costs ~0.37% of requests -&gt; ~99.6% (target 99.4%).
+Cost by the HLD Arena formula ~$6,977/month (Dispatch State 36 Small pods auto-scaling
+$2,126, API Gateway 6 Small auto-scaling $394, Postgres 8 Small shards x 3 $2,898, etcd $173,
+Redis 4 x 13 GB $336, CDC relay 2 Small $95, Kafka 3 brokers / 24 partitions $567, LB $104,
+DNS $25, egress 47k RPS $259) &lt;= $8,300.</code></pre>
+</section>
+
+
+<section class="chapter" id="food-delivery--ch18" style="--hue:var(--c6)">
+  <div class="ch-head"><div class="ch-num">18</div><div class="ch-label">Interview</div><h2>Interview playbook</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>A minute-by-minute plan for 45 minutes</li><li>What to draw first</li><li>Twelve follow-up questions with model answers</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/food-delivery/#follow-up-questions">Read · HLD 8.21 Follow-up Questions</a><a class="watch" href="#how-to-approach">Foundations · how to approach</a></div>
+
+  <div class="tbl"><table>
+    <tr><th>Minutes</th><th>Do this</th><th>Say out loud</th></tr>
+    <tr><td>0&ndash;5</td><td>Clarify: three sides, stacking, POS integration, dispatch budget, consistency, regions</td><td>&ldquo;Strong consistency for order state, eventual for GPS.&rdquo;</td></tr>
+    <tr><td>5&ndash;10</td><td>Estimate: 2B/year &asymp; 64 orders/s avg, ~333/s peak; 250K GPS/s; 8&times; amplification; 8 GB/day</td><td>&ldquo;Order writes are small; fan-out and GPS are the volume.&rdquo;</td></tr>
+    <tr><td>10&ndash;15</td><td>API (5 calls) and the order table with status + version</td><td>&ldquo;order_id is both the partition key and the Kafka key.&rdquo;</td></tr>
+    <tr><td>15&ndash;25</td><td>Draw the architecture; walk place-order, watch-order, dispatch</td><td>&ldquo;Every transition becomes one event that reaches three apps.&rdquo;</td></tr>
+    <tr><td>25&ndash;38</td><td>Deep dives: buffered dispatch, composite ETA, state machine + claim CAS</td><td>&ldquo;Hold 10&ndash;30 s, solve globally; prep time is censored.&rdquo;</td></tr>
+    <tr><td>38&ndash;45</td><td>Scaling (solver sharding), failures (retry storms, failover), trade-offs</td><td>&ldquo;Degrade to greedy, never refuse; a mesh stops retry storms.&rdquo;</td></tr>
+  </table></div>
+  <p><b>Draw first:</b> three phones on the left (customer, merchant, courier), one gateway, the order service with its database, and Kafka in the middle with arrows fanning out to dispatcher, ETA, fraud and back to all three phones. That picture states the three-sided fan-out before you say a word.</p>
+
+  <h3>Likely follow-ups, with model answers</h3>
+  <details class="q"><summary>How do you handle ghost kitchens and virtual brands?</summary><div><p>Model one physical <code>kitchen_id</code> with several <code>restaurant_id</code> brands sharing prep capacity. Dispatch batches orders across brands at the same kitchen because the pickup is identical. Brand-specific menus and images come from the CMS via a CDN.</p></div></details>
+  <details class="q"><summary>How do you implement peak pay for couriers?</summary><div><p>Compute the supply/demand ratio per H3 resolution-7 cell with EMA smoothing; when demand exceeds supply by a threshold, offer a capped bonus to couriers entering the zone, damped to avoid oscillation. It is the courier-side twin of rider surge in the <a href="#ride-hailing">ride-hailing lesson</a>.</p></div></details>
+  <details class="q"><summary>How do you prevent refund abuse and fake deliveries?</summary><div><p>Photo confirmation at drop-off checked by computer vision against the address; selfie re-verification against a government ID (100,000+ couriers re-verify weekly); a real-time rules engine at ingress returning allow / restrict / step-up; velocity checks on merchant self-onboarding.</p></div></details>
+  <details class="q"><summary>How do tips work, and how do you stop tip cherry-picking?</summary><div><p>Show tips before delivery to encourage acceptance, settle after delivery so customers can adjust. Fold the tip into the dispatch score and boost base pay on low-tip orders so they still get taken. Never withhold tips (the $16.75M settlement).</p></div></details>
+  <details class="q"><summary>How would you support 10-minute delivery?</summary><div><p>Replace restaurant prep with dark stores (micro-warehouses): prep-to-pickup drops from ~20 minutes to under 5. Pre-position couriers at dark-store clusters. Dispatch logic is the same with tighter time constraints. Swiggy runs food delivery in 700+ Indian cities and Instamart dark stores in major metros.</p></div></details>
+  <details class="q"><summary>How do you run experiments on a three-sided marketplace?</summary><div><p>Switchback tests: randomise region-time slots (&ldquo;Bengaluru South, Tuesday 18:00&ndash;18:30&rdquo;), not users, because treatment and control couriers compete for the same orders. Use cluster-robust standard errors and regression for variance reduction.</p></div></details>
+  <details class="q"><summary>Why not dispatch each order the moment it arrives?</summary><div><p>Greedy assignment ignores couriers about to free up and orders that could share a courier. Buffering 10&ndash;30 s and solving globally gives 15&ndash;30% efficiency in dense markets. In sparse markets the next order may be minutes away, so use greedy there; switch per cell on live density.</p></div></details>
+  <details class="q"><summary>Two couriers tap &ldquo;accept&rdquo; at the same moment. What happens?</summary><div><p>Both send a claim; the database runs one conditional <code>UPDATE ... WHERE state = 'OFFERED'</code>. The row lock serialises them; the second re-checks the condition, finds CLAIMED and gets 0 rows, so it receives 409. The winner gets a fencing token. A Redis lock is not used because async replication can lose it on failover.</p></div></details>
+  <details class="q"><summary>The courier marks &ldquo;delivered&rdquo; but the customer still sees &ldquo;picked up&rdquo;. How do you prevent that?</summary><div><p>Write the transition to the primary (with a synchronous standby), then write it through to the cache with a version check before replying. Reads use the cache or the primary/synchronous standby, never a lagging replica. Caches and apps ignore versions older than the one they hold.</p></div></details>
+  <details class="q"><summary>Why is kitchen prep time the hardest ETA component?</summary><div><p>The platform sees courier arrival and pickup, not &ldquo;food ready&rdquo;, so labels are censored bounds. Training on arrival-as-ready teaches the model kitchens are slower than they are. Use censored regression and POS &ldquo;ready&rdquo; timestamps (about 75% of orders).</p></div></details>
+  <details class="q"><summary>Payments slows down at 7 p.m. How do you stop it taking down everything?</summary><div><p>A service mesh with one retry budget (for example at most 10% extra), adaptive concurrency limits and outlier detection, plus timeouts and circuit breakers. Per-team retries multiply (3 &times; 3 &times; 3 = 27&times;), which is what happened in DoorDash&rsquo;s 2021 outage.</p></div></details>
+  <details class="q"><summary>The dispatch solver gets too slow at 10&times; load. What do you do?</summary><div><p>Shard dispatch by H3 resolution-7 super-cells and run a solver per shard in parallel; use heuristics (ruin-and-recreate) for the largest windows; overlap shard borders or run a second pass for unmatched orders to soften the border effect.</p></div></details>
+</section>
+
+
+<section class="chapter" id="food-delivery--timeline" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">A</div><div class="ch-label">Appendix</div><h2>Sources, part by part</h2></div>
+  <p>Every source used for this page, section by section, with where each part is covered. This lesson has no videos.</p>
+  <div class="vtools"><span>1 case study · 2 practice problems</span></div>
+  <div class="vids">
+
+  <details class="vdet" style="--hue:var(--c7)">
+    <summary><span class="vnum">1</span><span class="vtitle"><b>8.21 Design a Food Delivery Service (DoorDash / Swiggy)</b><small>HLD Handbook · case study · CC BY-SA 4.0</small></span></summary>
+    <div class="vbody">
+      <p>A three-sided marketplace design: buffered batch dispatch with stacking and reassignment, a composite four-part ETA, H3 candidate retrieval, and coordination of customer, merchant and courier apps.</p>
+      <p class="vk">Key takeaways</p>
+      <ul><li>Three sides: 8&times; amplification per transition, three blast radii</li><li>Buffer 10&ndash;30 s and solve globally: 15&ndash;30% gains in dense markets</li><li>Kitchen prep is censored and the largest ETA error; POS integration is a moat</li><li>H3 resolution 9 for dispatch; per-hex fetches cut fan-out 200&ndash;500&times;</li><li>Reassignment needs legal guardrails; a service mesh is table stakes</li></ul>
+      <div class="tbl"><table><tr><th>Section</th><th>What it covers</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/food-delivery/">TL;DR</a></td><td>2B orders, 80M RPS, three sides, buffered dispatch</td><td><a href="#food-delivery--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/food-delivery/#learning-objectives">Learning objectives</a></td><td>Six skills</td><td><a href="#food-delivery--ch1">Ch 1</a>&ndash;<a href="#food-delivery--ch11">11</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/food-delivery/#intuition">Intuition</a></td><td>Pizza shop at dinner rush; the buffering insight</td><td><a href="#food-delivery--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/food-delivery/#requirements">Requirements</a></td><td>Clarifying questions, functional and non-functional</td><td><a href="#food-delivery--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/food-delivery/#capacity-estimation">Capacity estimation</a></td><td>Orders, GPS, storage, ETA rate, key ratios</td><td><a href="#food-delivery--ch4">Ch 4</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/food-delivery/#api-design">API design</a></td><td>Five endpoints, webhook, idempotent delivery</td><td><a href="#food-delivery--ch5">Ch 5</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/food-delivery/#data-model">Data model</a></td><td>orders, courier_locations, restaurants</td><td><a href="#food-delivery--ch6">Ch 6</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/food-delivery/#high-level-architecture">High-level architecture</a></td><td>Diagram; write, read and async paths</td><td><a href="#food-delivery--ch7">Ch 7</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/food-delivery/#dispatch-algorithm-buffered-batch-matching-deepred">Dispatch (DeepRed)</a></td><td>Three layers, decision flow, stacking, reassignment</td><td><a href="#food-delivery--ch8">Ch 8</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/food-delivery/#composite-eta-kitchen--driver--wait--road">Composite ETA</a></td><td>Four components, censored prep, MoE, multitask</td><td><a href="#food-delivery--ch9">Ch 9</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/food-delivery/#geospatial-indexing-h3-for-candidate-retrieval">Geospatial indexing</a></td><td>H3 res 9, k-ring candidates, per-hex content fetch</td><td><a href="#food-delivery--ch10">Ch 10</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/food-delivery/#real-world-example">Real-world example</a></td><td>Revenue, share, mesh, switchbacks, POS</td><td><a href="#food-delivery--ch15">Ch 15</a>, <a href="#food-delivery--ch13">Ch 13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/food-delivery/#design-decisions">Design decisions</a></td><td>Eleven-row decision table; greedy vs buffered</td><td><a href="#food-delivery--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/food-delivery/#scaling-and-failure-modes">Scaling and failure modes</a></td><td>10&times;/100&times;/1000&times;; retry storm, May 2022 outage, breaches</td><td><a href="#food-delivery--ch12">Ch 12</a>, <a href="#food-delivery--ch13">Ch 13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/food-delivery/#common-pitfalls">Common pitfalls</a></td><td>Six pitfalls</td><td><a href="#food-delivery--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/food-delivery/#follow-up-questions">Follow-up questions</a></td><td>Ghost kitchens, peak pay, fraud, tips, quick commerce, experiments</td><td><a href="#food-delivery--ch18">Ch 18</a>, <a href="#food-delivery--ch13">Ch 13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/food-delivery/#exercise">Exercise</a></td><td>Stacked order flow with hint and solution</td><td><a href="#food-delivery--ch8">Ch 8</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/food-delivery/#key-takeaways">Key takeaways</a></td><td>Six summary points</td><td><a href="#food-delivery--ch15">Ch 15</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/food-delivery/#further-reading">Further reading</a></td><td>DeepRed, ETA, hexagons, long-tail, mesh, switchback, Uber Eats, H3</td><td><a href="#food-delivery--refs">References</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/food-delivery/#flashcards">Flashcards</a></td><td>Ten recall questions</td><td><a href="#food-delivery--quiz">Check yourself</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+
+  <details class="vdet" style="--hue:var(--c4)">
+    <summary><span class="vnum">2</span><span class="vtitle"><b>HLD-207 Live Food Delivery Order &amp; Courier Status</b><small>HLD Arena · Medium · 1,000 points · practice problem</small></span></summary>
+    <div class="vbody">
+      <p>An order lifecycle and live courier-ETA backend for dinner-rush polling with instant, accurate transitions; SLO p99 &le; 45 ms, &ge; 99.5%, budget $5,400/month.</p>
+      <p class="vk">Spec items</p>
+      <div class="tbl"><table><tr><th>Item</th><th>Content</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/food-delivery-tracking">Consistency</a></td><td>Read-after-write for transitions; automatic replica failover</td><td><a href="#food-delivery--ch16">Ch 16</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/food-delivery-tracking">FR-1 to FR-4</a></td><td>PUT state; GET order; PATCH/DELETE with cache invalidation; no stale regressions</td><td><a href="#food-delivery--ch16">Ch 16</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/food-delivery-tracking">Case 1</a></td><td>2,000 read / 400 write RPS, uniform; p99 &le; 90 ms, &ge; 99.5%</td><td><a href="#food-delivery--ch16">Ch 16</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/food-delivery-tracking">Case 2</a></td><td>34,000 read / 5,000 write RPS, normal skew; p99 &le; 45 ms</td><td><a href="#food-delivery--ch16">Ch 16</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/food-delivery-tracking">Case 3</a></td><td>Budget gate at baseline: &le; $5,400/month</td><td><a href="#food-delivery--ch16">Ch 16</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/food-delivery-tracking">Scale specs</a></td><td>Peak 95,000 read / 14,000 write RPS; 22 GB working set</td><td><a href="#food-delivery--ch16">Ch 16</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/food-delivery-tracking">Waves</a></td><td>Lunch checks; Friday dinner polls (109k RPS); primary order DB crash; 7 cases total</td><td><a href="#food-delivery--ch16">Ch 16</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/food-delivery-tracking">Hints</a></td><td>Cache/autoscale for read skew; write-through or invalidate; salted order_id sharding, multi-AZ replicas</td><td><a href="#food-delivery--ch16">Ch 16</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/food-delivery-tracking">Companies</a></td><td>Uber, DoorDash</td><td><a href="#food-delivery--ch16">Ch 16</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+
+  <details class="vdet" style="--hue:var(--c5)">
+    <summary><span class="vnum">3</span><span class="vtitle"><b>HLD-324 Three-Sided Food Delivery State Machine &amp; Dasher Offer Lock</b><small>HLD Arena · Hard · 1,500 points · practice problem</small></span></summary>
+    <div class="vbody">
+      <p>A dispatch coordinator with exclusive courier claims; strict serializable CAS and RPO = 0 failover; SLO p99 &le; 105 ms, &ge; 99.4%, budget $8,300/month.</p>
+      <p class="vk">Spec items</p>
+      <div class="tbl"><table><tr><th>Item</th><th>Content</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/doordash-three-way-dispatch">Consistency</a></td><td>Strict serializable CAS on claims; RPO = 0</td><td><a href="#food-delivery--ch17">Ch 17</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/doordash-three-way-dispatch">FR-1 to FR-4</a></td><td>Atomic claim within TTL; state to three apps; atomic release; never two couriers even in failover</td><td><a href="#food-delivery--ch17">Ch 17</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/doordash-three-way-dispatch">Case 1</a></td><td>2,000 read / 400 write RPS, uniform; p99 &le; 210 ms, &ge; 99.4%</td><td><a href="#food-delivery--ch17">Ch 17</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/doordash-three-way-dispatch">Case 2</a></td><td>40,000 read / 7,000 write RPS, normal skew; p99 &le; 105 ms</td><td><a href="#food-delivery--ch17">Ch 17</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/doordash-three-way-dispatch">Case 3</a></td><td>Budget gate at baseline: &le; $8,300/month</td><td><a href="#food-delivery--ch17">Ch 17</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/doordash-three-way-dispatch">Scale specs</a></td><td>Peak 108,000 read / 24,000 write RPS; 24 GB working set</td><td><a href="#food-delivery--ch17">Ch 17</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/doordash-three-way-dispatch">Waves</a></td><td>Afternoon dispatch; Friday 7 PM peak (132k RPS); primary dispatch shard crash; 7 cases total</td><td><a href="#food-delivery--ch17">Ch 17</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/doordash-three-way-dispatch">Hints</a></td><td>Atomic CAS / SELECT FOR UPDATE or a coordination lock with quorum/sync replicas; circuit breakers, backoff, pooling</td><td><a href="#food-delivery--ch17">Ch 17</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/doordash-three-way-dispatch">Companies</a></td><td>Uber, DoorDash, Amazon; related HLD-301, HLD-401, HLD-302</td><td><a href="#food-delivery--ch17">Ch 17</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+  </div>
+</section>
+
+
+<section class="chapter" id="food-delivery--words" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">B</div><div class="ch-label">Appendix</div><h2>Word list</h2></div>
+  <dl class="glossary">
+    <dt>Asymmetric loss</dt><dd>A training penalty that punishes late predictions more than early ones.</dd>
+    <dt>Buffered batch dispatch</dt><dd>Collecting orders for 10&ndash;30 s, then assigning couriers to all of them together.</dd>
+    <dt>CDC</dt><dd>Change data capture: reading the database&rsquo;s write-ahead log to stream every committed change.</dd>
+    <dt>Censored label</dt><dd>A training value known only as a bound (&ldquo;at most 10 minutes&rdquo;), not exactly.</dd>
+    <dt>Compare-and-set (CAS)</dt><dd>Change a value only if it still equals what you expect; the core of an exclusive claim.</dd>
+    <dt>Composite ETA</dt><dd>An arrival time built from separate predictions: prep, travel to merchant, pickup wait, travel to customer.</dd>
+    <dt>Dark store</dt><dd>A small warehouse with no walk-in customers, used for very fast delivery.</dd>
+    <dt>DeepRed</dt><dd>DoorDash&rsquo;s dispatcher: candidates, ML scoring, MIP optimisation.</dd>
+    <dt>Fencing token</dt><dd>An increasing number given to the current holder; requests with an older number are refused.</dd>
+    <dt>FOR UPDATE SKIP LOCKED</dt><dd>SQL that locks matching rows but skips rows someone else already locked; good for work queues.</dd>
+    <dt>MIP</dt><dd>Mixed-integer program: optimisation where some answers must be whole numbers (yes/no assignments).</dd>
+    <dt>Mixture of experts</dt><dd>A model that combines several sub-models (&ldquo;experts&rdquo;) using a small gating network.</dd>
+    <dt>Outbox</dt><dd>A table written in the same transaction as a change, later relayed as an event, so events are never lost.</dd>
+    <dt>POS</dt><dd>Point-of-sale system in the restaurant (Toast, Square, NCR).</dd>
+    <dt>Read-after-write</dt><dd>After a write succeeds, every later read shows it.</dd>
+    <dt>Reassignment</dt><dd>Moving an accepted order from a slow courier to another one.</dd>
+    <dt>remote_apply</dt><dd>Postgres setting: a commit returns only after the synchronous standby has applied it.</dd>
+    <dt>RPO</dt><dd>Recovery point objective: how much acknowledged data you may lose in a failure. RPO = 0 means none.</dd>
+    <dt>Service mesh</dt><dd>Proxies beside every service that apply retries, timeouts and limits consistently.</dd>
+    <dt>Stacking</dt><dd>One courier carrying two orders on one trip.</dd>
+    <dt>Switchback test</dt><dd>An experiment that switches a whole area between variants by time slot.</dd>
+    <dt>Synchronous standby</dt><dd>A database copy that must confirm each commit before the primary reports success.</dd>
+    <dt>Three-sided marketplace</dt><dd>A platform matching three parties: customer, merchant, courier.</dd>
+    <dt>Tombstone</dt><dd>A marker saying &ldquo;this was deleted&rdquo;, with a version, so old data cannot come back.</dd>
+    <dt>Write amplification</dt><dd>One logical change causing many physical writes or messages (here about 8 per transition).</dd>
+    <dt>Write-through cache</dt><dd>A cache updated as part of every write, before the write is acknowledged.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="food-delivery--quiz" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">C</div><div class="ch-label">Appendix</div><h2>Check yourself</h2></div>
+  <details class="q"><summary>What are the three layers of DoorDash&rsquo;s DeepRed dispatcher?</summary><div><p>Candidate generation (H3 k-ring around the merchant), ML scoring (prep time, travel time, acceptance probability, variance), and MIP optimisation (Gurobi) over single, stacked and delayed offers.</p></div></details>
+  <details class="q"><summary>Name the four components of a composite delivery ETA.</summary><div><p>Kitchen prep, courier travel to merchant, wait at merchant, merchant to customer. Prep is hardest because it is only partly observable.</p></div></details>
+  <details class="q"><summary>Prep 15 min, travel to merchant 8 min, pickup 2 min, to customer 12 min. ETA and ideal dispatch time?</summary><div><p>ETA = max(15, dispatch + 8) + 2 + 12 = 29 minutes when the courier is dispatched at minute 7 (15 &minus; 8), arriving exactly when the food is ready.</p></div></details>
+  <details class="q"><summary>Why are prep-time labels censored?</summary><div><p>The platform sees courier arrival and pickup, not &ldquo;food ready&rdquo;. If the courier arrives after the food is ready, the observed time is only a bound on prep, not its true value. Censored regression treats it as a bound.</p></div></details>
+  <details class="q"><summary>Which H3 resolution does DoorDash use for dispatch, and why?</summary><div><p>Resolution 9 (~0.1 km&sup2;, ~201 m edge): block-level granularity, efficient k-ring candidate retrieval, and DoorDash&rsquo;s empirical best balance of cost and accuracy.</p></div></details>
+  <details class="q"><summary>How does buffered batch dispatch differ from greedy FCFS?</summary><div><p>FCFS assigns the nearest courier on arrival. Buffered dispatch holds orders 10&ndash;30 s and solves one global assignment, gaining 15&ndash;30% in dense markets at the cost of assignment latency.</p></div></details>
+  <details class="q"><summary>Why does a three-sided marketplace amplify blast radius?</summary><div><p>Every transition fans out to three apps plus back-end services (about 8&times;), and every shared dependency has three times the callers; one slow service can cascade to all sides, as in the 2021 retry storm.</p></div></details>
+  <details class="q"><summary>What is switchback testing and why is it needed?</summary><div><p>Randomising region-time slots instead of users, because couriers and orders interact: treatment couriers taking orders affects control couriers, biasing normal A/B tests.</p></div></details>
+  <details class="q"><summary>How did grouping stores by hexagon cut cost?</summary><div><p>Fetching campaigns per hex instead of per store reduced fan-out 200&times; (dense) to 500&times; (sparse), saving ~50% of Cassandra/Redis and ~75% of Kubernetes cost for that service.</p></div></details>
+  <details class="q"><summary>What caused DoorDash&rsquo;s 2021 outage, and what fixed it?</summary><div><p>A payment latency spike triggered retries in every upstream service, multiplying load across 1,000+ services for 2+ hours. A custom Envoy mesh with adaptive concurrency and outlier detection fixed it.</p></div></details>
+  <details class="q"><summary>What is the legal risk of aggressive reassignment?</summary><div><p>It cuts courier earnings on accepted orders and looks like pay manipulation; the $16.75M NY AG settlement shows the risk. Use transparent policy, partial-trip fees and per-courier caps.</p></div></details>
+  <details class="q"><summary>Why does a version check in the cache prevent &ldquo;Delivered&rdquo; flipping back to &ldquo;Picked up&rdquo;?</summary><div><p>Each transition increments a version; the cache only accepts writes with a higher version than it holds. A delayed or duplicated older write (version 5) arriving after version 6 is ignored.</p></div></details>
+  <details class="q"><summary>Why not use a Redis SETNX lock for courier claims?</summary><div><p>Redis replicates asynchronously; a failover can promote a replica that never saw the lock, letting a second courier claim. Decide claims with a conditional UPDATE on a database with synchronous, consensus-managed failover.</p></div></details>
+  <details class="q"><summary>In HLD-324, one of 8 shards fails over for 12 s of a 60 s run and writes are 15% of traffic. What share of requests fails?</summary><div><p>15% &times; 1/8 &times; 12/60 &asymp; 0.37%, so about 99.6% availability, above the 99.4% target.</p></div></details>
+</section>
+
+
+<section class="chapter" id="food-delivery--refs" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">D</div><div class="ch-label">Appendix</div><h2>References</h2></div>
+  <ol class="refs">
+    <li><a href="https://hld.handbook.academy/curriculum/case-studies/food-delivery/">8.21 Design a Food Delivery Service (DoorDash / Swiggy)</a><small>HLD Handbook · case study (CC BY-SA 4.0) · source of chapters 1&ndash;15 and 18</small></li>
+    <li><a href="https://www.hldarena.com/problems/food-delivery-tracking">HLD-207 Live Food Delivery Order &amp; Courier Status</a><small>HLD Arena · practice problem · chapter 16</small></li>
+    <li><a href="https://www.hldarena.com/problems/doordash-three-way-dispatch">HLD-324 Three-Sided Food Delivery State Machine &amp; Dasher Offer Lock</a><small>HLD Arena · practice problem · chapter 17</small></li>
+    <li><a href="https://www.postgresql.org/docs/current/transaction-iso.html">PostgreSQL: Transaction isolation</a><small>PostgreSQL docs · concurrent UPDATE waits and re-evaluates WHERE · chapter 17</small></li>
+    <li><a href="https://www.postgresql.org/docs/current/runtime-config-wal.html">PostgreSQL: Write-ahead log settings (synchronous_commit)</a><small>PostgreSQL docs · remote_apply · chapters 16&ndash;17</small></li>
+    <li><a href="https://patroni.readthedocs.io/en/latest/replication_modes.html">Patroni: Replication modes</a><small>Patroni docs · synchronous_mode and synchronous_mode_strict · chapters 16&ndash;17</small></li>
+    <li><a href="https://redis.io/docs/latest/commands/wait/">Redis: WAIT</a><small>Redis docs · why WAIT is not strong consistency · chapter 17</small></li>
+    <li><a href="https://doordash.engineering/2021/08/17/using-ml-and-optimization-to-solve-doordashs-dispatch-problem/">Using ML and Optimization to Solve DoorDash&rsquo;s Dispatch Problem</a><small>DoorDash Engineering · cited by 8.21</small></li>
+    <li><a href="https://careersatdoordash.com/blog/deep-learning-for-smarter-eta-predictions/">Precision in Motion: Deep learning for smarter ETA predictions</a><small>DoorDash Engineering · cited by 8.21</small></li>
+    <li><a href="https://doordash.engineering/2020/10/14/solving-for-unobserved-data-in-a-regression-model/">Solving for Unobserved Data in a Regression Model</a><small>DoorDash Engineering · censored labels · cited by 8.21</small></li>
+    <li><a href="https://doordash.engineering/2021/04/28/improving-eta-prediction-accuracy-for-long-tail-events/">Improving ETA Prediction Accuracy for Long-tail Events</a><small>DoorDash Engineering · cited by 8.21</small></li>
+    <li><a href="https://doordash.engineering/2022/06/28/taming-content-discovery-scaling-challenges-with-hexagons-and-elasticsearch/">Taming Content Discovery Scaling Challenges with Hexagons and Elasticsearch</a><small>DoorDash Engineering · cited by 8.21</small></li>
+    <li><a href="https://blog.bytebytego.com/p/how-doordash-moved-to-a-service-mesh">How DoorDash Moved to a Service Mesh</a><small>ByteByteGo · cited by 8.21</small></li>
+    <li><a href="https://careersatdoordash.com/blog/switchback-tests-and-randomized-experimentation-under-network-effects-at-doordash/">Switchback Tests and Randomized Experimentation Under Network Effects</a><small>DoorDash Engineering · cited by 8.21</small></li>
+    <li><a href="https://www.uber.com/en-GB/blog/uber-eats-trip-optimization/">How Trip Inferences and ML Optimize Delivery Times on Uber Eats</a><small>Uber Engineering · cited by 8.21</small></li>
+    <li><a href="https://careers.doordash.com/es/blog/doordashs-may-12th-outage/">DoorDash&rsquo;s May 12th Outage</a><small>DoorDash Engineering · cited by 8.21</small></li>
+    <li><a href="https://ag.ny.gov/press-release/2025/attorney-general-james-secures-1675-million-doordash-cheating-delivery-workers">NY Attorney General: $16.75M from DoorDash</a><small>NY AG press release · cited by 8.21</small></li>
+    <li><a href="https://merchants.doordash.com/en-us/learning-center/toast-integration">Toast Integration with DoorDash</a><small>DoorDash Merchant Learning Center · cited by 8.21</small></li>
+    <li><a href="https://ir.doordash.com/news/news-details/2025/DoorDash-Releases-Fourth-Quarter-and-Full-Year-2024-Financial-Results/default.aspx">DoorDash Q4 and full-year 2024 results</a><small>DoorDash investor relations · cited by 8.21</small></li>
+    <li><a href="https://techcrunch.com/2019/09/26/doordash-data-breach">DoorDash confirms data breach affected 4.9 million</a><small>TechCrunch, 2019 · cited by 8.21</small></li>
+    <li><a href="https://careersatdoordash.com/blog/doordash-fraud-insights-from-building-a-real-time-rules-engine/">Fighting Fraud at Scale: a real-time rules engine</a><small>DoorDash Engineering · cited by 8.21</small></li>
+    <li><a href="https://h3geo.org/docs/core-library/restable/">H3: Tables of cell statistics across resolutions</a><small>H3 docs · resolution 9 numbers</small></li>
+  </ol>
+</section>
+<p class="origin">Notes made from the HLD Handbook case study 8.21 (CC BY-SA 4.0) and the HLD Arena problem specs HLD-207 and HLD-324, written for complete beginners. The Arena solutions are our own. All credit for the original material goes to its authors.</p>
+</main>
+</html>

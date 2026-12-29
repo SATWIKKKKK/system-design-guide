@@ -1,0 +1,1290 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Design a photo-sharing app (Instagram)</title>
+<!-- Loaded into ../index.html. Adapted from https://coderraj07.github.io/system-design-notes/social/photo-sharing.html by coderraj07, CC BY-SA 4.0 -->
+<main>
+
+
+<section class="chapter" id="photo-sharing--ch1" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">01</div><div class="ch-label">The problem</div><h2>Store a photo once, show it a thousand times</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What a photo-sharing service does, in plain words</li><li>Why &ldquo;just save the JPEG&rdquo; collapses at scale</li><li>The two big ideas: pay the upload cost once, and treat old photos as cold storage</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/photo-sharing/#intuition">Read · HLD 8.7 Intuition</a></div>
+  <p>People take a photo on their phone, add a caption, and post it. Their followers see it in their feed, in a grid on the poster&rsquo;s profile, full screen when they tap it, and as a tiny square in search results. Each of those places needs the same picture at a different size.</p>
+  <p>It looks like a simple CRUD app (create, read, update, delete): accept a JPEG, store it, send it back. For ten users that works. At 100 million uploads and billions of views a day it falls apart, because of one fact: <b>each photo is written once but read hundreds or thousands of times</b>, mostly in its first week.</p>
+  <ul>
+    <li>A <b>write</b> is expensive: megabytes over a shaky mobile connection, CPU to make smaller versions, and a required safety (moderation) scan.</li>
+    <li>A <b>read</b> must be fast and cheap, because there are 50 to 1,000 of them per write.</li>
+  </ul>
+  <p>The naive design keeps only the original and resizes it on every view. Then every view is a CPU job. At billions of views a day you are not running a photo service any more; you are running a giant compute cluster that happens to show photos.</p>
+
+  <div class="story"><p>Think of an old photo lab. When you drop off a film, the lab prints every size you could want, right away: a contact sheet, a wallet print, a postcard, a poster. That takes effort once. After that, whenever someone asks for a copy, the clerk just pulls the right print from a drawer. Popular prints are copied and sent to small kiosks all over town, so most people never visit the lab at all. And negatives from ten years ago go to a cheap warehouse, because almost nobody asks for them.</p></div>
+
+  <p>That story contains the whole design:</p>
+  <ol class="steps">
+    <li><b>Pay once at upload.</b> Generate every size (and format) right after upload. The handbook calls this a <b>derivative ladder</b>: a fixed set of sizes.</li>
+    <li><b>Serve copies from close by.</b> A <a href="#blocks-traffic">CDN</a> keeps copies near users. An <b>origin shield</b> makes sure that even when a photo goes viral, your storage is asked for it only once.</li>
+    <li><b>Move old bytes to cheaper storage.</b> A photo is hot for a week, warm for a month, then cold forever. Facebook built three storage systems over the years (NFS, Haystack, f4) purely because of this economics.</li>
+  </ol>
+  <div class="note key"><span class="k">Remember this</span><p>A photo service is <b>three separate systems</b> that share one photo ID: an <b>upload</b> pipeline, a <b>transcoding</b> pipeline, and a <b>read</b> pipeline. Each scales on its own. Mixing them together is, in the handbook&rsquo;s words, the fastest way to sound junior in an interview.</p></div>
+  <p>The feed that shows these photos is <a href="#news-feed">the news-feed lesson</a>; video is <a href="#video-streaming">the video-streaming lesson</a>.</p>
+</section>
+
+
+<section class="chapter" id="photo-sharing--ch2" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">02</div><div class="ch-label">Vocabulary</div><h2>Words you need first</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The building blocks used in this design, in one or two sentences each</li><li>Links to the foundations lessons</li></ul></div>
+  <dl class="glossary">
+    <dt>Object storage (blob store)</dt><dd>A service that stores files (&ldquo;objects&rdquo;) by a key, like a giant dictionary of files. Amazon S3 is the best-known. Cheap, durable, but each read takes tens to hundreds of milliseconds. See <a href="#blocks-async">Building blocks 3</a>.</dd>
+    <dt>Bucket, key, prefix</dt><dd>A <b>bucket</b> is a named container in S3. A <b>key</b> is an object&rsquo;s full name, such as <code>originals/42/abc.jpg</code>. A <b>prefix</b> is the start of a key; S3 spreads load by prefix.</dd>
+    <dt>CDN</dt><dd>Content delivery network: servers in many cities (<b>edge POPs</b>, points of presence) that keep copies of files close to users. See <a href="#blocks-traffic">Building blocks 1</a>.</dd>
+    <dt>Origin</dt><dd>The place a CDN fetches from when it does not have a file: here, the S3 bucket of resized images.</dd>
+    <dt>Origin shield</dt><dd>One extra cache layer in front of the origin that all CDN locations go through, so many misses for the same file become one origin fetch.</dd>
+    <dt>Cache hit rate</dt><dd>The share of requests answered from cache. 95% means 5 in 100 go further back. See <a href="#blocks-traffic">Building blocks 1</a>.</dd>
+    <dt>Presigned URL</dt><dd>A web address, signed by your server, that lets the holder upload or download one specific S3 object for a limited time, without S3 credentials.</dd>
+    <dt>Multipart upload</dt><dd>Uploading one file as several parts that can be sent (and retried) separately, then joined.</dd>
+    <dt>Derivative / thumbnail</dt><dd>A smaller or re-encoded version of the original photo. The <b>ladder</b> is the fixed set of sizes you produce.</dd>
+    <dt>Transcoding</dt><dd>Decoding an image and encoding it again at a different size or format (JPEG, WebP, AVIF).</dd>
+    <dt>Queue</dt><dd>A list of jobs waiting for workers; producers add, workers take. SQS and Kafka are examples. See <a href="#blocks-async">Building blocks 3</a>.</dd>
+    <dt>Sharding</dt><dd>Splitting a database across machines by a key (here: user ID). See <a href="#blocks-data">Building blocks 2</a>.</dd>
+    <dt>Replication / erasure coding</dt><dd>Keeping data safe by storing full copies (replication), or by storing data plus extra &ldquo;parity&rdquo; pieces from which lost pieces can be rebuilt (erasure coding, cheaper). See <a href="#blocks-data">Building blocks 2</a>.</dd>
+    <dt>Idempotency</dt><dd>Repeating a request has the same effect as doing it once. See <a href="#blocks-async">Building blocks 3</a>.</dd>
+    <dt>EXIF</dt><dd>Metadata a camera writes into a photo file: camera model, orientation, and often the GPS location where it was taken.</dd>
+    <dt>p50 / p99, QPS</dt><dd>Median and 99th-percentile latency; queries per second. See <a href="#numbers-and-estimation">Numbers and estimation</a>.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="photo-sharing--ch3" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">03</div><div class="ch-label">Requirements</div><h2>What we must build, how well, and what we skip</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Six clarifying questions and the assumed answers</li><li>Functional and non-functional requirements</li><li>What HLD Arena&rsquo;s HLD-105 adds, and what is out of scope</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/photo-sharing/#requirements">Read · HLD 8.7 Requirements</a></div>
+  <div class="tbl"><table>
+    <tr><th>Question</th><th>Assumed answer</th><th>Why it matters</th></tr>
+    <tr><td>Authenticated uploads or anonymous?</td><td>Authenticated uploads with quotas; anonymous viewing with rate limits.</td><td>Who can create load, and how to stop abuse.</td></tr>
+    <tr><td>SLA target?</td><td>99.9% upload availability, 99.99% read availability, p99 &lt; 200 ms image load globally.</td><td>Reads are the product; they get the stricter target.</td></tr>
+    <tr><td>Multi-region?</td><td>Yes. Writes active-passive (one primary region); reads active-active through the CDN.</td><td>Keeps writes simple and reads fast everywhere.</td></tr>
+    <tr><td>Video too?</td><td>Photos only. Video is a separate pipeline.</td><td>Video transcoding is ~100&times; heavier (<a href="#video-streaming">video lesson</a>).</td></tr>
+    <tr><td>Maximum size?</td><td>20 MB per upload; bigger files rejected when the upload URL is requested.</td><td>Lets us reject early, before bytes move.</td></tr>
+    <tr><td>Feed integration?</td><td>Yes: after transcoding and moderation, the photo appears in followers&rsquo; feeds within 5 s.</td><td>Defines the hand-off to the <a href="#news-feed">feed</a>.</td></tr>
+  </table></div>
+
+  <h3>Functional requirements</h3>
+  <ul>
+    <li>Upload a photo (JPEG, PNG, HEIC, WebP) up to 20 MB, with caption and tags.</li>
+    <li>View a photo at the right resolution for the requesting device.</li>
+    <li>Delete a photo: a soft delete with a 30-day recovery window.</li>
+    <li>Like, comment on and share photos.</li>
+    <li>Browse a user&rsquo;s photo grid and a personalised home feed.</li>
+  </ul>
+
+  <h3>Non-functional requirements</h3>
+  <div class="tbl"><table>
+    <tr><th>Property</th><th>Target</th><th>In plain words</th></tr>
+    <tr><td>Load</td><td>100M uploads/day (~1,200/s average, 3,600/s peak); 5B+ reads/day</td><td>Reads dominate by 50&times; or more.</td></tr>
+    <tr><td>Latency</td><td>Image load p50 &lt; 50 ms, p99 &lt; 200 ms at the CDN edge; upload completes p99 &lt; 2 s</td><td>Photos must pop in as you scroll.</td></tr>
+    <tr><td>Availability</td><td>99.99% reads, 99.9% writes</td><td>Viewing must almost never fail; a failed upload can be retried.</td></tr>
+    <tr><td>Consistency</td><td>Eventual for feed appearance (&lt; 5 s); strong for ownership metadata</td><td>Followers may see it a few seconds late; who owns a photo must never be wrong.</td></tr>
+    <tr><td>Durability</td><td>11 nines on originals; derivatives can be regenerated</td><td>Never lose an original; a lost thumbnail is rebuilt.</td></tr>
+  </table></div>
+
+  <h3>What HLD Arena&rsquo;s HLD-105 adds</h3>
+  <p>The Arena problem (<a href="#photo-sharing--ch16">chapter 16</a>) is a focused version: upload, serve any width (<code>?w=400</code>) with low edge latency, update or delete with bounded staleness (edge propagation &lt; 5 s), and keep reads available when origin storage gets 5&times; slower. Its numbers: 28,000 reads and 900 uploads per second (peak 85,000 / 2,500), p99 &le; 45 ms, 99.5% availability, and a $3,400/month budget.</p>
+
+  <h3>Out of scope</h3>
+  <ul>
+    <li>The feed itself (<a href="#news-feed">news feed</a>) and comments at scale (<a href="#live-comments">live comments</a>).</li>
+    <li>Video, Reels and Stories pipelines (touched in follow-ups, <a href="#photo-sharing--ch15">chapter 15</a>).</li>
+    <li>Search and recommendations (<a href="#recommendation-system">recommendation system</a>).</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="photo-sharing--ch4" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">04</div><div class="ch-label">Estimates</div><h2>Back-of-the-envelope numbers, worked</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Upload and read rates, average and peak</li><li>Storage per day and over five years</li><li>CDN origin traffic, bandwidth and transcoding CPU</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/photo-sharing/#capacity-estimation">Read · HLD 8.7 Capacity estimation</a></div>
+
+  <h3>Users and rates</h3>
+  <ol class="steps">
+    <li><b>Daily active users:</b> about 25% of 2B monthly users (Instagram, 2021) = <b>500M DAU</b>. Instagram reached 3B monthly users by Q3 2025, so this is conservative.</li>
+    <li><b>Uploads:</b> 100M/day &divide; 86,400 s = 1,157/s &asymp; <b>1,200/s average</b>. With a 3&times; peak: <b>3,600/s</b>.</li>
+    <li><b>Reads:</b> assume a conservative 50 reads per upload: 100M &times; 50 = <b>5B reads/day</b>. 5,000,000,000 &divide; 86,400 &asymp; <b>57,900/s average</b>, about 174,000/s at a 3&times; peak. Real ratios run from 50:1 up to 1,000:1 depending on popularity.</li>
+  </ol>
+
+  <h3>Storage</h3>
+  <ol class="steps">
+    <li>Average original: <b>3 MB</b> (a typical smartphone JPEG).</li>
+    <li>Derivatives: <b>12 per photo</b> (4 sizes &times; 3 formats), about <b>1.5 MB</b> together because they are smaller and better compressed.</li>
+    <li>New storage per day: 100M &times; (3 + 1.5) MB = 100,000,000 &times; 4.5 MB = 450,000,000 MB = <b>450 TB/day</b>.</li>
+    <li>Five years: 450 TB &times; 1,825 days = 821,250 TB &asymp; <b>800+ PB</b>, before replication and before tiering.</li>
+  </ol>
+  <p>That number is why storage tiering (<a href="#photo-sharing--ch8">chapter 8</a>) is &ldquo;economic survival&rdquo;. Moving originals untouched for 90+ days to S3 Intelligent-Tiering&rsquo;s Archive Instant Access tier can save up to 68% on them (actual savings depend on access patterns).</p>
+
+  <h3>CDN origin traffic</h3>
+  <ol class="steps">
+    <li>Derivatives never change, so the CDN can cache them hard. Target edge hit rate: <b>95%+</b>.</li>
+    <li>Origin requests: 57,900/s &times; (1 &minus; 0.95) = 57,900 &times; 0.05 &asymp; <b>2,900/s average</b>.</li>
+    <li>At 3&times; peak: about <b>8,700/s</b> reach the origin side. That is what the origin shield and S3 must handle, not 174,000/s.</li>
+  </ol>
+
+  <h3>Bandwidth</h3>
+  <ul>
+    <li><b>Uploads:</b> 100M &times; 3 MB = 300 TB/day &divide; 86,400 &asymp; <b>3.5 GB/s</b> (about 28 Gbps) on average. With presigned URLs (<a href="#photo-sharing--ch10">chapter 10</a>), none of it passes through our API servers.</li>
+    <li><b>Reads</b> (assumed average served derivative 100 KB): 5B &times; 100 KB = 500 TB/day &asymp; <b>5.8 GB/s</b> average, mostly from the CDN; origin side about 5% of that, ~0.29 GB/s.</li>
+  </ul>
+
+  <h3>Transcoding CPU</h3>
+  <ol class="steps">
+    <li>100M uploads &times; 12 derivatives = <b>1.2 billion images a day</b> to produce, about 13,900/s on average and 41,700/s at peak.</li>
+    <li>Assume (not measured) 50 ms of CPU per derivative with libvips. Average: 13,900 &times; 0.05 s &asymp; <b>700 cores busy</b>; peak &asymp; 2,100 cores.</li>
+    <li>If the library were 7.8&times; slower (ImageMagick in the libvips benchmark, <a href="#photo-sharing--ch9">chapter 9</a>), peak would need about 16,000 cores. Library choice is a line on the bill.</li>
+  </ol>
+
+  <h3>Metadata</h3>
+  <p>One photo row (IDs, keys, caption, status, counters) is roughly 500 bytes (assumed). 100M &times; 500 B = 50 GB/day &asymp; 18 TB/year: big, but a normal size for a sharded PostgreSQL fleet.</p>
+
+  <div class="tbl"><table>
+    <tr><th>Metric</th><th>Value</th><th>How we got it</th></tr>
+    <tr><td>DAU</td><td>500M</td><td>~25% of 2B MAU (2021); 3B MAU by Q3 2025</td></tr>
+    <tr><td>Uploads</td><td>100M/day &asymp; 1,200/s avg, 3,600/s peak</td><td>&divide; 86,400; &times;3</td></tr>
+    <tr><td>Reads</td><td>5B+/day &asymp; 57,900/s avg</td><td>50:1 on uploads (conservative)</td></tr>
+    <tr><td>Original size</td><td>3 MB</td><td>typical phone JPEG</td></tr>
+    <tr><td>Derivatives</td><td>12 per photo, 1.5 MB total</td><td>4 sizes &times; 3 formats</td></tr>
+    <tr><td>New storage</td><td>450 TB/day</td><td>100M &times; 4.5 MB</td></tr>
+    <tr><td>5-year storage</td><td>~800 PB (821 PB) before tiering</td><td>450 TB &times; 1,825</td></tr>
+    <tr><td>CDN origin QPS</td><td>~2,900/s avg, ~8,700/s peak</td><td>57,900 &times; 0.05; &times;3</td></tr>
+    <tr><td>Transcodes</td><td>1.2B/day; ~700 cores avg (assumed 50 ms each)</td><td>100M &times; 12</td></tr>
+  </table></div>
+  <div class="note tip"><span class="k">Key ratios</span><p>Read:write 50:1 to 1,000:1. Edge hit-rate target 95%+ (derivatives are immutable). Up to 68% storage savings on cold originals with tiering. Label anything you did not measure as an assumption.</p></div>
+</section>
+
+
+<section class="chapter" id="photo-sharing--ch5" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">05</div><div class="ch-label">API</div><h2>API design: upload in two steps, read by ID</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why an upload is two calls (<code>init</code> and <code>complete</code>) with the bytes going straight to storage in between</li><li>How the client asks for the right format with the <code>Accept</code> header</li><li>Delete, the user grid, cursor pagination and rate limits</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/photo-sharing/#api-design">Read · HLD 8.7 API design</a></div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Start an upload</span>The phone says &ldquo;I want to upload a 3 MB JPEG&rdquo;. The server checks the size and type, and replies with where to put the bytes: one or more presigned URLs, valid for an hour.</p>
+    <div class="code"><pre><code>POST /v1/uploads/init
+{ "content_type": "image/jpeg", "size_bytes": 3145728 }
+
+201 Created
+{ "upload_id": "u_7f3a...",
+  "key": "originals/{user_id}/{uuid}",
+  "presigned_part_urls": ["https://bucket.s3.../originals/42/9b1c...?X-Amz-Signature=..."],
+  "expires_in": 3600 }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>size_bytes</dt><dd>checked against the 20 MB limit <em>before</em> any bytes move; too big means a 4xx right here</dd>
+      <dt>key</dt><dd>the object name in the originals bucket; the server chooses it, the client cannot</dd>
+      <dt>presigned_part_urls</dt><dd>one URL for a small photo, several for a multipart upload. Each grants a time-limited PUT of one object part</dd>
+      <dt>expires_in: 3600</dt><dd>one hour. S3 allows presigned URLs from SDKs to last up to 7 days, but short is safer: a presigned URL works for anyone who holds it</dd>
+    </dl>
+    <p class="result"><b>So:</b> the API tier never sees the photo bytes. The phone PUTs them directly to S3.</p>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Finish an upload</span>After the bytes are in S3, the phone says &ldquo;done&rdquo;, with the receipts (ETags) for each part, plus caption and tags. The photo is created in state <code>pending</code>.</p>
+    <div class="code"><pre><code>POST /v1/uploads/{upload_id}/complete
+Idempotency-Key: 3d0c8f5e-1b7a-4e0f-a9a2-6b5d0c9e2f11
+{ "parts": [ {"part": 1, "etag": "\"9a0364b9e99bb480dd25e1f0284c8555\""} ],
+  "caption": "Sunset at the pier", "tags": ["beach"] }
+
+200 OK
+{ "photo_id": "2386432870411265025", "status": "pending" }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>Idempotency-Key</dt><dd>if the phone times out and retries, the server finds the key and returns the same photo_id instead of creating a second photo</dd>
+      <dt>etag</dt><dd>S3&rsquo;s receipt for each part; needed to stitch the parts together</dd>
+      <dt>status: pending</dt><dd>stored, but not yet visible. Transcoding and moderation must finish first (<a href="#photo-sharing--ch9">two-phase publish</a>)</dd>
+    </dl>
+    <p class="result"><b>So:</b> upload completes in well under 2 s (the p99 target), because the slow work happens afterwards.</p>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Read, delete, list</span>Get a photo&rsquo;s metadata and derivative links; delete it; page through a user&rsquo;s grid.</p>
+    <div class="code"><pre><code>GET /v1/photos/{photo_id}
+Accept: image/avif, image/webp, image/jpeg
+200 OK
+{ "photo_id": "...", "owner_id": "...", "derivatives": { "150": "...", "640": "..." },
+  "status": "visible", "like_count": 42 }
+
+DELETE /v1/photos/{photo_id}
+204 No Content          -- soft delete, recoverable for 30 days
+
+GET /v1/users/{user_id}/photos?cursor=...&amp;limit=50
+200 OK
+{ "items": [...], "next_cursor": "..." }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>Accept</dt><dd>the formats this device understands, best first. The CDN uses it to pick AVIF, WebP or JPEG (<a href="#photo-sharing--ch9">chapter 9</a>)</dd>
+      <dt>derivatives</dt><dd>links to the ready-made sizes; the image bytes themselves are fetched from the CDN, not from this API</dd>
+      <dt>204, soft delete</dt><dd>the row is marked deleted and hidden; a cleanup job removes bytes after 30 days</dd>
+      <dt>cursor</dt><dd>keyset pagination on <code>(created_at, photo_id)</code> descending: &ldquo;older than this one&rdquo;</dd>
+    </dl>
+    <p class="result"><b>So:</b> metadata and bytes travel separately. Rate limits: 100 uploads/hour per user, 1,000 reads/s per IP (<a href="#rate-limiter">rate limiter lesson</a>).</p>
+  </div>
+  <p>HLD Arena names the same operations <code>POST /media/upload</code>, <code>GET /media/{image_id}?w=400</code>, and <code>PATCH</code> / <code>DELETE /media/upload/{image_id}</code> (<a href="#photo-sharing--ch16">chapter 16</a>).</p>
+</section>
+
+
+<section class="chapter" id="photo-sharing--ch6" style="--hue:var(--c6)">
+  <div class="ch-head"><div class="ch-num">06</div><div class="ch-label">Data model</div><h2>Data model: sharded metadata and IDs that know their shard</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The five tables and their shard keys</li><li>Instagram&rsquo;s 64-bit ID: 41 bits time + 13 bits shard + 10 bits sequence</li><li>Why bytes live in S3 and metadata in PostgreSQL</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/photo-sharing/#data-model">Read · HLD 8.7 Data model</a></div>
+  <p>Two kinds of data, two kinds of store. <b>Bytes</b> (originals and derivatives) are large, immutable, and read by key: object storage. <b>Metadata</b> (who owns what, captions, likes, follows) is small, relational, and must be strongly consistent for ownership: sharded PostgreSQL.</p>
+
+  <div class="term">
+    <p class="does"><span class="tag">Schema</span>The metadata tables. Each is sharded by the key its main query uses.</p>
+    <div class="code"><pre><code>CREATE TABLE users (
+  user_id   bigint PRIMARY KEY,
+  username  text UNIQUE NOT NULL,
+  shard_id  int  NOT NULL               -- which logical shard holds this user
+);
+
+CREATE TABLE photos (                    -- sharded by owner_user_id
+  photo_id            bigint PRIMARY KEY,  -- 64-bit, shard embedded
+  owner_user_id       bigint NOT NULL,
+  original_s3_key     text   NOT NULL,     -- originals/{user}/{uuid}
+  derivatives_prefix  text   NOT NULL,     -- derivatives/{hash}/{photo_id}/
+  created_at          timestamptz NOT NULL,
+  status              text CHECK (status IN ('pending','visible','blocked','deleted')),
+  like_count_denorm   int DEFAULT 0        -- copied count, avoids COUNT(*)
+);
+CREATE INDEX ON photos (owner_user_id, created_at DESC, photo_id DESC);
+
+CREATE TABLE likes    (photo_id bigint, user_id bigint, created_at timestamptz,
+                       PRIMARY KEY (photo_id, user_id));          -- sharded by photo_id
+CREATE TABLE comments (comment_id bigint PRIMARY KEY, photo_id bigint,
+                       user_id bigint, body text);                -- sharded by photo_id
+CREATE TABLE follows  (follower_id bigint, followee_id bigint, created_at timestamptz,
+                       PRIMARY KEY (follower_id, followee_id));   -- sharded by follower_id</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>photos by owner_user_id</dt><dd>&ldquo;show this user&rsquo;s grid&rdquo; is one shard, one index scan</dd>
+      <dt>(owner_user_id, created_at DESC, photo_id DESC)</dt><dd>the index behind cursor pagination: jump to the cursor, read the next 50</dd>
+      <dt>likes, comments by photo_id</dt><dd>&ldquo;all likes on this photo&rdquo; is one shard; <code>(photo_id, user_id)</code> as primary key makes a double like impossible</dd>
+      <dt>like_count_denorm</dt><dd>a <b>denormalised</b> counter: a stored copy of the count, so showing &ldquo;42 likes&rdquo; never counts rows</dd>
+      <dt>status</dt><dd>the publish state machine: pending &rarr; visible, or pending &rarr; blocked; deleted is a soft delete</dd>
+    </dl>
+    <p class="result"><b>So:</b> ownership lives in one row on one shard, so it is strongly consistent; everything heavy lives in S3.</p>
+  </div>
+
+  <div class="tbl"><table>
+    <tr><th>Table</th><th>Primary key</th><th>Shard key</th><th>Storage</th></tr>
+    <tr><td>photos</td><td>photo_id (encodes shard)</td><td>owner_user_id</td><td>Sharded PostgreSQL</td></tr>
+    <tr><td>likes</td><td>(photo_id, user_id)</td><td>photo_id</td><td>Sharded PostgreSQL</td></tr>
+    <tr><td>comments</td><td>comment_id</td><td>photo_id</td><td>Sharded PostgreSQL</td></tr>
+    <tr><td>follows</td><td>(follower_id, followee_id)</td><td>follower_id</td><td>Sharded PostgreSQL</td></tr>
+    <tr><td>feeds</td><td>(user_id, photo_id)</td><td>user_id</td><td>Redis / Cassandra (<a href="#news-feed">feed lesson</a>)</td></tr>
+  </table></div>
+
+  <h3>The ID that knows its shard</h3>
+  <p>With thousands of shards, how does a server know which shard holds photo 2386432870411265025? You could keep a lookup table, but that is one more database call on every request. Instagram&rsquo;s answer (2012): put the shard number <em>inside</em> the ID.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 680 180" role="img" aria-label="Instagram ID: 41 bits of milliseconds, 13 bits of logical shard ID, 10 bits of sequence">
+      <text x="20" y="24" class="d-th">64-BIT PHOTO ID (INSTAGRAM SCHEME)</text>
+      <rect x="20" y="44" width="410" height="56" rx="4" class="d-soft"/>
+      <rect x="430" y="44" width="130" height="56" rx="4" class="d-box"/>
+      <rect x="560" y="44" width="100" height="56" rx="4" class="d-box"/>
+      <text x="225" y="70" text-anchor="middle" class="d-tb">time: 41 bits</text>
+      <text x="225" y="90" text-anchor="middle" class="d-ts">ms since a custom epoch</text>
+      <text x="495" y="70" text-anchor="middle" class="d-tb">shard</text>
+      <text x="495" y="90" text-anchor="middle" class="d-ts">13 bits</text>
+      <text x="610" y="70" text-anchor="middle" class="d-tb">sequence</text>
+      <text x="610" y="90" text-anchor="middle" class="d-ts">10 bits</text>
+      <text x="225" y="124" text-anchor="middle" class="d-ts">sortable by time</text>
+      <text x="495" y="124" text-anchor="middle" class="d-ts">8,192 logical shards</text>
+      <text x="610" y="124" text-anchor="middle" class="d-ts">1,024 per ms</text>
+      <text x="340" y="160" text-anchor="middle" class="d-tm">shard = (photo_id &gt;&gt; 10) &amp; 8191</text>
+    </svg>
+    <figcaption>The shard number sits in the middle bits. Any server can find a photo&rsquo;s shard with a shift and a mask: no directory lookup, no network call.</figcaption>
+  </figure>
+  <p>Worked numbers: 2<sup>13</sup> = <b>8,192</b> logical shards. 2<sup>10</sup> = <b>1,024</b> IDs per shard per millisecond, so 1,024 &times; 1,000 = about 1M IDs/s per shard. Logical shards are many more than physical servers: early on, many logical shards live on one PostgreSQL machine; later, you move whole logical shards to new machines without changing any ID. The cost (handbook trade-off table): the 13-bit field caps you at 8,192 logical shards forever.</p>
+
+  <div class="term">
+    <p class="does"><span class="tag">PL/pgSQL</span>An ID generator that runs inside each PostgreSQL shard, so no central ID service is needed. Written for these notes after the pattern Instagram published in 2012.</p>
+    <div class="code"><pre><code>CREATE SEQUENCE photo_seq;
+
+CREATE OR REPLACE FUNCTION next_photo_id(shard int, OUT id bigint) AS $$
+DECLARE
+  epoch_ms bigint := 1262304000000;          -- 2010-01-01 UTC, our custom epoch
+  now_ms   bigint;
+  seq      bigint;
+BEGIN
+  seq    := nextval('photo_seq') % 1024;                       -- 10 bits
+  now_ms := floor(extract(epoch FROM clock_timestamp()) * 1000);
+  id     := (now_ms - epoch_ms) &lt;&lt; 23;                         -- 41 bits of time
+  id     := id | (shard::bigint &lt;&lt; 10);                         -- 13 bits of shard
+  id     := id | seq;                                           -- 10 bits of sequence
+END;
+$$ LANGUAGE plpgsql;</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>% 1024</dt><dd>keeps the sequence in 10 bits; it wraps every 1,024 IDs, which is fine as long as one shard does not mint more than 1,024 in a single millisecond</dd>
+      <dt>&lt;&lt; 23</dt><dd>shifts the time left past 13 + 10 = 23 lower bits</dd>
+      <dt>shard &lt;&lt; 10</dt><dd>places the shard number above the 10 sequence bits</dd>
+      <dt>clock_timestamp()</dt><dd>the real current time (not the start of the transaction)</dd>
+    </dl>
+    <p class="result"><b>So:</b> IDs are unique, time-sortable and routable. Flickr&rsquo;s alternative, central &ldquo;ticket servers&rdquo;, was considered and rejected by Instagram. Compare Twitter&rsquo;s Snowflake in <a href="#news-feed--ch6">the feed lesson</a> and the full topic in <a href="#unique-id-generator">unique ID generator</a>.</p>
+  </div>
+</section>
+
+
+<section class="chapter" id="photo-sharing--ch7" style="--hue:var(--c7)">
+  <div class="ch-head"><div class="ch-num">07</div><div class="ch-label">Architecture</div><h2>High-level architecture and the life of a photo</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The three decoupled subsystems and the boxes in each</li><li>The write path, the async path and the read path, step by step</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/photo-sharing/#high-level-architecture">Read · HLD 8.7 Architecture</a></div>
+  <figure class="figure">
+    <svg viewBox="0 0 700 415" role="img" aria-label="Photo service architecture: upload API, originals bucket, transcode queue and workers, derivatives bucket, moderation, sharded Postgres, CDN edge and origin shield, feed service">
+      <defs><marker id="ps-a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="170" width="100" height="60" rx="10" class="d-box"/><text x="60" y="196" text-anchor="middle" class="d-tb">Mobile</text><text x="60" y="214" text-anchor="middle" class="d-tb">client</text>
+      <rect x="170" y="20" width="130" height="50" rx="10" class="d-box"/><text x="235" y="42" text-anchor="middle" class="d-tb">S3 originals</text><text x="235" y="60" text-anchor="middle" class="d-ts">archival</text>
+      <rect x="170" y="170" width="130" height="50" rx="10" class="d-soft"/><text x="235" y="200" text-anchor="middle" class="d-tb">Upload API</text>
+      <rect x="360" y="110" width="130" height="44" rx="10" class="d-box"/><text x="425" y="137" text-anchor="middle" class="d-tb">Transcode queue</text>
+      <rect x="360" y="190" width="130" height="44" rx="10" class="d-box"/><text x="425" y="217" text-anchor="middle" class="d-tb">Moderation</text>
+      <rect x="360" y="270" width="130" height="50" rx="10" class="d-soft"/><text x="425" y="292" text-anchor="middle" class="d-tb">Sharded</text><text x="425" y="310" text-anchor="middle" class="d-tb">PostgreSQL</text>
+      <rect x="540" y="110" width="150" height="44" rx="10" class="d-soft"/><text x="615" y="130" text-anchor="middle" class="d-tb">Transcoders</text><text x="615" y="146" text-anchor="middle" class="d-ts">libvips pool</text>
+      <rect x="170" y="270" width="130" height="50" rx="10" class="d-box"/><text x="235" y="300" text-anchor="middle" class="d-tb">Feed service</text>
+      <rect x="170" y="350" width="130" height="50" rx="10" class="d-box"/><text x="235" y="372" text-anchor="middle" class="d-tb">CDN edge</text><text x="235" y="390" text-anchor="middle" class="d-ts">POPs</text>
+      <rect x="360" y="350" width="130" height="50" rx="10" class="d-box"/><text x="425" y="380" text-anchor="middle" class="d-tb">Origin shield</text>
+      <rect x="540" y="350" width="150" height="50" rx="10" class="d-box"/><text x="615" y="372" text-anchor="middle" class="d-tb">S3 derivatives</text><text x="615" y="390" text-anchor="middle" class="d-ts">regeneratable</text>
+      <line x1="60" y1="170" x2="168" y2="50" class="d-hue" marker-end="url(#ps-a1)"/>
+      <text x="62" y="110" class="d-th">1</text>
+      <line x1="110" y1="195" x2="168" y2="195" class="d-line" marker-end="url(#ps-a1)"/>
+      <text x="134" y="188" class="d-th">2</text>
+      <line x1="300" y1="183" x2="358" y2="135" class="d-line" marker-end="url(#ps-a1)"/>
+      <text x="318" y="150" class="d-th">3a</text>
+      <line x1="300" y1="200" x2="358" y2="210" class="d-line" marker-end="url(#ps-a1)"/>
+      <text x="320" y="198" class="d-th">3b</text>
+      <line x1="300" y1="214" x2="358" y2="278" class="d-line" marker-end="url(#ps-a1)"/>
+      <text x="310" y="252" class="d-th">4</text>
+      <line x1="490" y1="132" x2="538" y2="132" class="d-line" marker-end="url(#ps-a1)"/>
+      <line x1="615" y1="154" x2="615" y2="348" class="d-hue" marker-end="url(#ps-a1)"/>
+      <text x="622" y="255" class="d-th">5</text>
+      <line x1="565" y1="154" x2="492" y2="288" class="d-line" marker-end="url(#ps-a1)"/>
+      <text x="508" y="222" class="d-th">6</text>
+      <line x1="425" y1="234" x2="425" y2="268" class="d-line d-dash" marker-end="url(#ps-a1)"/>
+      <line x1="300" y1="305" x2="358" y2="305" class="d-line" marker-end="url(#ps-a1)"/>
+      <line x1="110" y1="215" x2="168" y2="290" class="d-line" marker-end="url(#ps-a1)"/>
+      <line x1="60" y1="230" x2="168" y2="372" class="d-hue" marker-end="url(#ps-a1)"/>
+      <text x="80" y="310" class="d-th">7</text>
+      <line x1="300" y1="375" x2="358" y2="375" class="d-line d-dash" marker-end="url(#ps-a1)"/>
+      <line x1="490" y1="375" x2="538" y2="375" class="d-line d-dash" marker-end="url(#ps-a1)"/>
+      <text x="329" y="368" text-anchor="middle" class="d-ts">miss</text>
+      <text x="514" y="368" text-anchor="middle" class="d-ts">miss</text>
+    </svg>
+    <figcaption>Numbers follow the steps below. The three subsystems (upload: 1&ndash;4; transcode: 5&ndash;6; read: 7) share state only through the S3 buckets and the metadata database. Dashed arrows run only on a cache miss.</figcaption>
+  </figure>
+
+  <h3>Write path</h3>
+  <ol class="steps">
+    <li><b>Bytes go straight to S3.</b> The client calls <code>/uploads/init</code>, gets presigned URLs, and PUTs the bytes directly into the originals bucket. The API tier is not in the bandwidth path.</li>
+    <li><b>Complete.</b> The client calls <code>/uploads/{id}/complete</code> on the Upload API.</li>
+    <li><b>Enqueue.</b> The API puts a transcode job on the queue (3a) and a moderation job on another (3b).</li>
+    <li><b>Record.</b> It inserts a <code>photos</code> row with status <code>pending</code> and returns the photo_id. Only after both transcoding and moderation pass does the photo become <code>visible</code>.</li>
+  </ol>
+  <h3>Async path</h3>
+  <ol class="steps">
+    <li><b>Transcode (5).</b> Workers take jobs from the queue (SQS in the handbook), download the original, produce 12 derivatives (4 sizes &times; 3 formats), and write them to the derivatives bucket.</li>
+    <li><b>Publish (6).</b> Mark the row visible (once moderation also passed) and emit a <code>photo_visible</code> event that the <a href="#news-feed">feed</a> fans out. Moderation blocks the photo instead if it is flagged.</li>
+  </ol>
+  <h3>Read path</h3>
+  <ol class="steps">
+    <li>The client renders the feed from the feed service: it receives photo IDs, metadata and derivative URLs, never bytes.</li>
+    <li><b>Image bytes (7)</b> come from the CDN. On an edge hit (about 95% of requests) bytes return in under 50 ms.</li>
+    <li>On a miss, the request goes to the <b>origin shield</b>, which merges concurrent misses for the same object into a single S3 fetch.</li>
+  </ol>
+  <div class="note key"><span class="k">Remember this</span><p>Photo IDs flow through the feed; photo bytes never do. That contract is why Instagram could later add Reels (a separate video service) to the same feed without rebuilding it.</p></div>
+</section>
+
+
+<section class="chapter" id="photo-sharing--ch8" style="--hue:var(--c8)">
+  <div class="ch-head"><div class="ch-num">08</div><div class="ch-label">Deep dive 1</div><h2>Storage tiering: from NFS to Haystack to f4 to S3</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why photos get &ldquo;colder&rdquo; with age, and why that matters for cost</li><li>Facebook&rsquo;s three generations: NFS, Haystack (2010), f4 (2014)</li><li>Erasure coding worked with numbers: how 3.6&times; became 2.1&times;</li><li>The cloud version: separate buckets, S3 Intelligent-Tiering</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/photo-sharing/#deep-dive-1-storage-tiering-haystack-to-f4-to-s3-intelligent-tiering">Read · HLD 8.7 Deep dive 1</a></div>
+  <p>Photos follow a steep curve: hundreds of reads in the first week, then roughly ten times fewer for each older age band. Yet only about 25% are deleted within a year, so storage only grows. Paying &ldquo;hot&rdquo; prices for bytes nobody reads is the fastest way to go broke.</p>
+  <div class="story"><p>A shop keeps this week&rsquo;s best-sellers at the front counter, last month&rsquo;s stock on shelves in the back, and last year&rsquo;s in a cheap warehouse across town. If an old item suddenly becomes popular again, it is brought back to the shelves. Same goods, different rent.</p></div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 270" role="img" aria-label="Photo storage temperature states: hot, warm, cold for originals; derivatives expire and are regenerated from originals">
+      <defs><marker id="ps-a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <circle cx="30" cy="62" r="9" class="d-fill"/>
+      <text x="30" y="96" text-anchor="middle" class="d-ts">upload</text>
+      <line x1="40" y1="62" x2="78" y2="62" class="d-line" marker-end="url(#ps-a2)"/>
+      <rect x="80" y="40" width="120" height="44" rx="10" class="d-soft"/><text x="140" y="67" text-anchor="middle" class="d-tb">Hot</text>
+      <rect x="290" y="40" width="120" height="44" rx="10" class="d-soft"/><text x="350" y="67" text-anchor="middle" class="d-tb">Warm</text>
+      <rect x="500" y="40" width="140" height="44" rx="10" class="d-soft"/><text x="570" y="67" text-anchor="middle" class="d-tb">Cold</text>
+      <line x1="200" y1="62" x2="288" y2="62" class="d-hue" marker-end="url(#ps-a2)"/>
+      <text x="244" y="34" text-anchor="middle" class="d-ts">age &gt; 30 d</text>
+      <text x="244" y="80" text-anchor="middle" class="d-ts">reads &#247; 10</text>
+      <line x1="410" y1="62" x2="498" y2="62" class="d-hue" marker-end="url(#ps-a2)"/>
+      <text x="454" y="34" text-anchor="middle" class="d-ts">age &gt; 90 d</text>
+      <text x="454" y="80" text-anchor="middle" class="d-ts">reads &#247; 100</text>
+      <path d="M 570 84 Q 570 128 460 128 L 362 128 Q 350 128 350 88" class="d-line d-dash" marker-end="url(#ps-a2)"/>
+      <text x="460" y="120" text-anchor="middle" class="d-ts">viral resurface</text>
+      <rect x="80" y="180" width="120" height="44" rx="10" class="d-box"/><text x="140" y="207" text-anchor="middle" class="d-tb">Derivatives</text>
+      <rect x="290" y="180" width="120" height="44" rx="10" class="d-box"/><text x="350" y="207" text-anchor="middle" class="d-tb">Expired</text>
+      <rect x="500" y="180" width="140" height="44" rx="10" class="d-box"/><text x="570" y="207" text-anchor="middle" class="d-tb">Regenerated</text>
+      <line x1="140" y1="84" x2="140" y2="178" class="d-line" marker-end="url(#ps-a2)"/>
+      <text x="148" y="136" class="d-ts">transcode</text>
+      <line x1="200" y1="202" x2="288" y2="202" class="d-line" marker-end="url(#ps-a2)"/>
+      <text x="244" y="244" text-anchor="middle" class="d-ts">lifecycle: 180 d</text>
+      <line x1="410" y1="202" x2="498" y2="202" class="d-line" marker-end="url(#ps-a2)"/>
+      <text x="454" y="244" text-anchor="middle" class="d-ts">on demand</text>
+      <text x="570" y="244" text-anchor="middle" class="d-ts">from the original</text>
+    </svg>
+    <figcaption>Originals move hot &rarr; warm &rarr; cold as reads fall, and can come back if a photo resurfaces. Derivatives are regeneratable, so they can simply expire and be rebuilt from the original when asked for.</figcaption>
+  </figure>
+
+  <h3>Generation 1: NFS (before 2009)</h3>
+  <p>Facebook first stored photos as files on NFS (network file system) servers. To read one photo, the file system had to walk directory metadata first: up to <b>3 disk I/Os</b> per photo just to find it. At a peak of 550,000 images per second, the file system itself was the bottleneck.</p>
+
+  <h3>Generation 2: Haystack (2010)</h3>
+  <p>Haystack stops treating each photo as a file. Each storage node holds about 100 large &ldquo;physical volumes&rdquo; (preallocated 100 GB files on XFS). New photos are <b>appended</b> to the end of a volume (log-structured, append-only). An <b>in-memory index</b> maps photo_id &rarr; (volume, byte offset, size). A read is one memory lookup plus <b>one disk I/O</b>. The OSDI 2010 paper reports 260 billion images (20 PB) and 1 million images/s served at peak.</p>
+
+  <h3>Generation 3: f4 for warm photos (2014)</h3>
+  <p>Haystack keeps several full copies, which is expensive for photos nobody reads. After 90 days, blobs move to <b>f4</b>, which uses <b>erasure coding</b> instead of full copies. The f4 paper (OSDI 2014) reports over 65 PB of logical blobs and an <b>effective replication factor</b> cut from 3.6 to either 2.8 or 2.1.</p>
+  <div class="term">
+    <p class="does"><span class="tag">Worked</span>How Reed-Solomon (10,4) erasure coding turns into 2.8&times; and 2.1&times;.</p>
+    <div class="code"><pre><code>Reed-Solomon (10,4): split data into 10 blocks, compute 4 parity blocks.
+  Store 14 blocks for 10 blocks of data      -&gt; 14 / 10 = 1.4x inside one datacenter
+  Any 4 of the 14 can be lost and rebuilt.
+
+Option A: keep a full RS-coded copy in 2 datacenters
+  1.4 x 2                                   = 2.8x
+
+Option B: 3 datacenters; DC1 and DC2 each hold a different 1.4x volume,
+  DC3 holds the XOR of the two (also 1.4x). 3 volumes protect 2 volumes of data:
+  (1.4 + 1.4 + 1.4) / 2                     = 2.1x</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>parity block</dt><dd>extra data computed from the originals; with enough surviving blocks, the missing ones can be recomputed</dd>
+      <dt>effective replication factor</dt><dd>bytes stored &divide; bytes of real data. 3.6&times; means every 1 TB of photos used 3.6 TB of disk</dd>
+      <dt>XOR across datacenters</dt><dd>if DC1 is lost, DC2&rsquo;s volume XOR DC3&rsquo;s parity gives DC1&rsquo;s volume back</dd>
+    </dl>
+    <p class="result"><b>So:</b> going from 3.6&times; to 2.1&times; saves (3.6 &minus; 2.1) &divide; 3.6 &asymp; 42% of disk for warm data. The handbook text pairs the two numbers with the opposite schemes; the arithmetic above is the standard reading. Either way, both are far below 3.6&times;.</p>
+  </div>
+
+  <h3>The cloud version</h3>
+  <p>If you do not run your own data centres, S3 replaces the whole Haystack/f4 stack. Use <b>separate buckets with separate lifecycles</b>:</p>
+  <ul>
+    <li><b>Originals</b>: move to <b>S3 Intelligent-Tiering</b> after 30 days. It moves objects between access tiers automatically based on how often they are read; originals untouched for 90+ days can save up to 68% in its Archive Instant Access tier.</li>
+    <li><b>Derivatives</b>: stay in S3 Standard for fast CDN fetches. Because they can be regenerated from originals, rarely used ones can even be deleted by a lifecycle rule (for example after 180 days) and rebuilt on demand.</li>
+  </ul>
+  <div class="note careful"><span class="k">Common mistake</span><p>One bucket, one lifecycle rule for both. Either derivatives get archived (and CDN fetches break or crawl), or originals stay in the expensive tier forever. Separate them.</p></div>
+  <div class="note interview"><span class="k">Interview angle</span><p>&ldquo;Would you build Haystack?&rdquo; Only at Facebook scale, with your own data centres. For everyone else, S3 plus tiering; the per-request cost at extreme scale is real, but running a custom storage system costs more for 99% of organisations.</p></div>
+</section>
+
+
+<section class="chapter" id="photo-sharing--ch9" style="--hue:var(--c9)">
+  <div class="ch-head"><div class="ch-num">09</div><div class="ch-label">Deep dive 2</div><h2>The thumbnail pipeline and format negotiation</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The derivative ladder: 4 sizes &times; 3 formats</li><li>Why libvips, with the benchmark numbers</li><li>Content negotiation with <code>Accept</code> and <code>Vary</code></li><li>Stripping GPS from EXIF, and two-phase publish</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/photo-sharing/#deep-dive-2-thumbnail-pipeline-and-format-negotiation">Read · HLD 8.7 Deep dive 2</a></div>
+  <p>100M uploads &times; 12 derivatives = 1.2 billion images to produce every day. Throughput is the constraint.</p>
+
+  <h3>The ladder</h3>
+  <div class="tbl"><table>
+    <tr><th>Size</th><th>Width</th><th>Formats</th><th>Used for</th></tr>
+    <tr><td>Thumbnail</td><td>150 px</td><td>JPEG, WebP, AVIF</td><td>Grid views, search</td></tr>
+    <tr><td>Small</td><td>320 px</td><td>JPEG, WebP, AVIF</td><td>Feed on low-end devices</td></tr>
+    <tr><td>Medium</td><td>640 px</td><td>JPEG, WebP, AVIF</td><td>Standard phone feed</td></tr>
+    <tr><td>Large</td><td>1080 px</td><td>JPEG, WebP, AVIF</td><td>Full screen on flagship phones</td></tr>
+  </table></div>
+  <p>A <b>fixed</b> ladder matters. If clients could ask for any width (641, 642, 643&hellip;), every width would be a separate cache entry and the CDN hit rate would collapse. With 12 fixed variants, each popular photo has at most 12 entries to warm.</p>
+
+  <h3>Why libvips</h3>
+  <p>libvips is demand-driven and multi-threaded: it streams the image through the operations in small pieces instead of loading the whole picture into memory. On its maintainers&rsquo; current benchmark (16-core machine; load a 10,000 &times; 10,000 TIFF, crop, shrink 10%, sharpen, save): libvips <b>0.57 s</b>, ImageMagick <b>4.44 s</b>, so 4.44 &divide; 0.57 &asymp; <b>7.8&times; faster</b>. Even limited to one worker thread, libvips took 0.77 s: 4.44 &divide; 0.77 &asymp; <b>5.8&times;</b>. It also used far less memory (about 94 vs 1,499 in the benchmark&rsquo;s units). libvips powers Mastodon, sharp (Node.js), imgproxy, Rails Active Storage and MediaWiki.</p>
+
+  <div class="term">
+    <p class="does"><span class="tag">Transcoder</span>A sketch of the worker: for each width, make a thumbnail once, then encode it in three formats, strip metadata, and store it with a &ldquo;never changes&rdquo; cache header. Python with pyvips (option names vary between libvips versions).</p>
+    <div class="code"><pre><code>import pyvips, boto3
+s3 = boto3.client("s3")
+LADDER  = [150, 320, 640, 1080]
+FORMATS = {"jpg": "image/jpeg", "webp": "image/webp", "avif": "image/avif"}
+
+def transcode(photo_id: int, original: bytes):
+    prefix = f"derivatives/{hash2(photo_id)}/{photo_id}"     # spread S3 prefixes
+    for width in LADDER:
+        img = pyvips.Image.thumbnail_buffer(original, width)  # decode-on-demand, auto-rotates
+        for ext, mime in FORMATS.items():
+            data = img.write_to_buffer(f".{ext}[strip]")       # drop EXIF incl. GPS
+            s3.put_object(Bucket="photos-derivatives", Key=f"{prefix}/{width}.{ext}",
+                          Body=data, ContentType=mime,
+                          CacheControl="public, max-age=31536000, immutable")
+    mark_transcoded(photo_id)        # visible only when moderation has also passed</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>thumbnail_buffer</dt><dd>libvips&rsquo; fast resize: it can decode a JPEG at reduced size directly, and applies the EXIF orientation so the result is upright</dd>
+      <dt>[strip]</dt><dd>removes metadata (EXIF, including GPS). Because the image was already rotated upright, the orientation tag is no longer needed</dd>
+      <dt>hash2(photo_id)</dt><dd>two hex characters of a hash at the start of the key, so writes and reads spread over many S3 prefixes (<a href="#photo-sharing--ch11">chapter 11</a>)</dd>
+      <dt>immutable, 1 year</dt><dd>a derivative never changes, so CDNs and browsers may keep it for a year without checking</dd>
+    </dl>
+    <p class="result"><b>So:</b> 4 decodes and 12 encodes per photo, done once. Every later view is a static file fetch.</p>
+  </div>
+
+  <h3>Format negotiation</h3>
+  <p><b>AVIF</b> files are about 20&ndash;30% smaller than <b>WebP</b> at the same visual quality, and WebP is smaller than JPEG. But not every device can show AVIF. So the client sends an <code>Accept</code> header listing what it supports (<code>image/avif, image/webp, image/jpeg</code>), and the CDN includes <code>Accept</code> in its <b>cache key</b> (the response says <code>Vary: Accept</code>). The same URL <code>/img/{photo_id}/medium</code> then returns AVIF to new phones and JPEG to old ones.</p>
+  <div class="note tip"><span class="k">Senior detail</span><p>Raw <code>Accept</code> headers differ wildly between browsers. Normalise them at the edge into just three values (avif / webp / jpeg) before using them in the cache key, or one photo ends up cached under dozens of slightly different keys.</p></div>
+
+  <h3>Strip GPS from EXIF: a privacy rule, not a feature</h3>
+  <p>Phones write GPS coordinates into every photo by default. If derivatives keep that data, anyone can download a photo and read off where it was taken: often the poster&rsquo;s home or school. Strip all EXIF at the transcoder, keeping (or applying) only the orientation. Leaking it is a safety incident.</p>
+
+  <h3>Two-phase publish</h3>
+  <figure class="figure">
+    <svg viewBox="0 0 680 220" role="img" aria-label="Photo status state machine: pending to visible or blocked; visible to deleted; deleted to purged after 30 days or restored">
+      <defs><marker id="ps-a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="80" width="120" height="48" rx="24" class="d-soft"/><text x="80" y="109" text-anchor="middle" class="d-tb">pending</text>
+      <rect x="250" y="20" width="120" height="48" rx="24" class="d-fill"/><text x="310" y="49" text-anchor="middle" class="d-tw">visible</text>
+      <rect x="250" y="150" width="120" height="48" rx="24" class="d-box"/><text x="310" y="179" text-anchor="middle" class="d-tb">blocked</text>
+      <rect x="470" y="20" width="120" height="48" rx="24" class="d-box"/><text x="530" y="49" text-anchor="middle" class="d-tb">deleted</text>
+      <rect x="470" y="150" width="120" height="48" rx="24" class="d-box"/><text x="530" y="179" text-anchor="middle" class="d-tb">purged</text>
+      <line x1="140" y1="96" x2="248" y2="50" class="d-good" marker-end="url(#ps-a3)"/>
+      <line x1="140" y1="112" x2="248" y2="170" class="d-bad" marker-end="url(#ps-a3)"/>
+      <text x="20" y="44" class="d-ts">transcoded AND</text>
+      <text x="20" y="60" class="d-ts">moderation pass</text>
+      <text x="160" y="160" class="d-ts">flagged</text>
+      <line x1="370" y1="38" x2="468" y2="38" class="d-line" marker-end="url(#ps-a3)"/>
+      <text x="419" y="30" text-anchor="middle" class="d-ts">user deletes</text>
+      <line x1="468" y1="54" x2="372" y2="54" class="d-line d-dash" marker-end="url(#ps-a3)"/>
+      <text x="419" y="72" text-anchor="middle" class="d-ts">restore &lt; 30 d</text>
+      <line x1="530" y1="68" x2="530" y2="148" class="d-line" marker-end="url(#ps-a3)"/>
+      <text x="538" y="112" class="d-ts">after 30 days</text>
+    </svg>
+    <figcaption>The feed never shows a pending photo. The upload call returns as soon as the row is pending; transcoding and moderation run in the background and only their joint success flips the photo to visible and fires the feed event.</figcaption>
+  </figure>
+  <p>The moderation worker (AWS Rekognition or similar) scans the photo asynchronously. On pass, together with a finished transcode, the status flips to <code>visible</code> and the <code>photo_visible</code> event goes to the feed. On fail, it flips to <code>blocked</code> and the user is told. This keeps a slow moderation service from turning into failed uploads.</p>
+  <div class="note careful"><span class="k">Common mistake</span><p>Calling moderation synchronously inside the upload request. A latency spike in the moderation service becomes a wave of upload failures. Use two-phase publish.</p></div>
+</section>
+
+
+<section class="chapter" id="photo-sharing--ch10" style="--hue:var(--c10)">
+  <div class="ch-head"><div class="ch-num">10</div><div class="ch-label">Deep dive 3</div><h2>The upload path: presigned URLs, multipart and cleanup</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why the API should never touch photo bytes</li><li>Multipart upload limits and resume</li><li>Real code: presigning with boto3, and the lifecycle rule that cleans abandoned uploads</li><li>Idempotent &ldquo;complete&rdquo;</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/photo-sharing/#deep-dive-3-upload-path-with-direct-to-s3-presigned-urls">Read · HLD 8.7 Deep dive 3</a></div>
+  <p>This is the single most important bandwidth decision. AWS itself recommends uploading files directly from the web or mobile client to S3 rather than proxying them through your application servers, because it greatly cuts network traffic and server CPU. At 100M uploads &times; 3 MB = <b>300 TB a day</b>, that is traffic your API tier never sees.</p>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 410" role="img" aria-label="Sequence diagram of a multipart upload with presigned URLs, completion and transcoding">
+      <defs><marker id="ps-a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="15" y="10" width="90" height="34" rx="8" class="d-box"/><text x="60" y="32" text-anchor="middle" class="d-tb">Client</text>
+      <rect x="155" y="10" width="90" height="34" rx="8" class="d-soft"/><text x="200" y="32" text-anchor="middle" class="d-tb">Upload API</text>
+      <rect x="295" y="10" width="90" height="34" rx="8" class="d-box"/><text x="340" y="32" text-anchor="middle" class="d-tb">S3</text>
+      <rect x="435" y="10" width="90" height="34" rx="8" class="d-box"/><text x="480" y="32" text-anchor="middle" class="d-tb">Queue</text>
+      <rect x="575" y="10" width="110" height="34" rx="8" class="d-soft"/><text x="630" y="32" text-anchor="middle" class="d-tb">Transcoder</text>
+      <line x1="60" y1="44" x2="60" y2="402" class="d-line d-dash"/>
+      <line x1="200" y1="44" x2="200" y2="402" class="d-line d-dash"/>
+      <line x1="340" y1="44" x2="340" y2="402" class="d-line d-dash"/>
+      <line x1="480" y1="44" x2="480" y2="402" class="d-line d-dash"/>
+      <line x1="630" y1="44" x2="630" y2="402" class="d-line d-dash"/>
+      <text x="130" y="68" text-anchor="middle" class="d-ts">POST /uploads/init</text>
+      <line x1="60" y1="74" x2="198" y2="74" class="d-hue" marker-end="url(#ps-a4)"/>
+      <text x="270" y="92" text-anchor="middle" class="d-ts">CreateMultipartUpload</text>
+      <line x1="200" y1="98" x2="338" y2="98" class="d-line" marker-end="url(#ps-a4)"/>
+      <text x="270" y="116" text-anchor="middle" class="d-ts">UploadId</text>
+      <line x1="340" y1="122" x2="202" y2="122" class="d-line d-dash" marker-end="url(#ps-a4)"/>
+      <text x="130" y="140" text-anchor="middle" class="d-ts">UploadId + part URLs</text>
+      <line x1="200" y1="146" x2="62" y2="146" class="d-line d-dash" marker-end="url(#ps-a4)"/>
+      <rect x="40" y="160" width="320" height="76" rx="8" class="d-line d-dash"/>
+      <text x="48" y="176" class="d-th">LOOP: EACH 5 MiB PART</text>
+      <text x="200" y="196" text-anchor="middle" class="d-ts">PUT part N (presigned)</text>
+      <line x1="60" y1="202" x2="338" y2="202" class="d-hue" marker-end="url(#ps-a4)"/>
+      <text x="200" y="220" text-anchor="middle" class="d-ts">ETag</text>
+      <line x1="340" y1="226" x2="62" y2="226" class="d-line d-dash" marker-end="url(#ps-a4)"/>
+      <text x="130" y="256" text-anchor="middle" class="d-ts">POST /complete</text>
+      <line x1="60" y1="262" x2="198" y2="262" class="d-hue" marker-end="url(#ps-a4)"/>
+      <text x="270" y="280" text-anchor="middle" class="d-ts">CompleteMultipart</text>
+      <line x1="200" y1="286" x2="338" y2="286" class="d-line" marker-end="url(#ps-a4)"/>
+      <text x="410" y="304" text-anchor="middle" class="d-ts">enqueue transcode(photo_id)</text>
+      <line x1="200" y1="310" x2="478" y2="310" class="d-line" marker-end="url(#ps-a4)"/>
+      <text x="130" y="328" text-anchor="middle" class="d-ts">200 {photo_id, pending}</text>
+      <line x1="200" y1="334" x2="62" y2="334" class="d-line d-dash" marker-end="url(#ps-a4)"/>
+      <text x="555" y="352" text-anchor="middle" class="d-ts">transcode job</text>
+      <line x1="480" y1="358" x2="628" y2="358" class="d-line" marker-end="url(#ps-a4)"/>
+      <text x="485" y="378" text-anchor="middle" class="d-ts">GET original, PUT 12 derivatives</text>
+      <line x1="630" y1="384" x2="342" y2="384" class="d-hue" marker-end="url(#ps-a4)"/>
+    </svg>
+    <figcaption>Multipart upload with resume. The client streams bytes straight to S3; the API only orchestrates (create, presign, complete) and dispatches the job.</figcaption>
+  </figure>
+
+  <h3>Multipart upload, in numbers</h3>
+  <p>S3 multipart parts can be 5 MiB to 5 GiB (the last part may be smaller), up to <b>10,000 parts</b>, for objects up to <b>48.8 TiB</b>. AWS suggests considering multipart once objects reach about 100 MB. For a typical 3 MB photo, one presigned PUT is enough. For large files or bad networks, 5 MiB parts let the phone resume: if part 3 of 4 fails, only part 3 is sent again.</p>
+
+  <div class="term">
+    <p class="does"><span class="tag">boto3</span>Server-side code that presigns a single PUT, or a multipart upload, and completes it. These are real AWS SDK for Python calls.</p>
+    <div class="code"><pre><code>import boto3
+s3 = boto3.client("s3")
+B = "photos-originals"
+
+# small photo: one presigned PUT, valid 1 hour
+url = s3.generate_presigned_url("put_object",
+        Params={"Bucket": B, "Key": key, "ContentType": "image/jpeg"},
+        ExpiresIn=3600)
+
+# large photo / bad network: multipart
+mpu = s3.create_multipart_upload(Bucket=B, Key=key, ContentType="image/jpeg")
+part_urls = [s3.generate_presigned_url("upload_part",
+                Params={"Bucket": B, "Key": key, "UploadId": mpu["UploadId"],
+                        "PartNumber": n}, ExpiresIn=3600)
+             for n in range(1, n_parts + 1)]
+
+# on POST /complete, with the ETags the client collected
+s3.complete_multipart_upload(Bucket=B, Key=key, UploadId=upload_id,
+        MultipartUpload={"Parts": [{"PartNumber": n, "ETag": e} for n, e in parts]})</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>generate_presigned_url</dt><dd>signs locally with the server&rsquo;s credentials; no call to S3 is made. The URL is a bearer token: whoever holds it can use it until it expires</dd>
+      <dt>ContentType</dt><dd>signed into the URL, so the client cannot upload a different type with it</dd>
+      <dt>create_multipart_upload</dt><dd>returns an <code>UploadId</code> that ties all the parts together</dd>
+      <dt>complete_multipart_upload</dt><dd>S3 stitches the parts in order; only now does the object exist</dd>
+    </dl>
+    <p class="result"><b>So:</b> a presigned PUT cannot itself cap the file size. Enforce the 20 MB limit by checking <code>size_bytes</code> at init, by a presigned POST policy with a content-length range, or by a <code>HEAD</code> on the object before accepting <code>complete</code>.</p>
+  </div>
+
+  <h3>Cleaning up abandoned uploads</h3>
+  <p>Phones start uploads and then lose signal or get closed. Their parts sit in S3, invisible in normal listings, and you pay for them. A lifecycle rule aborts incomplete multipart uploads after 7 days:</p>
+  <div class="term">
+    <p class="does"><span class="tag">S3 lifecycle</span>Abort any multipart upload under <code>originals/</code> that has not completed within 7 days.</p>
+    <div class="code"><pre><code>{
+  "Rules": [
+    {
+      "ID": "abort-stale-multipart",
+      "Status": "Enabled",
+      "Filter": { "Prefix": "originals/" },
+      "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 7 }
+    }
+  ]
+}</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>Filter.Prefix</dt><dd>applies the rule only to the originals area</dd>
+      <dt>DaysAfterInitiation: 7</dt><dd>parts of an upload started over 7 days ago and never completed are deleted</dd>
+    </dl>
+    <p class="result"><b>So:</b> without this, storage costs grow silently. It is one of the handbook&rsquo;s listed pitfalls.</p>
+  </div>
+
+  <h3>Idempotent complete</h3>
+  <p>The client creates a UUID per upload attempt and sends it as <code>Idempotency-Key</code> on <code>complete</code>. If the response is lost and the phone retries, the API finds the key (stored with the photo_id for, say, 24 hours) and returns the same photo_id, so one tap never creates two photos. The general pattern is in <a href="#blocks-async">Building blocks 3</a> and <a href="#payment-system">the payment lesson</a>.</p>
+</section>
+
+
+<section class="chapter" id="photo-sharing--ch11" style="--hue:var(--c11)">
+  <div class="ch-head"><div class="ch-num">11</div><div class="ch-label">Deep dive 4</div><h2>The read path: CDN tiers, origin shield and hot photos</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Edge POPs, regional caches and the origin shield</li><li>Request collapsing worked with numbers</li><li>S3 request limits per prefix and how key naming spreads load</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/photo-sharing/#high-level-architecture">Read · HLD 8.7 Read path</a></div>
+  <figure class="figure">
+    <svg viewBox="0 0 680 300" role="img" aria-label="Users in three regions hit edge POPs, then regional caches, then one origin shield, which makes a single request to S3">
+      <defs><marker id="ps-a5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="65" y="22" text-anchor="middle" class="d-th">USERS</text>
+      <text x="205" y="22" text-anchor="middle" class="d-th">EDGE POPS</text>
+      <text x="345" y="22" text-anchor="middle" class="d-th">REGIONAL</text>
+      <text x="485" y="22" text-anchor="middle" class="d-th">SHIELD</text>
+      <text x="620" y="22" text-anchor="middle" class="d-th">ORIGIN</text>
+      <rect x="10" y="40" width="110" height="44" rx="8" class="d-box"/><text x="65" y="67" text-anchor="middle" class="d-t">User A, US-E</text>
+      <rect x="10" y="125" width="110" height="44" rx="8" class="d-box"/><text x="65" y="152" text-anchor="middle" class="d-t">User B, US-W</text>
+      <rect x="10" y="210" width="110" height="44" rx="8" class="d-box"/><text x="65" y="237" text-anchor="middle" class="d-t">User C, EU</text>
+      <rect x="150" y="40" width="110" height="44" rx="8" class="d-soft"/><text x="205" y="67" text-anchor="middle" class="d-t">NYC POP</text>
+      <rect x="150" y="125" width="110" height="44" rx="8" class="d-soft"/><text x="205" y="152" text-anchor="middle" class="d-t">LAX POP</text>
+      <rect x="150" y="210" width="110" height="44" rx="8" class="d-soft"/><text x="205" y="237" text-anchor="middle" class="d-t">FRA POP</text>
+      <rect x="290" y="40" width="110" height="44" rx="8" class="d-soft"/><text x="345" y="67" text-anchor="middle" class="d-t">US-East</text>
+      <rect x="290" y="125" width="110" height="44" rx="8" class="d-soft"/><text x="345" y="152" text-anchor="middle" class="d-t">US-West</text>
+      <rect x="290" y="210" width="110" height="44" rx="8" class="d-soft"/><text x="345" y="237" text-anchor="middle" class="d-t">EU</text>
+      <rect x="430" y="100" width="110" height="94" rx="10" class="d-fill"/><text x="485" y="140" text-anchor="middle" class="d-tw">Origin</text><text x="485" y="160" text-anchor="middle" class="d-tw">shield</text>
+      <rect x="575" y="117" width="95" height="60" rx="10" class="d-box"/><text x="622" y="143" text-anchor="middle" class="d-tb">S3</text><text x="622" y="161" text-anchor="middle" class="d-ts">derivatives</text>
+      <line x1="120" y1="62" x2="148" y2="62" class="d-line" marker-end="url(#ps-a5)"/>
+      <line x1="120" y1="147" x2="148" y2="147" class="d-line" marker-end="url(#ps-a5)"/>
+      <line x1="120" y1="232" x2="148" y2="232" class="d-line" marker-end="url(#ps-a5)"/>
+      <line x1="260" y1="62" x2="288" y2="62" class="d-line d-dash" marker-end="url(#ps-a5)"/>
+      <line x1="260" y1="147" x2="288" y2="147" class="d-line d-dash" marker-end="url(#ps-a5)"/>
+      <line x1="260" y1="232" x2="288" y2="232" class="d-line d-dash" marker-end="url(#ps-a5)"/>
+      <line x1="400" y1="62" x2="428" y2="118" class="d-line d-dash" marker-end="url(#ps-a5)"/>
+      <line x1="400" y1="147" x2="428" y2="147" class="d-line d-dash" marker-end="url(#ps-a5)"/>
+      <line x1="400" y1="232" x2="428" y2="176" class="d-line d-dash" marker-end="url(#ps-a5)"/>
+      <line x1="540" y1="147" x2="573" y2="147" class="d-hue" marker-end="url(#ps-a5)"/>
+      <text x="557" y="210" text-anchor="middle" class="d-ts">1 coalesced</text>
+      <text x="557" y="226" text-anchor="middle" class="d-ts">request</text>
+      <text x="340" y="286" text-anchor="middle" class="d-ts">dashed = only on a miss at the previous layer</text>
+    </svg>
+    <figcaption>Each layer only asks the next one on a miss. All regional caches go through one origin shield, which merges simultaneous misses for the same object into a single S3 fetch and fans the bytes back out.</figcaption>
+  </figure>
+  <p>From the CloudFront documentation: Origin Shield is an extra caching layer that every other CloudFront cache layer goes through before reaching your origin. Requests for an object that is not in the shield&rsquo;s cache are <b>consolidated</b> with other requests for the same object, so as few as one request reaches the origin. AWS lists on-the-fly image processing as a typical use case, and notes it is a poor fit for content that is rarely requested or hard to cache. It costs extra per request and adds one hop on cold requests.</p>
+
+  <h3>Request collapsing, worked</h3>
+  <p>A celebrity posts; within seconds the photo is requested 80,000 times a second worldwide. Suppose 400 edge POPs each see their first request at about the same moment.</p>
+  <ul>
+    <li><b>Without a shield:</b> up to 400 regional/edge misses go to S3 at once for the same key, and every POP that later evicts the object asks again.</li>
+    <li><b>With a shield:</b> those 400 misses arrive at one shield location, which sends <b>1</b> request to S3, waits, and answers all 400.</li>
+  </ul>
+  <p>The same idea (&ldquo;singleflight&rdquo;) applies inside your own services; see <a href="#distributed-cache">the distributed cache lesson</a> on stampedes.</p>
+
+  <h3>S3 request limits per prefix</h3>
+  <p>S3 scales request rates per <b>prefix</b>. The current AWS performance guide says each partitioned prefix supports <b>at least 3,500 PUT/COPY/POST/DELETE and 11,000 GET/HEAD requests per second</b>, and scales further as traffic grows, gradually; while it is scaling you may get <code>503 Slow Down</code>. The handbook quotes the older figure of 5,500 GET/s; either way, a naive key design that puts all hot photos under one prefix hits the limit.</p>
+  <ul>
+    <li><b>Hash-based prefixes:</b> start each key with a few characters of a hash (<code>derivatives/7f/2386&hellip;/640.webp</code>) so traffic spreads across many prefixes that S3 can partition. AWS&rsquo;s guide recommends exactly this.</li>
+    <li><b>Origin shield coalescing</b> keeps viral reads from reaching S3 at all.</li>
+    <li><b>Pre-warm the shield</b> for uploads from high-follower accounts: fetch the key derivatives through the shield right after transcoding, before followers arrive.</li>
+  </ul>
+  <div class="note key"><span class="k">Remember this</span><p>Edge hit rate is the number that matters most. At 95% edge hits, the 57,900 reads/s average becomes ~2,900/s behind the CDN; the shield turns that into far fewer S3 requests; S3 sees almost nothing. That is why derivatives are immutable and cached for a year.</p></div>
+</section>
+
+
+<section class="chapter" id="photo-sharing--ch12" style="--hue:var(--c12)">
+  <div class="ch-head"><div class="ch-num">12</div><div class="ch-label">Real world</div><h2>Real system: Instagram, from Django on EC2 to 40 billion photos</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Instagram&rsquo;s original stack and the choices that lasted</li><li>Sharding by user_id with shard-embedded IDs (2012)</li><li>Moving to Facebook&rsquo;s data centres, and how caches stayed consistent across regions</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/photo-sharing/#real-world-example">Read · HLD 8.7 Real-world example</a></div>
+  <ol class="steps">
+    <li><b>2010 launch.</b> Django (Python) on Amazon EC2: PostgreSQL for metadata, Redis for feeds and sessions, Memcached for caching, S3 for photo bytes, CloudFront as the CDN. Photos went from the phone to S3 through presigned URLs from day one; Django never handled image bytes.</li>
+    <li><b>Early 2012, 30M users.</b> PostgreSQL sharded by user_id, with the 41 + 13 + 10-bit ID generated by a PL/pgSQL function on each shard (<a href="#photo-sharing--ch6">chapter 6</a>). No central ID service, unlike Flickr&rsquo;s ticket servers.</li>
+    <li><b>After the 2012 Facebook acquisition.</b> Instagram moved from AWS into Facebook&rsquo;s data centres: EC2 swapped for Tupperware containers, plus TAO (graph), Scuba (analytics) and Haystack (photo storage).</li>
+    <li><b>2015.</b> Over 1 million requests per second across three data centres, with 40 billion photos stored.</li>
+  </ol>
+  <h3>Keeping caches consistent across regions</h3>
+  <ul>
+    <li>Cross-region cache invalidation used <b>PgQ</b> (a PostgreSQL-based queue) to tell each region&rsquo;s Memcached which keys to drop when data changed elsewhere.</li>
+    <li>A <b>memcache lease</b> mechanism collapsed thundering-herd misses on hot counters (like counts): only one client gets the right to recompute a missing value; others wait briefly or use the old value.</li>
+    <li>Writes went to the primary region and Instagram accepted about <b>60 ms</b> of extra cross-region latency on them.</li>
+  </ul>
+  <div class="note key"><span class="k">The architectural insight</span><p>The photo service owns bytes and metadata. The feed service owns timelines (<a href="#news-feed">feed lesson</a>). Photo IDs flow through the feed; bytes never do. That boundary is why Reels could be slotted into the same feed later without a rebuild.</p></div>
+</section>
+
+
+<section class="chapter" id="photo-sharing--ch13" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">13</div><div class="ch-label">Scale &amp; failure</div><h2>Scaling, failure modes, and security</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What breaks at 10&times;, 100&times; and 1,000&times;</li><li>Three failure modes and the graceful response to each</li><li>Abuse, privacy and access control</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/photo-sharing/#scaling-and-failure-modes">Read · HLD 8.7 Scaling and failure modes</a></div>
+  <div class="tbl"><table>
+    <tr><th>Load</th><th>What breaks</th><th>What to do</th></tr>
+    <tr><td>10&times; (1B uploads/day)</td><td>The transcoder pool saturates; S3 prefix limits become real.</td><td>Autoscale transcoders horizontally (stateless, queue-driven). Spread keys across more hash prefixes.</td></tr>
+    <tr><td>100&times; (10B uploads/day)</td><td>S3 request costs dominate the bill; origin traffic exceeds one region&rsquo;s shield.</td><td>Multi-region origin shields; regional derivatives buckets with cross-region replication for hot content only.</td></tr>
+    <tr><td>1,000&times;</td><td>Origin model itself.</td><td>CDN-first: pre-push derivatives of high-follower accounts to edge POPs; S3 only as a cold origin. Consider a Haystack-style store for warm data to escape per-request pricing.</td></tr>
+  </table></div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 250" role="img" aria-label="Three failure modes of a photo service with their impact and mitigation">
+      <text x="95" y="22" text-anchor="middle" class="d-th">FAILURE</text>
+      <text x="300" y="22" text-anchor="middle" class="d-th">IMPACT</text>
+      <text x="530" y="22" text-anchor="middle" class="d-th">MITIGATION</text>
+      <rect x="10" y="36" width="170" height="58" rx="10" class="d-soft"/><text x="95" y="61" text-anchor="middle" class="d-tb">Regional S3</text><text x="95" y="80" text-anchor="middle" class="d-tb">outage</text>
+      <rect x="200" y="36" width="200" height="58" rx="10" class="d-box"/><text x="300" y="60" text-anchor="middle" class="d-ts">reads: CDN keeps serving</text><text x="300" y="78" text-anchor="middle" class="d-ts">uploads fail in that region</text>
+      <rect x="420" y="36" width="250" height="58" rx="10" class="d-box"/><text x="545" y="60" text-anchor="middle" class="d-ts">multi-region upload endpoints, DNS</text><text x="545" y="78" text-anchor="middle" class="d-ts">failover; cross-region replication</text>
+      <rect x="10" y="108" width="170" height="58" rx="10" class="d-soft"/><text x="95" y="133" text-anchor="middle" class="d-tb">Transcode queue</text><text x="95" y="152" text-anchor="middle" class="d-tb">backs up</text>
+      <rect x="200" y="108" width="200" height="58" rx="10" class="d-box"/><text x="300" y="132" text-anchor="middle" class="d-ts">photos stuck in pending;</text><text x="300" y="150" text-anchor="middle" class="d-ts">&#8220;processing&#8221; for minutes</text>
+      <rect x="420" y="108" width="250" height="58" rx="10" class="d-box"/><text x="545" y="132" text-anchor="middle" class="d-ts">autoscale on queue depth; DLQ +</text><text x="545" y="150" text-anchor="middle" class="d-ts">alerts; serve reduced original</text>
+      <rect x="10" y="180" width="170" height="58" rx="10" class="d-soft"/><text x="95" y="205" text-anchor="middle" class="d-tb">Viral photo vs</text><text x="95" y="224" text-anchor="middle" class="d-tb">prefix limit</text>
+      <rect x="200" y="180" width="200" height="58" rx="10" class="d-box"/><text x="300" y="204" text-anchor="middle" class="d-ts">S3 returns 503 Slow Down;</text><text x="300" y="222" text-anchor="middle" class="d-ts">broken images</text>
+      <rect x="420" y="180" width="250" height="58" rx="10" class="d-box"/><text x="545" y="204" text-anchor="middle" class="d-ts">origin shield coalescing, hash</text><text x="545" y="222" text-anchor="middle" class="d-ts">prefixes, pre-warm the shield</text>
+    </svg>
+    <figcaption>Because derivatives are cached and immutable, most failures hurt freshness or uploads, not the viewing of existing photos.</figcaption>
+  </figure>
+  <ol class="steps">
+    <li><b>Regional S3 outage.</b> Reads degrade gracefully: the CDN keeps serving cached derivatives. Uploads fail in that region. Mitigation: multi-region upload endpoints with DNS failover; originals replicate to another region within about 15 minutes with S3 Cross-Region Replication.</li>
+    <li><b>Transcoder queue backup.</b> Photos stay pending; users see &ldquo;processing&rdquo; for minutes instead of seconds. Mitigation: a <b>dead-letter queue</b> (DLQ: where jobs that keep failing are parked) with alerts; autoscale workers on queue depth; degrade by serving the original at reduced quality while derivatives are generated.</li>
+    <li><b>Viral photo over the per-prefix limit.</b> S3 answers <code>503 Slow Down</code>. Mitigation: origin shield coalescing, hash-based prefixes, pre-warming the shield for high-follower uploads.</li>
+  </ol>
+
+  <h3>Security, privacy and abuse</h3>
+  <ul>
+    <li><b>EXIF GPS stripping</b> on every derivative (<a href="#photo-sharing--ch9">chapter 9</a>).</li>
+    <li><b>Upload quotas and rate limits</b>: 100 uploads/hour per user, 1,000 reads/s per IP; size checked at presign time.</li>
+    <li><b>Presigned URLs are bearer tokens</b>: short expiry, scoped to one key and one method, content type signed in.</li>
+    <li><b>Private accounts</b>: serve their derivatives through signed CDN URLs or cookies with short lifetimes, so a copied link stops working.</li>
+    <li><b>Moderation</b> before visibility (two-phase publish); perceptual hashes catch known-bad and copyrighted images (follow-ups, <a href="#photo-sharing--ch15">chapter 15</a>).</li>
+    <li><b>Presigned direct upload trade-off</b>: you cannot inspect content before it lands in S3; scan it afterwards, and never serve originals directly.</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="photo-sharing--ch14" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">14</div><div class="ch-label">Trade-offs</div><h2>Trade-offs and common mistakes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Seven design choices: why, what we give up, the alternative</li><li>The big meta-decision: S3 or a custom blob store</li><li>Six pitfalls</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/photo-sharing/#trade-offs">Read · HLD 8.7 Trade-offs</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/photo-sharing/#common-pitfalls">Read · HLD 8.7 Pitfalls</a></div>
+  <div class="tbl"><table>
+    <tr><th>Choice</th><th>Why</th><th>What we give up</th><th>Alternative / when</th></tr>
+    <tr><td>Presigned direct-to-S3 (pick)</td><td>Removes the API from the bandwidth path</td><td>Cannot enforce content policy before upload</td><td>Proxy uploads only for tiny files or strict pre-checks</td></tr>
+    <tr><td>Pre-generate full ladder (pick)</td><td>Every read is a cache hit; predictable latency</td><td>1.5&ndash;2.5&times; storage multiplier</td><td>On-demand resize at the edge for the long tail</td></tr>
+    <tr><td>On-demand resize at edge</td><td>Store only originals; any size</td><td>Cold-request CPU tail; unpredictable latency</td><td>Rarely accessed photos and backfill only</td></tr>
+    <tr><td>libvips transcoder (pick)</td><td>~7&ndash;8&times; faster than ImageMagick on multi-core</td><td>Smaller plugin ecosystem</td><td>ImageMagick for exotic formats</td></tr>
+    <tr><td>Origin shield with coalescing (pick)</td><td>Viral stampedes collapse to one fetch</td><td>Extra hop on cold requests; extra cost</td><td>Skip for low-cacheability content</td></tr>
+    <tr><td>Shard-embedded 64-bit ID (pick)</td><td>Zero-latency routing, no directory</td><td>13-bit shard field caps at 8,192 logical shards</td><td>Directory service, or Snowflake + lookup</td></tr>
+    <tr><td>Haystack-style custom blob store</td><td>One disk I/O per read; no per-request fees</td><td>Must build and run a bespoke system</td><td>Only at hyperscale (hundreds of PB, own data centres)</td></tr>
+  </table></div>
+  <div class="note key"><span class="k">The meta-decision</span><p><b>Managed object storage vs a custom blob store.</b> For any team without its own data centres, S3 with Intelligent-Tiering replaces the whole Haystack/f4 stack. Per-request cost at extreme scale is real; the cost of operating a custom storage system is higher for 99% of organisations.</p></div>
+
+  <h3>Common mistakes</h3>
+  <div class="note careful"><span class="k">Same bucket, same lifecycle</span><p>Originals are archival; derivatives are regeneratable. One rule either archives derivatives (breaking CDN reads) or keeps originals in S3 Standard forever (wasting money).</p></div>
+  <div class="note careful"><span class="k">Synchronous moderation</span><p>A moderation latency spike becomes upload failures. Return immediately, moderate asynchronously, flip to visible on pass.</p></div>
+  <div class="note careful"><span class="k">&ldquo;Just resize on the client&rdquo;</span><p>A single-size pipeline makes every device download the full original: huge mobile data bills, slow feeds, collapsing CDN hit rates. Pre-generate 4 sizes &times; 3 formats.</p></div>
+  <div class="note careful"><span class="k">Ignoring per-prefix S3 limits</span><p>Concentrating viral reads on one prefix earns 503s. Use hash-based prefixes (and a shield).</p></div>
+  <div class="note careful"><span class="k">Leaking EXIF GPS</span><p>Anyone can read the photographer&rsquo;s location from an unstripped derivative. A privacy incident, not a bug.</p></div>
+  <div class="note careful"><span class="k">No cleanup of abandoned multipart uploads</span><p>Orphaned parts accumulate silently. Add an <code>AbortIncompleteMultipartUpload</code> lifecycle rule (7 days).</p></div>
+</section>
+
+
+<section class="chapter" id="photo-sharing--ch15" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">15</div><div class="ch-label">Follow-ups</div><h2>Follow-up questions, the backfill exercise, and takeaways</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Six follow-ups: video, end-to-end encryption, dedup, copyright, AI images, Reels vs Stories</li><li>Exercise: adding WebP and AVIF to 40 billion stored photos, with cost maths</li><li>Five takeaways</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/photo-sharing/#follow-up-questions">Read · HLD 8.7 Follow-ups</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/photo-sharing/#exercise">Read · HLD 8.7 Exercise</a></div>
+  <details class="q"><summary>How would you add video uploads (Reels)?</summary><div><p>A separate pipeline: FFmpeg, HLS/DASH adaptive-bitrate segments, audio normalisation. The upload path is the same (presigned multipart), but transcoding is ~100&times; more CPU and produces dozens of segment files per video. Share only the feed event contract and the CDN. See <a href="#video-streaming">video streaming</a>.</p></div></details>
+  <details class="q"><summary>How would you do end-to-end encrypted photos?</summary><div><p>Encrypt the original on the device with a per-photo key before upload; wrap that key with the user&rsquo;s device keys in a key-management service. The server never sees plaintext, so it cannot make thumbnails: either generate derivatives on the device before encrypting, or accept no server-side thumbnails.</p></div></details>
+  <details class="q"><summary>How would you deduplicate photos at upload?</summary><div><p>Compute a perceptual hash (pHash or dHash) of the original; check a Bloom filter or hash index. On a match, point the new photo_id at the existing original&rsquo;s S3 key (copy-on-write). Saves storage but complicates deletes: you need reference counting.</p></div></details>
+  <details class="q"><summary>How would you detect copyright violations?</summary><div><p>Keep a database of known copyrighted images&rsquo; perceptual hashes (like YouTube&rsquo;s Content ID). On upload, compare by Hamming distance below a threshold and flag matches for review. Tune false positives carefully so fair use is not blocked.</p></div></details>
+  <details class="q"><summary>How would you detect AI-generated images and deepfakes?</summary><div><p>A classifier fine-tuned on synthetic images in the moderation pipeline, plus C2PA/IPTC provenance metadata. Neither is reliable alone; combine with user reports and human review. This is an open research area with no 100%-accurate production solution.</p></div></details>
+  <details class="q"><summary>How do feed photos, Stories and Reels differ architecturally?</summary><div><p>Feed photos: permanent, high resolution, eagerly transcoded, tiered over time. Stories: ephemeral (24 h TTL), lower resolution, can skip warm/cold tiering. Reels: long-lived video with adaptive bitrate, segment storage and a CDN origin tuned for byte-range requests. All three share the feed event bus but have separate storage and transcoding.</p></div></details>
+
+  <h3>Exercise: format migration backfill</h3>
+  <p><b>Setup.</b> Two years of a 4-size, JPEG-only ladder; 40 billion stored photos. Product wants WebP and AVIF. Design the migration.</p>
+  <ol class="steps">
+    <li><b>Prioritise by recency of access.</b> Only photos viewed in the last 30 days need new formats now: roughly 5&ndash;10% of the corpus on Instagram&rsquo;s access curve. Backfill the other ~90% lazily, or on the first request in a new format.</li>
+    <li><b>Rate-limit the backfill.</b> Run it on a separate, lower-priority queue, capped at 30% of transcoder capacity with a <a href="#rate-limiter">token bucket</a>. Live uploads always come first.</li>
+    <li><b>No URL changes.</b> Use content negotiation: the CDN varies its cache key on <code>Accept</code>, so <code>/img/{photo_id}/medium</code> returns AVIF, WebP or JPEG by client capability. Existing cached JPEG URLs stay valid.</li>
+    <li><b>Cost.</b> 10% of 40B = 4B hot photos &times; 8 new derivatives (4 sizes &times; 2 formats) &times; 200 KB average = 4,000,000,000 &times; 8 &times; 200 KB = 6,400,000,000,000 KB = <b>6.4 PB</b>. At about $0.023 per GB-month: 6,400,000 GB &times; $0.023 &asymp; <b>$147K/month</b> (the handbook rounds to ~$150K).</li>
+    <li><b>Payback.</b> Files 20&ndash;30% smaller across billions of daily views save more CDN egress than that storage costs.</li>
+  </ol>
+
+  <h3>Key takeaways</h3>
+  <ol class="steps">
+    <li><b>Three decoupled subsystems</b>: upload, transcode, read, each scaling independently.</li>
+    <li><b>Presigned direct-to-S3</b>: the API never touches photo bytes (300 TB/day it never sees).</li>
+    <li><b>Pre-generate, do not resize on demand</b>: a fixed ladder turns reads into cache lookups; libvips is ~7&ndash;8&times; faster than ImageMagick on multi-core.</li>
+    <li><b>Origin shield</b>: request coalescing collapses viral stampedes into one origin fetch.</li>
+    <li><b>Tier storage</b>: separate originals (archival) from derivatives (regeneratable); f4 cut warm effective replication from 3.6&times; to 2.1&times; over 65+ PB.</li>
+  </ol>
+</section>
+
+
+<section class="chapter" id="photo-sharing--ch16" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">16</div><div class="ch-label">HLD Arena</div><h2>Solve it on HLD Arena: HLD-105</h2></div>
+  <div class="arena">
+    <span class="k">HLD Arena · HLD-105 · Easy · Storage &amp; Media · 500 points</span>
+    <p><b>Image Upload &amp; Multi-Resolution Thumbnail CDN.</b> Design an image hosting and on-the-fly thumbnail delivery pipeline that absorbs heavy storefront media reads while isolating slow origin object storage, under a <b>$3,400/month</b> budget. Relevant practice for <b>Meta</b>, <b>Airbnb</b> and <b>Netflix</b>. 7 test cases (3 sample + 4 hidden). Problem page: <a href="https://www.hldarena.com/problems/image-thumbnail-cdn">hldarena.com/problems/image-thumbnail-cdn</a>.</p>
+    <p><b>Our solution &mdash; written for these notes, not HLD Arena&rsquo;s official editorial.</b></p>
+  </div>
+  <div class="learn"><b>In this chapter</b><ul><li>(a) The spec in plain words &middot; (b) every sample case, the scale specs and the three waves &middot; (c) our architecture with Arena&rsquo;s component names</li><li>(d) Sizing for each case and the peak &middot; (e) latency budget and availability maths &middot; (f) chaos faults and FR mapping</li><li>(g) A cost table that fits the $3,400 cap &middot; (h) a ready-to-paste write-up</li></ul></div>
+
+  <h3>(a) The spec, restated</h3>
+  <div class="tbl"><table>
+    <tr><th>Item</th><th>What it says</th><th>In plain words</th></tr>
+    <tr><td>FR-1</td><td><code>POST /media/upload</code> persists original image metadata/blob and triggers thumbnail generation</td><td>Store the original safely, record it, start making sizes.</td></tr>
+    <tr><td>FR-2</td><td><code>GET /media/{image_id}?w=400</code> serves resized bytes with low edge/cache latency</td><td>Return the 400-px-wide version fast, usually from a cache.</td></tr>
+    <tr><td>FR-3</td><td><code>PATCH</code> &amp; <code>DELETE /media/upload/{image_id}</code> update, revoke or delete with bounded TTL or explicit cache/index invalidation</td><td>When an image changes or is removed, caches must stop serving the old one within a known time.</td></tr>
+    <tr><td>FR-4</td><td>Sustain read availability when origin storage latency degrades 5&times;</td><td>If the object store gets slow, viewers should not notice.</td></tr>
+    <tr><td>Consistency</td><td>Immutable asset URLs with eventual edge/cache propagation (&lt; 5 s); uploaded originals must be durably stored</td><td>Changes reach every edge within 5 s; never lose an original.</td></tr>
+    <tr><td>SLO</td><td>p99 &le; <b>45 ms</b>, availability &ge; 99.5% (the smoke test allows 90 ms)</td><td>Even a cache miss has to be fast.</td></tr>
+    <tr><td>Budget</td><td>Estimated cluster and egress cost &le; <b>$3,400/month</b></td><td>Small fleet: let the CDN do the heavy lifting.</td></tr>
+    <tr><td>Scale</td><td>Baseline 28,000 read / 900 upload RPS; campaign peak 85,000 / 2,500; <b>20 GB</b> of hot thumbnails over a <b>40 TB</b> archive; strong Zipf skew on featured &ldquo;hero&rdquo; images</td><td>A few images get most views, and the hot set fits in RAM.</td></tr>
+    <tr><td>Public hints</td><td>Client &rarr; LB &rarr; Service &rarr; Cache &rarr; SQL/NoSQL + Object Store / Edge CDN; Cache RAM &ge; 20 GB; partition the DB on <code>image_id</code>; Multi-AZ with 1 sync replica</td><td>Our design follows all of these.</td></tr>
+  </table></div>
+
+  <h3>(b) Test cases and waves</h3>
+  <div class="tbl"><table>
+    <tr><th>Case</th><th>Read RPS</th><th>Write RPS</th><th>Key skew</th><th>Chaos fault</th><th>Pass criteria</th></tr>
+    <tr><td>Sample 1 &middot; Smoke &amp; API contract</td><td>2,000</td><td>100</td><td>Uniform (low)</td><td>None</td><td>p99 &le; 90 ms; avail &ge; 99.5%; valid Client &rarr; Compute &rarr; Storage topology</td></tr>
+    <tr><td>Sample 2 &middot; Baseline steady state</td><td>28,000</td><td>900</td><td>Normal production skew</td><td>None</td><td>p99 &le; 45 ms; avail &ge; 99.5%</td></tr>
+    <tr><td>Sample 3 &middot; Monthly budget gate</td><td>28,000</td><td>900</td><td>Baseline provisioned cost</td><td>None (cost audit)</td><td>p99 &le; 45 ms; avail &ge; 99.5%; cost &le; $3,400/mo</td></tr>
+  </table></div>
+  <p>Each sample runs for 20 s. The full scenario is three 20-second waves, which the 4 hidden cases most likely exercise (our <b>inference</b>; their contents are not public):</p>
+  <div class="tbl"><table>
+    <tr><th>Wave</th><th>Time</th><th>Type</th><th>Load we plan for</th><th>What it tests</th></tr>
+    <tr><td>1 &middot; Product gallery image views</td><td>0&ndash;20 s</td><td>baseline</td><td>28K read / 900 write</td><td>Steady p99 and cost</td></tr>
+    <tr><td>2 &middot; Viral campaign media burst</td><td>20&ndash;40 s</td><td>burst + skew</td><td>85K read / 2.5K write = 87.5K RPS on hero images</td><td>Edge offload, upload backlog</td></tr>
+    <tr><td>3 &middot; Origin object store brownout</td><td>40&ndash;60 s</td><td>chaos</td><td>baseline load, object-store latency &times;5</td><td>FR-4: reads stay up and fast</td></tr>
+  </table></div>
+  <p>Autoscaling cannot react within a 20-second wave, so <b>one provisioned design must pass every case</b>. That design must also fit the budget gate at baseline.</p>
+
+  <h3>(c) Our architecture</h3>
+  <figure class="figure">
+    <svg viewBox="0 0 700 440" role="img" aria-label="HLD-105 solution topology using HLD Arena component names">
+      <defs><marker id="ps-a6" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="60" width="80" height="40" rx="8" class="d-box"/><text x="50" y="85" text-anchor="middle" class="d-tb">DNS</text>
+      <rect x="10" y="185" width="80" height="50" rx="8" class="d-soft"/><text x="50" y="215" text-anchor="middle" class="d-tb">Client</text>
+      <line x1="50" y1="185" x2="50" y2="102" class="d-line" marker-end="url(#ps-a6)"/>
+      <rect x="120" y="36" width="120" height="66" rx="10" class="d-fill"/><text x="180" y="62" text-anchor="middle" class="d-tw">Edge CDN</text><text x="180" y="82" text-anchor="middle" class="d-tw">+ shield</text>
+      <line x1="90" y1="196" x2="130" y2="104" class="d-hue" marker-end="url(#ps-a6)"/>
+      <text x="120" y="150" class="d-ts">GET</text>
+      <rect x="270" y="150" width="90" height="120" rx="10" class="d-box"/><text x="315" y="204" text-anchor="middle" class="d-tb">Load</text><text x="315" y="222" text-anchor="middle" class="d-tb">Balancer</text>
+      <line x1="240" y1="80" x2="276" y2="148" class="d-line d-dash" marker-end="url(#ps-a6)"/>
+      <text x="262" y="104" class="d-ts">miss</text>
+      <line x1="90" y1="222" x2="268" y2="222" class="d-line" marker-end="url(#ps-a6)"/>
+      <text x="150" y="214" class="d-ts">POST / PATCH</text>
+      <rect x="390" y="130" width="110" height="56" rx="10" class="d-soft"/><text x="445" y="153" text-anchor="middle" class="d-tb">Image</text><text x="445" y="173" text-anchor="middle" class="d-tb">Service</text>
+      <rect x="390" y="235" width="110" height="50" rx="10" class="d-box"/><text x="445" y="265" text-anchor="middle" class="d-tb">API Gateway</text>
+      <line x1="360" y1="172" x2="388" y2="160" class="d-line" marker-end="url(#ps-a6)"/>
+      <line x1="360" y1="248" x2="388" y2="258" class="d-line" marker-end="url(#ps-a6)"/>
+      <rect x="540" y="30" width="150" height="80" rx="10" class="d-fill"/><text x="615" y="56" text-anchor="middle" class="d-tw">Cache</text><text x="615" y="76" text-anchor="middle" class="d-tw">Redis 32 GB</text><text x="615" y="96" text-anchor="middle" class="d-tw">20 GB hot set</text>
+      <rect x="540" y="140" width="150" height="50" rx="10" class="d-box"/><text x="615" y="162" text-anchor="middle" class="d-tb">Object Store</text><text x="615" y="180" text-anchor="middle" class="d-ts">originals, derivatives</text>
+      <line x1="500" y1="146" x2="538" y2="86" class="d-hue" marker-end="url(#ps-a6)"/>
+      <line x1="500" y1="168" x2="538" y2="168" class="d-line d-dash" marker-end="url(#ps-a6)"/>
+      <rect x="540" y="235" width="150" height="50" rx="10" class="d-soft"/><text x="615" y="257" text-anchor="middle" class="d-tb">Upload Service</text><text x="615" y="275" text-anchor="middle" class="d-ts">FR-1, FR-3</text>
+      <line x1="500" y1="260" x2="538" y2="260" class="d-line" marker-end="url(#ps-a6)"/>
+      <rect x="540" y="320" width="150" height="44" rx="10" class="d-box"/><text x="615" y="347" text-anchor="middle" class="d-tb">SQL DB</text>
+      <line x1="615" y1="285" x2="615" y2="318" class="d-line" marker-end="url(#ps-a6)"/>
+      <rect x="390" y="320" width="110" height="40" rx="10" class="d-box"/><text x="445" y="345" text-anchor="middle" class="d-tb">Queue</text>
+      <line x1="560" y1="285" x2="490" y2="318" class="d-line" marker-end="url(#ps-a6)"/>
+      <rect x="390" y="382" width="110" height="40" rx="10" class="d-soft"/><text x="445" y="407" text-anchor="middle" class="d-tb">Resize Workers</text>
+      <line x1="445" y1="360" x2="445" y2="380" class="d-line" marker-end="url(#ps-a6)"/>
+      <path d="M 500 402 L 522 402 L 522 210 L 560 210 L 560 193" class="d-line" marker-end="url(#ps-a6)"/>
+      <path d="M 50 235 L 50 432 L 696 432 L 696 165 L 692 165" class="d-hue d-dash" marker-end="url(#ps-a6)"/>
+      <text x="200" y="424" text-anchor="middle" class="d-ts">presigned PUT of the original</text>
+    </svg>
+    <figcaption>HLD-105 topology. Reads go Client &rarr; Edge CDN (with shield) and, on a miss, to the Image Service, which answers from Redis/NVMe and touches the Object Store only on a deep miss. Writes go through the API Gateway to the Upload Service; bytes go straight to the Object Store with a presigned PUT; Resize Workers fill the derivative ladder from the Queue.</figcaption>
+  </figure>
+  <div class="tbl"><table>
+    <tr><th>Arena component</th><th>Our use</th></tr>
+    <tr><td>Client</td><td>Browser / app. Uploads bytes with a presigned PUT; requests <code>/media/{id}?w=&hellip;</code> from the CDN.</td></tr>
+    <tr><td>DNS</td><td>Routes the image hostname to the CDN and the API hostname to the regional LB, with health-checked failover.</td></tr>
+    <tr><td>Edge CDN</td><td>Edge POPs plus an origin-shield tier. Cache key = image_id + snapped width + normalised format. <code>s-maxage=4</code> with ETag revalidation; <code>stale-if-error</code> when the origin fails.</td></tr>
+    <tr><td>Load Balancer</td><td>L7 across 3 AZs. For <code>GET /media</code> it hashes the image key consistently, so each image&rsquo;s bytes land on one Image Service node&rsquo;s local cache.</td></tr>
+    <tr><td>API Gateway</td><td>Auth, quotas and rate limits for <code>POST</code>/<code>PATCH</code>/<code>DELETE</code>. Public <code>GET</code>s skip it.</td></tr>
+    <tr><td>Service &times; 3</td><td><b>Upload Service</b> (presign, commit, PATCH/DELETE), <b>Image Service</b> (serves bytes; resizes on a miss), <b>Resize Workers</b> (the eager rung, fed by the queue).</td></tr>
+    <tr><td>Cache</td><td>Redis, 32 GB primary plus a sync replica in another AZ, holding the whole <b>20 GB hot set</b>: image metadata (<code>meta:{id}</code> &rarr; version, status) and hot derivative bytes.</td></tr>
+    <tr><td>Queue / Stream</td><td>Thumbnail jobs on a small Kafka cluster, with a dead-letter topic.</td></tr>
+    <tr><td>Object Store</td><td>Originals bucket (durable, tiered: most of the 40 TB archive is cold) and derivatives bucket (regeneratable), with hash-prefixed keys.</td></tr>
+    <tr><td>SQL DB</td><td>PostgreSQL, hash-partitioned on <code>image_id</code> (hint 3), primary plus 1 sync replica in another AZ, each 4 vCPU (Medium tier): <code>images(image_id, owner, version, status, original_key, created_at)</code>.</td></tr>
+    <tr><td>Not used</td><td>NoSQL / KV, Search Index, Lock / Consensus: not needed at this scale.</td></tr>
+  </table></div>
+  <div class="note tip"><span class="k">Why partition on image_id here?</span><p>The handbook shards photos by <b>owner</b>, because Instagram&rsquo;s main metadata query is &ldquo;this user&rsquo;s grid&rdquo;. In HLD-105 every request names an <code>image_id</code> and nobody lists by owner, so the partition key follows the query, which is the same rule applied to a different workload.</p></div>
+
+  <h3>How widths, versions and deletes work</h3>
+  <ol class="steps">
+    <li><b>Snap widths.</b> <code>w</code> is rounded <em>up</em> to the nearest rung of a fixed set {150, 320, 400, 640, 800, 1080, 1600}, so <code>w=380</code> serves 400. That caps the number of cache keys per image.</li>
+    <li><b>One eager rung.</b> At upload, Resize Workers make the storefront size (400 px WebP), store it and pre-warm Redis. The other rungs, plus JPEG and AVIF, are made by the Image Service on first request, then stored. This is a cost choice: see (g).</li>
+    <li><b>Versions.</b> Bytes are stored under <code>{hash}/{image_id}/v{version}/{w}.{fmt}</code> and never change. A <code>PATCH</code> that replaces the picture creates version n+1; the metadata row points at the current version.</li>
+    <li><b>Bounded TTL at the edge.</b> The alias URL <code>/media/{id}?w=400</code> is cached with <code>s-maxage=4</code> and an ETag of <code>v{version}</code>. After 4 s the edge revalidates; the Image Service checks <code>meta:{id}</code> in Redis (about 1 ms) and nearly always answers <b>304 Not Modified</b>. A change reaches every edge within about 4 s plus one round trip, under the 5 s rule.</li>
+    <li><b>Delete / revoke.</b> Set the status in SQL and Redis; the next revalidation returns <b>410 Gone</b>. As a backup, also send a CDN invalidation for <code>/media/{id}*</code>. Originals are kept for the recovery window, then purged.</li>
+  </ol>
+
+  <h3>(d) Sizing</h3>
+  <p>Assumptions (all <b>assumed</b>, none measured):</p>
+  <ul>
+    <li>B1: an Image Service node with 4 vCPU serves <b>1,500 RPS</b> of cached bytes (average 40 KB for a 400 px WebP, so 60 MB/s per node).</li>
+    <li>B2: an average storefront original is <b>1 MB</b>, and making one rung costs <b>15 ms of CPU</b> with libvips (shrink-on-load decodes the JPEG at reduced size).</li>
+    <li>B3: Redis on a 32 GB node serves &gt; 25,000 GETs/s of 40 KB values.</li>
+    <li>B4: the Object Store&rsquo;s first byte is roughly 100&ndash;200 ms for small objects (AWS&rsquo;s own figure for latency-sensitive apps); 5&times; degraded = 500&ndash;1,000 ms.</li>
+    <li>B5: with strong Zipf skew, edge hit 95% and shield hit 80%. With uniform keys (Sample 1), edge 50% and shield 50%. Redis, holding the full 20 GB hot set, hits 90% of what reaches the origin (those requests lean towards the long tail).</li>
+    <li>B6: an Upload Service node with 2 vCPU commits 1,000 uploads/s.</li>
+    <li>B7: a 4-vCPU PostgreSQL primary commits about <b>5,000</b> small single-row inserts/s (one row plus its index entries per upload).</li>
+  </ul>
+  <div class="tbl"><table>
+    <tr><th>Component (one design)</th><th>Sample 1: 2K r / 100 w, uniform</th><th>Samples 2&ndash;3, Wave 1: 28K r / 900 w</th><th>Wave 2 peak: 85K r / 2.5K w</th><th>Provisioned</th></tr>
+    <tr><td>Reads reaching the Image Service</td><td>2,000 &times; 0.5 &times; 0.5 = 500</td><td>28,000 &times; 0.05 &times; 0.2 = 280</td><td>85,000 &times; 0.05 &times; 0.2 = 850</td><td>&mdash;</td></tr>
+    <tr><td>Image Service (1,500 each)</td><td>500 &divide; 4,500 = 11%</td><td>280 &divide; 4,500 = 6%</td><td>850 &divide; 4,500 = 19%</td><td><b>3</b> &times; 4 vCPU (one per AZ)</td></tr>
+    <tr><td>Deep misses to the Object Store</td><td>500 &times; 0.1 = 50/s if keys stay in the hot set</td><td>28/s</td><td>85/s (far below 11,000 GET/s per prefix)</td><td>&mdash;</td></tr>
+    <tr><td>Redis (meta + bytes)</td><td>~1K ops/s</td><td>~560 ops/s</td><td>~1.7K ops/s</td><td><b>2</b> &times; 32 GB (primary + sync replica)</td></tr>
+    <tr><td>Resize Workers (eager 400 px WebP)</td><td>100 &times; 15 ms = 1.5 core-s/s</td><td>900 &times; 15 ms = 13.5 core-s/s = 56% of 24 vCPU</td><td>2,500 &times; 15 ms = 37.5 core-s/s, over the 24 available: backlog (below)</td><td><b>3</b> &times; 8 vCPU</td></tr>
+    <tr><td>Upload Service (1,000 each)</td><td>3%</td><td>900 &divide; 3,000 = 30%</td><td>2,500 &divide; 3,000 = 83%</td><td><b>3</b> &times; 2 vCPU</td></tr>
+    <tr><td>SQL DB writes</td><td>100/s</td><td>900 inserts/s</td><td>2,500 inserts/s</td><td>1 primary + 1 sync replica, 4 vCPU (peak 2,500 &divide; 5,000 = 50%)</td></tr>
+    <tr><td>Upload bytes (direct to Object Store)</td><td>100 MB/s</td><td>900 MB/s</td><td>2.5 GB/s</td><td>&mdash;</td></tr>
+    <tr><td>Edge egress (CDN)</td><td>80 MB/s</td><td>28K &times; 40 KB = 1.1 GB/s</td><td>85K &times; 40 KB = 3.4 GB/s</td><td>CDN</td></tr>
+  </table></div>
+  <p><b>The Wave 2 upload backlog, worked.</b> 24 vCPU at 15 ms per job finish 24 &divide; 0.015 = 1,600 uploads/s. At 2,500/s the queue grows by 900 jobs/s for 20 s = 18,000 jobs, which is 18,000 &divide; 1,600 &asymp; <b>11 s</b> of delay at the end of the wave. It drains at 1,600 &minus; 900 = 700/s in about 26 s. If someone requests a still-queued image, the Image Service resizes it on demand (one singleflight per key). FR-1 only requires that generation is <em>triggered</em>.</p>
+  <div class="note careful"><span class="k">The CDN is not optional here</span><p>Without edge offload the origin would have to serve all 87,500 RPS: 87,500 &divide; 1,500 = 59 Image Service nodes and 3.4 GB/s out of Redis, far beyond the budget. The design passes because the edge absorbs about 99% of reads (95% at the edge, then 80% of the rest at the shield).</p></div>
+
+  <h3>(e) Latency budget and availability</h3>
+  <div class="tbl"><table>
+    <tr><th>Hop</th><th>Edge hit</th><th>Miss, served from Redis</th><th>Note</th></tr>
+    <tr><td>Client &harr; edge POP round trip</td><td>10 ms</td><td>10 ms</td><td>assumed (simulated network)</td></tr>
+    <tr><td>Edge lookup</td><td>1 ms</td><td>1 ms</td><td></td></tr>
+    <tr><td>Edge &harr; shield round trip</td><td>&mdash;</td><td>6 ms</td><td>a shield hit stops here (80% of misses)</td></tr>
+    <tr><td>Shield &harr; LB &harr; Image Service</td><td>&mdash;</td><td>3 ms</td><td>same region</td></tr>
+    <tr><td>Image Service CPU</td><td>&mdash;</td><td>2 ms</td><td></td></tr>
+    <tr><td>Redis meta + bytes</td><td>&mdash;</td><td>3 ms</td><td>p99</td></tr>
+    <tr><td>40 KB payload transfer</td><td>5 ms</td><td>5 ms</td><td></td></tr>
+    <tr><td><b>Total</b></td><td><b>~16 ms</b></td><td><b>~30 ms</b></td><td>target p99 45 ms: 15 ms of headroom on a miss</td></tr>
+  </table></div>
+  <p><b>Why deep misses do not break p99.</b> A deep miss to the Object Store takes about 150 ms healthy and up to about 1,000 ms in Wave 3, far over 45 ms, so deep misses must stay below 1% of requests. With Zipf skew: 0.05 (edge miss) &times; 0.2 (shield miss) &times; 0.1 (Redis miss) = <b>0.1%</b>. With Sample 1&rsquo;s uniform keys: 0.5 &times; 0.5 &times; 0.1 = <b>2.5%</b>, but Sample 1&rsquo;s limit is 90 ms. To be safe there, each Image Service node also keeps a local NVMe cache of recently fetched rungs, which takes the deep-miss share under 1% when uniform keys repeat within the test (assumed). If Sample 1 drew uniformly from the entire 40 TB archive, no affordable cache could help; we flag that as an inferred risk.</p>
+  <div class="term">
+    <p class="does"><span class="tag">Maths</span>Read availability: every request passes the CDN; misses also pass the origin chain (component figures <b>assumed</b>).</p>
+    <div class="code"><pre><code>origin chain = shield 0.9999 x LB 0.9999 x Image svc 0.9999 x Redis 0.9995 = 0.9992
+
+Zipf (95% edge hit, Samples 2-3 and the waves):
+  0.9999 x (0.95 + 0.05 x 0.9992) = 0.9999 x 0.99996 = 0.9999  -&gt; 99.99%
+Uniform (50% edge hit, Sample 1):
+  0.9999 x (0.5 + 0.5 x 0.9992)   = 0.9999 x 0.9996  = 0.9995  -&gt; 99.95%
+Wave 3 worst case: every deep miss fails (0.1% of requests) -&gt; still ~99.89%
+Target: 99.5%</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>0.95 + 0.05 &times; 0.9992</dt><dd>95% of requests need only the CDN; 5% need the CDN and the origin chain</dd>
+      <dt>Wave 3 worst case</dt><dd>even if no fallback worked, 0.1% failures stay inside the 0.5% the SLO allows</dd>
+    </dl>
+    <p class="result"><b>So:</b> 99.5% allows 140 failures per second at 28,000 RPS; we expect far fewer.</p>
+  </div>
+
+  <h3>(f) Surviving the chaos faults</h3>
+  <h4>Wave 3: origin object store brownout, latency &times;5 (FR-4)</h4>
+  <ol class="steps">
+    <li><b>Most reads never reach storage.</b> Edge, shield, Redis (the whole hot set) and local NVMe absorb about 99.9% of requests.</li>
+    <li><b>Request coalescing.</b> The shield merges identical misses; inside each Image Service node a singleflight map allows only one Object Store fetch per key at a time, and other waiters share its result.</li>
+    <li><b>Bulkhead + deadline.</b> Object Store calls use a small, separate connection pool with a 300 ms timeout, so slow storage cannot use up the threads that serve cache hits.</li>
+    <li><b>Fallbacks.</b> On timeout, serve the nearest cached rung of the same image and version (for example 640 for a 400 request) or let the edge use <code>stale-if-error</code>.</li>
+    <li><b>Circuit breaker.</b> If Object Store errors pass a threshold, stop calling it for a few seconds and serve only cached variants; probe, then resume.</li>
+    <li><b>No retry storms.</b> At most one retry, inside a 10% retry budget, with jittered backoff.</li>
+    <li><b>Writes keep working.</b> Presigned PUTs just take longer; the queue absorbs slower Resize Workers; an original is durable once the Object Store acknowledges it.</li>
+  </ol>
+  <h4>Wave 2: viral campaign burst</h4>
+  <ul>
+    <li>Hero images are edge hits; the shield and consistent hashing keep each image&rsquo;s origin fetches on one node, and bounded-load hashing spills an extremely hot key to a second node.</li>
+    <li>The upload backlog peaks at about 11 s and drains in about 26 s (worked above).</li>
+  </ul>
+  <h4>Node and AZ loss</h4>
+  <ul>
+    <li>A dead Image Service node: the LB&rsquo;s hash ring moves its keys to neighbours, which refill from Redis. The Redis sync replica and the PostgreSQL sync replica in another AZ take over on failure (hint 3).</li>
+    <li>An AZ loss: Image Service drops to 2 nodes (3,000 RPS of capacity, against 850 needed at peak); Upload Service drops to 2,000 commits/s, so at the Wave 2 peak the extra uploads queue up at the gateway or get <code>429</code>, while reads are unaffected.</li>
+  </ul>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>How we satisfy it</th></tr>
+    <tr><td>FR-1 POST /media/upload</td><td>Presigned PUT to the originals bucket (checksum signed), then commit: HEAD to verify size and type, insert the <code>images</code> row (pending, version 1) with an idempotency key into PostgreSQL (sync replica), enqueue the thumbnail job.</td></tr>
+    <tr><td>FR-2 GET /media/{id}?w=400</td><td>Edge CDN + shield; snapped width; Image Service from Redis or NVMe; on-demand resize for non-eager rungs; ~16 ms on a hit, ~30 ms on a miss.</td></tr>
+    <tr><td>FR-3 PATCH &amp; DELETE</td><td>Versioned immutable bytes; alias URL with <code>s-maxage=4</code> + ETag revalidation against Redis metadata; 410 for deleted or revoked; explicit CDN invalidation as backup. Propagation &lt; 5 s.</td></tr>
+    <tr><td>FR-4 5&times; origin latency</td><td>Multi-layer caches, coalescing, bulkhead with a 300 ms deadline, nearest-rung fallback, stale-if-error, circuit breaker, retry budget.</td></tr>
+  </table></div>
+
+  <h3>(g) Cost: fitting the $3,400 cap</h3>
+  <div class="note key"><span class="k">How HLD Arena grades</span><p>Every problem splits its marks 60/40 (<a href="https://www.hldarena.com/rules">HLD Arena rules</a>). <b>Part A, 60%, is the write-up</b>: A1 every FR covered end to end (22.5%), A2 plain-English explanation (10.5%), A3 data model, keys and partitioning (10.5%), A4 consistency and failure handling (9%), A5 diagram and write-up matching one to one, with sizing for every box (7.5%). <b>Part B, 40%, is the simulation</b>: B1 latency against the SLO (11%), B2 throughput and burst goodput (11%), B3 resilience and availability (9%), B4 monthly cost efficiency (6%), B5 topology clarity (3%). For this Easy problem that is 300 + 200 of the 500 points. A design over the budget cap gets the verdict <code>MLE_OVER_BUDGET</code>, and each opt-in hint you reveal costs 5% of the maximum.</p></div>
+  <p>HLD Arena publishes its exact cost formula on the same <a href="https://www.hldarena.com/rules">rules page</a>: each drawn box costs a Small, Medium or Large unit price times its scaling formula, times a Multi-AZ multiplier, plus network egress. Only these inputs are ours (<b>assumed</b>):</p>
+  <ul>
+    <li><b>Tier per box</b>, mapped from our sizing: about 2 vCPU = Small, 4 vCPU = Medium, 8 vCPU = Large. Redis is Small plus $3 per GB of RAM above the 8 GB included per node. DNS is one Small node, the Load Balancer two Small instances, the Object Store one Small instance (the formula prices boxes, not stored GB).</li>
+    <li><b>Multi-AZ multiplier per box</b>: 1.05 for a box with more than one instance or at least one replica, 1.30 for a single-instance box, 1.0 for the global Edge CDN.</li>
+    <li><b>Average RPS for egress</b> = the baseline load the budget gate audits, 28,000 + 900 = 28,900 RPS, rounded up to whole 10K blocks. With an Edge CDN drawn, egress is $32 per 10K instead of $55.</li>
+  </ul>
+  <div class="tbl"><table>
+    <tr><th>Box</th><th>Our sizing &rarr; tier (assumed)</th><th>Arena formula, worked</th><th>$/month</th></tr>
+    <tr><td>Anycast DNS</td><td>1 node &rarr; Small</td><td>$25 &times; 1 &times; 1.30</td><td>32.50</td></tr>
+    <tr><td>Edge CDN (+ shield)</td><td>1 &rarr; Small</td><td>$75 &times; 1</td><td>75</td></tr>
+    <tr><td>Load Balancer</td><td>2 instances &rarr; Small</td><td>$35 &times; 2 &times; 1.05</td><td>73.50</td></tr>
+    <tr><td>API Gateway</td><td>2 &times; 2 vCPU &rarr; Small</td><td>$50 &times; 2 &times; 1.05</td><td>105</td></tr>
+    <tr><td>Service: Image Service</td><td>3 &times; 4 vCPU &rarr; Medium</td><td>$95 &times; 3 &times; 1.05</td><td>299.25</td></tr>
+    <tr><td>Service: Upload Service</td><td>3 &times; 2 vCPU &rarr; Small</td><td>$45 &times; 3 &times; 1.05</td><td>141.75</td></tr>
+    <tr><td>Service: Resize Workers</td><td>3 &times; 8 vCPU &rarr; Large</td><td>$195 &times; 3 &times; 1.05</td><td>614.25</td></tr>
+    <tr><td>Cache (Redis)</td><td>1 node of 32 GB + 1 sync replica &rarr; Small</td><td>($65 &times; 1 + 24 GB &times; $3) &times; (1+1) &times; 1.05</td><td>287.70</td></tr>
+    <tr><td>SQL DB (PostgreSQL)</td><td>1 primary + 1 sync replica, 4 vCPU &rarr; Medium</td><td>$245 &times; 1 &times; (1+1) &times; 1.05</td><td>514.50</td></tr>
+    <tr><td>Queue / Stream (Kafka)</td><td>3 brokers (2 vCPU), &le; 24 partitions, RF 3 = 2 replicas &rarr; Small</td><td>$60 &times; 3 &times; (1+2) &times; 1.05</td><td>567</td></tr>
+    <tr><td>Object Store</td><td>1 instance &rarr; Small</td><td>$35 &times; 1 &times; 1.30</td><td>45.50</td></tr>
+    <tr><td>Network egress</td><td>avg 28,900 RPS (assumed = baseline read + write), Edge CDN rate</td><td>&lceil;28,900/10,000&rceil; = 3 &times; $32</td><td>96</td></tr>
+    <tr><td><b>Total</b></td><td></td><td></td><td><b>2,851.95</b> (cap $3,400; headroom $548.05)</td></tr>
+  </table></div>
+  <div class="note careful"><span class="k">What changed, and why</span><p>Priced as first drawn, with an <b>8-vCPU (Large) PostgreSQL</b> pair, the same formula gives <b>$3,429.45</b>: $29.45 over the cap, which fails Sample 3 with <code>MLE_OVER_BUDGET</code>. The database was oversized. Its busiest moment is 2,500 inserts/s in Wave 2, half of what one 4-vCPU primary commits (B7). Moving the pair to <b>Medium</b> ($520 &rarr; $245 per copy; $1,092 &rarr; $514.50 after the multiplier) saves $577.50 and changes nothing else: every write still commits synchronously to a replica in another AZ, so durability, failover, the latency budget and the availability figures above all stand.</p></div>
+  <ul>
+    <li><b>One eager rung, not twelve</b>: eagerly making the handbook&rsquo;s 4 sizes &times; 3 formats at 900 uploads/s would need 900 &times; 12 &times; 15 ms = 162 core-seconds per second, about 270 vCPU at 60% load. That is 34 Large workers: $195 &times; 34 &times; 1.05 = $6,961.50 a month, double the whole cap. One rung costs $614.25. The other rungs are made lazily, only for images someone actually asks for.</li>
+    <li><b>Snap widths</b>, so the number of variants per image stays bounded.</li>
+    <li><b>The Edge CDN roughly breaks even in the formula</b>: it costs $75 and cuts egress from 3 &times; $55 = $165 to 3 &times; $32 = $96. It earns its place because it absorbs about 99% of reads; without it the origin would need ~59 Image Service nodes (see (d)).</li>
+    <li><b>Tier the archive</b> (a real-cloud saving the Arena formula does not price): 40 TB in S3 Standard at about $0.023/GB would be ~$920 a month; tiering cold originals roughly halves that.</li>
+    <li><b>RAM only for the hot set</b>: the 32 GB Redis node holds the 20 GB hot set; each GB above the included 8 costs $3, so the extra 24 GB cost $72 per copy. The long tail lives on local NVMe and the Object Store.</li>
+    <li><b>Honest caveat</b>: the formula prices boxes and request rate, not bytes. On a real cloud invoice, 1.1 GB/s of CDN egress (about 2.9 PB a month), 900 uploads/s of storage growth and per-request object-store fees would each exceed this whole budget.</li>
+  </ul>
+
+  <h3>(h) Ready-to-paste write-up</h3>
+  <div class="term">
+    <p class="does"><span class="tag">Paste into HLD Arena</span>A compact design description naming every FR.</p>
+    <div class="code"><pre><code>### Architecture
+Reads: Client -&gt; DNS -&gt; Edge CDN (edge POPs + origin-shield tier; cache key =
+image_id + snapped width + normalised format) -&gt; on miss: Load Balancer (L7, 3 AZs,
+consistent hashing on image key) -&gt; Image Service (3 nodes, local NVMe cache) -&gt;
+Cache (Redis 32 GB primary + sync replica in another AZ; holds the whole 20 GB hot
+set: meta:{id} and hot derivative bytes) -&gt; Object Store only on a deep miss.
+Writes: Client -&gt; Load Balancer -&gt; API Gateway (auth, quotas) -&gt; Upload Service
+(3 nodes) -&gt; SQL DB (PostgreSQL hash-partitioned on image_id, Multi-AZ, Medium 4 vCPU,
+1 sync replica) and Queue (Kafka) -&gt; Resize Workers (3 x 8 vCPU, libvips) -&gt; Object Store
+(derivatives) + Cache pre-warm. Original bytes go Client -&gt; Object Store directly
+via a presigned PUT.
+
+### FR-1 POST /media/upload
+Presigned PUT (content type and checksum signed; size checked at presign and by HEAD
+at commit). Commit inserts images(image_id, owner, version=1, status=pending) with
+an idempotency key and enqueues a thumbnail job. Originals are stored durably in a
+separate, tiered bucket. Workers eagerly build the 400 px WebP rung, strip EXIF,
+store it under {hash}/{image_id}/v{n}/{w}.{fmt} (immutable) and pre-warm Redis.
+
+### FR-2 GET /media/{image_id}?w=400
+w is snapped up to {150,320,400,640,800,1080,1600}. Edge hit ~16 ms; a miss is
+served from Redis/NVMe in ~30 ms; other rungs, JPEG and AVIF are resized on demand
+once, then stored. Deep misses ~0.1% of requests, so p99 stays under 45 ms.
+
+### FR-3 PATCH / DELETE /media/upload/{image_id}
+Bytes are versioned and immutable; a PATCH that replaces the image creates v{n+1}.
+The alias URL is cached with s-maxage=4 and ETag=v{n}; edges revalidate against
+meta:{id} in Redis (304 almost always). DELETE/revoke sets the status in SQL and
+Redis; the next revalidation returns 410; a CDN invalidation for /media/{id}* is
+also sent. Edge propagation &lt; 5 s.
+
+### FR-4 Origin storage 5x slower (Wave 3)
+Edge + shield + Redis + NVMe absorb ~99.9% of reads. Shield and per-node
+singleflight coalesce misses; Object Store calls are bulkheaded with a 300 ms
+deadline and a circuit breaker; on timeout serve the nearest cached rung or
+stale-if-error; at most one retry within a 10% retry budget.
+
+### Sizing (assumed per-node figures; one design for every wave)
+Baseline 28K r / 900 w: 280 RPS reach the Image Service (6% of 4,500), workers
+at 56%, uploads at 30%. Peak 85K r / 2.5K w: 850 RPS at origin (19%), uploads 83%,
+resize backlog peaks at ~11 s and drains in ~26 s. Sample 1: 500 RPS at origin.
+
+### Latency, availability, cost
+p99: edge hit ~16 ms, miss ~30 ms (target 45 ms). Availability ~99.99% with
+Zipf skew, ~99.95% uniform; ~99.89% even if every deep miss failed in Wave 3
+(target 99.5%). Cost $2,851.95/month by HLD Arena's price formula (cap $3,400).</code></pre><button class="copy" type="button">Copy</button></div>
+    <p class="result"><b>So:</b> every FR is named, every sample case and wave has a number, the design fits the cap, and every figure is either derived or labelled as assumed.</p>
+  </div>
+</section>
+
+
+<section class="chapter" id="photo-sharing--ch17" style="--hue:var(--c6)">
+  <div class="ch-head"><div class="ch-num">17</div><div class="ch-label">Interview</div><h2>Interview playbook</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>A 45-minute plan</li><li>What to draw first</li><li>Twelve likely follow-ups with model answers</li></ul></div>
+  <p>General method: <a href="#how-to-approach">How to approach a design question</a>.</p>
+  <div class="tbl"><table>
+    <tr><th>Minutes</th><th>Do</th><th>Say</th></tr>
+    <tr><td>0&ndash;5</td><td>Clarify</td><td>Max size? Video? Regions? SLA? Feed integration? Private accounts?</td></tr>
+    <tr><td>5&ndash;10</td><td>Estimate</td><td>1,200 uploads/s (3,600 peak), 57,900 reads/s, 450 TB/day, ~2,900/s behind a 95% CDN.</td></tr>
+    <tr><td>10&ndash;15</td><td>API + data</td><td>init / complete with presigned URLs; sharded Postgres by user; shard-embedded IDs; S3 for bytes.</td></tr>
+    <tr><td>15&ndash;25</td><td>Draw</td><td>Three subsystems: upload, transcode, read. Two buckets. CDN + shield.</td></tr>
+    <tr><td>25&ndash;38</td><td>Deep dives</td><td>Presigned multipart upload; the ladder and formats; origin shield and S3 prefix limits; tiering.</td></tr>
+    <tr><td>38&ndash;45</td><td>Failures + trade-offs</td><td>S3 outage, queue backlog, viral photo; EXIF; S3 vs Haystack.</td></tr>
+  </table></div>
+  <p><b>What to draw first:</b> the phone with two arrows: one straight to an &ldquo;originals&rdquo; bucket (bytes), one to the Upload API (metadata). Then queue &rarr; transcoders &rarr; &ldquo;derivatives&rdquo; bucket, and on the read side phone &rarr; CDN &rarr; shield &rarr; derivatives. That shows the three subsystems and that bytes bypass your servers.</p>
+
+  <h3>Likely follow-ups</h3>
+  <details class="q"><summary>Why not upload through your API servers? It is simpler.</summary><div><p>300 TB/day of bytes would flow through them: huge bandwidth and CPU for no benefit. Presigned URLs let S3 take the bytes; the API only signs and records.</p></div></details>
+  <details class="q"><summary>Why pre-generate sizes instead of resizing on request?</summary><div><p>Reads outnumber writes 50&ndash;1,000:1. Resizing once per photo is far cheaper than once per view, and a fixed ladder keeps CDN hit rates high and latency predictable. Resize on demand only for the long tail or backfills.</p></div></details>
+  <details class="q"><summary>How do you serve AVIF to new phones and JPEG to old ones from one URL?</summary><div><p>Content negotiation: the client&rsquo;s <code>Accept</code> header, normalised at the edge into avif/webp/jpeg, is part of the CDN cache key (<code>Vary: Accept</code>).</p></div></details>
+  <details class="q"><summary>A celebrity posts a photo. What protects S3?</summary><div><p>The edge caches; the origin shield coalesces concurrent misses into one fetch; hash-prefixed keys spread load across S3 partitions; and the shield can be pre-warmed right after transcoding.</p></div></details>
+  <details class="q"><summary>How do you find which database shard holds a photo?</summary><div><p>The 13 middle bits of the photo ID are the logical shard: <code>(id &gt;&gt; 10) &amp; 8191</code>. Logical shards map to physical servers through a small config table, so no per-request lookup is needed.</p></div></details>
+  <details class="q"><summary>What if the client retries the complete call?</summary><div><p>The Idempotency-Key maps to the existing photo_id, which is returned again; no duplicate photo.</p></div></details>
+  <details class="q"><summary>What happens to half-finished uploads?</summary><div><p>A lifecycle rule (<code>AbortIncompleteMultipartUpload</code>, 7 days) removes orphaned parts; the init record expires too.</p></div></details>
+  <details class="q"><summary>How is a photo kept out of feeds until it is safe?</summary><div><p>Two-phase publish: status pending until both transcoding and asynchronous moderation pass, then visible and the feed event fires; flagged photos become blocked.</p></div></details>
+  <details class="q"><summary>How do you cut storage cost at 800 PB?</summary><div><p>Separate buckets: originals to Intelligent-Tiering after 30 days (up to 68% savings on cold ones), derivatives can expire and regenerate. At Facebook scale, erasure coding (f4) cut warm data from 3.6&times; to 2.1&times;.</p></div></details>
+  <details class="q"><summary>A user deletes a photo. How fast does it disappear everywhere?</summary><div><p>Metadata is soft-deleted at once, so the feed and API stop listing it. Cached bytes at the edge expire by TTL or explicit invalidation; with short TTLs on the alias URL plus revalidation, within seconds. Bytes are purged after the 30-day recovery window.</p></div></details>
+  <details class="q"><summary>What privacy issue is specific to photos?</summary><div><p>EXIF GPS coordinates. Strip all metadata from derivatives (after applying orientation) and never serve originals directly.</p></div></details>
+  <details class="q"><summary>The transcoder queue is backing up. What does the user see, and what do you do?</summary><div><p>&ldquo;Processing&rdquo; for minutes. Autoscale workers on queue depth, park poison jobs in a DLQ with alerts, and temporarily serve a reduced-quality original so the post is usable.</p></div></details>
+</section>
+
+
+<section class="chapter" id="photo-sharing--sources" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">A</div><div class="ch-label">Appendix</div><h2>Sources, part by part</h2></div>
+  <p>Every source used for this lesson, section by section, with where each part is covered here.</p>
+  <div class="vtools"><span>1 case study · 1 HLD Arena problem · official docs for facts</span></div>
+  <div class="vids">
+
+  <details class="vdet" style="--hue:var(--c5)">
+    <summary><span class="vnum">1</span><span class="vtitle"><b>8.7 Design a Photo Sharing Service (Instagram)</b><small>HLD Handbook · case study · intermediate · CC BY-SA 4.0</small></span></summary>
+    <div class="vbody">
+      <p>Instagram-scale photo sharing as three decoupled subsystems sharing one photo ID: presigned resumable uploads, a libvips derivative ladder in three formats, and a CDN read path with origin shielding; plus sharded metadata with shard-embedded IDs, storage tiering (NFS, Haystack, f4, S3 Intelligent-Tiering), Instagram&rsquo;s history, failure modes and a format-migration exercise.</p>
+      <p class="vk">Key takeaways</p>
+      <ul><li>Pay the upload cost once so every view is a cache hit</li><li>The API never touches bytes; origin shield protects S3 from viral stampedes</li><li>Separate originals (archival) from derivatives (regeneratable) and tier aggressively</li></ul>
+      <div class="tbl"><table><tr><th>Section</th><th>What it covers</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/photo-sharing/">TL;DR</a></td><td>Three subsystems; 3B MAU, 100M photos/day, 100:1&ndash;1,000:1</td><td><a href="#photo-sharing--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/photo-sharing/#learning-objectives">Learning objectives</a></td><td>Six skills</td><td>&ldquo;In this chapter&rdquo; boxes</td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/photo-sharing/#intuition">Intuition</a></td><td>Read-write asymmetry; storage temperature</td><td><a href="#photo-sharing--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/photo-sharing/#clarifying-questions">Clarifying questions</a></td><td>Auth, SLA, regions, video, size, feed</td><td><a href="#photo-sharing--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/photo-sharing/#functional-requirements">Functional / non-functional</a></td><td>Upload, view, delete, engage, browse; load, latency, availability, consistency, durability</td><td><a href="#photo-sharing--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/photo-sharing/#capacity-estimation">Capacity estimation</a></td><td>DAU, uploads, reads, storage, origin QPS, key ratios</td><td><a href="#photo-sharing--ch4">Ch 4</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/photo-sharing/#api-design">API design</a></td><td>init/complete, GET with Accept, DELETE, user grid, rate limits</td><td><a href="#photo-sharing--ch5">Ch 5</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/photo-sharing/#data-model">Data model</a></td><td>ER diagram, shard-key table, 41+13+10 ID</td><td><a href="#photo-sharing--ch6">Ch 6</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/photo-sharing/#high-level-architecture">High-level architecture</a></td><td>Write, read and async paths; CDN tiers diagram</td><td><a href="#photo-sharing--ch7">Ch 7</a>, <a href="#photo-sharing--ch11">Ch 11</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/photo-sharing/#deep-dive-1-storage-tiering-haystack-to-f4-to-s3-intelligent-tiering">Deep dive 1: tiering</a></td><td>NFS, Haystack, f4, S3 Intelligent-Tiering, state diagram</td><td><a href="#photo-sharing--ch8">Ch 8</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/photo-sharing/#deep-dive-2-thumbnail-pipeline-and-format-negotiation">Deep dive 2: thumbnails</a></td><td>libvips, ladder, AVIF/WebP, EXIF, two-phase publish</td><td><a href="#photo-sharing--ch9">Ch 9</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/photo-sharing/#deep-dive-3-upload-path-with-direct-to-s3-presigned-urls">Deep dive 3: upload path</a></td><td>Presigned URLs, multipart, sequence, GC, idempotency</td><td><a href="#photo-sharing--ch10">Ch 10</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/photo-sharing/#real-world-example">Real-world example</a></td><td>Instagram 2010&ndash;2015</td><td><a href="#photo-sharing--ch12">Ch 12</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/photo-sharing/#trade-offs">Trade-offs</a></td><td>Seven choices; S3 vs custom blob store</td><td><a href="#photo-sharing--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/photo-sharing/#scaling-and-failure-modes">Scaling and failure modes</a></td><td>10&times;/100&times;/1,000&times;; S3 outage, queue backup, prefix limits</td><td><a href="#photo-sharing--ch13">Ch 13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/photo-sharing/#common-pitfalls">Common pitfalls</a></td><td>Six warnings</td><td><a href="#photo-sharing--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/photo-sharing/#follow-up-questions">Follow-up questions</a></td><td>Video, E2EE, dedup, copyright, AI images, Reels/Stories</td><td><a href="#photo-sharing--ch15">Ch 15</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/photo-sharing/#exercise">Exercise</a></td><td>Format migration backfill with cost maths</td><td><a href="#photo-sharing--ch15">Ch 15</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/photo-sharing/#key-takeaways">Key takeaways</a></td><td>Five takeaways</td><td><a href="#photo-sharing--ch15">Ch 15</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/photo-sharing/#further-reading">Further reading</a></td><td>Instagram IDs, Instagration, Haystack, f4, Origin Shield, S3 performance, libvips, Flickr</td><td><a href="#photo-sharing--refs">Appendix D</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/photo-sharing/#flashcards">Flashcards</a></td><td>Ten Q&amp;A cards</td><td><a href="#photo-sharing--quiz">Appendix C</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+
+  <details class="vdet" style="--hue:var(--c4)">
+    <summary><span class="vnum">2</span><span class="vtitle"><b>HLD-105 · Image Upload &amp; Multi-Resolution Thumbnail CDN</b><small>HLD Arena · Easy · Storage &amp; Media · practice problem</small></span></summary>
+    <div class="vbody">
+      <p>A practice problem graded by simulated load: upload, on-the-fly resized delivery behind a CDN, bounded-staleness updates and deletes, read availability through a 5&times; origin slowdown, p99 &le; 45 ms and a $3,400/month budget. Solved in full in <a href="#photo-sharing--ch16">chapter 16</a> with our own design (HLD Arena&rsquo;s paid editorial was not used).</p>
+      <p class="vk">Spec items</p>
+      <div class="tbl"><table><tr><th>Item</th><th>Content</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/image-thumbnail-cdn">Summary</a></td><td>Heavy storefront reads; isolate slow origin storage</td><td><a href="#photo-sharing--ch16">Ch 16 (a)</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/image-thumbnail-cdn">Consistency model</a></td><td>Immutable URLs; edge propagation &lt; 5 s; durable originals</td><td><a href="#photo-sharing--ch16">Ch 16 (a), widths &amp; versions</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/image-thumbnail-cdn">Companies</a></td><td>Meta, Airbnb, Netflix</td><td><a href="#photo-sharing--ch16">Ch 16</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/image-thumbnail-cdn">FR-1 &hellip; FR-4</a></td><td>Upload, resized GET, PATCH/DELETE invalidation, 5&times; origin degradation</td><td><a href="#photo-sharing--ch16">Ch 16 (a), (f)</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/image-thumbnail-cdn">Sample 1</a></td><td>2,000 r / 100 w, uniform, healthy; p99 &le; 90 ms, &ge; 99.5%, valid topology</td><td><a href="#photo-sharing--ch16">Ch 16 (b), (d)</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/image-thumbnail-cdn">Sample 2</a></td><td>28,000 r / 900 w, normal skew; p99 &le; 45 ms, &ge; 99.5%</td><td><a href="#photo-sharing--ch16">Ch 16 (b), (d), (e)</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/image-thumbnail-cdn">Sample 3</a></td><td>Same load; budget gate &le; $3,400/month</td><td><a href="#photo-sharing--ch16">Ch 16 (g)</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/image-thumbnail-cdn">Scale specs</a></td><td>Baseline 28K/900; peak 85K/2.5K; 20 GB hot thumbnails over a 40 TB archive; strong Zipf on hero images</td><td><a href="#photo-sharing--ch16">Ch 16 (a), (d)</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/image-thumbnail-cdn">SLO and budget</a></td><td>p99 &le; 45 ms; availability &ge; 99.5%; $3,400/month</td><td><a href="#photo-sharing--ch16">Ch 16 (e), (g)</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/image-thumbnail-cdn">Waves</a></td><td>Gallery views (0&ndash;20 s), viral burst 87.5K RPS (20&ndash;40 s), object store brownout (40&ndash;60 s)</td><td><a href="#photo-sharing--ch16">Ch 16 (b), (f)</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/image-thumbnail-cdn">Hidden cases #4&ndash;#7</a></td><td>7 cases in total; contents not public; planned from the waves</td><td><a href="#photo-sharing--ch16">Ch 16 (b)</a> (inferred)</td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/image-thumbnail-cdn">Public hints</a></td><td>Client &rarr; LB &rarr; Service &rarr; Cache &rarr; DB + Object Store / CDN; Cache RAM &ge; 20 GB; partition on image_id; Multi-AZ + 1 sync replica</td><td><a href="#photo-sharing--ch16">Ch 16 (c), (f)</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/image-thumbnail-cdn">Max points</a></td><td>500</td><td><a href="#photo-sharing--ch16">Ch 16</a></td></tr>
+        <tr><td><a href="https://www.hldarena.com/problems/image-thumbnail-cdn">Related problems</a></td><td>HLD-223 adaptive bitrate video, HLD-249 pin-board feed, HLD-235 photo backup and dedup</td><td><a href="#video-streaming">Video streaming</a>, <a href="#news-feed">news feed</a>, <a href="#photo-sharing--ch15">dedup follow-up</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+  </div>
+</section>
+
+
+<section class="chapter" id="photo-sharing--words" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">B</div><div class="ch-label">Appendix</div><h2>Word list</h2></div>
+  <dl class="glossary">
+    <dt>Accept / Vary</dt><dd>Request header listing formats a client supports / response header telling caches to key on it.</dd>
+    <dt>AVIF, WebP, JPEG</dt><dd>Image formats; AVIF is ~20&ndash;30% smaller than WebP at equal quality, WebP smaller than JPEG.</dd>
+    <dt>Bulkhead</dt><dd>A separate resource pool so one slow dependency cannot exhaust everything.</dd>
+    <dt>Cache key</dt><dd>What a cache uses to decide two requests are &ldquo;the same&rdquo;.</dd>
+    <dt>Content negotiation</dt><dd>Picking the response format from what the client says it accepts.</dd>
+    <dt>Dead-letter queue (DLQ)</dt><dd>Where jobs that keep failing are parked for inspection.</dd>
+    <dt>Denormalised counter</dt><dd>A stored copy of a count (likes) so reads need not count rows.</dd>
+    <dt>Derivative ladder</dt><dd>The fixed set of sizes and formats generated from each original.</dd>
+    <dt>Edge POP</dt><dd>A CDN location close to users.</dd>
+    <dt>Effective replication factor</dt><dd>Bytes stored &divide; bytes of real data.</dd>
+    <dt>Erasure coding</dt><dd>Storing data plus parity blocks so lost blocks can be rebuilt; cheaper than full copies.</dd>
+    <dt>ETag</dt><dd>A version tag for an object; used for S3 part receipts and HTTP revalidation.</dd>
+    <dt>EXIF</dt><dd>Camera metadata inside a photo, often including GPS location.</dd>
+    <dt>f4</dt><dd>Facebook&rsquo;s warm blob store using erasure coding (2014).</dd>
+    <dt>Haystack</dt><dd>Facebook&rsquo;s log-structured photo store with an in-memory index; one disk I/O per read (2010).</dd>
+    <dt>Intelligent-Tiering</dt><dd>An S3 storage class that moves objects between access tiers automatically.</dd>
+    <dt>libvips</dt><dd>A fast, low-memory, demand-driven image processing library.</dd>
+    <dt>Lifecycle rule</dt><dd>An S3 rule that moves or deletes objects automatically by age or state.</dd>
+    <dt>Multipart upload</dt><dd>Uploading an object in parts (5 MiB&ndash;5 GiB, up to 10,000) that are joined at the end.</dd>
+    <dt>Origin / origin shield</dt><dd>Where the CDN fetches from / one extra cache tier that consolidates all misses.</dd>
+    <dt>Perceptual hash</dt><dd>A hash that stays similar when an image is resized or slightly changed (pHash, dHash).</dd>
+    <dt>Prefix (S3)</dt><dd>The start of an object key; S3 scales request rates per partitioned prefix.</dd>
+    <dt>Presigned URL</dt><dd>A time-limited signed URL granting one operation on one object.</dd>
+    <dt>Request coalescing / singleflight</dt><dd>Merging identical in-flight requests into one backend fetch.</dd>
+    <dt>Revalidation</dt><dd>A cache asking the origin &ldquo;is my copy still current?&rdquo; (304 Not Modified if yes).</dd>
+    <dt>Shard-embedded ID</dt><dd>An ID whose bits include the shard number, so routing needs no lookup.</dd>
+    <dt>Soft delete</dt><dd>Marking a row deleted (recoverable) instead of removing it.</dd>
+    <dt>stale-if-error</dt><dd>A cache directive allowing an old copy to be served if the origin fails.</dd>
+    <dt>Two-phase publish</dt><dd>Store as pending; make visible only after background checks pass.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="photo-sharing--quiz" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">C</div><div class="ch-label">Appendix</div><h2>Check yourself</h2></div>
+  <details class="q"><summary>Why does the upload API never handle photo bytes?</summary><div><p>Presigned URLs let the client stream directly to S3, removing the API from the bandwidth path: 100M &times; 3 MB = 300 TB/day it never touches, saving network and CPU.</p></div></details>
+  <details class="q"><summary>What is the read:write ratio and why does it shape the design?</summary><div><p>50:1 to 1,000:1. Pay the cost once at upload (eager transcoding) so every one of the many reads is a cache hit.</p></div></details>
+  <details class="q"><summary>Why libvips over ImageMagick? Give the numbers.</summary><div><p>On the libvips benchmark (16 cores), 0.57 s vs 4.44 s, about 7.8&times; faster, and 5.8&times; even single-threaded, with far less memory. At 1.2B derivatives/day it is a visible line on the bill.</p></div></details>
+  <details class="q"><summary>What does an origin shield do?</summary><div><p>Adds one cache tier that all CDN caches go through and consolidates concurrent misses for the same object into as few as one origin request, protecting S3 from viral stampedes.</p></div></details>
+  <details class="q"><summary>Why separate originals and derivatives into different buckets?</summary><div><p>Different lifecycles: originals are archival (tier to cheaper classes, keep forever); derivatives are regeneratable (stay fast for the CDN, can expire and be rebuilt).</p></div></details>
+  <details class="q"><summary>How does the 41 + 13 + 10-bit ID route to a shard without a lookup?</summary><div><p>The 13 middle bits are the logical shard: <code>(id &gt;&gt; 10) &amp; 8191</code>. A shift and a mask, no directory call.</p></div></details>
+  <details class="q"><summary>What is two-phase publish and why is it critical?</summary><div><p>Upload returns with status pending; moderation and transcoding run asynchronously; on pass the photo becomes visible and the feed event fires. Moderation spikes cannot fail uploads.</p></div></details>
+  <details class="q"><summary>How did Haystack cut photo reads from 3 disk I/Os to 1?</summary><div><p>It replaced per-photo files on NFS with large append-only volumes and an in-memory index from photo_id to byte offset, so a read is one seek.</p></div></details>
+  <details class="q"><summary>Why must EXIF GPS be stripped?</summary><div><p>Phones embed GPS in photos; unstripped derivatives reveal where the photographer lives or works. A privacy and safety incident.</p></div></details>
+  <details class="q"><summary>What happens when a viral photo exceeds S3&rsquo;s per-prefix rate?</summary><div><p>S3 returns 503 Slow Down while it scales. Mitigate with origin-shield coalescing, hash-based key prefixes and shield pre-warming. (AWS&rsquo;s current guide: at least 3,500 writes and 11,000 reads per second per partitioned prefix.)</p></div></details>
+  <details class="q"><summary>Work out 5-year storage for 100M photos/day at 3 MB + 1.5 MB.</summary><div><p>100M &times; 4.5 MB = 450 TB/day; &times; 1,825 days &asymp; 821 PB, about 800 PB before tiering and replication.</p></div></details>
+  <details class="q"><summary>RS(10,4) in one datacenter, mirrored in two, vs XOR across three: effective replication?</summary><div><p>14/10 = 1.4&times; per datacenter; mirrored in two = 2.8&times;; XOR across three = (3 &times; 1.4) / 2 = 2.1&times;.</p></div></details>
+  <details class="q"><summary>In HLD-105, how do updates reach every edge within 5 s while keeping a high hit rate?</summary><div><p>Immutable versioned bytes; the alias URL is cached with s-maxage=4 and an ETag of the version; revalidation hits Redis metadata and returns 304 almost always (410 after a delete); plus explicit CDN invalidation as backup.</p></div></details>
+  <details class="q"><summary>In HLD-105, why does a 5&times; slower object store not break p99 = 45 ms?</summary><div><p>Only deep misses reach it: 0.05 (edge miss) &times; 0.2 (shield miss) &times; 0.1 (Redis miss) = 0.1% of requests under Zipf skew, below 1%, so the 99th percentile stays on the ~30 ms cache path. Coalescing, bulkheads, a 300 ms deadline and nearest-rung fallbacks keep the slow calls from spreading; even if all of them failed, availability would be ~99.89%.</p></div></details>
+  <details class="q"><summary>Why does the HLD-105 design eagerly make only one rung instead of the handbook&rsquo;s twelve?</summary><div><p>Cost: 900 uploads/s &times; 12 variants &times; 15 ms = 162 core-seconds per second (~270 vCPU at 60%: 34 Large workers, ~$6,960/month by HLD Arena&rsquo;s price formula), double the whole $3,400 budget. One eager rung costs ~$614; the rest are made lazily for images that are actually requested.</p></div></details>
+</section>
+
+
+<section class="chapter" id="photo-sharing--refs" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">D</div><div class="ch-label">Appendix</div><h2>References</h2></div>
+  <ol class="refs">
+    <li><a href="https://hld.handbook.academy/curriculum/case-studies/photo-sharing/">8.7 Design a Photo Sharing Service (Instagram)</a><small>HLD Handbook · case study · CC BY-SA 4.0 · source of chapters 1&ndash;15</small></li>
+    <li><a href="https://www.hldarena.com/problems/image-thumbnail-cdn">HLD-105 · Image Upload &amp; Multi-Resolution Thumbnail CDN</a><small>HLD Arena · problem spec · chapter 16 (solution is our own)</small></li>
+    <li><a href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/optimizing-performance.html">Best practices design patterns: optimizing Amazon S3 performance</a><small>AWS docs · 3,500 write / 11,000 read requests per second per partitioned prefix; 503 Slow Down while scaling; hash-prefix naming; 100&ndash;200 ms small-object latency</small></li>
+    <li><a href="https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/origin-shield.html">Use Amazon CloudFront Origin Shield</a><small>AWS docs · extra caching layer, consolidated requests, use cases and costs</small></li>
+    <li><a href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html">Amazon S3 multipart upload limits</a><small>AWS docs · 5 MiB&ndash;5 GiB parts, 10,000 parts, 48.8 TiB objects</small></li>
+    <li><a href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html">Download and upload objects with presigned URLs</a><small>AWS docs · time-limited access, up to 7 days via SDK, bearer-token caution</small></li>
+    <li><a href="https://github.com/libvips/libvips/wiki/Speed-and-memory-use">libvips: Speed and memory use</a><small>libvips wiki · 0.57 s vs ImageMagick 4.44 s on 16 cores; 0.77 s single worker</small></li>
+    <li><a href="https://www.usenix.org/conference/osdi14/technical-sessions/presentation/muralidhar">f4: Facebook&rsquo;s Warm BLOB Storage System</a><small>OSDI 2014 · 65+ PB; effective replication 3.6 &rarr; 2.8 or 2.1</small></li>
+    <li><a href="https://www.usenix.org/conference/osdi10/finding-needle-haystack-facebooks-photo-storage">Finding a Needle in Haystack: Facebook&rsquo;s Photo Storage</a><small>OSDI 2010 · paper page (figures as summarised by the handbook)</small></li>
+  </ol>
+</section>
+<p class="origin">Notes made from the HLD Handbook case study 8.7 (CC BY-SA 4.0; paraphrased, with corrections noted), the HLD Arena problem HLD-105 spec, and the official AWS and libvips documentation listed under References, written for complete beginners. The HLD Arena solution is our own, not the official editorial. All credit for the original material goes to its authors. <a href="#topic-social">Back to Topic 2</a> ·</p>
+</main>
+</html>

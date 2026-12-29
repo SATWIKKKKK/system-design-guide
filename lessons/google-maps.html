@@ -1,0 +1,1543 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Design Google Maps</title>
+<!-- Loaded into ../index.html. Adapted from https://coderraj07.github.io/system-design-notes/ondemand/google-maps.html by coderraj07, CC BY-SA 4.0 -->
+<main>
+
+
+<section class="chapter" id="google-maps--ch1" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">01</div><div class="ch-label">The problem</div><h2>What a map app does, and why it is hard</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The four jobs of a map app: show the map, find a route, predict arrival time, find places</li><li>Why showing the map and finding a route are two completely different systems</li><li>The core tension: static, cacheable data versus a world that changes every minute</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/google-maps/#intuition">Read · HLD 8.13 Intuition</a></div>
+
+  <p>Open Google Maps and four things happen. A <b>map</b> appears and you can drag and zoom it. You type an address and it <b>finds the place</b>. You ask for directions and it draws a <b>route</b>. It tells you an <b>ETA</b> (estimated time of arrival) that changes when traffic changes.</p>
+  <p>The scale: over 2 billion people use Google Maps each month, and its catalogue holds 250 million places that receive 100 million updates a day <a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/google-maps/">HLD 8.13</a>.</p>
+
+  <div class="story"><p>Imagine you run a pizza chain with 10,000 shops. Every customer has a paper map on the fridge, printed in tiny squares. To see their street they need the four squares around their house; to see the whole city they need one coarser square that sums it all up. You pre-print millions of squares at different zoom levels and stack them in warehouses near each city. That is <b>tile serving</b>.</p><p>Now a customer wants directions. You could trace every road with your finger, but there are 50 million junctions. Instead you mark highways as &ldquo;important&rdquo; and draw shortcut lines that skip small neighbourhoods; to answer, you climb from both ends up to the highways until the paths meet. That is <b>Contraction Hierarchies</b>. And since traffic changes every five minutes, you keep the shortcut drawing fixed for weeks and only rewrite the travel times on it: <b>Customizable Contraction Hierarchies</b>. These three ideas are the backbone of every modern map product.</p></div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 270" role="img" aria-label="One app, three independent back-end trees: tiles via CDN, routing via graph shards, search via a places index; GPS probes feed traffic into routing">
+      <defs><marker id="gm-a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="100" width="120" height="60" rx="12" class="d-soft"/><text x="80" y="126" text-anchor="middle" class="d-tb">Map app</text><text x="80" y="146" text-anchor="middle" class="d-ts">phone / web</text>
+      <rect x="250" y="20" width="190" height="54" rx="10" class="d-box"/><text x="345" y="43" text-anchor="middle" class="d-tb">Tiles</text><text x="345" y="62" text-anchor="middle" class="d-ts">read-heavy, CDN does the work</text>
+      <rect x="250" y="104" width="190" height="54" rx="10" class="d-box"/><text x="345" y="127" text-anchor="middle" class="d-tb">Routing + ETA</text><text x="345" y="146" text-anchor="middle" class="d-ts">compute-heavy, graph in RAM</text>
+      <rect x="250" y="188" width="190" height="54" rx="10" class="d-box"/><text x="345" y="211" text-anchor="middle" class="d-tb">Place search</text><text x="345" y="230" text-anchor="middle" class="d-ts">text + distance ranking</text>
+      <line x1="140" y1="118" x2="248" y2="50" class="d-line" marker-end="url(#gm-a1)"/>
+      <line x1="140" y1="130" x2="248" y2="130" class="d-line" marker-end="url(#gm-a1)"/>
+      <line x1="140" y1="142" x2="248" y2="212" class="d-line" marker-end="url(#gm-a1)"/>
+      <rect x="500" y="104" width="160" height="54" rx="10" class="d-box"/><text x="580" y="127" text-anchor="middle" class="d-tb">GPS probes</text><text x="580" y="146" text-anchor="middle" class="d-ts">phones report speed</text>
+      <line x1="498" y1="131" x2="442" y2="131" class="d-hue" marker-end="url(#gm-a1)"/>
+      <text x="470" y="120" text-anchor="middle" class="d-ts">traffic</text>
+    </svg>
+    <figcaption>The tile path, routing path and search path share no runtime state; they only meet in the app. Live GPS data from phones feeds traffic into routing.</figcaption>
+  </figure>
+
+  <h3>Why it is hard</h3>
+  <ul>
+    <li><b>Tiles</b>: each zoom level has 4&times; the squares of the one above. At zoom 20 the world would be about a trillion squares. You cannot pre-draw them all, and you cannot serve 230,000 requests per second from one place.</li>
+    <li><b>Routing</b>: North America&rsquo;s road graph has about 50 million junctions and 120 million road pieces. A plain shortest-path search touches millions of them and takes seconds, but users expect well under a second.</li>
+    <li><b>Freshness</b>: the pivotal trade-off is freshness versus cost. Tiles want to be static and cacheable, but roads change. Routing wants precomputed shortcuts, but traffic makes them wrong constantly.</li>
+  </ul>
+  <div class="note key"><span class="k">Remember this</span><p>Keep tiles and routing apart: different scaling, different storage, different failure modes. And for routing, separate the slow-changing <b>structure</b> of the road network from the fast-changing <b>travel times</b>.</p></div>
+  <div class="note tip"><span class="k">Related lessons</span><p><a href="#ride-hailing">Ride-hailing</a> and <a href="#food-delivery">food delivery</a> call a routing/ETA service like this one. <a href="#proximity-service">Proximity service</a> covers geohashes and &ldquo;near me&rdquo; search; <a href="#search-autocomplete">search autocomplete</a> covers prefix suggestions.</p></div>
+</section>
+
+
+<section class="chapter" id="google-maps--ch2" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">02</div><div class="ch-label">Vocabulary</div><h2>Words you need first</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Map words: tile, zoom level, z/x/y, raster and vector tiles</li><li>Graph words: node, edge, weight, shortest path</li><li>Systems words, each linked to the foundations lesson that teaches it</li></ul></div>
+
+  <h3>Map and routing words</h3>
+  <dl class="glossary">
+    <dt>Tile</dt><dd>One square piece of the map, usually 256 or 512 pixels wide on screen.</dd>
+    <dt>Zoom level (z)</dt><dd>How close in you are. z = 0 shows the whole world in one tile; each step up doubles the detail in both directions.</dd>
+    <dt>z/x/y</dt><dd>The address of a tile: zoom, column, row. The &ldquo;slippy map&rdquo; scheme every web map uses.</dd>
+    <dt>Raster tile</dt><dd>A finished picture (PNG). Simple, but big, and you cannot restyle or rotate the labels.</dd>
+    <dt>Vector tile (MVT)</dt><dd>The shapes themselves (roads as lines, parks as polygons) in a compact binary format. The phone draws them. 2&ndash;5&times; smaller than raster.</dd>
+    <dt>Graph</dt><dd>Dots joined by lines. In a road graph the dots are <b>nodes</b> (junctions) and the lines are <b>edges</b> (road pieces between junctions).</dd>
+    <dt>Edge weight</dt><dd>The cost of travelling an edge, here its travel time in seconds. Traffic changes weights.</dd>
+    <dt>Shortest path</dt><dd>The route with the smallest total weight. &ldquo;Fastest route&rdquo; when weights are times.</dd>
+    <dt>Dijkstra / A*</dt><dd>Classic shortest-path searches (<a href="#google-maps--ch9">chapter 9</a>).</dd>
+    <dt>Contraction Hierarchies (CH)</dt><dd>Precomputed shortcuts that make queries thousands of times faster (<a href="#google-maps--ch9">chapter 9</a>).</dd>
+    <dt>CCH / MLD</dt><dd>Variants that can take new traffic weights in seconds (<a href="#google-maps--ch10">chapter 10</a>).</dd>
+    <dt>GPS probe</dt><dd>A small anonymous report from a phone: position, speed, heading.</dd>
+    <dt>Map matching</dt><dd>Snapping noisy GPS points onto the right road.</dd>
+    <dt>Polyline</dt><dd>The route shape as a list of points, usually compressed into a short string.</dd>
+    <dt>Geocoding</dt><dd>Address &rarr; coordinates. <b>Reverse geocoding</b>: coordinates &rarr; address.</dd>
+    <dt>POI</dt><dd>Point of interest: a shop, restaurant, museum, petrol station.</dd>
+  </dl>
+
+  <h3>Systems words (with where to learn them)</h3>
+  <dl class="glossary">
+    <dt>CDN</dt><dd>A worldwide network of cache servers near users. See <a href="#blocks-traffic">Building blocks 1</a>.</dd>
+    <dt>Cache, cache hit rate</dt><dd>Fast copies in memory; the share of requests found there. Same lesson.</dd>
+    <dt>Load balancer, API gateway</dt><dd>Front doors that spread and check requests. Same lesson.</dd>
+    <dt>Object store (S3)</dt><dd>Cheap storage for files (here, tile files and graph snapshots). See <a href="#blocks-async">Building blocks 3</a>.</dd>
+    <dt>Queue / stream (Kafka), stream processing (Flink)</dt><dd>A durable log of events, and programs that compute running results over it. Same lesson and <a href="#message-queue">message queue</a>.</dd>
+    <dt>Sharding, replication</dt><dd>Splitting data by a key (here by region); keeping copies. See <a href="#blocks-data">Building blocks 2</a>.</dd>
+    <dt>Geospatial index</dt><dd>An index for &ldquo;what is near this point&rdquo;. See <a href="#blocks-async">Building blocks 3</a> and <a href="#proximity-service">proximity service</a>.</dd>
+    <dt>Rate limiting</dt><dd>Capping requests per caller. See <a href="#rate-limiter">rate limiter</a>.</dd>
+    <dt>p99, availability</dt><dd>The latency 99% of requests beat; the share of time the system works. See <a href="#numbers-and-estimation">Numbers and estimation</a>.</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="google-maps--ch3" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">03</div><div class="ch-label">Requirements</div><h2>What we must build, how well, and what we skip</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Clarifying questions and assumptions</li><li>Functional and non-functional requirements</li><li>What the two HLD Arena problems add</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/google-maps/#requirements">Read · HLD 8.13 Requirements</a></div>
+
+  <div class="tbl"><table>
+    <tr><th>Question</th><th>Assumption</th></tr>
+    <tr><td>Coverage?</td><td>Global, 220+ countries; street-level detail in cities, road-level everywhere else.</td></tr>
+    <tr><td>Latency targets?</td><td>Tile fetch p99 &lt; 200 ms (from the CDN); routing p99 &lt; 500 ms within a country, &lt; 2 s intercontinental.</td></tr>
+    <tr><td>Real-time traffic?</td><td>Required. Static speed limits give badly wrong ETAs in congestion.</td></tr>
+    <tr><td>Offline maps?</td><td>Yes: per-country downloads that allow turn-by-turn navigation with no signal.</td></tr>
+    <tr><td>Consistency of map data?</td><td>Eventual. A new road may take 24 hours to appear; traffic must show within minutes.</td></tr>
+    <tr><td>Transit, walking, cycling?</td><td>Driving first. Other modes use the same graph machinery with different weights and profiles.</td></tr>
+  </table></div>
+
+  <div class="compare">
+    <div style="--hue:var(--c3)"><h4>Functional</h4><ul>
+      <li>Interactive map tiles at 20+ zoom levels: pan, zoom, rotate, tilt</li>
+      <li>Fastest route between two or more waypoints, with turn-by-turn steps</li>
+      <li>Real-time ETA that accounts for live traffic</li>
+      <li>Search places by name, address or category, with proximity-biased autocomplete</li>
+      <li>Offline map downloads with pre-compiled routing graphs</li>
+    </ul></div>
+    <div style="--hue:var(--c9)"><h4>Non-functional</h4><ul>
+      <li><b>Load:</b> 10B+ tile fetches/day, 100M+ routes/day, 2B+ monthly users</li>
+      <li><b>Latency:</b> p99 &lt; 200 ms tiles, &lt; 500 ms routing, &lt; 100 ms autocomplete</li>
+      <li><b>Availability:</b> 99.99% tiles (CDN-backed), 99.9% routing</li>
+      <li><b>Freshness:</b> traffic weights every 1&ndash;5 min; base tiles within 24 h of a source change</li>
+      <li><b>Storage:</b> PB-scale raster pyramids, TB-scale vector tiles and road graphs</li>
+    </ul></div>
+  </div>
+
+  <h3>What the two HLD Arena problems add</h3>
+  <div class="compare">
+    <div style="--hue:var(--c5)"><h4>HLD-326 route planner</h4><ul>
+      <li>FR-1 top-3 turn-by-turn routes with live-traffic ETAs across a partitioned graph</li>
+      <li>FR-2 versioned vector tiles with high CDN and regional cache hit rates</li>
+      <li>FR-3 ingest closures and accidents, update edge weights, reroute active commuters</li>
+      <li>FR-4 route p99 &le; 65 ms during reroute storms and regional database brownouts</li>
+    </ul></div>
+    <div style="--hue:var(--c6)"><h4>HLD-318 ETA engine</h4><ul>
+      <li>FR-1 aggregate live GPS speed probes onto road-segment weights per tile</li>
+      <li>FR-2 compute ETAs from tile edge weights under 45 ms p99</li>
+      <li>FR-3 retention TTL, rule updates and cleanup while keeping rollup caches fresh</li>
+      <li>FR-4 survive rush-hour storms and a primary road-state shard crash</li>
+    </ul></div>
+  </div>
+  <h3>Out of scope</h3>
+  <ul><li>Collecting the base map itself (survey fleets, satellite imagery), except as context in <a href="#google-maps--ch13">chapter 13</a>.</li><li>Street View, reviews and photos, business owner tools, ads.</li><li>Full transit timetables (mentioned as a follow-up).</li></ul>
+</section>
+
+
+<section class="chapter" id="google-maps--ch4" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">04</div><div class="ch-label">Estimates</div><h2>Back-of-the-envelope numbers, worked</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Tile and routing QPS, peak factor, CDN offload and bandwidth</li><li>Storage for tiles, the road graph, probes and places</li><li>What the numbers say about the design</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/google-maps/#capacity-estimation">Read · HLD 8.13 Capacity</a></div>
+  <p>Each number is labelled <b>given</b> (handbook assumption), <b>measured</b> (published) or <b>assumed</b> (ours, change it freely). New to this? See <a href="#numbers-and-estimation">Numbers and estimation</a>.</p>
+  <div class="tbl"><table>
+    <tr><th>Metric</th><th>Value</th><th>Derivation</th></tr>
+    <tr><td>Tile fetches/day</td><td>10B</td><td>Given: 2B monthly users &times; ~5 tiles per session on average across all sessions</td></tr>
+    <tr><td>Peak tile QPS</td><td>230K</td><td>10B &divide; 86,400 &times; 2 peak factor</td></tr>
+    <tr><td>Routing queries/day</td><td>100M</td><td>Given: ~10% of sessions ask for a route</td></tr>
+    <tr><td>Peak routing QPS</td><td>2,300</td><td>100M &divide; 86,400 &times; 2</td></tr>
+    <tr><td>Vector tile storage, z0&ndash;20</td><td>~50 TB</td><td>Sparse pyramid: deep zooms only where something exists</td></tr>
+    <tr><td>Road graph, global, compiled</td><td>~200 GB</td><td>~120M edges &times; ~1.5 KB with shortcuts and geometry</td></tr>
+    <tr><td>GPS probe ingestion</td><td>~5 TB/day</td><td>Billions of anonymous speed samples</td></tr>
+    <tr><td>Places database</td><td>~250M records</td><td>Measured: Google&rsquo;s stated catalogue size</td></tr>
+  </table></div>
+  <ol class="steps">
+    <li><b>Tiles per second.</b> 10,000,000,000 &divide; 86,400 &asymp; 115,741/s on average. Peak = 2&times; &asymp; <b>230,000/s</b>.</li>
+    <li><b>CDN offload.</b> With a 95% hit rate, only 5% reach our servers: 230,000 &times; 0.05 = <b>11,500/s</b> at the origin. Most of those are deep-zoom tiles in quiet areas.</li>
+    <li><b>Bandwidth (assumed 30 KB average vector tile).</b> 230,000 &times; 30 KB &asymp; 6.9 GB/s &asymp; <b>55 Gbit/s</b> at peak, served by the CDN. Per day: 10B &times; 30 KB = 300 TB. That is why CDN egress cost dominates at 100&times; scale (<a href="#google-maps--ch14">chapter 14</a>).</li>
+    <li><b>Routes per second.</b> 100,000,000 &divide; 86,400 &asymp; 1,157/s; peak &asymp; <b>2,300/s</b>. With Contraction Hierarchies a query costs about 100 &micro;s of search; even at an assumed 2 ms of total CPU per request (search, path unpacking, ETA model), 2,300 &times; 2 ms = 4.6 CPU-seconds per second, about <b>5 cores</b>. Routing is cheap in CPU; its cost is <b>memory</b>, because every replica holds a regional graph (North America ~30 GB compiled).</li>
+    <li><b>Tile counts.</b> Zoom z has 4<sup>z</sup> tiles. z14: 4<sup>14</sup> = 268,435,456 &asymp; <b>268M</b>; all levels z0&ndash;14 together: about 358M. z20: 4<sup>20</sup> &asymp; <b>1.1 &times; 10<sup>12</sup></b>, which is why deep zooms are rendered only on demand.</li>
+    <li><b>Road graph.</b> The handbook writes the derivation as &ldquo;50M nodes &times; 120M edges &times; ~1.5 KB&rdquo;; read it as about 120M edges &times; 1.5 KB &asymp; 180 GB, rounded to 200 GB with node data. Multiplying nodes by edges would be meaningless.</li>
+    <li><b>Probes.</b> 5 TB/day &divide; 86,400 s &asymp; 58 MB/s &asymp; <b>460 Mbit/s</b> on average. At an assumed 100 bytes per probe, that is 5 &times; 10<sup>12</sup> &divide; 100 = 50 billion probes/day &asymp; 580,000 probes/s.</li>
+    <li><b>Places index (assumed 1 KB per place document).</b> 250M &times; 1 KB = 250 GB, plus replicas. Fits in a modest search cluster.</li>
+    <li><b>Downtime budgets.</b> 99.99% for tiles allows 0.01% &times; 525,600 min &asymp; <b>53 minutes/year</b>; 99.9% for routing allows about <b>8.8 hours/year</b>.</li>
+  </ol>
+  <ul>
+    <li><b>Read:write for tiles</b>: effectively infinite; a tile is immutable for a given data version.</li>
+    <li><b>CDN hit rate</b>: 95%+ for zoom 0&ndash;14; lower for deep zooms in sparse areas.</li>
+    <li><b>Routing graph memory</b>: each regional shard fits in RAM.</li>
+    <li><b>Traffic update frequency</b>: edge weights refreshed every 60&ndash;300 s from aggregated probes.</li>
+  </ul>
+  <div class="note key"><span class="k">What the numbers tell us</span><p>Tiles: the problem is bandwidth and fan-out, so the CDN <em>is</em> the tile system. Routing: compute is small but memory per replica is large and freshness is hard. Probes: a steady half-gigabit stream that needs stream processing, not a database.</p></div>
+</section>
+
+
+<section class="chapter" id="google-maps--ch5" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">05</div><div class="ch-label">API design</div><h2>Endpoints for tiles, routes and places</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>A cache-friendly tile URL</li><li>The directions endpoint and its response</li><li>Autocomplete, geocode and reverse geocode</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/google-maps/#api-design">Read · HLD 8.13 API</a></div>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Fetches one vector tile. The version in the path makes the URL immutable, so every cache may keep it for a day or more. Shapes from HLD 8.13.</p>
+    <div class="code"><pre><code>GET /tiles/v5/{z}/{x}/{y}.mvt
+
+200 OK
+Content-Type: application/vnd.mapbox-vector-tile   (protobuf)
+Cache-Control: public, max-age=86400, immutable
+
+Errors: 404 tile not rendered · 429 rate limited</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>v5</dt><dd>the map data version. New data &rarr; new prefix (v6), so old cached tiles never need purging; they just stop being asked for</dd>
+      <dt>{z}/{x}/{y}</dt><dd>zoom, column, row (<a href="#google-maps--ch8">chapter 8</a> shows how to compute them)</dd>
+      <dt>.mvt</dt><dd>Mapbox Vector Tile: protobuf-encoded geometry</dd>
+      <dt>immutable</dt><dd>tells browsers not even to revalidate</dd>
+    </dl>
+  </div>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Asks for the fastest route. Shapes from HLD 8.13.</p>
+    <div class="code"><pre><code>POST /routes/v1/directions
+{ "origin": [37.4220, -122.0841], "destination": [37.7749, -122.4194],
+  "waypoints": [], "mode": "driving", "depart_at": "2026-12-05T17:30:00Z" }
+
+200 OK
+{ "polyline": "encoded...", "eta_seconds": 1847,
+  "distance_m": 42300, "steps": [ ... ] }
+
+Errors: 400 invalid coordinates · 429 rate limited</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>origin / destination</dt><dd>[latitude, longitude]. The server first snaps each to the nearest road edge</dd>
+      <dt>depart_at</dt><dd>lets the ETA use the right traffic: now, or historical patterns for a future time</dd>
+      <dt>polyline</dt><dd>the route shape compressed into a string (a few bytes per point)</dd>
+      <dt>eta_seconds</dt><dd>1,847 s &asymp; 30.8 minutes for 42.3 km, an average of 42.3 &divide; (1,847 &divide; 3,600) &asymp; 82 km/h</dd>
+      <dt>steps</dt><dd>turn-by-turn instructions (&ldquo;in 300 m turn left onto Main St&rdquo;)</dd>
+    </dl>
+  </div>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Place search endpoints. Shapes from HLD 8.13.</p>
+    <div class="code"><pre><code>GET /places/v1/autocomplete?q=pizza&amp;lat=40.7&amp;lon=-74.0&amp;radius=5000
+200 { "predictions": [{ "place_id": "...", "name": "...", "distance_m": 320 }] }
+
+GET /places/v1/geocode?address=1600+Amphitheatre+Parkway
+200 { "lat": 37.4220, "lon": -122.0841, "formatted": "..." }
+
+GET /places/v1/reverse?lat=37.4220&amp;lon=-122.0841
+200 { "address": "1600 Amphitheatre Parkway, Mountain View, CA" }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>lat, lon, radius</dt><dd>the user&rsquo;s position or viewport, used to rank nearby results higher</dd>
+      <dt>predictions</dt><dd>a handful of suggestions, returned on every keystroke in under 100 ms</dd>
+      <dt>geocode / reverse</dt><dd>text to coordinates, and coordinates to text</dd>
+    </dl>
+  </div>
+</section>
+
+
+<section class="chapter" id="google-maps--ch6" style="--hue:var(--c6)">
+  <div class="ch-head"><div class="ch-num">06</div><div class="ch-label">Data model</div><h2>Three kinds of data, three kinds of store</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Tile metadata in a key-value table, tile bytes in object storage</li><li>The road graph as a compiled binary loaded into RAM, partitioned by region</li><li>Places in a search index</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/google-maps/#data-model">Read · HLD 8.13 Data model</a></div>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Describes the three stores. Schema sketch from HLD 8.13 (CC BY-SA 4.0).</p>
+    <div class="code"><pre><code>-- Tile metadata (tile bytes live in the blob store / CDN origin)
+table tile_versions (
+  z           int,
+  x           int,
+  y           int,
+  version     int,
+  blob_key    text,        -- S3 / GCS key
+  rendered_at timestamp,
+  PRIMARY KEY ((z, x, y), version)
+)
+
+-- Road graph: compiled binary (CCH format), one file per continent/region,
+-- loaded into memory at startup. The schema is implicit in the binary:
+-- nodes, edges, shortcuts, weights.
+
+-- Places / POI index (Elasticsearch document)
+-- { place_id, name, category, lat, lon, rating, review_count, updated_at }
+-- geo_point field for proximity, text fields for autocomplete</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>PRIMARY KEY ((z, x, y), version)</dt><dd>the double brackets are Cassandra-style: (z, x, y) is the partition key, version sorts within it. Any key-value store works; lookups are always by exact key</dd>
+      <dt>blob_key</dt><dd>tiles are files in an <a href="#blocks-async">object store</a>; the table is just the index</dd>
+      <dt>compiled binary</dt><dd>a graph is read by algorithms millions of times per second; it must sit in RAM in a tight layout, not in database rows</dd>
+      <dt>geo_point</dt><dd>a search-index field type that supports &ldquo;distance from here&rdquo; scoring</dd>
+    </dl>
+  </div>
+  <h3>What &ldquo;compiled graph in RAM&rdquo; looks like</h3>
+  <p>A common layout (our addition) is <b>compressed sparse row</b> (CSR): one array with, for each node, where its edges start; one array of edge targets; one array of weights. Finding a node&rsquo;s neighbours is two array reads. Weights live in their own array, which matters later: live traffic can replace the weight array without touching the structure.</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Stores a 4-node graph in CSR form. Our own example.</p>
+    <div class="code"><pre><code># edges: A-&gt;B 4, A-&gt;C 2, B-&gt;D 5, C-&gt;B 1, C-&gt;D 8
+nodes        = ["A", "B", "C", "D"]
+first_edge   = [0, 2, 3, 5, 5]      # node i's edges are first_edge[i] .. first_edge[i+1]-1
+edge_target  = [1, 2, 3, 1, 3]      # B, C | D | B, D | (D has none)
+edge_weight  = [4, 2, 5, 1, 8]      # seconds; this array is what traffic updates
+
+def neighbours(i):
+    for e in range(first_edge[i], first_edge[i + 1]):
+        yield edge_target[e], edge_weight[e]</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>first_edge</dt><dd>one entry per node plus one sentinel; node C (index 2) owns edges 3 and 4</dd>
+      <dt>edge_target / edge_weight</dt><dd>parallel arrays; sequential memory is cache-friendly</dd>
+    </dl>
+    <p class="result"><b>So:</b> structure (first_edge, edge_target) changes weekly; weights change every minute. Keeping them apart is the same idea as CCH&rsquo;s split in <a href="#google-maps--ch10">chapter 10</a>.</p>
+  </div>
+  <h3>Why these stores</h3>
+  <div class="tbl"><table>
+    <tr><th>Data</th><th>Store</th><th>Partition key</th><th>Why</th></tr>
+    <tr><td>Tile bytes</td><td>Object store + CDN</td><td>(version, z, x, y) path</td><td>Immutable files, huge read fan-out, cheap storage</td></tr>
+    <tr><td>Tile metadata</td><td>Key-value / wide-column</td><td>(z, x, y)</td><td>Exact-key lookups, billions of rows</td></tr>
+    <tr><td>Road graph</td><td>Binary snapshot in object store, loaded into RAM</td><td>Region (continent / country / cell)</td><td>Algorithms need nanosecond access; regions fit one machine</td></tr>
+    <tr><td>Live speeds</td><td>In-memory store (Redis-like) + stream</td><td>Road segment or tile</td><td>Updated every few seconds, read by routing</td></tr>
+    <tr><td>Places</td><td>Elasticsearch</td><td>Geographic region</td><td>Full-text, prefix and distance ranking together</td></tr>
+  </table></div>
+</section>
+
+
+<section class="chapter" id="google-maps--ch7" style="--hue:var(--c7)">
+  <div class="ch-head"><div class="ch-num">07</div><div class="ch-label">Architecture</div><h2>The big picture and the life of a request</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The full architecture: tile path, routing path, search path, traffic ingestion</li><li>Step-by-step: a tile request and a route request</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/google-maps/#high-level-architecture">Read · HLD 8.13 Architecture</a></div>
+  <figure class="figure">
+    <svg viewBox="0 0 700 400" role="img" aria-label="Architecture: client to CDN to tile origin and blob store; client to routing gateway to regional graph shards to ETA model and live traffic store; client to search gateway to Elasticsearch; GPS probes to Kafka and Flink into traffic store and feature store">
+      <defs><marker id="gm-a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="170" width="100" height="60" rx="12" class="d-soft"/><text x="60" y="196" text-anchor="middle" class="d-tb">Client</text><text x="60" y="214" text-anchor="middle" class="d-ts">mobile / web</text>
+      <rect x="150" y="30" width="120" height="50" rx="10" class="d-box"/><text x="210" y="52" text-anchor="middle" class="d-tb">CDN edge</text><text x="210" y="70" text-anchor="middle" class="d-ts">95%+ hits</text>
+      <rect x="310" y="30" width="130" height="50" rx="10" class="d-box"/><text x="375" y="52" text-anchor="middle" class="d-tb">Tile origin</text><text x="375" y="70" text-anchor="middle" class="d-ts">+ renderer pool</text>
+      <rect x="480" y="10" width="200" height="40" rx="10" class="d-box"/><text x="580" y="35" text-anchor="middle" class="d-tb">Tile blob store (S3)</text>
+      <rect x="480" y="60" width="200" height="40" rx="10" class="d-box"/><text x="580" y="85" text-anchor="middle" class="d-tb">Base map data (OSM+)</text>
+      <line x1="95" y1="170" x2="160" y2="82" class="d-line" marker-end="url(#gm-a2)"/><text x="100" y="118" text-anchor="end" class="d-tm">GET tile</text>
+      <line x1="270" y1="55" x2="308" y2="55" class="d-line" marker-end="url(#gm-a2)"/><text x="289" y="46" text-anchor="middle" class="d-ts">miss</text>
+      <line x1="440" y1="48" x2="478" y2="32" class="d-line" marker-end="url(#gm-a2)"/>
+      <line x1="440" y1="62" x2="478" y2="78" class="d-line" marker-end="url(#gm-a2)"/>
+      <rect x="150" y="175" width="120" height="50" rx="10" class="d-box"/><text x="210" y="197" text-anchor="middle" class="d-tb">Routing</text><text x="210" y="215" text-anchor="middle" class="d-tb">gateway</text>
+      <rect x="310" y="168" width="130" height="64" rx="10" class="d-soft"/><text x="375" y="192" text-anchor="middle" class="d-tb">Graph shard</text><text x="375" y="210" text-anchor="middle" class="d-ts">regional CCH</text><text x="375" y="225" text-anchor="middle" class="d-ts">in memory</text>
+      <rect x="480" y="150" width="200" height="44" rx="10" class="d-box"/><text x="580" y="170" text-anchor="middle" class="d-tb">ETA ML model</text><text x="580" y="186" text-anchor="middle" class="d-ts">GNN / Transformer</text>
+      <rect x="480" y="210" width="200" height="44" rx="10" class="d-box"/><text x="580" y="230" text-anchor="middle" class="d-tb">Live traffic store</text><text x="580" y="246" text-anchor="middle" class="d-ts">aggregated speeds</text>
+      <line x1="110" y1="200" x2="148" y2="200" class="d-line" marker-end="url(#gm-a2)"/>
+      <line x1="270" y1="200" x2="308" y2="200" class="d-line" marker-end="url(#gm-a2)"/>
+      <line x1="440" y1="190" x2="478" y2="174" class="d-line" marker-end="url(#gm-a2)"/>
+      <line x1="440" y1="214" x2="478" y2="230" class="d-line" marker-end="url(#gm-a2)"/>
+      <rect x="150" y="300" width="120" height="50" rx="10" class="d-box"/><text x="210" y="322" text-anchor="middle" class="d-tb">Search</text><text x="210" y="340" text-anchor="middle" class="d-tb">gateway</text>
+      <rect x="310" y="300" width="130" height="50" rx="10" class="d-box"/><text x="375" y="322" text-anchor="middle" class="d-tb">Elasticsearch</text><text x="375" y="340" text-anchor="middle" class="d-ts">250M places</text>
+      <line x1="95" y1="230" x2="160" y2="298" class="d-line" marker-end="url(#gm-a2)"/><text x="100" y="278" text-anchor="end" class="d-tm">search</text>
+      <line x1="270" y1="325" x2="308" y2="325" class="d-line" marker-end="url(#gm-a2)"/>
+      <rect x="480" y="290" width="200" height="44" rx="10" class="d-box"/><text x="580" y="310" text-anchor="middle" class="d-tb">Kafka + Flink</text><text x="580" y="326" text-anchor="middle" class="d-ts">stream ingestion</text>
+      <rect x="480" y="350" width="95" height="40" rx="10" class="d-box"/><text x="527" y="375" text-anchor="middle" class="d-tb">Probes</text>
+      <rect x="585" y="350" width="95" height="40" rx="10" class="d-box"/><text x="632" y="368" text-anchor="middle" class="d-tb">Feature</text><text x="632" y="384" text-anchor="middle" class="d-ts">store</text>
+      <line x1="527" y1="350" x2="527" y2="336" class="d-hue" marker-end="url(#gm-a2)"/>
+      <line x1="632" y1="336" x2="632" y2="348" class="d-hue" marker-end="url(#gm-a2)"/>
+      <line x1="580" y1="290" x2="580" y2="256" class="d-hue" marker-end="url(#gm-a2)"/>
+    </svg>
+    <figcaption>Three independent read paths (tiles, routing, search) plus a streaming pipeline that turns GPS probes into live traffic and ML features. Redrawn from HLD 8.13.</figcaption>
+  </figure>
+  <h4>Tile path</h4>
+  <ol class="steps">
+    <li>The app works out which tiles cover the screen and asks the CDN for each <code>/tiles/v5/{z}/{x}/{y}.mvt</code>.</li>
+    <li>On a hit (95%+ of requests) the nearest edge server answers in under 50 ms.</li>
+    <li>On a miss, the CDN asks the <b>tile origin</b>. Hot zooms (0&ndash;12) are pre-rendered and come straight from the blob store; a cold deep-zoom tile is rendered on demand by a stateless renderer (Mapnik or Tippecanoe) from the base map data, stored, and cached.</li>
+    <li>Versioned URLs make invalidation a new URL root plus, if needed, a CDN purge.</li>
+  </ol>
+  <h4>Routing path</h4>
+  <ol class="steps">
+    <li>The app sends origin and destination to the <b>routing gateway</b>, which picks the regional <b>graph shard</b> covering both points.</li>
+    <li>The shard snaps both points to the nearest road edges, runs a bidirectional upward search on the CCH graph with current weights, and gets a path and a raw ETA.</li>
+    <li>The route goes through the <b>ETA model</b>, which predicts a correction from live traffic, history and road features.</li>
+    <li>The corrected result (polyline, steps, ETA) returns to the app.</li>
+  </ol>
+  <h4>Search path</h4>
+  <ol class="steps"><li>Autocomplete and geocoding go to a search cluster holding 250M+ places: edge n-gram text matching for prefixes, a geo decay function for proximity.</li></ol>
+  <h4>Traffic path (async)</h4>
+  <ol class="steps"><li>Phones send anonymous GPS probes &rarr; Kafka &rarr; Flink aggregates speeds per road segment &rarr; the live traffic store and the ML feature store &rarr; graph shards customize their weights every 1&ndash;5 minutes.</li></ol>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 310" role="img" aria-label="Sequence of a route request: client to gateway to graph shard; snap points; upward search; ETA model correction; response">
+      <defs><marker id="gm-a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="10" width="110" height="34" rx="8" class="d-box"/><text x="75" y="32" text-anchor="middle" class="d-tb">Client</text>
+      <rect x="170" y="10" width="110" height="34" rx="8" class="d-box"/><text x="225" y="32" text-anchor="middle" class="d-tb">Gateway</text>
+      <rect x="320" y="10" width="120" height="34" rx="8" class="d-soft"/><text x="380" y="32" text-anchor="middle" class="d-tb">Graph shard</text>
+      <rect x="480" y="10" width="90" height="34" rx="8" class="d-box"/><text x="525" y="32" text-anchor="middle" class="d-tb">ETA model</text>
+      <rect x="590" y="10" width="100" height="34" rx="8" class="d-box"/><text x="640" y="32" text-anchor="middle" class="d-tb">Traffic</text>
+      <line x1="75" y1="44" x2="75" y2="300" class="d-line d-dash"/><line x1="225" y1="44" x2="225" y2="300" class="d-line d-dash"/><line x1="380" y1="44" x2="380" y2="300" class="d-line d-dash"/><line x1="525" y1="44" x2="525" y2="300" class="d-line d-dash"/><line x1="640" y1="44" x2="640" y2="300" class="d-line d-dash"/>
+      <line x1="75" y1="70" x2="223" y2="70" class="d-hue" marker-end="url(#gm-a3)"/><text x="150" y="64" text-anchor="middle" class="d-ts">POST directions</text>
+      <line x1="225" y1="98" x2="378" y2="98" class="d-hue" marker-end="url(#gm-a3)"/><text x="300" y="92" text-anchor="middle" class="d-ts">region = NA</text>
+      <rect x="320" y="112" width="120" height="24" rx="6" class="d-box"/><text x="380" y="129" text-anchor="middle" class="d-ts">snap to edges</text>
+      <rect x="320" y="142" width="120" height="24" rx="6" class="d-box"/><text x="380" y="159" text-anchor="middle" class="d-ts">upward search</text>
+      <line x1="640" y1="122" x2="442" y2="122" class="d-line d-dash" marker-end="url(#gm-a3)"/><text x="560" y="116" text-anchor="middle" class="d-ts">weights (pushed earlier)</text>
+      <line x1="380" y1="192" x2="523" y2="192" class="d-hue" marker-end="url(#gm-a3)"/><text x="452" y="186" text-anchor="middle" class="d-ts">path + raw ETA</text>
+      <line x1="525" y1="222" x2="382" y2="222" class="d-good" marker-end="url(#gm-a3)"/><text x="452" y="238" text-anchor="middle" class="d-ts">+ residual</text>
+      <line x1="380" y1="262" x2="227" y2="262" class="d-good" marker-end="url(#gm-a3)"/>
+      <line x1="225" y1="282" x2="77" y2="282" class="d-good" marker-end="url(#gm-a3)"/><text x="150" y="276" text-anchor="middle" class="d-ts">polyline, steps, ETA</text>
+    </svg>
+    <figcaption>A route request never touches a database on the hot path: graph and weights are already in the shard&rsquo;s memory.</figcaption>
+  </figure>
+</section>
+
+
+<section class="chapter" id="google-maps--ch8" style="--hue:var(--c8)">
+  <div class="ch-head"><div class="ch-num">08</div><div class="ch-label">Deep dive 1</div><h2>Serving 10 billion map tiles a day</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The tile pyramid and the z/x/y formula, worked for a real address</li><li>How vector tiles are encoded so small</li><li>CDN strategy: versioned URLs, pre-render shallow zooms, render deep zooms on demand</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/google-maps/#deep-dive-1-tile-serving-at-10b-fetchesday">Read · HLD 8.13 Deep dive 1</a><a class="watch" href="https://en.wikipedia.org/wiki/Tiled_web_map">Read · Tiled web map</a><a class="watch" href="https://github.com/mapbox/vector-tile-spec/blob/master/2.1/README.md">Read · MVT spec 2.1</a></div>
+
+  <h3>The pyramid</h3>
+  <p>At zoom 0 the whole world (in the Web Mercator projection) is one square tile. Each zoom level splits every tile into 4, so zoom z has 2<sup>z</sup> columns &times; 2<sup>z</sup> rows = 4<sup>z</sup> tiles.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 250" role="img" aria-label="Tile pyramid: zoom 0 one tile, zoom 1 four tiles, zoom 2 sixteen tiles; zoom 14 about 268 million tiles pre-rendered; zoom 20 about a trillion tiles on demand only">
+      <rect x="30" y="60" width="110" height="110" class="d-soft"/>
+      <text x="85" y="40" text-anchor="middle" class="d-tb">z = 0</text><text x="85" y="196" text-anchor="middle" class="d-ts">1 tile</text>
+      <rect x="175" y="60" width="110" height="110" class="d-soft"/>
+      <line x1="230" y1="60" x2="230" y2="170" class="d-hue"/><line x1="175" y1="115" x2="285" y2="115" class="d-hue"/>
+      <text x="230" y="40" text-anchor="middle" class="d-tb">z = 1</text><text x="230" y="196" text-anchor="middle" class="d-ts">4 tiles</text>
+      <rect x="320" y="60" width="110" height="110" class="d-soft"/>
+      <line x1="347.5" y1="60" x2="347.5" y2="170" class="d-hue"/><line x1="375" y1="60" x2="375" y2="170" class="d-hue"/><line x1="402.5" y1="60" x2="402.5" y2="170" class="d-hue"/>
+      <line x1="320" y1="87.5" x2="430" y2="87.5" class="d-hue"/><line x1="320" y1="115" x2="430" y2="115" class="d-hue"/><line x1="320" y1="142.5" x2="430" y2="142.5" class="d-hue"/>
+      <text x="375" y="40" text-anchor="middle" class="d-tb">z = 2</text><text x="375" y="196" text-anchor="middle" class="d-ts">16 tiles</text>
+      <text x="455" y="120" class="d-tb">&hellip;</text>
+      <rect x="480" y="55" width="200" height="54" rx="10" class="d-box"/><text x="580" y="78" text-anchor="middle" class="d-tb">z = 14: ~268M tiles</text><text x="580" y="98" text-anchor="middle" class="d-ts">pre-rendered</text>
+      <rect x="480" y="122" width="200" height="54" rx="10" class="d-box"/><text x="580" y="145" text-anchor="middle" class="d-tb">z = 20: ~1.1 trillion</text><text x="580" y="165" text-anchor="middle" class="d-ts">on demand only</text>
+      <text x="350" y="234" text-anchor="middle" class="d-th">PRE-RENDER Z0&ndash;14 · RENDER Z15&ndash;20 ON DEMAND · CDN CACHES ALL</text>
+    </svg>
+    <figcaption>Each zoom level quadruples the tile count. Pre-rendering stops at z14; deeper tiles are rendered when first asked for, then cached. Redrawn from HLD 8.13.</figcaption>
+  </figure>
+
+  <h3>From a latitude and longitude to a tile</h3>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Computes which tile contains a point, using the standard slippy-map (Web Mercator) formulas. Our own code.</p>
+    <div class="code"><pre><code>import math
+
+def tile_for(lat, lon, z):
+    n = 2 ** z                                   # tiles per side
+    x = int((lon + 180.0) / 360.0 * n)
+    lat_r = math.radians(lat)
+    y = int((1 - math.log(math.tan(lat_r) + 1 / math.cos(lat_r)) / math.pi) / 2 * n)
+    return z, x, y
+
+print(tile_for(37.4220, -122.0841, 10))          # (10, 164, 397)</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>n = 2 ** z</dt><dd>at z = 10, 1,024 columns and 1,024 rows</dd>
+      <dt>x</dt><dd>longitude is linear: (&minus;122.0841 + 180) &divide; 360 &times; 1,024 = 57.9159 &divide; 360 &times; 1,024 &asymp; 164.74 &rarr; column <b>164</b></dd>
+      <dt>y</dt><dd>latitude is stretched by Mercator: tan(37.422&deg;) + sec(37.422&deg;) &asymp; 0.7651 + 1.2592 = 2.0243; ln &asymp; 0.7052; &divide; &pi; &asymp; 0.2245; (1 &minus; 0.2245) &divide; 2 &times; 1,024 &asymp; 397.06 &rarr; row <b>397</b></dd>
+    </dl>
+    <p class="result"><b>So:</b> Google&rsquo;s campus at zoom 10 is tile <code>10/164/397</code>. The app does this maths for the four corners of the screen and fetches every tile in between.</p>
+  </div>
+  <p>How fine is a tile? The Earth&rsquo;s circumference at the equator is about 40,075 km. At z18 one tile is 40,075 km &divide; 2<sup>18</sup> &asymp; 153 m wide. A vector tile&rsquo;s default grid has 4,096 units across, so one unit is 153 m &divide; 4,096 &asymp; <b>3.7 cm</b>, the handbook&rsquo;s &ldquo;roughly 4 cm at zoom 18&rdquo;.</p>
+
+  <h3>Why vector tiles are small</h3>
+  <p>The <b>Mapbox Vector Tile</b> (MVT) format stores shapes as protobuf. Three tricks keep it tiny: coordinates are small integers on the 4,096 grid; each point is stored as the <b>difference</b> from the previous point (delta encoding); and signed differences are <b>zigzag</b>-encoded so small negatives become small positives, which then fit in one byte. Repeated attribute strings like <code>highway=residential</code> are stored once in shared <code>keys</code> and <code>values</code> tables and referenced by index. Result: 2&ndash;5&times; smaller than the same area as PNG, and the phone can rotate, tilt and restyle without asking the server again.</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Encodes a 3-point road line the way the MVT spec does. Our own worked example of the spec&rsquo;s rules.</p>
+    <div class="code"><pre><code>points   = [(2, 3), (5, 7), (4, 4)]             # on the 0..4095 grid
+deltas   = [(2, 3), (3, 4), (-1, -3)]           # each minus the previous point
+zigzag   = lambda v: (v &lt;&lt; 1) ^ (v &gt;&gt; 31)        # 0-&gt;0, -1-&gt;1, 1-&gt;2, -2-&gt;3 ...
+command  = lambda cid, count: (cid &amp; 0x7) | (count &lt;&lt; 3)
+
+geometry = [command(1, 1), zigzag(2), zigzag(3),   # MoveTo 1 point
+            command(2, 2), zigzag(3), zigzag(4),   # LineTo 2 points
+                           zigzag(-1), zigzag(-3)]
+print(geometry)   # [9, 4, 6, 18, 6, 8, 1, 5]</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>deltas</dt><dd>neighbouring points on a road are close, so differences are small numbers</dd>
+      <dt>zigzag</dt><dd>&minus;1 becomes 1 and &minus;3 becomes 5, so no sign bit wastes space</dd>
+      <dt>command(1, 1) = 9</dt><dd>command id 1 = MoveTo, repeated once; id 2 = LineTo; the count sits in the high bits</dd>
+      <dt>result</dt><dd>eight numbers, each below 128, so each is a single byte as a protobuf varint</dd>
+    </dl>
+  </div>
+
+  <h3>CDN strategy</h3>
+  <ul>
+    <li><b>Immutable per version.</b> A tile never changes for a given dataset version, so versioned URLs (<code>/v5/...</code>) cache forever. To publish new data, deploy a new prefix and let old entries expire.</li>
+    <li><b>Hit rate</b> exceeds 95% for z0&ndash;14, because millions of people look at the same cities. At deep zooms hit rates drop, but so does traffic (few people zoom to building level).</li>
+    <li><b>Pre-render z0&ndash;14</b> (~268M tiles at z14) where reuse is high; <b>render z15&ndash;20 on demand</b> and cache the result. Renderers are stateless and scale horizontally, pulling source data from the base map store.</li>
+    <li>Without a CDN the origin would need 230,000 requests/s and the render queue would grow without bound at peak; with it, the origin sees about 11,500/s (<a href="#google-maps--ch4">chapter 4</a>).</li>
+  </ul>
+  <div class="story"><p>A newspaper prints one edition and leaves bundles at every corner shop; nobody drives to the printing press for their copy. When the news changes, it prints a new edition with a new date, and old copies simply stop selling.</p></div>
+  <div class="note interview"><span class="k">Interview angle</span><p>&ldquo;How do you update one city&rsquo;s tiles without a global purge?&rdquo; Version per region or per tile batch: the client fetches a small style/manifest file (short TTL) that says which version each area uses, then requests versioned, immutable tile URLs. Only the manifest is ever revalidated.</p></div>
+</section>
+
+
+<section class="chapter" id="google-maps--ch9" style="--hue:var(--c9)">
+  <div class="ch-head"><div class="ch-num">09</div><div class="ch-label">Deep dive 2</div><h2>Shortest paths: Dijkstra, A*, Contraction Hierarchies</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Dijkstra, step by step on a small graph</li><li>A*: steering the search with a straight-line guess</li><li>Contraction Hierarchies: shortcuts, node importance and the upward search</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/google-maps/#deep-dive-2-routing-algorithm-progression">Read · HLD 8.13 Deep dive 2</a><a class="watch" href="https://link.springer.com/chapter/10.1007/978-3-540-68552-4_24">Read · CH paper (2008)</a></div>
+
+  <h3>Dijkstra: always expand the closest unfinished junction</h3>
+  <p><b>Dijkstra&rsquo;s algorithm</b> keeps a &ldquo;best known time&rdquo; for every node. It repeatedly takes the unfinished node with the smallest time, marks it finished, and checks whether going through it improves any neighbour. It is always correct for non-negative weights.</p>
+  <div class="story"><p>Pour water at the start junction. It spreads along every road at the same speed. The first moment the water reaches the destination, the path it took is the fastest one. The trouble: by then it has flooded every road closer than the destination, in all directions.</p></div>
+  <p>Graph (two-way roads, minutes): A&ndash;B 4, A&ndash;C 2, C&ndash;B 1, B&ndash;D 5, C&ndash;D 8, C&ndash;E 10, D&ndash;E 2, D&ndash;F 6, E&ndash;F 3. Find A &rarr; F.</p>
+  <div class="tbl"><table>
+    <tr><th>Step</th><th>Finish node (time)</th><th>Updates</th></tr>
+    <tr><td>1</td><td>A (0)</td><td>B = 4, C = 2</td></tr>
+    <tr><td>2</td><td>C (2)</td><td>B = min(4, 2+1) = 3; D = 10; E = 12</td></tr>
+    <tr><td>3</td><td>B (3)</td><td>D = min(10, 3+5) = 8</td></tr>
+    <tr><td>4</td><td>D (8)</td><td>E = min(12, 8+2) = 10; F = 14</td></tr>
+    <tr><td>5</td><td>E (10)</td><td>F = min(14, 10+3) = 13</td></tr>
+    <tr><td>6</td><td>F (13)</td><td>done: A&ndash;C&ndash;B&ndash;D&ndash;E&ndash;F = 2+1+5+2+3 = <b>13</b></td></tr>
+  </table></div>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Dijkstra with a priority queue. Our own code; <code>neighbours</code> is the CSR helper from chapter 6.</p>
+    <div class="code"><pre><code>import heapq
+
+def dijkstra(source, target):
+    dist, heap = {source: 0}, [(0, source)]
+    while heap:
+        d, u = heapq.heappop(heap)          # closest unfinished node
+        if u == target: return d
+        if d &gt; dist[u]: continue            # stale queue entry
+        for v, w in neighbours(u):
+            if d + w &lt; dist.get(v, float("inf")):
+                dist[v] = d + w
+                heapq.heappush(heap, (d + w, v))
+    return None</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>heapq</dt><dd>a min-heap: pop always returns the smallest time</dd>
+      <dt>d &gt; dist[u]</dt><dd>a node can be pushed several times; ignore the outdated copies</dd>
+    </dl>
+    <p class="result"><b>So:</b> on a continent, Dijkstra settles millions of nodes for a cross-country route. At about 1 &micro;s per node relaxation that is <b>seconds</b> per query. Too slow.</p>
+  </div>
+
+  <h3>A*: add a sense of direction</h3>
+  <p><b>A*</b> orders the queue by (time so far + an estimate of the time left). The estimate is the straight-line (great-circle) distance divided by the highest possible speed, so it never overestimates; that property, being <b>admissible</b>, keeps A* correct. The search leans toward the target instead of spreading in a circle. A basic straight-line heuristic cuts explored nodes about 2&ndash;3&times;; advanced heuristics 10&times; or more. Better, but long routes still take hundreds of milliseconds.</p>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 250" role="img" aria-label="Three panels: Dijkstra explores a large circle; A star explores a cone toward the target; Contraction Hierarchies explores two small upward trees that meet at a highway node">
+      <text x="115" y="22" text-anchor="middle" class="d-tb">Dijkstra</text>
+      <circle cx="115" cy="130" r="88" class="d-soft"/>
+      <circle cx="80" cy="130" r="6" class="d-fill"/><text x="80" y="152" text-anchor="middle" class="d-ts">S</text>
+      <circle cx="165" cy="130" r="6" class="d-fill"/><text x="165" y="152" text-anchor="middle" class="d-ts">T</text>
+      <text x="115" y="238" text-anchor="middle" class="d-ts">millions of nodes, seconds</text>
+      <text x="350" y="22" text-anchor="middle" class="d-tb">A*</text>
+      <ellipse cx="350" cy="130" rx="85" ry="45" class="d-soft"/>
+      <circle cx="285" cy="130" r="6" class="d-fill"/><text x="285" y="152" text-anchor="middle" class="d-ts">S</text>
+      <circle cx="420" cy="130" r="6" class="d-fill"/><text x="420" y="152" text-anchor="middle" class="d-ts">T</text>
+      <text x="350" y="238" text-anchor="middle" class="d-ts">2&ndash;10&times; fewer, 100s of ms</text>
+      <text x="585" y="22" text-anchor="middle" class="d-tb">Contraction Hierarchies</text>
+      <circle cx="585" cy="60" r="8" class="d-fill"/><text x="585" y="45" text-anchor="middle" class="d-ts">highway node</text>
+      <circle cx="520" cy="190" r="6" class="d-fill"/><text x="520" y="212" text-anchor="middle" class="d-ts">S</text>
+      <circle cx="650" cy="190" r="6" class="d-fill"/><text x="650" y="212" text-anchor="middle" class="d-ts">T</text>
+      <line x1="520" y1="190" x2="545" y2="140" class="d-hue"/><line x1="545" y1="140" x2="585" y2="60" class="d-hue"/>
+      <line x1="650" y1="190" x2="625" y2="130" class="d-hue"/><line x1="625" y1="130" x2="585" y2="60" class="d-hue"/>
+      <circle cx="545" cy="140" r="4" class="d-ink"/><circle cx="625" cy="130" r="4" class="d-ink"/>
+      <text x="585" y="238" text-anchor="middle" class="d-ts">a few hundred nodes, ~100 &micro;s</text>
+    </svg>
+    <figcaption>Same continent, three algorithms. Dijkstra explores everything nearby, A* prunes toward the target, CH climbs only upward in importance from both ends. Redrawn from HLD 8.13.</figcaption>
+  </figure>
+
+  <h3>Contraction Hierarchies: precompute shortcuts</h3>
+  <p><b>Contraction Hierarchies</b> (Geisberger, Sanders, Schultes and Delling, 2008) do the hard work once, offline:</p>
+  <ol class="steps">
+    <li><b>Order nodes by importance.</b> A cul-de-sac junction is unimportant; a motorway interchange is very important. (Real orderings use measures like how many shortcuts a removal would add.)</li>
+    <li><b>Contract nodes from least to most important.</b> Removing node v: for each pair of its neighbours u and w, if the fastest u&rarr;w path goes through v, add a <b>shortcut</b> edge u&ndash;w with the combined weight. If there is another path that is no longer (a <b>witness</b>), skip the shortcut.</li>
+    <li><b>Query</b>: run Dijkstra from the source and from the target at the same time, but only ever follow edges that go <em>up</em> in importance. The two searches meet near the top (a highway node); the best meeting point gives the answer. Shortcuts are then unpacked back into real roads for the polyline.</li>
+  </ol>
+  <figure class="figure">
+    <svg viewBox="0 0 700 250" role="img" aria-label="Contracting node X between A and B adds a shortcut A-B of weight 5; contracting Y adds no shortcut because the shortcut A-B (5) is a witness shorter than A-Y-B (8)">
+      <text x="160" y="22" text-anchor="middle" class="d-tb">Before</text>
+      <circle cx="60" cy="125" r="18" class="d-soft"/><text x="60" y="130" text-anchor="middle" class="d-tb">A</text>
+      <circle cx="260" cy="125" r="18" class="d-soft"/><text x="260" y="130" text-anchor="middle" class="d-tb">B</text>
+      <circle cx="160" cy="60" r="16" class="d-box"/><text x="160" y="65" text-anchor="middle" class="d-tb">X</text>
+      <circle cx="160" cy="190" r="16" class="d-box"/><text x="160" y="195" text-anchor="middle" class="d-tb">Y</text>
+      <line x1="76" y1="116" x2="145" y2="68" class="d-line"/><text x="98" y="84" class="d-tm">2</text>
+      <line x1="175" y1="68" x2="244" y2="116" class="d-line"/><text x="214" y="84" class="d-tm">3</text>
+      <line x1="76" y1="134" x2="145" y2="182" class="d-line"/><text x="98" y="174" class="d-tm">4</text>
+      <line x1="175" y1="182" x2="244" y2="134" class="d-line"/><text x="214" y="174" class="d-tm">4</text>
+      <text x="350" y="200" text-anchor="middle" class="d-th">contract X, then Y</text><text x="350" y="218" text-anchor="middle" class="d-th">&rarr;</text>
+      <text x="540" y="22" text-anchor="middle" class="d-tb">After</text>
+      <circle cx="440" cy="125" r="18" class="d-soft"/><text x="440" y="130" text-anchor="middle" class="d-tb">A</text>
+      <circle cx="640" cy="125" r="18" class="d-soft"/><text x="640" y="130" text-anchor="middle" class="d-tb">B</text>
+      <line x1="458" y1="125" x2="622" y2="125" class="d-hue d-dash"/><text x="540" y="116" text-anchor="middle" class="d-th">shortcut 5 (via X)</text>
+      <circle cx="540" cy="60" r="16" class="d-box"/><text x="540" y="65" text-anchor="middle" class="d-ts">X</text>
+      <circle cx="540" cy="190" r="16" class="d-box"/><text x="540" y="195" text-anchor="middle" class="d-ts">Y</text>
+      <text x="540" y="234" text-anchor="middle" class="d-ts">Y: A&ndash;Y&ndash;B = 8 &gt; witness 5, no shortcut</text>
+      <text x="160" y="234" text-anchor="middle" class="d-ts">X and Y are side streets (low importance)</text>
+    </svg>
+    <figcaption>Contracting X adds shortcut A&ndash;B = 2 + 3 = 5. Contracting Y adds nothing: the witness A&ndash;B (5) is already faster than A&ndash;Y&ndash;B (8). Our own example.</figcaption>
+  </figure>
+  <p>The payoff: on continent-scale graphs, queries drop to roughly <b>100 microseconds</b>, touching a few hundred nodes instead of millions, and the extra shortcut data often takes less space than the original graph. The price: preprocessing takes <b>hours</b>, and the shortcuts bake in specific weights.</p>
+  <div class="note careful"><span class="k">Pitfall</span><p>Running Dijkstra at query time on the full road graph. At 50M+ nodes, queries take seconds and CPU saturates before the request rate reaches plan. Use CH (static weights) or CCH/MLD (live traffic).</p></div>
+</section>
+
+
+<section class="chapter" id="google-maps--ch10" style="--hue:var(--c10)">
+  <div class="ch-head"><div class="ch-num">10</div><div class="ch-label">Deep dive 2, continued</div><h2>Routing with live traffic: CCH and MLD</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why live traffic breaks plain CH</li><li>The metric-independent vs metric-dependent split</li><li>Multi-level partitions (cells), OSRM&rsquo;s commands, and blue-green weight updates</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://arxiv.org/abs/1402.0402">Read · CCH paper</a><a class="watch" href="https://github.com/Project-OSRM/osrm-backend">Read · OSRM</a></div>
+
+  <p>Traffic changes every few minutes. A CH shortcut A&ndash;B = 5 was computed from the weights of X&rsquo;s roads. If one of those roads jams, the shortcut is wrong, and so might be the decision whether a shortcut was needed at all. Re-running CH preprocessing takes hours. That is the pitfall the handbook names: <b>never bake traffic directly into CH</b>.</p>
+  <p><b>Customizable Contraction Hierarchies</b> (Dibbelt, Strasser and Wagner, 2014) split the work in two:</p>
+  <div class="compare">
+    <div style="--hue:var(--c10)"><h4>Metric-independent (slow, weekly)</h4><p>Uses only the road <em>topology</em>: which junction connects to which. Computes a node order (using graph separators) and the full set of possible shortcut edges, with no weights and no witness checks (a shortcut that turns out useless just gets a large weight). Hours, but only when roads change.</p></div>
+    <div style="--hue:var(--c4)"><h4>Metric-dependent (fast, every 1&ndash;5 min)</h4><p>&ldquo;Customization&rdquo;: given fresh travel times, fills in the weight of every edge and shortcut. Seconds for a continent. Then queries run as usual in microseconds.</p></div>
+  </div>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>The heart of CCH customization: every shortcut&rsquo;s weight is the best way to go through any lower node that connects its two ends. Our simplified pseudocode.</p>
+    <div class="code"><pre><code># shortcuts are processed bottom-up (lower nodes first),
+# so the two halves of each triangle are already up to date
+for (u, w) in shortcuts_in_bottom_up_order:
+    weight[u, w] = original_weight.get((u, w), INF)    # a real road, or none
+    for v in lower_triangle_nodes(u, w):               # v below both u and w
+        weight[u, w] = min(weight[u, w], weight[v, u] + weight[v, w])</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>shortcuts_in_bottom_up_order</dt><dd>fixed by the weekly phase; never changes with traffic</dd>
+      <dt>lower triangle</dt><dd>a node v connected to both u and w and less important than both. Our X was such a v for A&ndash;B</dd>
+      <dt>min</dt><dd>if the road through X jams to 30, the shortcut becomes min(INF, 30 + 3, 4 + 4 via Y) = 8, picking Y automatically</dd>
+    </dl>
+    <p class="result"><b>So:</b> new traffic only re-runs this loop, which is simple, parallel and cache-friendly; the structure is untouched.</p>
+  </div>
+
+  <h3>The same idea with cells: CRP and MLD</h3>
+  <p>Microsoft&rsquo;s <b>Customizable Route Planning</b> (CRP) reaches the same split with <b>multilevel graph partitioning</b>: cut the map into cells (say, districts), group cells into bigger cells (cities, then regions). For each cell, precompute the travel time between every pair of its <b>boundary nodes</b>. A query runs a normal search near the start and end, and hops across the <b>overlay</b> of cell boundaries in between. When traffic changes inside one cell, only that cell&rsquo;s boundary table is recomputed. OSRM calls this <b>MLD</b> (multi-level Dijkstra). HLD-326&rsquo;s &ldquo;partitioned road-network super-cells&rdquo; are exactly these cells.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 260" role="img" aria-label="Map split into four cells with boundary nodes; overlay edges between boundary nodes; a route searches locally in the start and end cells and crosses the overlay">
+      <rect x="20" y="20" width="200" height="110" rx="6" class="d-box"/><text x="40" y="42" class="d-th">cell 1</text>
+      <rect x="220" y="20" width="200" height="110" rx="6" class="d-box"/><text x="240" y="42" class="d-th">cell 2</text>
+      <rect x="20" y="130" width="200" height="110" rx="6" class="d-box"/><text x="40" y="152" class="d-th">cell 3</text>
+      <rect x="220" y="130" width="200" height="110" rx="6" class="d-soft"/><text x="300" y="228" class="d-th">cell 4 (jam)</text>
+      <circle cx="220" cy="70" r="6" class="d-fill"/><circle cx="220" cy="190" r="6" class="d-fill"/><circle cx="120" cy="130" r="6" class="d-fill"/><circle cx="330" cy="130" r="6" class="d-fill"/>
+      <circle cx="70" cy="95" r="5" class="d-ink"/><text x="60" y="115" class="d-ts">S</text>
+      <circle cx="380" cy="80" r="5" class="d-ink"/><text x="388" y="84" class="d-ts">T</text>
+      <line x1="70" y1="95" x2="214" y2="72" class="d-hue"/>
+      <line x1="226" y1="70" x2="375" y2="80" class="d-hue"/>
+      <line x1="120" y1="136" x2="214" y2="188" class="d-line d-dash"/>
+      <line x1="226" y1="190" x2="330" y2="136" class="d-line d-dash"/>
+      <rect x="450" y="20" width="230" height="220" rx="10" class="d-box"/>
+      <text x="565" y="46" text-anchor="middle" class="d-tb">How a query runs</text>
+      <text x="465" y="74" class="d-ts">1. search inside S&rsquo;s cell to its</text><text x="481" y="92" class="d-ts">boundary nodes</text>
+      <text x="465" y="118" class="d-ts">2. hop across the overlay using</text><text x="481" y="136" class="d-ts">precomputed boundary times</text>
+      <text x="465" y="162" class="d-ts">3. search inside T&rsquo;s cell</text>
+      <text x="465" y="188" class="d-ts">4. a jam in cell 4 re-customizes</text><text x="481" y="206" class="d-ts">only cell 4&rsquo;s table (ms)</text>
+      <text x="465" y="226" class="d-ts">dots = boundary nodes</text>
+    </svg>
+    <figcaption>Multi-level partitioning: per-cell boundary tables are the &ldquo;customizable&rdquo; part. A traffic change touches only the cells it falls in.</figcaption>
+  </figure>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Runs OSRM&rsquo;s MLD pipeline: the slow structural step, the fast weight step, then the server. Commands as given in HLD 8.13, from the OSRM README.</p>
+    <div class="code"><pre><code># Metric-independent: slow, run once per data update (hours)
+osrm-partition /data/north-america.osrm
+
+# Metric-dependent: fast, re-run when traffic changes (seconds)
+osrm-customize /data/north-america.osrm
+
+# Serve queries with fresh weights
+osrm-routed --algorithm mld /data/north-america.osrm</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>osrm-partition</dt><dd>builds the multilevel cells from the road topology</dd>
+      <dt>osrm-customize</dt><dd>computes cell boundary tables from current weights; repeat every few minutes</dd>
+      <dt>--algorithm mld</dt><dd>serve with multi-level Dijkstra (OSRM also supports plain CH with <code>ch</code>)</dd>
+    </dl>
+  </div>
+  <figure class="figure">
+    <svg viewBox="0 0 700 200" role="img" aria-label="Pipeline: extract graph from OSM weekly, partition; live traffic weights every 1 to 5 minutes into customize; queries in microseconds">
+      <defs><marker id="gm-a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="135" y="22" text-anchor="middle" class="d-th">WEEKLY</text>
+      <rect x="20" y="40" width="110" height="50" rx="10" class="d-box"/><text x="75" y="62" text-anchor="middle" class="d-tb">Extract</text><text x="75" y="80" text-anchor="middle" class="d-ts">graph from OSM</text>
+      <rect x="150" y="40" width="120" height="50" rx="10" class="d-box"/><text x="210" y="62" text-anchor="middle" class="d-tb">Partition</text><text x="210" y="80" text-anchor="middle" class="d-ts">order + shortcuts</text>
+      <line x1="130" y1="65" x2="148" y2="65" class="d-line" marker-end="url(#gm-a4)"/>
+      <text x="400" y="22" text-anchor="middle" class="d-th">EVERY 1&ndash;5 MIN</text>
+      <rect x="320" y="120" width="140" height="50" rx="10" class="d-box"/><text x="390" y="142" text-anchor="middle" class="d-tb">Live traffic</text><text x="390" y="160" text-anchor="middle" class="d-ts">edge weights</text>
+      <rect x="330" y="40" width="130" height="50" rx="10" class="d-soft"/><text x="395" y="62" text-anchor="middle" class="d-tb">Customize</text><text x="395" y="80" text-anchor="middle" class="d-ts">fill in weights</text>
+      <line x1="270" y1="65" x2="328" y2="65" class="d-line" marker-end="url(#gm-a4)"/>
+      <line x1="392" y1="120" x2="394" y2="92" class="d-hue" marker-end="url(#gm-a4)"/>
+      <text x="590" y="22" text-anchor="middle" class="d-th">PER QUERY</text>
+      <rect x="510" y="40" width="170" height="50" rx="10" class="d-box"/><text x="595" y="62" text-anchor="middle" class="d-tb">Query</text><text x="595" y="80" text-anchor="middle" class="d-ts">upward search ~100 &micro;s</text>
+      <line x1="460" y1="65" x2="508" y2="65" class="d-line" marker-end="url(#gm-a4)"/>
+    </svg>
+    <figcaption>Structure weekly, weights every few minutes, queries in microseconds against fresh weights. Redrawn from HLD 8.13.</figcaption>
+  </figure>
+  <div class="note careful"><span class="k">Failure mode: OOM during customization</span><p>Customization writes new weight arrays into a shard&rsquo;s memory. If a traffic spike makes the arrays exceed their allocation, the shard crashes. Fix from the handbook: <b>blue-green shards</b>. Apply new weights to the standby copy, check it, then switch traffic to it. Each shard is read-only after customization, so adding replicas is trivial.</p></div>
+  <div class="note key"><span class="k">Remember this</span><p>The CCH/CRP insight, separating topology from weights, is what makes live-traffic routing tractable. Without it you choose between stale-but-fast (CH) and fresh-but-slow (Dijkstra).</p></div>
+</section>
+
+
+<section class="chapter" id="google-maps--ch11" style="--hue:var(--c11)">
+  <div class="ch-head"><div class="ch-num">11</div><div class="ch-label">Deep dive 3</div><h2>From GPS probes to traffic speeds to ETAs</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The ingestion pipeline: phones, Kafka, Flink, edge weights, feature store</li><li>Map matching with a hidden Markov model</li><li>Per-segment speed aggregation, worked</li><li>ETA as an ML model: Google&rsquo;s GNN and Uber&rsquo;s DeepETA</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/google-maps/#deep-dive-3-traffic-ingestion-and-eta-prediction">Read · HLD 8.13 Deep dive 3</a><a class="watch" href="https://valhalla.github.io/valhalla/meili/algorithms/">Read · Valhalla Meili map matching</a></div>
+
+  <p>Static speed limits give badly wrong ETAs in congestion. Production systems need a pipeline that ingests billions of GPS probes, works out the current speed on each road segment, and feeds a model that corrects the routing engine&rsquo;s estimate.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 300" role="img" aria-label="Pipeline: GPS probes and incident reports into Kafka; Flink aggregates per segment speed; updated edge weights every 1 to 5 minutes to CCH customization; Flink to feature store; feature store and historical speeds to ETA model; residual prediction; final ETA equals routing ETA plus residual">
+      <defs><marker id="gm-a5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="30" width="120" height="50" rx="10" class="d-box"/><text x="70" y="52" text-anchor="middle" class="d-tb">GPS probes</text><text x="70" y="70" text-anchor="middle" class="d-ts">speed + heading</text>
+      <rect x="10" y="100" width="120" height="50" rx="10" class="d-box"/><text x="70" y="122" text-anchor="middle" class="d-tb">Incident</text><text x="70" y="140" text-anchor="middle" class="d-ts">reports (Waze)</text>
+      <rect x="160" y="60" width="100" height="56" rx="10" class="d-box"/><text x="210" y="93" text-anchor="middle" class="d-tb">Kafka</text>
+      <line x1="130" y1="55" x2="158" y2="78" class="d-line" marker-end="url(#gm-a5)"/>
+      <line x1="130" y1="125" x2="158" y2="100" class="d-line" marker-end="url(#gm-a5)"/>
+      <rect x="290" y="48" width="130" height="80" rx="10" class="d-soft"/><text x="355" y="72" text-anchor="middle" class="d-tb">Flink</text><text x="355" y="94" text-anchor="middle" class="d-ts">map match +</text><text x="355" y="112" text-anchor="middle" class="d-ts">per-segment speed</text>
+      <line x1="260" y1="88" x2="288" y2="88" class="d-line" marker-end="url(#gm-a5)"/>
+      <rect x="455" y="20" width="110" height="50" rx="10" class="d-box"/><text x="510" y="42" text-anchor="middle" class="d-tb">Edge weights</text><text x="510" y="60" text-anchor="middle" class="d-ts">every 1&ndash;5 min</text>
+      <rect x="585" y="20" width="105" height="50" rx="10" class="d-box"/><text x="637" y="42" text-anchor="middle" class="d-tb">CCH</text><text x="637" y="60" text-anchor="middle" class="d-ts">customize</text>
+      <line x1="420" y1="74" x2="453" y2="50" class="d-line" marker-end="url(#gm-a5)"/>
+      <line x1="565" y1="45" x2="583" y2="45" class="d-line" marker-end="url(#gm-a5)"/>
+      <rect x="455" y="110" width="110" height="50" rx="10" class="d-box"/><text x="510" y="132" text-anchor="middle" class="d-tb">Feature</text><text x="510" y="150" text-anchor="middle" class="d-ts">store</text>
+      <line x1="420" y1="102" x2="453" y2="128" class="d-line" marker-end="url(#gm-a5)"/>
+      <rect x="290" y="180" width="130" height="50" rx="10" class="d-box"/><text x="355" y="202" text-anchor="middle" class="d-tb">Historical</text><text x="355" y="220" text-anchor="middle" class="d-ts">speed by hour</text>
+      <rect x="455" y="190" width="120" height="56" rx="10" class="d-soft"/><text x="515" y="214" text-anchor="middle" class="d-tb">ETA model</text><text x="515" y="232" text-anchor="middle" class="d-ts">GNN / Transformer</text>
+      <line x1="510" y1="160" x2="512" y2="188" class="d-line" marker-end="url(#gm-a5)"/>
+      <line x1="420" y1="210" x2="453" y2="214" class="d-line" marker-end="url(#gm-a5)"/>
+      <rect x="595" y="190" width="95" height="56" rx="10" class="d-box"/><text x="642" y="214" text-anchor="middle" class="d-tb">Residual</text><text x="642" y="232" text-anchor="middle" class="d-ts">seconds</text>
+      <line x1="575" y1="218" x2="593" y2="218" class="d-line" marker-end="url(#gm-a5)"/>
+      <text x="350" y="282" text-anchor="middle" class="d-th">FINAL ETA = ROUTING ETA + PREDICTED RESIDUAL</text>
+    </svg>
+    <figcaption>Probes flow through Kafka and Flink into per-segment speeds that feed both the routing engine&rsquo;s customization and the ETA model&rsquo;s features. Redrawn from HLD 8.13.</figcaption>
+  </figure>
+
+  <h3>Probes and privacy</h3>
+  <p>Millions of phones send anonymous speed-and-heading measurements. Apple collects only random <b>slivers</b> of trips: neither origin nor destination is sent, identifiers rotate, and slice boundaries are random, so a trip cannot be rebuilt. Waze relies on active drivers who also report incidents; those reports arrive on average 9.8 minutes earlier than probe-based detection. Waze serves over 1 million Redis <code>MGET</code> commands per second against its session store with sub-millisecond latency.</p>
+
+  <h3>Map matching: which road was that?</h3>
+  <p>Raw GPS in &ldquo;urban canyons&rdquo; (between tall buildings) is off by 10&ndash;50 m. Snapping each point to the nearest road picks the wrong one of two parallel roads on a divided highway, which causes phantom reroutes. <b>HMM map matching</b> (hidden Markov model, used by Valhalla&rsquo;s Meili, following Newson and Krumm 2009) looks at the whole sequence of points:</p>
+  <ul>
+    <li><b>Emission probability</b>: how likely is this GPS reading if the car were on road r? A Gaussian (bell curve) of the distance from the point to the road: closer is likelier.</li>
+    <li><b>Transition probability</b>: how likely is the move from road r1 at point 1 to road r2 at point 2? Compare the driving distance between them with the straight-line distance between the two GPS points; if driving needs a 2 km detour (say, a U-turn on a motorway) to cover 100 m of straight line, that transition is very unlikely.</li>
+    <li>The <b>Viterbi</b> algorithm picks the most likely sequence of roads overall.</li>
+  </ul>
+  <p>Example: a point is 12 m from the northbound carriageway and 18 m from the southbound one. Nearest-road snapping says southbound if the next point happens to be closer to it. The HMM sees that switching carriageways would need a long detour, so it keeps the car northbound.</p>
+
+  <h3>Aggregating speeds per segment, worked</h3>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>A Flink-style job: map-matched probes are grouped by road segment in short windows; live speed is blended with history depending on how many probes we have. Our own pseudocode and numbers.</p>
+    <div class="code"><pre><code>WINDOW = 120   # seconds, sliding every 30 s
+
+def segment_speed(segment, probes_in_window, historical_kmh):
+    n = len(probes_in_window)
+    if n == 0:
+        return historical_kmh                    # no data: use the usual speed
+    live = median(p.speed_kmh for p in probes_in_window)   # median resists outliers
+    alpha = min(1.0, n / 10)                     # trust live data more with more probes
+    return alpha * live + (1 - alpha) * historical_kmh
+
+def travel_time_s(length_m, kmh):
+    return length_m / (kmh / 3.6)</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>median</dt><dd>a parked delivery van reporting 0 km/h does not drag the average down</dd>
+      <dt>alpha</dt><dd>with 12 probes, alpha = 1 (all live); with 3 probes, alpha = 0.3</dd>
+      <dt>historical_kmh</dt><dd>the usual speed for this segment at this hour and weekday</dd>
+    </dl>
+    <p class="result"><b>So:</b> a 500 m segment with a usual 5 pm speed of 40 km/h takes 500 &divide; (40 &divide; 3.6) = 45 s. Today 12 probes show a median of 20 km/h: alpha = 1, speed 20 km/h, travel time 500 &divide; 5.56 = <b>90 s</b>. With only 3 probes: 0.3 &times; 20 + 0.7 &times; 40 = 34 km/h, about 53 s. These times become the new edge weights.</p>
+  </div>
+
+  <h3>ETA is a model, not a sum</h3>
+  <p>Adding up edge weights along the route is only a first guess. It misses things like how long left turns take at rush hour or how traffic will change during the trip. Production systems run an ML model that predicts the <b>residual</b>: the gap between the graph&rsquo;s estimate and reality. Example: the graph says 1,847 s, the model predicts +130 s, final ETA 1,977 s (about 33 minutes).</p>
+  <div class="compare">
+    <div style="--hue:var(--c11)"><h4>Google + DeepMind GNN (2020)</h4><p>Splits roads into <b>Supersegments</b> (groups of adjacent segments that share traffic). A Graph Neural Network passes messages between neighbouring segments to predict travel time. ETAs were already accurate for 97%+ of trips; the GNN targets the rest, cutting remaining error by more than 50% in places like Taichung and by up to 50% in Berlin, Jakarta, S&atilde;o Paulo, Sydney, Tokyo and Washington D.C.</p></div>
+    <div style="--hue:var(--c5)"><h4>Uber DeepETA (2022)</h4><p>One global encoder-decoder Transformer post-processes the routing engine&rsquo;s ETA. It uses a linear attention variant: O(K&middot;d&sup2;) instead of O(K&sup2;&middot;d) for K features of size d. Continuous inputs are bucketed by quantile and embedded; only about 0.25% of parameters are touched per prediction. It is Uber&rsquo;s highest-QPS model, with a few-millisecond latency budget.</p></div>
+  </div>
+  <div class="note careful"><span class="k">Pitfalls</span><p>Treating ETA as a deterministic sum of edge weights; ignoring map matching for GPS traces. Both make ETAs and reroutes wrong in exactly the situations users notice. The ETA model also needs continuous retraining and drift monitoring.</p></div>
+</section>
+
+
+<section class="chapter" id="google-maps--ch12" style="--hue:var(--c12)">
+  <div class="ch-head"><div class="ch-num">12</div><div class="ch-label">Deep dive 4</div><h2>Place search and geocoding</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Autocomplete in under 100 ms with an edge n-gram index</li><li>Ranking by text match, distance and popularity, with an Elasticsearch query</li><li>Geocoding with Pelias and Nominatim</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/google-maps/#deep-dive-4-poi-search-and-geocoding">Read · HLD 8.13 Deep dive 4</a><a class="watch" href="https://github.com/pelias/pelias">Read · Pelias</a><a class="watch" href="https://nominatim.org/release-docs/latest/develop/overview/">Read · Nominatim architecture</a></div>
+
+  <p>A user types &ldquo;pizza&rdquo; and expects relevant results within 100 ms, biased toward what is on screen. The system must handle 250M+ places, messy addresses in many languages and half-typed words. The general autocomplete design is in <a href="#search-autocomplete">search autocomplete</a>; here we add the map-specific part: <b>distance</b>.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 230" role="img" aria-label="User types pizza; autocomplete service with edge n-gram index returns top 5; selecting a result runs full search on Elasticsearch with BM25 and geo decay; ranking blends proximity, popularity and text; address input goes through an NLP address parser into the index">
+      <defs><marker id="gm-a6" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="30" width="120" height="50" rx="10" class="d-soft"/><text x="70" y="52" text-anchor="middle" class="d-tb">User types</text><text x="70" y="70" text-anchor="middle" class="d-ts">&ldquo;piz&rdquo;</text>
+      <rect x="170" y="30" width="150" height="50" rx="10" class="d-box"/><text x="245" y="52" text-anchor="middle" class="d-tb">Autocomplete</text><text x="245" y="70" text-anchor="middle" class="d-ts">edge n-gram, &lt;100 ms</text>
+      <rect x="360" y="30" width="120" height="50" rx="10" class="d-box"/><text x="420" y="60" text-anchor="middle" class="d-tb">Top 5</text>
+      <line x1="130" y1="55" x2="168" y2="55" class="d-line" marker-end="url(#gm-a6)"/>
+      <line x1="320" y1="55" x2="358" y2="55" class="d-line" marker-end="url(#gm-a6)"/>
+      <rect x="170" y="110" width="150" height="50" rx="10" class="d-box"/><text x="245" y="132" text-anchor="middle" class="d-tb">Full search</text><text x="245" y="150" text-anchor="middle" class="d-ts">on select / enter</text>
+      <rect x="360" y="110" width="140" height="50" rx="10" class="d-soft"/><text x="430" y="132" text-anchor="middle" class="d-tb">Elasticsearch</text><text x="430" y="150" text-anchor="middle" class="d-ts">250M places</text>
+      <rect x="540" y="110" width="150" height="50" rx="10" class="d-box"/><text x="615" y="132" text-anchor="middle" class="d-tb">Rank</text><text x="615" y="150" text-anchor="middle" class="d-ts">text + distance + popular</text>
+      <line x1="70" y1="80" x2="168" y2="132" class="d-line" marker-end="url(#gm-a6)"/>
+      <line x1="320" y1="135" x2="358" y2="135" class="d-line" marker-end="url(#gm-a6)"/>
+      <line x1="500" y1="135" x2="538" y2="135" class="d-line" marker-end="url(#gm-a6)"/>
+      <rect x="10" y="175" width="120" height="44" rx="10" class="d-box"/><text x="70" y="202" text-anchor="middle" class="d-tb">Address text</text>
+      <rect x="170" y="175" width="150" height="44" rx="10" class="d-box"/><text x="245" y="195" text-anchor="middle" class="d-tb">Address parser</text><text x="245" y="211" text-anchor="middle" class="d-ts">Pelias / Nominatim</text>
+      <line x1="130" y1="197" x2="168" y2="197" class="d-line" marker-end="url(#gm-a6)"/>
+      <line x1="320" y1="197" x2="400" y2="162" class="d-line" marker-end="url(#gm-a6)"/>
+    </svg>
+    <figcaption>A fast autocomplete path for every keystroke, and a full search path that blends text relevance, distance and popularity. Redrawn from HLD 8.13.</figcaption>
+  </figure>
+  <h3>Edge n-grams for prefixes</h3>
+  <p>An <b>edge n-gram</b> tokenizer indexes every prefix of a word: &ldquo;pizza&rdquo; is stored as p, pi, piz, pizz, pizza. Then a half-typed &ldquo;piz&rdquo; is an exact token match, which is fast. The autocomplete index is <a href="#blocks-data">sharded by geographic region</a> to keep each shard small and latency predictable.</p>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Defines a places index with an edge n-gram analyzer and a geo_point field. Our own Elasticsearch mapping.</p>
+    <div class="code"><pre><code>PUT /places
+{
+  "settings": { "analysis": {
+    "tokenizer": { "prefix": { "type": "edge_ngram", "min_gram": 1, "max_gram": 15,
+                               "token_chars": ["letter", "digit"] } },
+    "analyzer":  { "prefix_an": { "type": "custom", "tokenizer": "prefix",
+                                  "filter": ["lowercase", "asciifolding"] } } } },
+  "mappings": { "properties": {
+    "name":         { "type": "text", "analyzer": "prefix_an", "search_analyzer": "standard" },
+    "category":     { "type": "keyword" },
+    "location":     { "type": "geo_point" },
+    "rating":       { "type": "float" },
+    "review_count": { "type": "integer" } } }
+}</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>edge_ngram 1..15</dt><dd>index prefixes up to 15 characters long</dd>
+      <dt>search_analyzer: standard</dt><dd>the query &ldquo;piz&rdquo; is not itself split into prefixes; it matches the stored &ldquo;piz&rdquo; token</dd>
+      <dt>asciifolding</dt><dd>&ldquo;caf&eacute;&rdquo; matches &ldquo;cafe&rdquo;</dd>
+      <dt>geo_point</dt><dd>latitude/longitude field used for distance scoring</dd>
+    </dl>
+  </div>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Searches &ldquo;piz&rdquo; near Manhattan: text relevance (BM25) multiplied by a distance decay and a popularity boost. Our own query.</p>
+    <div class="code"><pre><code>GET /places/_search
+{ "size": 5,
+  "query": { "function_score": {
+    "query": { "match": { "name": "piz" } },
+    "functions": [
+      { "gauss": { "location": { "origin": "40.7,-74.0", "scale": "2km", "decay": 0.5 } } },
+      { "field_value_factor": { "field": "review_count", "modifier": "log1p" } }
+    ],
+    "score_mode": "multiply", "boost_mode": "multiply" } } }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>gauss ... scale 2km, decay 0.5</dt><dd>a place 2 km away keeps half its score; 4 km away about 6%. So &ldquo;pizza&rdquo; in Manhattan returns Manhattan, not Lisbon</dd>
+      <dt>log1p(review_count)</dt><dd>popularity helps, but 10,000 reviews is not 100&times; better than 100 reviews</dd>
+      <dt>match on name</dt><dd>BM25 text relevance on the n-gram field</dd>
+    </dl>
+  </div>
+  <h3>Geocoding</h3>
+  <ul>
+    <li><b>Pelias</b>: a modular open-source geocoder on Elasticsearch, with a natural-language parser that splits &ldquo;1600 Amphitheatre Pkwy Mountain View&rdquo; into house number, street and city.</li>
+    <li><b>Nominatim</b>: OpenStreetMap&rsquo;s geocoder in three stages: import (osm2pgsql into PostgreSQL with PostGIS), address computation, and a search frontend.</li>
+    <li><b>Reverse geocoding</b> is a nearest-neighbour lookup on address points and road segments (see <a href="#proximity-service">proximity service</a> for geo-indexes).</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="google-maps--ch13" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">13</div><div class="ch-label">Offline and real world</div><h2>Offline maps, worked, and how Apple rebuilt Maps</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The handbook exercise: an offline bundle for France, with sizes and CDN cost</li><li>Apple Maps&rsquo; three-layer data architecture and its privacy design</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/google-maps/#exercise-1-offline-maps-for-a-country">Read · HLD 8.13 Exercise</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/google-maps/#real-world-example">Read · HLD 8.13 Apple Maps</a></div>
+
+  <h3>Exercise: offline navigation for France</h3>
+  <p><i>Task:</i> a user downloads a bundle on Wi-Fi and navigates with no signal for two weeks. Design the contents, size it, and keep 50M offline users fresh without bankrupting the CDN budget. <i>Hint:</i> vector tiles z0&ndash;14 cover navigation; a CH-compiled graph for France is about 500 MB; think binary diffs, and multiply 50M users by the weekly delta.</p>
+  <div class="tbl"><table>
+    <tr><th>Bundle part</th><th>Size</th><th>Why</th></tr>
+    <tr><td>Vector tiles z0&ndash;14</td><td>~800 MB</td><td>Enough detail to drive; deeper zooms skipped</td></tr>
+    <tr><td>CH-compiled road graph</td><td>~500 MB</td><td>Static weights are fine offline; queries in microseconds on the phone</td></tr>
+    <tr><td>POI index</td><td>~200 MB</td><td>Offline search</td></tr>
+    <tr><td>Voice phonemes</td><td>~100 MB</td><td>Spoken turn instructions</td></tr>
+    <tr><td><b>Total</b></td><td><b>~1.6 GB compressed</b></td><td>800 + 500 + 200 + 100</td></tr>
+  </table></div>
+  <ol class="steps">
+    <li><b>Traffic:</b> none offline. Use free-flow speeds from the graph; ETA error grows to 20&ndash;40%, and the UI says &ldquo;offline ETA&rdquo;.</li>
+    <li><b>Freshness:</b> weekly binary diffs (bsdiff) against the previous version: 5&ndash;15% of the bundle = 80&ndash;240 MB a week. Road closures travel as a small incidents overlay (~1 MB JSON) synced whenever a connection appears.</li>
+    <li><b>CDN cost:</b> 50M users &times; 150 MB average delta = 7.5 PB a week = 7,500,000 GB &times; $0.02/GB &asymp; <b>$150,000 a week</b>. Reduce it by staggering rollouts by region, skipping users inactive for 30+ days, and compressing aggressively.</li>
+    <li><b>Trade-off accepted:</b> offline maps give up ETA accuracy and live incidents in exchange for working with no connectivity.</li>
+  </ol>
+  <div class="note careful"><span class="k">Pitfall</span><p>Per-country bundles without delta updates. Unoptimized bundles pass 2 GB and users abandon the download on mobile data. Use vector tiles (2&ndash;5&times; smaller than raster), ship CH-compiled graphs and deliver weekly diffs instead of full reinstalls. Mapbox showed that reorganizing offline tile storage shrank packs by up to 40%.</p></div>
+
+  <h3>Apple Maps: rebuilding from the ground up (2018 onward)</h3>
+  <p>After the 2012 launch went badly (Tim Cook apologized publicly), Apple spent four years building its own data collection before relaunching. The vans carry 4 LiDAR arrays, 8 overlapping high-resolution cameras, a rooftop GPS rig, a wheel odometer, and a Mac Pro with an SSD array recording encrypted point clouds and images.</p>
+  <ol class="steps">
+    <li><b>Ground truth (van captures).</b> Data is encrypted with split keys, one in the van and one in the data centre. A pipeline blurs faces and licence plates; computer-vision models extract signs, addresses and POIs; Deep Lambertian Networks classify 3D objects.</li>
+    <li><b>Satellite layer.</b> High-resolution imagery is cross-referenced with van captures so editors can &ldquo;see through&rdquo; tree cover to the roads below.</li>
+    <li><b>Probe data.</b> Anonymous speed-and-direction slices from over 2 billion Apple devices. No origin or destination is sent, identifiers rotate, and only random slivers of a trip are uploaded, so trips cannot be reconstructed. Apple says it does not collect data even from point A to point B.</li>
+  </ol>
+  <p>Northern California launched with iOS 12 in autumn 2018, followed by a country-by-country rollout. The insight non-experts miss: Apple chose not to patch over third-party data (TomTom), because with 2B+ devices only first-party ground truth could give continent-scale freshness. The cost was four years of van operations; the result is data dense enough for autonomous-driving use that also serves consumer maps. And the probe design shows <b>privacy is a design constraint, not a feature</b>.</p>
+</section>
+
+
+<section class="chapter" id="google-maps--ch14" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">14</div><div class="ch-label">Scale and failure</div><h2>Scaling, failure modes, security and abuse</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What breaks at 10&times;, 100&times; and 1000&times;</li><li>CDN PoP failure, stale traffic, out-of-memory during customization</li><li>Scraping, fake reports and location privacy</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/google-maps/#scaling-and-failure-modes">Read · HLD 8.13 Scaling</a></div>
+
+  <div class="tbl"><table>
+    <tr><th>Load</th><th>What breaks</th><th>What we do</th></tr>
+    <tr><td>10&times;</td><td>Graph shards saturate; the tile origin&rsquo;s render pool becomes the bottleneck for deep zooms</td><td>Add regional graph replicas (read-only after customization, so replication is trivial); pre-render to z16 instead of z14 and grow the render fleet. (The handbook labels this step &ldquo;10B routing queries/day&rdquo;, which is really 100&times; the 100M baseline; the remedies are the same.)</td></tr>
+    <tr><td>100&times; (100B tile fetches/day)</td><td>CDN egress cost dominates; ETA model inference becomes the latency bottleneck</td><td>Negotiate volume discounts and use multi-CDN with cost-based routing; distil the ETA model into a smaller student model at the edge, with the full model as fallback.</td></tr>
+    <tr><td>1000&times;</td><td>Origin round trips themselves</td><td>Push compiled routing graphs to the edge or onto the device so routing never reaches the origin; hot tiles become a pure CDN problem with no origin at all.</td></tr>
+  </table></div>
+  <figure class="figure">
+    <svg viewBox="0 0 700 230" role="img" aria-label="Three failure modes and their fallbacks: CDN PoP failure falls back to next PoP; Flink lag falls back to historical speeds; shard out of memory during customization handled by blue-green shards">
+      <defs><marker id="gm-b1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="20" width="210" height="60" rx="10" class="d-box"/><text x="115" y="45" text-anchor="middle" class="d-tb">CDN PoP fails</text><text x="115" y="65" text-anchor="middle" class="d-ts">tiles are immutable</text>
+      <rect x="245" y="20" width="210" height="60" rx="10" class="d-box"/><text x="350" y="45" text-anchor="middle" class="d-tb">Flink pipeline lags</text><text x="350" y="65" text-anchor="middle" class="d-ts">weights 5&ndash;15 min old</text>
+      <rect x="480" y="20" width="210" height="60" rx="10" class="d-box"/><text x="585" y="45" text-anchor="middle" class="d-tb">Shard OOM</text><text x="585" y="65" text-anchor="middle" class="d-ts">during customization</text>
+      <line x1="115" y1="80" x2="115" y2="128" class="d-line" marker-end="url(#gm-b1)"/>
+      <line x1="350" y1="80" x2="350" y2="128" class="d-line" marker-end="url(#gm-b1)"/>
+      <line x1="585" y1="80" x2="585" y2="128" class="d-line" marker-end="url(#gm-b1)"/>
+      <rect x="10" y="130" width="210" height="70" rx="10" class="d-soft"/><text x="115" y="155" text-anchor="middle" class="d-tb">Next-nearest PoP</text><text x="115" y="175" text-anchor="middle" class="d-ts">50 ms &rarr; 150 ms,</text><text x="115" y="191" text-anchor="middle" class="d-ts">no data loss</text>
+      <rect x="245" y="130" width="210" height="70" rx="10" class="d-soft"/><text x="350" y="155" text-anchor="middle" class="d-tb">Historical speeds</text><text x="350" y="175" text-anchor="middle" class="d-ts">alert on weight age;</text><text x="350" y="191" text-anchor="middle" class="d-ts">same hour + weekday</text>
+      <rect x="480" y="130" width="210" height="70" rx="10" class="d-soft"/><text x="585" y="155" text-anchor="middle" class="d-tb">Blue-green shards</text><text x="585" y="175" text-anchor="middle" class="d-ts">customize the standby,</text><text x="585" y="191" text-anchor="middle" class="d-ts">then switch traffic</text>
+      <text x="350" y="222" text-anchor="middle" class="d-ts">every failure degrades quality (latency, ETA accuracy), never correctness of the map</text>
+    </svg>
+    <figcaption>The handbook&rsquo;s three failure modes and how the system degrades instead of breaking.</figcaption>
+  </figure>
+  <ul>
+    <li><b>CDN PoP failure</b>: traffic fails over to the next-nearest PoP; tile latency rises from about 50 ms to 150 ms for affected users; no data is lost because tiles are immutable.</li>
+    <li><b>Stale traffic weights</b> (Flink lag): routes use weights 5&ndash;15 minutes old instead of 1&ndash;5. Detect with a weight-age metric; in degraded mode fall back to historical patterns for the current time of day.</li>
+    <li><b>Graph shard OOM during customization</b>: blue-green shards, as in <a href="#google-maps--ch10">chapter 10</a>.</li>
+  </ul>
+  <h3>Security and abuse</h3>
+  <ul>
+    <li><b>Tile and API scraping</b>: API keys with quotas, per-key and per-IP <a href="#rate-limiter">rate limits</a> at the gateway and CDN, signed URLs for premium layers.</li>
+    <li><b>Fake reports and fake traffic</b>: community edits go through a moderation queue (automatic + human); probe floods are cross-checked against other devices and require device attestation before they move weights.</li>
+    <li><b>Location privacy</b>: anonymous probes, rotating IDs, random trip slivers, no origin/destination (the Apple design), aggregation before storage, short retention of raw traces.</li>
+    <li><b>Hallucinated places</b> from LLM trip planners: validate every <code>place_id</code> against the places database (<a href="#google-maps--ch18">chapter 18</a>).</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="google-maps--ch15" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">15</div><div class="ch-label">Trade-offs</div><h2>Trade-offs and common mistakes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The handbook&rsquo;s eight-row trade-off table, with our picks</li><li>The single biggest trade-off: freshness vs precomputation</li><li>Six pitfalls</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/google-maps/#trade-offs">Read · HLD 8.13 Trade-offs</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/google-maps/#common-pitfalls">Read · HLD 8.13 Pitfalls</a></div>
+  <div class="tbl"><table>
+    <tr><th>Choice</th><th>Why (pros)</th><th>What we give up</th><th>Use it when / our pick</th></tr>
+    <tr><td>Raster tiles (PNG)</td><td>Simple, any client draws them</td><td>2&ndash;5&times; larger, no client styling</td><td>Legacy clients, fixed styles. <b>No</b></td></tr>
+    <tr><td>Vector tiles (MVT)</td><td>2&ndash;5&times; smaller, client-side styling and rotation</td><td>Needs a WebGL-capable client</td><td>Modern web and mobile. <b>Yes</b></td></tr>
+    <tr><td>Plain Dijkstra</td><td>Correct, simple</td><td>Seconds per query at continent scale</td><td>Small graphs, inside precomputation. <b>No</b></td></tr>
+    <tr><td>A* with heuristic</td><td>2&ndash;10&times; fewer nodes explored</td><td>Still too slow for interactive use</td><td>No precomputation budget. <b>No</b></td></tr>
+    <tr><td>Contraction Hierarchies</td><td>~100 &micro;s queries</td><td>Hours of preprocessing; static weights</td><td>Offline maps, rare reweighting. <b>For offline</b></td></tr>
+    <tr><td>CCH / MLD</td><td>Absorbs live traffic in seconds</td><td>More complex to implement</td><td>Real-time traffic-aware routing. <b>Yes</b></td></tr>
+    <tr><td>Static speed limits</td><td>Zero infrastructure</td><td>Badly wrong in congestion</td><td>Backup fallback only. <b>No</b></td></tr>
+    <tr><td>ML post-processor (GNN)</td><td>~50% error reduction on hard cases</td><td>Model drift, continuous retraining</td><td>Production consumer apps. <b>Yes</b></td></tr>
+  </table></div>
+  <div class="note key"><span class="k">The single biggest trade-off</span><p><b>Freshness versus precomputation cost.</b> Every hierarchical speed-up bakes assumptions into preprocessing. Separating topology from weights (CCH/CRP) resolves it; without that you choose stale-but-fast (CH) or fresh-but-slow (Dijkstra).</p></div>
+  <h3>Common mistakes</h3>
+  <ul>
+    <li><b>Dijkstra at query time on the full graph</b>: seconds per query, CPU saturates early.</li>
+    <li><b>Serving tiles without a CDN</b>: tiles are the most cacheable objects on the internet; without a CDN every pan hits the origin and the render queue grows without bound.</li>
+    <li><b>Baking traffic into plain CH</b>: every update invalidates hours of preprocessing.</li>
+    <li><b>ETA as a deterministic sum of edge weights</b>: add an ML model that predicts the residual.</li>
+    <li><b>No map matching</b>: 10&ndash;50 m GPS error picks the wrong parallel road and causes phantom reroutes; use HMM matching.</li>
+    <li><b>Offline bundles without deltas</b>: 2+ GB downloads that users abandon.</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="google-maps--ch16" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">16</div><div class="ch-label">Solve it on HLD Arena</div><h2>HLD-326: global road-graph tile server and route planner</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The spec, all three sample cases and the three waves</li><li>Our solution: CDN tiles with a regional shield, cell-sharded routing workers with an in-memory traffic overlay</li><li>Sizing for every case and the 188,000 RPS storm, latency, availability, chaos survival, a cost table under $8,200/month, and a paste-ready write-up</li></ul></div>
+  <div class="arena">
+    <span class="k">HLD Arena · HLD-326 · Hard · Geo &amp; Telemetry · 1,500 points</span>
+    <p><b><a href="https://www.hldarena.com/problems/global-maps-route-navigation">Global Road-Graph Tile Server &amp; Turn-by-Turn Route Planner</a></b>. A Google Maps / Apple Maps navigation backend serving vector tiles at global edge scale and computing traffic-aware Contraction Hierarchies / A* routes over partitioned road-network super-cells, with live incident rerouting.</p>
+    <p><b>Consistency model:</b> bounded eventual (&lt; 5 s) live traffic edge-weight overlays on immutable, versioned base road-graph snapshots. <b>SLO:</b> p99 &le; 65 ms, availability &ge; 99.7%. <b>Budget:</b> $8,200/month. <b>Relevant practice for:</b> Google, Uber, Apple. <b>Related problems:</b> HLD-303 ride-hail dispatch (<a href="#ride-hailing">lesson 5.1</a>), HLD-242 fitness GPS segments, HLD-318 traffic ETA engine (<a href="#google-maps--ch17">next chapter</a>).</p>
+  </div>
+  <div class="note key"><span class="k">Label</span><p><b>Our solution &mdash; written for these notes, not HLD Arena&rsquo;s official editorial.</b></p></div>
+
+  <h3>a) The spec in plain words</h3>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>Endpoint</th><th>Plain meaning</th></tr>
+    <tr><td>FR-1</td><td><code>POST /v1/navigation/routes</code></td><td>Compute the top 3 turn-by-turn routes with live-traffic ETAs across a road graph split into partitions.</td></tr>
+    <tr><td>FR-2</td><td><code>GET /v1/maps/tiles/{z}/{x}/{y}.mvt</code></td><td>Serve versioned vector tiles with high CDN and regional cache hit rates.</td></tr>
+    <tr><td>FR-3</td><td><code>POST /v1/navigation/incidents</code></td><td>Take in closures and accidents, update edge weights, and trigger reroutes for commuters currently driving through.</td></tr>
+    <tr><td>FR-4</td><td>(property)</td><td>Keep route computation at p99 &le; 65 ms during rush-hour stadium/weather reroute storms and regional database brownouts.</td></tr>
+  </table></div>
+  <div class="tbl"><table>
+    <tr><th>Scale spec (from the problem page)</th><th>Value</th></tr>
+    <tr><td>Commuter baseline</td><td>62,000 tile + route reads/s; 11,000 probe + incident writes/s</td></tr>
+    <tr><td>Highway-closure reroute storm</td><td>162,000 reads/s; 26,000 telemetry writes/s (188,000 total)</td></tr>
+    <tr><td>Active working set</td><td>46 GB of hierarchical road-graph shortcuts and live segment-speed overlay</td></tr>
+    <tr><td>Spatial partitioning</td><td>S2 / H3 regional road-cell sharding + boundary-node transit tables</td></tr>
+  </table></div>
+  <p><b>S2</b> (Google) and <b>H3</b> (Uber) are ways to cut the globe into numbered cells at many sizes, the same idea as geohashes in <a href="#proximity-service">proximity service</a>. &ldquo;Boundary-node transit tables&rdquo; are exactly the MLD cell tables from <a href="#google-maps--ch10">chapter 10</a>.</p>
+
+  <h3>b) Test cases and waves</h3>
+  <div class="tbl"><table>
+    <tr><th>Case</th><th>Read RPS</th><th>Write RPS</th><th>Key skew</th><th>Chaos fault</th><th>Pass criteria</th></tr>
+    <tr><td>Sample 1 &middot; Smoke &amp; API contract</td><td>2,000</td><td>400</td><td>Uniform (low)</td><td>None</td><td>p99 &le; 130 ms; &ge; 99.7%; valid Client &rarr; Compute &rarr; Storage topology</td></tr>
+    <tr><td>Sample 2 &middot; Baseline steady state</td><td>62,000</td><td>11,000</td><td>Normal production skew</td><td>None</td><td>p99 &le; 65 ms; &ge; 99.7%</td></tr>
+    <tr><td>Sample 3 &middot; Monthly budget gate</td><td>62,000</td><td>11,000</td><td>Baseline provisioned cost</td><td>None (cost audit)</td><td>p99 &le; 65 ms; &ge; 99.7%; cluster + egress cost &le; $8,200/month</td></tr>
+    <tr><td>Hidden 4&ndash;7 (inferred)</td><td colspan="5">From the published waves (20 s each): <b>Wave 1</b> global metro commute (baseline); <b>Wave 2</b> severe-weather metro reroute storm at 188,000 RPS, skewed onto a few cells; <b>Wave 3</b> the traffic overlay store slows down 7&times; (a brownout). Likely one case per wave plus a combined run.</td></tr>
+  </table></div>
+
+  <h3>c) Our solution: components and how they connect</h3>
+  <figure class="figure">
+    <svg viewBox="0 0 700 400" role="img" aria-label="HLD-326 topology: Client and DNS; Edge CDN with regional tile Cache and Object Store for tiles; Load Balancer, API Gateway with route cache, routing workers holding cell shards in memory; Queue/Stream for probes and incidents; traffic processor writes overlay store and edge-weight stream consumed by workers; NoSQL sessions index; Lock/Consensus for graph version">
+      <defs><marker id="gm-c1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="170" width="80" height="50" rx="10" class="d-soft"/><text x="50" y="200" text-anchor="middle" class="d-tb">Client</text>
+      <rect x="10" y="250" width="80" height="40" rx="8" class="d-box"/><text x="50" y="275" text-anchor="middle" class="d-tb">DNS</text>
+      <line x1="50" y1="220" x2="50" y2="248" class="d-line d-dash" marker-end="url(#gm-c1)"/>
+      <rect x="120" y="20" width="110" height="50" rx="10" class="d-box"/><text x="175" y="42" text-anchor="middle" class="d-tb">Edge CDN</text><text x="175" y="60" text-anchor="middle" class="d-ts">95% tile hits</text>
+      <rect x="260" y="20" width="120" height="50" rx="10" class="d-box"/><text x="320" y="42" text-anchor="middle" class="d-tb">Cache</text><text x="320" y="60" text-anchor="middle" class="d-ts">regional tile shield</text>
+      <rect x="410" y="20" width="130" height="50" rx="10" class="d-box"/><text x="475" y="42" text-anchor="middle" class="d-tb">Object Store</text><text x="475" y="60" text-anchor="middle" class="d-ts">tiles + graphs</text>
+      <line x1="80" y1="170" x2="150" y2="72" class="d-line" marker-end="url(#gm-c1)"/><text x="88" y="118" text-anchor="end" class="d-tm">FR-2</text>
+      <line x1="230" y1="45" x2="258" y2="45" class="d-line" marker-end="url(#gm-c1)"/>
+      <line x1="380" y1="45" x2="408" y2="45" class="d-line" marker-end="url(#gm-c1)"/>
+      <rect x="120" y="170" width="100" height="50" rx="10" class="d-box"/><text x="170" y="192" text-anchor="middle" class="d-tb">Load</text><text x="170" y="210" text-anchor="middle" class="d-tb">Balancer</text>
+      <rect x="240" y="164" width="120" height="62" rx="10" class="d-box"/><text x="300" y="186" text-anchor="middle" class="d-tb">API Gateway</text><text x="300" y="204" text-anchor="middle" class="d-ts">auth, cell routing,</text><text x="300" y="218" text-anchor="middle" class="d-ts">route cache check</text>
+      <line x1="90" y1="195" x2="118" y2="195" class="d-line" marker-end="url(#gm-c1)"/>
+      <line x1="220" y1="195" x2="238" y2="195" class="d-line" marker-end="url(#gm-c1)"/>
+      <rect x="390" y="150" width="150" height="90" rx="12" class="d-soft"/><text x="465" y="174" text-anchor="middle" class="d-tb">Service</text><text x="465" y="192" text-anchor="middle" class="d-ts">routing workers</text><text x="465" y="208" text-anchor="middle" class="d-ts">2 cell shards each, RAM</text><text x="465" y="224" text-anchor="middle" class="d-ts">MLD + overlay</text>
+      <line x1="360" y1="195" x2="388" y2="195" class="d-line" marker-end="url(#gm-c1)"/>
+      <line x1="475" y1="72" x2="470" y2="148" class="d-line d-dash" marker-end="url(#gm-c1)"/><text x="480" y="112" class="d-ts">snapshot load</text>
+      <rect x="562" y="20" width="136" height="50" rx="10" class="d-box"/><text x="630" y="42" text-anchor="middle" class="d-tb">Lock / Consensus</text><text x="630" y="60" text-anchor="middle" class="d-ts">live graph version</text>
+      <line x1="590" y1="70" x2="530" y2="148" class="d-line d-dash" marker-end="url(#gm-c1)"/>
+      <rect x="570" y="160" width="120" height="70" rx="10" class="d-box"/><text x="630" y="184" text-anchor="middle" class="d-tb">Cache</text><text x="630" y="202" text-anchor="middle" class="d-ts">route results +</text><text x="630" y="218" text-anchor="middle" class="d-ts">overlay snapshot</text>
+      <path d="M300,164 C300,120 610,120 620,158" class="d-line d-dash" marker-end="url(#gm-c1)"/>
+      <rect x="240" y="290" width="120" height="56" rx="10" class="d-box"/><text x="300" y="312" text-anchor="middle" class="d-tb">Queue / Stream</text><text x="300" y="330" text-anchor="middle" class="d-ts">key = salted s2_cell</text>
+      <line x1="280" y1="226" x2="285" y2="288" class="d-line" marker-end="url(#gm-c1)"/><text x="232" y="262" text-anchor="end" class="d-tm">FR-3 writes</text>
+      <rect x="390" y="290" width="150" height="56" rx="10" class="d-soft"/><text x="465" y="312" text-anchor="middle" class="d-tb">Service</text><text x="465" y="330" text-anchor="middle" class="d-ts">traffic + incident proc.</text>
+      <line x1="360" y1="318" x2="388" y2="318" class="d-line" marker-end="url(#gm-c1)"/>
+      <line x1="465" y1="290" x2="465" y2="242" class="d-hue" marker-end="url(#gm-c1)"/><text x="458" y="270" text-anchor="end" class="d-ts">edge-weight deltas</text>
+      <line x1="540" y1="305" x2="600" y2="232" class="d-line" marker-end="url(#gm-c1)"/>
+      <rect x="570" y="300" width="120" height="56" rx="10" class="d-box"/><text x="630" y="322" text-anchor="middle" class="d-tb">NoSQL / KV</text><text x="630" y="340" text-anchor="middle" class="d-ts">sessions by cell</text>
+      <line x1="540" y1="330" x2="568" y2="330" class="d-line" marker-end="url(#gm-c1)"/>
+      <text x="350" y="388" text-anchor="middle" class="d-ts">route path reads only worker memory; stores are off the hot path</text>
+    </svg>
+    <figcaption>Our HLD-326 topology. Tiles never touch compute; routes never touch a database; traffic and incidents arrive as a stream of edge-weight deltas.</figcaption>
+  </figure>
+  <ul>
+    <li><b>Client &rarr; DNS &rarr; Edge CDN &rarr; Cache (regional tile shield) &rarr; Object Store</b> for FR-2. Tiles are immutable per data version (the CDN cache key includes the version from the style manifest). The regional shield keeps CDN misses off the object store.</li>
+    <li><b>Load Balancer &rarr; API Gateway</b>: auth and per-key rate limits; maps origin/destination to S2 cells and picks the worker group for that region; checks the <b>route-result cache</b> first.</li>
+    <li><b>Service: routing workers</b>: the graph is cut into 5 regional cell shards (46 GB &divide; 5 &asymp; 9.2 GB each). Each worker holds 2 shards in RAM, so every shard lives on 4 workers. Each worker runs MLD over its cells using the boundary-node transit tables for long routes, applies the live overlay in place, returns the best route plus two alternatives taken from the same search (the &ldquo;plateau&rdquo; method, which reuses the forward and backward search trees instead of running three separate searches), and adds an ETA residual from a small model.</li>
+    <li><b>Lock / Consensus</b> (etcd): records which base-graph snapshot version is live. New snapshots load blue-green from the Object Store; the version flips only when every worker has it.</li>
+    <li><b>Queue / Stream</b> (Kafka): probes and incidents, key = S2 cell, <b>salted</b> (<code>cell#0</code>&hellip;<code>#7</code>) for hot metro cells so one stadium&rsquo;s writes spread over 8 partitions (the hint).</li>
+    <li><b>Service: traffic + incident processor</b>: merges per-salt partial aggregates, computes segment speeds, writes incidents and closures, and publishes <b>edge-weight deltas</b> on a compacted Kafka topic that every worker consumes. It also writes a periodic overlay snapshot to the <b>Cache</b> (Redis) for fast worker bootstrap.</li>
+    <li><b>NoSQL / KV</b>: active navigation sessions indexed by the cells their remaining route crosses. An incident in cell C finds the sessions to reroute with one key lookup.</li>
+  </ul>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>FR-3: an incident becomes an overlay change and a set of reroute triggers, with jitter so a closure does not cause a thundering herd. Our own pseudocode.</p>
+    <div class="code"><pre><code>def on_incident(inc):                        # consumed from Kafka, key = cell
+    incidents_kv.put(inc.id, inc)            # NoSQL, async, circuit breaker
+    for edge in inc.edges:
+        factor = INF if inc.type == "closure" else inc.slowdown
+        publish("edge-weights", key=edge.cell, value=(edge.id, factor, inc.version))
+    for cell in inc.cells:
+        for session in sessions_kv.get(f"cell:{cell}"):      # active drivers
+            delay = random.uniform(0, 20)                    # seconds of jitter
+            schedule(delay, reroute, session, min_weights_version=inc.version)</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>edge-weights topic</dt><dd>workers apply each delta to their in-memory overlay and re-customize only the affected cell (milliseconds), keeping the &lt; 5 s bound</dd>
+      <dt>random.uniform(0, 20)</dt><dd>50,000 affected drivers become 2,500 reroutes/s over 20 s instead of 50,000 at once</dd>
+      <dt>min_weights_version</dt><dd>the reroute must run on a worker that has already applied this incident, so nobody is routed back into the closure</dd>
+    </dl>
+  </div>
+
+  <h3>d) Sizing for every case and the storm</h3>
+  <p>Assumptions (all <b>assumed</b>): reads are 75% tiles / 25% routes normally and 65% / 35% in a storm; one top-3 route costs 1.2 ms of CPU; a routing worker (8 vCPU, 32 GB) runs at most 70% CPU = 5.6 busy cores &rarr; 5.6 &divide; 0.0012 &asymp; 4,700 routes/s; the route-result cache (key: origin cell, destination cell, 5-minute departure bucket, weights version) hits 20% normally and 40% in storms, when many drivers flee the same closure; an API Gateway node handles 20,000 req/s; a stream-processor node 10,000 events/s.</p>
+  <div class="tbl"><table>
+    <tr><th>Component</th><th>Sample 1 (2,000 R / 400 W)</th><th>Samples 2&ndash;3, Wave 1 (62,000 R / 11,000 W)</th><th>Wave 2 storm (162,000 R / 26,000 W)</th></tr>
+    <tr><td>Tile requests</td><td>1,500/s</td><td>46,500/s; CDN misses 5% = 2,325/s to the shield</td><td>105,300/s; misses 5,265/s</td></tr>
+    <tr><td>Route requests</td><td>500/s</td><td>15,500/s; 80% miss the route cache = 12,400/s computed</td><td>56,700/s; 60% miss = 34,000/s computed</td></tr>
+    <tr><td>Routing CPU</td><td>0.6 cores</td><td>12,400 &times; 1.2 ms = 14.9 cores</td><td>34,000 &times; 1.2 ms = 40.8 cores</td></tr>
+    <tr><td>Routing workers</td><td>10 (fixed: 5 shards &times; 2 per node, 4 copies of each)</td><td>10 nodes = 56 busy cores: 27% used</td><td>40.8 of 56 cores = 73% overall; the hottest shard (40% of storm routes = 16.3 cores) spread over its 4 hosts; autoscale adds 2 workers from snapshots within minutes</td></tr>
+    <tr><td>API Gateway (routes + writes)</td><td>2</td><td>(15,500 + 11,000) &divide; 20,000 &rarr; 2 + 1 = <b>3</b></td><td>(56,700 + 26,000) &divide; 20,000 = 4.1 &rarr; 5 + 1 = <b>6</b></td></tr>
+    <tr><td>Traffic + incident processor</td><td>2</td><td>11,000 &divide; 10,000 &rarr; 2 + 1 = <b>3</b></td><td>26,000 &divide; 10,000 &rarr; 3 + 1 = <b>4</b></td></tr>
+    <tr><td>Queue / Stream</td><td colspan="3">3 brokers, 64 partitions, RF 3; 26,000 &times; 200 B = 5.2 MB/s at the storm peak.</td></tr>
+    <tr><td>Caches</td><td colspan="3">Tile shield: 2 nodes holding hot metro tiles. Route results + overlay snapshot: 1 Redis shard + replica (the overlay for 46 GB of graph is a small fraction: one float per segment).</td></tr>
+  </table></div>
+
+  <h3>e) p99 latency budget and availability</h3>
+  <div class="tbl"><table>
+    <tr><th>FR-1 route hop</th><th>p99</th><th>FR-2 tile hop</th><th>p99</th></tr>
+    <tr><td>Client &rarr; Load Balancer</td><td>5 ms</td><td>Client &rarr; CDN edge (hit, 95%)</td><td>15 ms</td></tr>
+    <tr><td>Load Balancer</td><td>1 ms</td><td>CDN miss &rarr; regional shield hit (4.5%)</td><td>+20 ms</td></tr>
+    <tr><td>API Gateway (auth, cell lookup, route cache check)</td><td>4 ms</td><td>Shield miss &rarr; Object Store (0.5%)</td><td>+50 ms</td></tr>
+    <tr><td>Dispatch + worker queue</td><td>6 ms</td><td colspan="2" rowspan="5">Only 0.5% of tile requests reach the object store, so the 99th percentile falls among shield hits: about <b>35 ms</b>. Without the shield, 5% of requests would be ~65&ndash;80 ms and the p99 would miss the target, which is why FR-2 asks for regional cache hits too.</td></tr>
+    <tr><td>MLD search + plateau alternatives (worker at 73%)</td><td>5 ms</td></tr>
+    <tr><td>ETA residual model</td><td>3 ms</td></tr>
+    <tr><td>Polyline + steps encoding</td><td>2 ms</td></tr>
+    <tr><td>Response back</td><td>5 ms</td></tr>
+    <tr><td><b>Total</b></td><td><b>31 ms &le; 65 ms</b></td><td><b>p99</b></td><td><b>~35 ms &le; 65 ms</b></td></tr>
+  </table></div>
+  <p><b>Availability</b> of the route path: LB 99.99% &times; Gateway 99.99% &times; worker pool (each shard on 4 nodes in 3 AZs) 99.99% = 0.9999<sup>3</sup> &asymp; <b>99.97%</b> &ge; 99.7%. Tiles ride on the CDN plus the shield and object store: 99.99% or better.</p>
+
+  <h3>f) Surviving Wave 3, the storm, and the FR map</h3>
+  <ol class="steps">
+    <li><b>Wave 3: traffic overlay store 7&times; brownout.</b> The route path never reads the overlay store: workers hold the overlay in RAM and receive deltas from Kafka. So route latency is unchanged. The processor writes to the store behind a circuit breaker with exponential backoff; the writes are just a bootstrap snapshot, so falling behind is harmless. Only a worker starting during the brownout would load slowly; it can instead rebuild from the compacted Kafka topic.</li>
+    <li><b>Regional database brownout</b> (FR-4): same answer. Incident records and session indexes are written asynchronously from the stream; a slow NoSQL store delays reroute <em>triggers</em> by seconds but never slows route computation.</li>
+    <li><b>Wave 2 reroute storm.</b> Route cache hits rise (shared corridors), reroutes are jittered over 20 s, in-flight identical requests are coalesced, hot cells are salted in Kafka, and each shard is served by 4 workers. If CPU still passes 85%, the workers enter a brownout mode: alternatives come only from the route cache, which cuts per-request CPU further.</li>
+    <li><b>Worker crash.</b> The load balancer and gateway drop it; its shards still have 3 other hosts; a replacement loads the snapshot from the Object Store and the overlay from the Cache or Kafka.</li>
+    <li><b>CDN PoP failure.</b> Next-nearest PoP; tiles are immutable, nothing is lost.</li>
+  </ol>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>How it is satisfied</th></tr>
+    <tr><td>FR-1</td><td>Gateway maps points to S2 cells &rarr; routing worker holding those cell shards runs MLD with boundary-node transit tables and live overlay &rarr; best + 2 plateau alternatives &rarr; ETA residual model. p99 ~31 ms.</td></tr>
+    <tr><td>FR-2</td><td>Versioned immutable tiles: Edge CDN (95%) &rarr; regional tile Cache shield &rarr; Object Store. p99 ~35 ms.</td></tr>
+    <tr><td>FR-3</td><td>Incidents &rarr; Kafka (salted cell key) &rarr; processor &rarr; edge-weight deltas to all workers (&lt; 5 s) + session lookup by cell &rarr; jittered reroutes pinned to the new weights version.</td></tr>
+    <tr><td>FR-4</td><td>No store on the route path; route cache, coalescing, jitter, 4 hosts per shard, brownout mode, circuit breakers on all store writes.</td></tr>
+  </table></div>
+
+  <h3>g) Cost: fitting under $8,200 per month</h3>
+  <div class="note key"><span class="k">How HLD Arena grades this</span><p>The judge is deterministic (no LLM). <b>60%</b> of the marks come from the write-up: A1 FR coverage (22.5%), A2 plain-English explanation (10.5%), A3 data model, keys and partitioning (10.5%), A4 consistency and failure handling (9%), A5 one-to-one diagram and write-up with sizing for every box (7.5%). <b>40%</b> comes from simulating the drawn diagram over 3 sample and 4 hidden waves: B1 p50/p99 latency (11%), B2 throughput and burst goodput (11%), B3 resilience and availability (9%), B4 monthly cost efficiency (6%), B5 topology clarity (3%). A total above the budget cap returns <code>MLE_OVER_BUDGET</code>, and each opt-in hint you reveal costs 5% of the marks. Source: the <a href="https://www.hldarena.com/rules">HLD Arena rules page</a>.</p></div>
+  <p>Below, the design is priced with the formula published on the <a href="https://www.hldarena.com/rules">HLD Arena rules page</a>, not with cloud list prices: total = the cost of every drawn box + network egress. Each box has a Small / Medium / Large unit price and a scaling rule: compute, gateways, load balancers, object stores and locks cost unit &times; instances; a queue costs unit &times; max(instances, &lceil;partitions &divide; 8&rceil;) &times; (1 + min(2, replicas)); a cache costs (unit &times; nodes + $3 per GB above 8 GB a node) &times; (1 + replicas); a database costs unit &times; shards &times; (1 + replicas) &times; instances. Multi-AZ adds &times;1.05 to a redundant box and &times;1.30 to a standalone one. Egress is $55 per 10,000 average RPS ($32 behind an Edge CDN). Only the inputs are ours, and they are <b>assumptions</b>:</p>
+  <ul>
+    <li><b>Tier mapping:</b> Small &asymp; 2 vCPU / 8 GB, Medium &asymp; 4 vCPU / 16 GB, Large &asymp; 8 vCPU or 32 GB, by whichever the box needs more of. Caches stay Small and pay the $3/GB surcharge for memory instead. Kafka with RF 3 counts as 2 replicas.</li>
+    <li><b>Multi-AZ</b> is applied box by box (our reading of the rule); DNS (flat per node) and the Edge CDN (global edge, 1.0&times;) get no multiplier.</li>
+    <li><b>Auto-scaling:</b> a tier that grows between baseline and peak is drawn at its baseline count and marked auto-scaling, which the rules price at +25% (&ldquo;burst pool&rdquo;). The rules do not say how fast the simulator adds capacity; drawing the peak fleet statically instead would cost <b>$6,469</b>, still under the cap.</li>
+    <li><b>Egress</b> uses the Sample 3 load (read + write RPS) as the monthly average.</li>
+  </ul>
+  <div class="tbl"><table>
+    <tr><th>Box</th><th>Tier &times; count (assumed)</th><th>HLD Arena formula, worked</th><th>$/month</th></tr>
+    <tr><td>DNS</td><td>Small &times; 1</td><td>1 &times; $25</td><td>$25</td></tr>
+    <tr><td>Edge CDN</td><td>Medium &times; 1</td><td>1 &times; $160</td><td>$160</td></tr>
+    <tr><td>Cache (tile shield)</td><td>Small &times; 2, no replicas</td><td>($65 &times; 2) &times; (1 + 0) &times; 1.05 Multi-AZ</td><td>$137</td></tr>
+    <tr><td>Object Store</td><td>Small &times; 1</td><td>1 &times; $35 &times; 1.30 Multi-AZ</td><td>$46</td></tr>
+    <tr><td>Load Balancer</td><td>Medium &times; 1 (managed, standalone)</td><td>1 &times; $80 &times; 1.30 Multi-AZ</td><td>$104</td></tr>
+    <tr><td>API Gateway</td><td>Medium (4 vCPU) &times; 3 drawn, auto-scales to 6</td><td>3 &times; $115 &times; 1.25 auto-scaling &times; 1.05 Multi-AZ</td><td>$453</td></tr>
+    <tr><td>Service: routing workers</td><td>Large (8 vCPU, 32 GB) &times; 10 drawn, +2 in storms</td><td>10 &times; $195 &times; 1.25 auto-scaling &times; 1.05 Multi-AZ</td><td>$2,559</td></tr>
+    <tr><td>Lock / Consensus</td><td>Small &times; 3 (etcd)</td><td>3 &times; $55 &times; 1.05 Multi-AZ</td><td>$173</td></tr>
+    <tr><td>Cache (route results + overlay)</td><td>Small &times; 1 + 1 replica</td><td>($65 &times; 1) &times; (1 + 1) &times; 1.05 Multi-AZ</td><td>$137</td></tr>
+    <tr><td>Queue / Stream</td><td>Small &times; 3 brokers, 64 partitions, RF 3</td><td>$60 &times; max(3, &lceil;64/8&rceil;) &times; (1 + 2) = $60 &times; 8 &times; 3 &times; 1.05 Multi-AZ</td><td>$1,512</td></tr>
+    <tr><td>Service: traffic + incident processor</td><td>Medium &times; 3 drawn, auto-scales to 4</td><td>3 &times; $95 &times; 1.25 auto-scaling &times; 1.05 Multi-AZ</td><td>$374</td></tr>
+    <tr><td>NoSQL / KV</td><td>Small: 1 shard, RF 3</td><td>$95 &times; 1 shard &times; (1 + 2) &times; 1 &times; 1.05 Multi-AZ</td><td>$299</td></tr>
+    <tr><td>Network egress</td><td>average goodput 73,000 RPS (assumed = Sample 3)</td><td>46,500 RPS via CDN &divide; 10,000 &times; $32 + 26,500 RPS &divide; 10,000 &times; $55</td><td>$295</td></tr>
+    <tr><td><b>Total</b></td><td colspan="2">cap $8,200: under by $1,926 (77% of the cap)</td><td><b>$6,274</b></td></tr>
+  </table></div>
+  <p><b>Result.</b> The old table (list prices plus per-GB CDN and egress charges) came to $7,925, only $275 under the cap. By HLD Arena&rsquo;s formula the drawn design costs <b>$6,274</b>, 77% of the $8,200 cap, so <b>no design change is needed</b>. The formula has no per-GB delivery charge: the Edge CDN is a flat $160 box, object storage is billed per instance rather than per terabyte, and egress is $295 for 73,000 average RPS, of which the 46,500 tile requests get the CDN rate. The two big lines are the routing workers ($2,559: 10 Large nodes marked auto-scaling, which covers the 2 extra storm workers) and Kafka ($1,512: 64 partitions bill as &lceil;64 &divide; 8&rceil; = 8 broker units, tripled by RF 3). Lever if tighter: 24 partitions instead of 64 save $945, since the storm peak is only 5.2 MB/s and 8 salts still spread a hot cell over 8 of the 24. The real-cloud levers from before (smaller tiles, longer CDN TTLs, two summarized alternatives, committed-use pricing for workers) still matter on a real bill, but they do not move the Arena total.</p>
+
+  <h3>h) Ready-to-paste write-up</h3>
+  <pre><code>### Architecture
+Tiles (FR-2): Client -&gt; DNS -&gt; Edge CDN (versioned immutable .mvt, 95% hits)
+-&gt; Cache (regional tile shield) -&gt; Object Store (tile pyramid + graph
+snapshots). Routes (FR-1): Client -&gt; Load Balancer -&gt; API Gateway (auth,
+rate limit, S2 cell lookup, route-result cache in Redis keyed by origin cell
++ destination cell + 5-min bucket + weights version) -&gt; Service: routing
+workers (10 nodes; graph cut into 5 S2 cell shards of ~9.2 GB; 2 shards per
+node, 4 hosts per shard; MLD with boundary-node transit tables; live overlay
+in RAM; best route + 2 plateau alternatives; small ETA residual model).
+Lock / Consensus (etcd) holds the live base-graph version; blue-green
+snapshot loads. Writes (FR-3): probes and incidents -&gt; Queue / Stream (Kafka,
+key = salted s2_cell_id) -&gt; Service: traffic + incident processor (merges
+salted partials, segment speeds, closures) -&gt; compacted edge-weight delta
+topic consumed by every worker (&lt; 5 s bound) + overlay snapshot in Cache
++ incidents and session-by-cell index in NoSQL / KV.
+
+### FR-1 POST /v1/navigation/routes
+Cell lookup -&gt; route cache -&gt; worker MLD + overlay -&gt; top-3 + ETA. p99 ~31 ms.
+
+### FR-2 GET /v1/maps/tiles/{z}/{x}/{y}.mvt
+CDN 95% -&gt; regional shield 4.5% -&gt; Object Store 0.5%. p99 ~35 ms.
+
+### FR-3 POST /v1/navigation/incidents
+Kafka -&gt; processor -&gt; edge-weight deltas (cell-local re-customization in ms)
+-&gt; sessions_kv lookup by cell -&gt; reroutes jittered over 20 s and pinned to
+the new weights version.
+
+### FR-4 storms and brownouts (Waves 2 and 3)
+No store on the route path. Overlay-store 7x brownout: writes behind a
+circuit breaker with backoff; workers keep serving from RAM + Kafka deltas.
+Storm: route-cache hits rise to ~40%, request coalescing, jitter, salted
+cells, 4 hosts per shard, brownout mode serves cached alternatives.
+
+### Sizing, SLO and cost
+Baseline 62K R / 11K W: 12,400 computed routes/s = 14.9 cores on 10 workers
+(27%). Storm 162K R / 26K W: 34,000 routes/s = 40.8 cores (73%), +2
+autoscaled workers. Drawn: 3 gateway + 3 processor (Medium, auto-scaling), 10
+Large workers (auto-scaling), Kafka 3 brokers / 64 partitions, tile shield 2,
+route cache 1+1, NoSQL 3, etcd 3. Availability ~99.97% (target 99.7%). Cost
+by the HLD Arena formula ~$6,274/month (cap $8,200), Edge CDN and egress
+included.</code></pre>
+</section>
+
+
+<section class="chapter" id="google-maps--ch17" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">17</div><div class="ch-label">Solve it on HLD Arena</div><h2>HLD-318: live road-segment telemetry and partitioned ETA engine</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The spec, all three sample cases and the three waves</li><li>Our solution: salted tile partitions, a two-stage aggregator, ETA engines with weights in RAM</li><li>Sizing for every case and the 169,000 RPS rush hour, latency, availability, chaos survival, a cost table under $8,500/month, and a paste-ready write-up</li></ul></div>
+  <div class="arena">
+    <span class="k">HLD Arena · HLD-318 · Hard · Geo &amp; Telemetry · 1,500 points</span>
+    <p><b><a href="https://www.hldarena.com/problems/uber-eta-routing-telemetry">Live Road-Segment Traffic Telemetry &amp; Partitioned ETA Engine</a></b>. Uber&rsquo;s or Google Maps&rsquo; real-time ETA engine: ingest continuous driver speed probes onto partitioned road-graph tiles and serve low-latency route ETAs.</p>
+    <p><b>Consistency model:</b> bounded eventual road-weight updates (&lt; 5 s traffic lag) cached in regional tile memory. <b>SLO:</b> p99 &le; 45 ms, availability &ge; 99.5%. <b>Budget:</b> $8,500/month. <b>Relevant practice for:</b> Uber. <b>Related problems:</b> HLD-303 ride-hail dispatch (<a href="#ride-hailing">lesson 5.1</a>), HLD-242 fitness GPS segments, HLD-206 metrics store (<a href="#metrics-monitoring">metrics and monitoring</a>).</p>
+  </div>
+  <div class="note key"><span class="k">Label</span><p><b>Our solution &mdash; written for these notes, not HLD Arena&rsquo;s official editorial.</b></p></div>
+
+  <h3>a) The spec in plain words</h3>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>Endpoint</th><th>Plain meaning</th></tr>
+    <tr><td>FR-1</td><td><code>POST /traffic/probes</code></td><td>Collect live GPS speed reports and turn them into per-segment weights, grouped by map tile (<code>tile_id</code>).</td></tr>
+    <tr><td>FR-2</td><td><code>GET /eta/compute?tile={tile_id}</code></td><td>Compute ETAs from the tile&rsquo;s contraction-hierarchy / edge weights, p99 under 45 ms.</td></tr>
+    <tr><td>FR-3</td><td><code>DELETE /traffic/probes/{tile_id}</code></td><td>Apply retention expiry (per tenant), rule updates or stream cleanup for a tile, while keeping the recent rollup caches fresh.</td></tr>
+    <tr><td>FR-4</td><td>(property)</td><td>Survive rush-hour traffic storms and a crash of the primary road-state shard.</td></tr>
+  </table></div>
+  <div class="tbl"><table>
+    <tr><th>Scale spec (from the problem page)</th><th>Value</th></tr>
+    <tr><td>Midday traffic</td><td>50,000 ETA reads/s; 15,000 probe writes/s</td></tr>
+    <tr><td>Evening rush-hour peak</td><td>135,000 reads/s; 34,000 probe writes/s (169,000 total)</td></tr>
+    <tr><td>Active working set</td><td>32 GB of metropolitan road-graph edge-speed tables</td></tr>
+    <tr><td>Traffic distribution</td><td>Dense spatial skew on downtown and airport-corridor <code>tile_id</code> shards</td></tr>
+  </table></div>
+
+  <h3>b) Test cases and waves</h3>
+  <div class="tbl"><table>
+    <tr><th>Case</th><th>Read RPS</th><th>Write RPS</th><th>Key skew</th><th>Chaos fault</th><th>Pass criteria</th></tr>
+    <tr><td>Sample 1 &middot; Smoke &amp; API contract</td><td>2,000</td><td>400</td><td>Uniform (low)</td><td>None</td><td>p99 &le; 90 ms; &ge; 99.5%; valid Client &rarr; Compute &rarr; Storage topology</td></tr>
+    <tr><td>Sample 2 &middot; Baseline steady state</td><td>50,000</td><td>15,000</td><td>Normal production skew</td><td>None</td><td>p99 &le; 45 ms; &ge; 99.5%</td></tr>
+    <tr><td>Sample 3 &middot; Monthly budget gate</td><td>50,000</td><td>15,000</td><td>Baseline provisioned cost</td><td>None (cost audit)</td><td>p99 &le; 45 ms; &ge; 99.5%; cluster + egress cost &le; $8,500/month</td></tr>
+    <tr><td>Hidden 4&ndash;7 (inferred)</td><td colspan="5">From the waves (20 s each): <b>Wave 1</b> steady metro navigation; <b>Wave 2</b> 5:30 pm commute plus an incident reroute at 169,000 RPS, skewed onto downtown and airport tiles; <b>Wave 3</b> the traffic tile store&rsquo;s primary crashes. Likely one case per wave plus a combined run.</td></tr>
+  </table></div>
+
+  <h3>c) Our solution: components and how they connect</h3>
+  <figure class="figure">
+    <svg viewBox="0 0 700 380" role="img" aria-label="HLD-318 topology: driver apps to Load Balancer and API Gateway; probe ingest service to Kafka with salted tile keys; two-stage aggregator; tile weights to compacted stream consumed by ETA engines, Cache for rollups, NoSQL for rollup history, Object Store archive; SQL for retention rules; riders query ETA engines through the gateway">
+      <defs><marker id="gm-c2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="150" width="80" height="56" rx="10" class="d-soft"/><text x="50" y="174" text-anchor="middle" class="d-tb">Client</text><text x="50" y="192" text-anchor="middle" class="d-ts">apps</text>
+      <rect x="10" y="236" width="80" height="40" rx="8" class="d-box"/><text x="50" y="261" text-anchor="middle" class="d-tb">DNS</text>
+      <line x1="50" y1="206" x2="50" y2="234" class="d-line d-dash" marker-end="url(#gm-c2)"/>
+      <rect x="110" y="150" width="100" height="56" rx="10" class="d-box"/><text x="160" y="174" text-anchor="middle" class="d-tb">Load</text><text x="160" y="192" text-anchor="middle" class="d-tb">Balancer</text>
+      <rect x="230" y="150" width="100" height="56" rx="10" class="d-box"/><text x="280" y="174" text-anchor="middle" class="d-tb">API</text><text x="280" y="192" text-anchor="middle" class="d-tb">Gateway</text>
+      <line x1="90" y1="178" x2="108" y2="178" class="d-line" marker-end="url(#gm-c2)"/>
+      <line x1="210" y1="178" x2="228" y2="178" class="d-line" marker-end="url(#gm-c2)"/>
+      <rect x="230" y="30" width="110" height="56" rx="10" class="d-box"/><text x="285" y="52" text-anchor="middle" class="d-tb">Service</text><text x="285" y="70" text-anchor="middle" class="d-ts">probe ingest</text>
+      <line x1="280" y1="150" x2="283" y2="88" class="d-line" marker-end="url(#gm-c2)"/><text x="276" y="124" text-anchor="end" class="d-tm">FR-1</text>
+      <rect x="370" y="30" width="125" height="56" rx="10" class="d-box"/><text x="432" y="52" text-anchor="middle" class="d-tb">Queue / Stream</text><text x="432" y="70" text-anchor="middle" class="d-ts">key = tile_id#salt</text>
+      <line x1="340" y1="58" x2="368" y2="58" class="d-line" marker-end="url(#gm-c2)"/>
+      <rect x="525" y="24" width="165" height="68" rx="12" class="d-soft"/><text x="607" y="46" text-anchor="middle" class="d-tb">Service: aggregator</text><text x="607" y="64" text-anchor="middle" class="d-ts">stage 1 partials per salt</text><text x="607" y="80" text-anchor="middle" class="d-ts">stage 2 merge per tile</text>
+      <line x1="495" y1="58" x2="523" y2="58" class="d-line" marker-end="url(#gm-c2)"/>
+      <rect x="525" y="122" width="165" height="50" rx="10" class="d-box"/><text x="607" y="144" text-anchor="middle" class="d-tb">Queue / Stream</text><text x="607" y="162" text-anchor="middle" class="d-ts">compacted tile-weights</text>
+      <line x1="607" y1="92" x2="607" y2="120" class="d-hue" marker-end="url(#gm-c2)"/>
+      <rect x="370" y="140" width="125" height="76" rx="12" class="d-soft"/><text x="432" y="164" text-anchor="middle" class="d-tb">Service</text><text x="432" y="182" text-anchor="middle" class="d-ts">ETA engines, graph</text><text x="432" y="198" text-anchor="middle" class="d-ts">+ weights in RAM</text>
+      <line x1="330" y1="178" x2="368" y2="178" class="d-line" marker-end="url(#gm-c2)"/><text x="349" y="196" text-anchor="middle" class="d-tm">FR-2</text>
+      <line x1="523" y1="150" x2="497" y2="164" class="d-hue" marker-end="url(#gm-c2)"/>
+      <rect x="525" y="200" width="165" height="50" rx="10" class="d-box"/><text x="607" y="222" text-anchor="middle" class="d-tb">Cache</text><text x="607" y="240" text-anchor="middle" class="d-ts">tile rollups (road state)</text>
+      <path d="M690,60 C700,90 700,190 692,222" class="d-line" marker-end="url(#gm-c2)"/>
+      <rect x="525" y="270" width="165" height="46" rx="10" class="d-box"/><text x="607" y="290" text-anchor="middle" class="d-tb">NoSQL / KV</text><text x="607" y="306" text-anchor="middle" class="d-ts">rollups by tile+minute, TTL</text>
+      <path d="M378,86 C350,130 350,235 398,268" class="d-line d-dash" marker-end="url(#gm-c2)"/>
+      <rect x="370" y="270" width="125" height="46" rx="10" class="d-box"/><text x="432" y="290" text-anchor="middle" class="d-tb">Object Store</text><text x="432" y="306" text-anchor="middle" class="d-ts">raw probe archive</text>
+      <rect x="230" y="270" width="110" height="46" rx="10" class="d-box"/><text x="285" y="290" text-anchor="middle" class="d-tb">SQL DB</text><text x="285" y="306" text-anchor="middle" class="d-ts">retention rules</text>
+      <line x1="607" y1="250" x2="607" y2="268" class="d-line d-dash" marker-end="url(#gm-c2)"/>
+      <line x1="300" y1="206" x2="290" y2="268" class="d-line d-dash" marker-end="url(#gm-c2)"/><text x="230" y="244" class="d-tm">FR-3</text>
+      <text x="350" y="350" text-anchor="middle" class="d-ts">ETA reads touch only engine memory; the road-state Cache is for bootstrap and FR-3 rollups</text>
+    </svg>
+    <figcaption>Our HLD-318 topology. Weights flow to ETA engines over a compacted stream, so a crash of the road-state cache does not touch the read path.</figcaption>
+  </figure>
+  <ul>
+    <li><b>Client &rarr; DNS &rarr; Load Balancer &rarr; API Gateway</b>: driver apps send batched probes; rider apps ask for ETAs.</li>
+    <li><b>Service: probe ingest</b>: validates, map-matches each probe to a segment with a light HMM step (<a href="#google-maps--ch11">chapter 11</a>), and appends to Kafka keyed by <code>tile_id</code>. For the hottest tiles (downtown, airport corridor) the key is <b>salted</b>: <code>tile_id#(hash(device) % 8)</code>, spreading one tile over 8 partitions (the hint).</li>
+    <li><b>Service: aggregator</b>, two stages. Stage 1 owns partitions and keeps merge-friendly partials per segment over a 2-minute sliding window: count, sum of speeds, and a small quantile sketch. Stage 2, one owner per tile, merges the 8 salts every second, blends with historical speeds (the alpha rule from chapter 11), and emits changed weights.</li>
+    <li><b>Queue / Stream: compacted <code>tile-weights</code> topic</b>, key = tile_id: the latest weights per tile. Every <b>ETA engine</b> consumes it, so a new engine can rebuild from the topic alone.</li>
+    <li><b>Service: ETA engines</b>: the metro graph is cut into 4 regional shards of ~8 GB (32 GB &divide; 4); each engine holds 2 shards in RAM (each shard on 4 engines). FR-2 runs an MLD/CH query with the tile weights and returns the ETA; results are cached for 5 s per (origin tile, destination tile, weights version).</li>
+    <li><b>Cache</b> (Redis, 3 shards + replicas, ~11 GB each): the &ldquo;road-state&rdquo; tile rollups used by FR-3 reads and for warm starts. <b>NoSQL / KV</b>: rollups by (tile, minute) with tenant TTLs. <b>Object Store</b>: raw probe archive with lifecycle rules (training data for historical speeds). <b>SQL DB</b>: per-tenant retention and rule configuration.</li>
+  </ul>
+  <div class="term">
+    <p class="does"><span class="tag">What it does</span>Stage 2 merge for one tile: combine partials from the 8 salts, blend with history, emit only changed segments. Our own pseudocode.</p>
+    <div class="code"><pre><code>def merge_tile(tile, partials_by_salt, historical):
+    changed = {}
+    for seg in tile.segments:
+        n = sum(p[seg].count for p in partials_by_salt)
+        if n == 0:
+            speed = historical[seg]
+        else:
+            live = sum(p[seg].speed_sum for p in partials_by_salt) / n
+            alpha = min(1.0, n / 10)
+            speed = alpha * live + (1 - alpha) * historical[seg]
+        if abs(speed - tile.current[seg]) / tile.current[seg] &gt; 0.05:   # &gt; 5% change
+            changed[seg] = speed
+    if changed:
+        tile.version += 1
+        publish("tile-weights", key=tile.id, value=(tile.version, changed))</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>count + speed_sum</dt><dd>partials that add up exactly across salts (a median would not; the quantile sketch covers outlier filtering)</dd>
+      <dt>&gt; 5% change</dt><dd>suppresses tiny updates, which cuts stream and engine work a lot at rush hour</dd>
+      <dt>tile.version</dt><dd>engines apply a delta only if it is newer than what they hold</dd>
+    </dl>
+    <p class="result"><b>So:</b> a probe becomes a weight in about 1&ndash;2 s (window slide + merge tick + publish), well inside the 5 s bound.</p>
+  </div>
+  <p><b>FR-3.</b> A <code>DELETE /traffic/probes/{tile_id}</code> writes a control event into all of the tile&rsquo;s salted partitions (so it is ordered with the probes), and updates the rule in the SQL DB. Stage 1 drops matching samples from its windows; stage 2 recomputes the tile and publishes a new version at once, so caches stay fresh. Raw rows go by NoSQL TTL or a range delete on (tile, time &lt; cutoff); the archive by Object Store lifecycle rules.</p>
+
+  <h3>d) Sizing for every case and the rush hour</h3>
+  <p>Assumptions (all <b>assumed</b>): API Gateway node 20,000 req/s; ingest and aggregator nodes 10,000 probes/s each; one ETA query costs 1 ms of CPU; an ETA engine (8 vCPU, 32 GB) runs at most 70% = 5.6 busy cores &rarr; 5,600 queries/s; the 5-second ETA result cache hits 50% (riders share downtown and airport corridors).</p>
+  <div class="tbl"><table>
+    <tr><th>Component</th><th>Sample 1 (2,000 R / 400 W)</th><th>Samples 2&ndash;3, Wave 1 (50,000 R / 15,000 W)</th><th>Wave 2 rush (135,000 R / 34,000 W)</th></tr>
+    <tr><td>API Gateway</td><td>2</td><td>65,000 &divide; 20,000 = 3.3 &rarr; 4 + 1 = <b>5</b></td><td>169,000 &divide; 20,000 = 8.5 &rarr; 9 + 1 = <b>10</b></td></tr>
+    <tr><td>Probe ingest</td><td>2</td><td>15,000 &divide; 10,000 &rarr; 2 + 1 = <b>3</b></td><td>34,000 &divide; 10,000 &rarr; 4 + 1 = <b>5</b></td></tr>
+    <tr><td>Queue / Stream</td><td colspan="3">3 brokers, 64 partitions, RF 3; 34,000 &times; 150 B &asymp; 5 MB/s at peak. A downtown tile at 30% of all probes = 10,200/s, split over 8 salts = 1,275/s per partition.</td></tr>
+    <tr><td>Aggregator</td><td>2</td><td>2 + 1 = <b>3</b></td><td>4 + 1 = <b>5</b></td></tr>
+    <tr><td>ETA queries computed (50% cache miss)</td><td>1,000/s</td><td>25,000/s</td><td>67,500/s</td></tr>
+    <tr><td>ETA engines</td><td>8 (4 shards &times; 4 copies &divide; 2 per node)</td><td>25,000 &divide; 5,600 = 4.5 &rarr; 8 nodes for shard coverage (56% used)</td><td>67,500 &divide; 5,600 = 12.1 &rarr; 13 + 1 = <b>14</b> (pre-scaled for the predictable evening rush)</td></tr>
+    <tr><td>Cache</td><td colspan="3">32 GB working set &divide; 3 shards &asymp; 11 GB each on 13 GB nodes, plus replicas: 6 nodes. Writes are only changed segments, a few thousand per second.</td></tr>
+    <tr><td>NoSQL / KV</td><td colspan="3">One rollup row per active tile per minute; e.g. 50,000 tiles &divide; 60 s &asymp; 830 writes/s. 3 nodes, RF 3.</td></tr>
+  </table></div>
+
+  <h3>e) p99 latency budget and availability</h3>
+  <div class="tbl"><table>
+    <tr><th>FR-2 ETA hop</th><th>p99</th><th>FR-1 probe-to-weight hop</th><th>p99</th></tr>
+    <tr><td>Client &rarr; Load Balancer</td><td>5 ms</td><td>Gateway + ingest + map match</td><td>5 ms</td></tr>
+    <tr><td>Load Balancer</td><td>1 ms</td><td>Kafka produce, acks=all</td><td>5 ms</td></tr>
+    <tr><td>API Gateway</td><td>3 ms</td><td>Stage 1 window slide</td><td>&le; 1 s</td></tr>
+    <tr><td>ETA result cache check</td><td>1 ms</td><td>Stage 2 merge tick</td><td>&le; 1 s</td></tr>
+    <tr><td>ETA query on in-RAM weights (engine at 56&ndash;80%)</td><td>4 ms</td><td>Publish + engine apply</td><td>15 ms</td></tr>
+    <tr><td>Serialize + response back</td><td>6 ms</td><td></td><td></td></tr>
+    <tr><td><b>Total</b></td><td><b>20 ms &le; 45 ms</b></td><td><b>Total</b></td><td><b>~2 s &lt; 5 s bound</b></td></tr>
+  </table></div>
+  <p><b>Availability</b> of the ETA path: LB 99.99% &times; Gateway 99.99% &times; engine pool (each shard on 4 nodes, 3 AZs) 99.99% = 0.9999<sup>3</sup> &asymp; <b>99.97%</b> &ge; 99.5%.</p>
+
+  <h3>f) Surviving Wave 3, the rush, and the FR map</h3>
+  <ol class="steps">
+    <li><b>Wave 3: traffic tile store primary crash.</b> ETA engines never read the Redis road-state store on the request path (weights arrive on the compacted Kafka topic), so ETA reads are unaffected. Redis promotes the replica (failure timeout tuned to ~2&ndash;3 s, assumed). Stage 2 writes to Redis go through a circuit breaker with backoff; after promotion it rewrites the full state of its tiles from memory, repairing any writes lost to asynchronous replication. FR-3 reads of rollups fall back to NoSQL for those seconds.</li>
+    <li><b>Wave 2 rush with an incident.</b> Salting spreads hot tiles over 8 partitions; the 5% change filter keeps weight churn low; ETA results are cached 5 s; engines are pre-scaled at 16:30 because the evening rush is as predictable as the clock.</li>
+    <li><b>Aggregator crash.</b> Consumer-group rebalance (~3 s); the new owner replays from the last committed offset; versioned weight deltas make duplicates harmless.</li>
+    <li><b>ETA engine crash.</b> Dropped by the load balancer; its shards have 3 more copies; a replacement rebuilds weights from the compacted topic.</li>
+  </ol>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>How it is satisfied</th></tr>
+    <tr><td>FR-1</td><td>Ingest + map match &rarr; Kafka (salted tile_id) &rarr; two-stage aggregator &rarr; versioned per-tile weight deltas on a compacted topic &rarr; ETA engines in ~2 s.</td></tr>
+    <tr><td>FR-2</td><td>Gateway &rarr; ETA engine holding the tile&rsquo;s shard in RAM &rarr; MLD/CH query (5 s result cache). p99 ~20 ms.</td></tr>
+    <tr><td>FR-3</td><td>Control event in the tile&rsquo;s partitions + SQL rule update &rarr; windows trimmed, tile recomputed and republished at once; NoSQL TTL/range delete; Object Store lifecycle.</td></tr>
+    <tr><td>FR-4</td><td>Salting, change filtering, result caching and pre-scaling for the rush; read path independent of the road-state store; replica promotion + full rewrite; consumer-group failover with replay.</td></tr>
+  </table></div>
+
+  <h3>g) Cost: fitting under $8,500 per month</h3>
+  <div class="note key"><span class="k">How HLD Arena grades this</span><p>The judge is deterministic (no LLM). <b>60%</b> of the marks come from the write-up: A1 FR coverage (22.5%), A2 plain-English explanation (10.5%), A3 data model, keys and partitioning (10.5%), A4 consistency and failure handling (9%), A5 one-to-one diagram and write-up with sizing for every box (7.5%). <b>40%</b> comes from simulating the drawn diagram over 3 sample and 4 hidden waves: B1 p50/p99 latency (11%), B2 throughput and burst goodput (11%), B3 resilience and availability (9%), B4 monthly cost efficiency (6%), B5 topology clarity (3%). A total above the budget cap returns <code>MLE_OVER_BUDGET</code>, and each opt-in hint you reveal costs 5% of the marks. Source: the <a href="https://www.hldarena.com/rules">HLD Arena rules page</a>.</p></div>
+  <p>Below, the design is priced with the formula published on the <a href="https://www.hldarena.com/rules">HLD Arena rules page</a>, not with cloud list prices: total = the cost of every drawn box + network egress. Each box has a Small / Medium / Large unit price and a scaling rule: compute, gateways, load balancers, object stores and locks cost unit &times; instances; a queue costs unit &times; max(instances, &lceil;partitions &divide; 8&rceil;) &times; (1 + min(2, replicas)); a cache costs (unit &times; nodes + $3 per GB above 8 GB a node) &times; (1 + replicas); a database costs unit &times; shards &times; (1 + replicas) &times; instances. Multi-AZ adds &times;1.05 to a redundant box and &times;1.30 to a standalone one. Egress is $55 per 10,000 average RPS ($32 behind an Edge CDN). Only the inputs are ours, and they are <b>assumptions</b>:</p>
+  <ul>
+    <li><b>Tier mapping:</b> Small &asymp; 2 vCPU / 8 GB, Medium &asymp; 4 vCPU / 16 GB, Large &asymp; 8 vCPU or 32 GB, by whichever the box needs more of. Caches stay Small and pay the $3/GB surcharge for memory instead. Kafka with RF 3 counts as 2 replicas.</li>
+    <li><b>Multi-AZ</b> is applied box by box (our reading of the rule); DNS (flat per node) and the Edge CDN (global edge, 1.0&times;) get no multiplier.</li>
+    <li><b>Auto-scaling:</b> a tier that grows between baseline and peak is drawn at its baseline count and marked auto-scaling, which the rules price at +25% (&ldquo;burst pool&rdquo;). The rules do not say how fast the simulator adds capacity; drawing the peak fleet statically instead would cost <b>$8,730</b>, over the cap, which is why the hint&rsquo;s advice to autoscale rather than provision static peak compute matters here.</li>
+    <li><b>Egress</b> uses the Sample 3 load (read + write RPS) as the monthly average.</li>
+  </ul>
+  <div class="tbl"><table>
+    <tr><th>Box</th><th>Tier &times; count (assumed)</th><th>HLD Arena formula, worked</th><th>$/month</th></tr>
+    <tr><td>DNS</td><td>Small &times; 1</td><td>1 &times; $25</td><td>$25</td></tr>
+    <tr><td>Load Balancer</td><td>Medium &times; 1 (managed, standalone)</td><td>1 &times; $80 &times; 1.30 Multi-AZ</td><td>$104</td></tr>
+    <tr><td>API Gateway</td><td>Medium (4 vCPU) &times; 5 drawn, auto-scales to 10</td><td>5 &times; $115 &times; 1.25 auto-scaling &times; 1.05 Multi-AZ</td><td>$755</td></tr>
+    <tr><td>Service: probe ingest</td><td>Medium &times; 3 drawn, auto-scales to 5</td><td>3 &times; $95 &times; 1.25 auto-scaling &times; 1.05 Multi-AZ</td><td>$374</td></tr>
+    <tr><td>Queue / Stream (probes)</td><td>Small &times; 3 brokers, 64 partitions, RF 3</td><td>$60 &times; max(3, &lceil;64/8&rceil;) &times; (1 + 2) = $60 &times; 8 &times; 3 &times; 1.05 Multi-AZ</td><td>$1,512</td></tr>
+    <tr><td>Service: aggregator</td><td>Medium &times; 3 drawn, auto-scales to 5</td><td>3 &times; $95 &times; 1.25 auto-scaling &times; 1.05 Multi-AZ</td><td>$374</td></tr>
+    <tr><td>Queue / Stream (compacted tile-weights)</td><td>Small &times; 3 brokers, 8 partitions (assumed), RF 3</td><td>$60 &times; max(3, &lceil;8/8&rceil;) &times; (1 + 2) = $60 &times; 3 &times; 3 &times; 1.05 Multi-AZ</td><td>$567</td></tr>
+    <tr><td>Service: ETA engines</td><td>Large (8 vCPU, 32 GB) &times; 8 drawn, pre-scales to 14</td><td>8 &times; $195 &times; 1.25 auto-scaling &times; 1.05 Multi-AZ</td><td>$2,048</td></tr>
+    <tr><td>Cache</td><td>Small &times; 3 nodes of 13 GB, 1 replica each</td><td>($65 &times; 3 + 15 GB &times; $3) &times; (1 + 1) &times; 1.05 Multi-AZ</td><td>$504</td></tr>
+    <tr><td>NoSQL / KV</td><td>Small: 1 shard, RF 3</td><td>$95 &times; 1 shard &times; (1 + 2) &times; 1 &times; 1.05 Multi-AZ</td><td>$299</td></tr>
+    <tr><td>Object Store</td><td>Small &times; 1</td><td>1 &times; $35 &times; 1.30 Multi-AZ</td><td>$46</td></tr>
+    <tr><td>SQL DB</td><td>Small: 1 shard + 1 replica</td><td>$115 &times; 1 shard &times; (1 + 1) &times; 1 &times; 1.05 Multi-AZ</td><td>$242</td></tr>
+    <tr><td>Network egress</td><td>average goodput 65,000 RPS (assumed = Sample 3)</td><td>65,000 avg RPS &divide; 10,000 &times; $55</td><td>$358</td></tr>
+    <tr><td><b>Total</b></td><td colspan="2">cap $8,500: under by $1,292 (85% of the cap)</td><td><b>$7,208</b></td></tr>
+  </table></div>
+  <p><b>Result.</b> The old table said $7,160 for the baseline fleet (~$7,360 with rush pre-scaling, $9,740 for the full rush fleet all month). By HLD Arena&rsquo;s formula the drawn design costs <b>$7,208</b>, 85% of the $8,500 cap, so <b>no design change is needed</b>. The pre-scaled tiers (gateway, ingest, aggregator, ETA engines) are drawn at their baseline counts and marked auto-scaling; drawing the rush fleet statically would cost $8,730 and trip <code>MLE_OVER_BUDGET</code>, the same conclusion as before: the predictable peak is scaled, not permanent. Both Queue / Stream boxes are drawn, so both are billed: the 64-partition probe topic ($1,512 = 8 broker units &times; 3 for RF 3) and the compacted tile-weights topic ($567). Levers if tighter: 24 probe partitions save $945 (8 salts still spread the downtown tile), and one Queue / Stream box carrying both topics would save $567; a longer ETA cache TTL off-peak and coarser windows for quiet tiles cut CPU on a real bill.</p>
+
+  <h3>h) Ready-to-paste write-up</h3>
+  <pre><code>### Architecture
+Client -&gt; DNS -&gt; Load Balancer -&gt; API Gateway. Writes (FR-1): Service: probe
+ingest (validate, light HMM map match) -&gt; Queue / Stream (Kafka, key =
+tile_id, salted tile_id#0..7 for downtown/airport tiles, RF 3) -&gt; Service:
+aggregator (stage 1: per-salt partials count/sum/quantile sketch over a 2-min
+sliding window; stage 2: merge per tile every 1 s, blend with history, emit
+segments that changed &gt; 5%) -&gt; compacted Queue / Stream tile-weights (key =
+tile_id, versioned). Reads (FR-2): Service: ETA engines (graph cut into 4
+regional shards of ~8 GB, 2 per node, 4 copies each; weights in RAM from the
+compacted topic; 5 s ETA result cache). Cache (Redis, 3 shards + replicas,
+32 GB road state) for rollups and warm start; NoSQL / KV rollups by
+tile+minute with TTL; Object Store raw archive; SQL DB retention rules.
+
+### FR-1 POST /traffic/probes
+Ingest -&gt; Kafka -&gt; two-stage aggregation -&gt; weight deltas in ~2 s (&lt; 5 s).
+
+### FR-2 GET /eta/compute?tile={tile_id}
+Engine query on in-RAM weights; p99 ~20 ms (SLO 45).
+
+### FR-3 DELETE /traffic/probes/{tile_id}
+Control event into all salted partitions + SQL rule; windows trimmed, tile
+recomputed and republished immediately; NoSQL TTL / range delete; archive
+lifecycle.
+
+### FR-4 rush hour and shard crash (Waves 2 and 3)
+Salted hot tiles, change filter, result cache, pre-scale at 16:30. Road-state
+primary crash: reads unaffected (weights from Kafka); replica promoted; stage
+2 rewrites its tiles; circuit breaker + backoff on writes; NoSQL fallback for
+rollup reads.
+
+### Sizing and cost
+Baseline 50K R / 15K W: 5 gateway, 3 ingest, 3 aggregator, 8 ETA engines
+(25K computed/s, 56%), Redis 3+3, Kafka 3, NoSQL 3. Rush 135K R / 34K W: 10
+gateway, 5 ingest, 5 aggregator, 14 engines (pre-scaled). Availability ~99.97%.
+Those four tiers are drawn at the baseline counts and marked auto-scaling. Cost
+by the HLD Arena formula ~$7,208/month (cap $8,500).</code></pre>
+</section>
+
+
+<section class="chapter" id="google-maps--ch18" style="--hue:var(--c6)">
+  <div class="ch-head"><div class="ch-num">18</div><div class="ch-label">Interview</div><h2>Interview playbook</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>A 45-minute plan and what to draw first</li><li>The handbook&rsquo;s seven follow-up questions plus four more, with model answers</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/google-maps/#follow-up-questions">Read · HLD 8.13 Follow-ups</a></div>
+  <p>The general method is in <a href="#how-to-approach">How to approach a design question</a>.</p>
+  <div class="tbl"><table>
+    <tr><th>Minutes</th><th>Do this</th></tr>
+    <tr><td>0&ndash;5</td><td>Clarify: coverage, latency targets, live traffic, offline, consistency, travel modes (<a href="#google-maps--ch3">chapter 3</a>).</td></tr>
+    <tr><td>5&ndash;10</td><td>Numbers: 230K tile QPS, 95% CDN offload, 2,300 route QPS, 4<sup>z</sup> tiles, 200 GB graph, 5 TB/day probes.</td></tr>
+    <tr><td>10&ndash;15</td><td>APIs (tile URL with version, directions, autocomplete) and the three stores.</td></tr>
+    <tr><td>15&ndash;25</td><td>Draw the three paths plus the traffic pipeline; walk a tile request and a route request.</td></tr>
+    <tr><td>25&ndash;40</td><td>Deep dives: tiles + CDN, Dijkstra &rarr; A* &rarr; CH &rarr; CCH/MLD, probes &rarr; map matching &rarr; ETA model. Search if time allows.</td></tr>
+    <tr><td>40&ndash;45</td><td>Failures (PoP, stale weights, OOM), scaling, and the freshness-vs-precomputation trade-off.</td></tr>
+  </table></div>
+  <div class="note tip"><span class="k">What to draw first</span><p>One client box with three arrows: to a CDN (tiles), to a routing gateway (routes), to a search cluster (places). Then the probe pipeline feeding the routing side. Say out loud: &ldquo;these share no runtime state.&rdquo;</p></div>
+  <details class="q"><summary>How would you add AR walking directions (Live View)?</summary><div><p>On-device visual positioning matches building facades in the camera feed against a 3D mesh built from Street View imagery; arrows and labels are drawn as AR overlays anchored to that position. Where facades are not distinctive, confidence drops, so fall back to compass-based arrows.</p></div></details>
+  <details class="q"><summary>How would you handle indoor routing in airports and malls?</summary><div><p>A separate floor-aware graph with edges for elevators, escalators and corridors. Positioning switches from GPS to Wi-Fi RTT, BLE beacons or barometric altitude for the floor. The tile layer adds per-floor vector tiles past a zoom threshold.</p></div></details>
+  <details class="q"><summary>How would you support multi-modal routing (transit + walk + drive)?</summary><div><p>Each mode is a graph layer joined by transfer edges (park at the station, walk to the platform, ride). Run a multi-criteria shortest path over time, transfers and walking distance. GTFS feeds give schedules and GTFS-RT gives live adjustments.</p></div></details>
+  <details class="q"><summary>How would you do privacy-preserving routing, Apple style?</summary><div><p>Compute routes on the device with a downloaded CCH graph; send only anonymous, non-reconstructable probe slivers for traffic; rotate identifiers per session; never transmit origin or destination.</p></div></details>
+  <details class="q"><summary>How would you integrate community edits (the Waze model)?</summary><div><p>Reports go into a moderation queue (automatic + human). Verified incidents update the map within minutes, permanent changes within hours. Waze reports arrive 9.8 minutes earlier than probe-based detection on average, so they are a key freshness signal.</p></div></details>
+  <details class="q"><summary>How would you add LLM-powered trip planning?</summary><div><p>The LLM turns natural language into a structured itinerary (waypoints, time budgets, POI categories), which is validated against the routing and places APIs. The LLM orchestrates; it does not replace the routing engine. Hallucinated POIs are caught by checking every <code>place_id</code> against the places database.</p></div></details>
+  <details class="q"><summary>How does the Overture Maps Foundation change things?</summary><div><p>Its GA transportation dataset has 86 million km of roads under a permissive licence, an alternative to OSM for commercial use without share-alike obligations. The architecture stays the same; only the data source changes, and quality still needs validating against first-party captures.</p></div></details>
+  <details class="q"><summary>A road closes. How fast does routing reflect it, and how?</summary><div><p>The incident becomes an edge weight of infinity; with MLD only the affected cell&rsquo;s boundary table is recomputed (milliseconds) and workers apply it within seconds. Drivers whose remaining route crosses the cell are found through a sessions-by-cell index and rerouted with jitter (<a href="#google-maps--ch16">chapter 16</a>).</p></div></details>
+  <details class="q"><summary>Why not store the road graph in a graph database and query it per request?</summary><div><p>Shortest-path search touches thousands to millions of edges per query; each database round trip costs far more than an in-memory array read. Regions fit in RAM (North America ~30 GB compiled), so a compiled binary in memory, replicated read-only, is both faster and simpler.</p></div></details>
+  <details class="q"><summary>How do you serve tiles for a brand-new map style without purging every CDN?</summary><div><p>New style or data version means a new URL prefix. Clients read a short-TTL manifest that points at the new prefix; old immutable tiles simply stop being requested and age out.</p></div></details>
+  <details class="q"><summary>Your ETA is 20% optimistic every Friday evening. Where do you look?</summary><div><p>Check weight freshness (Flink lag), probe coverage on the affected segments (low counts mean history dominates), map-matching errors near interchanges, and the ETA model&rsquo;s residuals by hour and weekday for drift; retrain with recent Fridays if the model is the cause.</p></div></details>
+</section>
+
+
+<section class="chapter" id="google-maps--ch19" style="--hue:var(--c8)">
+  <div class="ch-head"><div class="ch-num">19</div><div class="ch-label">Summary</div><h2>Key takeaways</h2></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/google-maps/#key-takeaways">Read · HLD 8.13 Takeaways</a></div>
+  <ol class="steps">
+    <li><b>Two systems, one UI.</b> Tiles and routing are independent service trees with different scaling. Do not let them share a database or a deployment.</li>
+    <li><b>CCH is the breakthrough.</b> Separating metric-independent preprocessing from metric-dependent customization makes live-traffic routing tractable at continent scale.</li>
+    <li><b>ETA is a model, not a calculation.</b> Treat it as an ML system with features, retraining and drift monitoring.</li>
+    <li><b>CDN-first for tiles.</b> At 10B+ fetches a day, the CDN is the tile-serving system; the origin is a fallback renderer.</li>
+    <li><b>Privacy is a design constraint.</b> Random slivers, rotating IDs and split-key encryption show privacy-preserving traffic data works at scale.</li>
+  </ol>
+</section>
+
+
+<section class="chapter" id="google-maps--timeline" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">A</div><div class="ch-label">Appendix</div><h2>Sources, part by part</h2></div>
+  <p>Every source used for this page, section by section, with where each part is covered. The handbook case study is CC BY-SA 4.0; the HLD Arena specs are summarized (their paid editorial was not used).</p>
+  <div class="vtools"><span>1 reading · 2 practice problems</span></div>
+  <div class="vids">
+  <details class="vdet" style="--hue:var(--c7)">
+    <summary><span class="vnum">1</span><span class="vtitle"><b>HLD 8.13: Design Google Maps (Routing and Tile Rendering)</b><small>HLD Handbook · case study · intermediate</small></span></summary>
+    <div class="vbody">
+      <p>Planet-scale mapping: slippy-map tile serving via CDN, Dijkstra &rarr; A* &rarr; CH &rarr; CCH/MLD routing, probe ingestion with Kafka and Flink, ML ETAs (GNN, DeepETA), place search and geocoding, offline maps, and Apple Maps&rsquo; rebuild.</p>
+      <p class="vk">Key takeaways</p>
+      <ul><li>Two systems, one UI</li><li>CCH separates structure from weights</li><li>ETA is a model</li><li>CDN-first tiles</li><li>Privacy as a design constraint</li></ul>
+      <div class="tbl"><table><tr><th>Section</th><th>What it covers</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/google-maps/#learning-objectives">TL;DR, objectives</a></td><td>Two systems, 2B MAU, 250M places, freshness vs cost</td><td><a href="#google-maps--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/google-maps/#intuition">Intuition</a></td><td>Pizza-map squares, shortcuts, slow structure / fast weights</td><td><a href="#google-maps--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/google-maps/#clarifying-questions">Clarifying questions</a></td><td>Six assumptions</td><td><a href="#google-maps--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/google-maps/#functional-requirements">Functional / non-functional</a></td><td>Five functions; load, latency, availability, freshness, storage</td><td><a href="#google-maps--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/google-maps/#capacity-estimation">Capacity estimation</a></td><td>Eight-row table and four bullets</td><td><a href="#google-maps--ch4">Ch 4</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/google-maps/#api-design">API design</a></td><td>Tiles, directions, autocomplete, geocode, reverse</td><td><a href="#google-maps--ch5">Ch 5</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/google-maps/#data-model">Data model</a></td><td>tile_versions, compiled graph, places document</td><td><a href="#google-maps--ch6">Ch 6</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/google-maps/#high-level-architecture">High-level architecture</a></td><td>Diagram; tile, routing and search paths</td><td><a href="#google-maps--ch7">Ch 7</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/google-maps/#deep-dive-1-tile-serving-at-10b-fetchesday">Deep dive 1: tiles</a></td><td>4<sup>z</sup> pyramid, MVT encoding, CDN strategy, offline bundles</td><td><a href="#google-maps--ch8">Ch 8</a>, <a href="#google-maps--ch13">Ch 13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/google-maps/#deep-dive-2-routing-algorithm-progression">Deep dive 2: routing</a></td><td>Dijkstra, A*, CH, CCH, CRP, OSRM commands, two diagrams</td><td><a href="#google-maps--ch9">Ch 9</a>, <a href="#google-maps--ch10">Ch 10</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/google-maps/#deep-dive-3-traffic-ingestion-and-eta-prediction">Deep dive 3: traffic + ETA</a></td><td>Pipeline, Apple slivers, Waze, GNN, DeepETA</td><td><a href="#google-maps--ch11">Ch 11</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/google-maps/#deep-dive-4-poi-search-and-geocoding">Deep dive 4: search</a></td><td>Pelias, Nominatim, ranking signals, autocomplete</td><td><a href="#google-maps--ch12">Ch 12</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/google-maps/#real-world-example">Real-world: Apple Maps</a></td><td>Vans, three layers, privacy, TomTom decision</td><td><a href="#google-maps--ch13">Ch 13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/google-maps/#trade-offs">Trade-offs</a></td><td>Eight rows with picks; freshness vs precomputation</td><td><a href="#google-maps--ch15">Ch 15</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/google-maps/#scaling-and-failure-modes">Scaling and failure modes</a></td><td>10&times;/100&times;/1000&times;; three failures</td><td><a href="#google-maps--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/google-maps/#common-pitfalls">Common pitfalls</a></td><td>Six pitfalls</td><td><a href="#google-maps--ch15">Ch 15</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/google-maps/#follow-up-questions">Follow-up questions</a></td><td>Seven questions</td><td><a href="#google-maps--ch18">Ch 18</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/google-maps/#exercise-1-offline-maps-for-a-country">Exercise</a></td><td>Offline France bundle</td><td><a href="#google-maps--ch13">Ch 13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/google-maps/#key-takeaways">Takeaways, flashcards</a></td><td>Five takeaways, ten flashcards</td><td><a href="#google-maps--ch19">Ch 19</a>, <a href="#google-maps--quiz">Appendix C</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/google-maps/#further-reading">Further reading, references</a></td><td>CH, CCH, survey, DeepETA, GNN, MVT, Apple, OSRM</td><td><a href="#google-maps--refs">Appendix D</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+  <details class="vdet" style="--hue:var(--c4)">
+    <summary><span class="vnum">2</span><span class="vtitle"><b>HLD-326: Global Road-Graph Tile Server &amp; Turn-by-Turn Route Planner</b><small>HLD Arena · Hard · Geo &amp; Telemetry · 3 sample + 4 hidden cases · 1,500 points</small></span></summary>
+    <div class="vbody">
+      <p>Vector tiles at edge scale plus traffic-aware routing over partitioned super-cells with live incident rerouting. Solved in <a href="#google-maps--ch16">chapter 16</a>.</p>
+      <div class="tbl"><table><tr><th>Spec item</th><th>Value</th><th>Where</th></tr>
+        <tr><td>Consistency</td><td>Bounded eventual (&lt; 5 s) overlays on immutable versioned graph snapshots</td><td><a href="#google-maps--ch16">Ch 16</a></td></tr>
+        <tr><td>Companies</td><td>Google, Uber, Apple</td><td><a href="#google-maps--ch16">Ch 16</a></td></tr>
+        <tr><td>FR-1..FR-4</td><td>Routes, tiles, incidents, storms + brownouts</td><td><a href="#google-maps--ch16">Ch 16 a, f</a></td></tr>
+        <tr><td>Scale specs</td><td>62K R / 11K W baseline; 162K R / 26K W storm; 46 GB working set; S2/H3 cells + boundary tables</td><td><a href="#google-maps--ch16">Ch 16 a, d</a></td></tr>
+        <tr><td>SLO, budget</td><td>p99 &le; 65 ms, &ge; 99.7%; $8,200/month</td><td><a href="#google-maps--ch16">Ch 16 e, g</a></td></tr>
+        <tr><td>Sample cases</td><td>Smoke 2K/400 (p99 130); baseline 62K/11K (p99 65); budget gate</td><td><a href="#google-maps--ch16">Ch 16 b</a></td></tr>
+        <tr><td>Waves</td><td>Metro commute; 188K RPS weather reroute storm; overlay store 7&times; brownout</td><td><a href="#google-maps--ch16">Ch 16 b, f</a></td></tr>
+        <tr><td>Hints</td><td>Partitioned queue, salted s2_cell_id; multi-AZ, circuit breakers, backoff, pooling</td><td><a href="#google-maps--ch16">Ch 16 c, f</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+  <details class="vdet" style="--hue:var(--c5)">
+    <summary><span class="vnum">3</span><span class="vtitle"><b>HLD-318: Live Road-Segment Traffic Telemetry &amp; Partitioned ETA Engine</b><small>HLD Arena · Hard · Geo &amp; Telemetry · 3 sample + 4 hidden cases · 1,500 points</small></span></summary>
+    <div class="vbody">
+      <p>Probe ingestion onto tile-partitioned road weights and low-latency ETAs. Solved in <a href="#google-maps--ch17">chapter 17</a>.</p>
+      <div class="tbl"><table><tr><th>Spec item</th><th>Value</th><th>Where</th></tr>
+        <tr><td>Consistency</td><td>Bounded eventual road weights (&lt; 5 s lag) in regional tile memory</td><td><a href="#google-maps--ch17">Ch 17</a></td></tr>
+        <tr><td>Companies</td><td>Uber</td><td><a href="#google-maps--ch17">Ch 17</a></td></tr>
+        <tr><td>FR-1..FR-4</td><td>Probes, ETA, retention/cleanup, storms + shard crash</td><td><a href="#google-maps--ch17">Ch 17 a, f</a></td></tr>
+        <tr><td>Scale specs</td><td>50K R / 15K W midday; 135K R / 34K W rush; 32 GB working set; downtown/airport skew</td><td><a href="#google-maps--ch17">Ch 17 a, d</a></td></tr>
+        <tr><td>SLO, budget</td><td>p99 &le; 45 ms, &ge; 99.5%; $8,500/month</td><td><a href="#google-maps--ch17">Ch 17 e, g</a></td></tr>
+        <tr><td>Sample cases</td><td>Smoke 2K/400 (p99 90); baseline 50K/15K (p99 45); budget gate</td><td><a href="#google-maps--ch17">Ch 17 b</a></td></tr>
+        <tr><td>Waves</td><td>Steady metro; 169K RPS commute + incident; tile store primary crash</td><td><a href="#google-maps--ch17">Ch 17 b, f</a></td></tr>
+        <tr><td>Hints</td><td>Partitioned queue, salted tile_id; multi-AZ, circuit breakers, backoff, pooling</td><td><a href="#google-maps--ch17">Ch 17 c, f</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+  </div>
+</section>
+
+
+<section class="chapter" id="google-maps--words" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">B</div><div class="ch-label">Appendix</div><h2>Word list</h2></div>
+  <dl class="glossary">
+    <dt>A*</dt><dd>Shortest-path search guided by an estimate of the remaining distance.</dd>
+    <dt>Admissible heuristic</dt><dd>An estimate that never overestimates, which keeps A* correct.</dd>
+    <dt>Boundary node</dt><dd>A junction on the edge of a partition cell; cell tables store times between them.</dd>
+    <dt>CCH</dt><dd>Customizable Contraction Hierarchies: fixed shortcut structure, weights refilled in seconds.</dd>
+    <dt>CDN / PoP</dt><dd>Content delivery network / one of its point-of-presence sites.</dd>
+    <dt>Compacted topic</dt><dd>A Kafka topic that keeps only the latest message per key.</dd>
+    <dt>Contraction Hierarchies (CH)</dt><dd>Node ordering plus shortcuts so queries only climb in importance.</dd>
+    <dt>CRP / MLD</dt><dd>Customizable Route Planning / multi-level Dijkstra: cells with precomputed boundary tables.</dd>
+    <dt>CSR</dt><dd>Compressed sparse row: a graph stored as offset, target and weight arrays.</dd>
+    <dt>Customization</dt><dd>Recomputing shortcut or cell weights from fresh travel times.</dd>
+    <dt>Dijkstra</dt><dd>Classic shortest-path search that always expands the closest unfinished node.</dd>
+    <dt>Edge / node / weight</dt><dd>Road piece / junction / its travel time.</dd>
+    <dt>Edge n-gram</dt><dd>Indexing every prefix of a word for fast autocomplete.</dd>
+    <dt>ETA residual</dt><dd>The correction an ML model adds to the graph&rsquo;s summed travel time.</dd>
+    <dt>Geocoding / reverse geocoding</dt><dd>Address to coordinates / coordinates to address.</dd>
+    <dt>GNN</dt><dd>Graph neural network; Google uses one over Supersegments for ETAs.</dd>
+    <dt>HMM map matching</dt><dd>Choosing the most likely road sequence for noisy GPS points.</dd>
+    <dt>MVT</dt><dd>Mapbox Vector Tile: protobuf geometry with delta + zigzag coordinates.</dd>
+    <dt>Origin shield</dt><dd>A regional cache tier between CDN edges and the origin.</dd>
+    <dt>Overlay (traffic)</dt><dd>Live weight changes applied on top of a fixed base graph.</dd>
+    <dt>Plateau alternatives</dt><dd>Alternative routes taken from the same forward/backward search, not extra searches.</dd>
+    <dt>POI</dt><dd>Point of interest.</dd>
+    <dt>Polyline</dt><dd>Route shape as an encoded list of points.</dd>
+    <dt>Probe</dt><dd>An anonymous GPS speed/heading report from a phone.</dd>
+    <dt>S2 / H3</dt><dd>Hierarchical cell systems that number every patch of the Earth.</dd>
+    <dt>Salting</dt><dd>Adding a small suffix to a hot key so it spreads over several partitions.</dd>
+    <dt>Shortcut / witness</dt><dd>An added edge that skips a contracted node / a path that makes it unnecessary.</dd>
+    <dt>Slippy map</dt><dd>The z/x/y tile scheme used by web maps.</dd>
+    <dt>Supersegment</dt><dd>Adjacent road segments with shared traffic, used by Google&rsquo;s GNN.</dd>
+    <dt>Tile / zoom level</dt><dd>One square of the map / the detail level; zoom z has 4<sup>z</sup> tiles.</dd>
+    <dt>Vector vs raster tile</dt><dd>Shapes drawn by the client vs a finished picture.</dd>
+    <dt>Viterbi</dt><dd>The algorithm that finds the most likely path through an HMM.</dd>
+    <dt>Zigzag encoding</dt><dd>Mapping signed numbers to small unsigned ones (&minus;1&rarr;1, 1&rarr;2).</dd>
+  </dl>
+</section>
+
+
+<section class="chapter" id="google-maps--quiz" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">C</div><div class="ch-label">Appendix</div><h2>Check yourself</h2></div>
+  <details class="q"><summary>How fast is a Contraction Hierarchies query on a continent graph, and why?</summary><div><p>Roughly 100 &micro;s. Shortcuts and a node ordering are precomputed; the bidirectional query relaxes only upward edges, touching a few hundred nodes instead of millions.</p></div></details>
+  <details class="q"><summary>Why can&rsquo;t you bake live traffic into plain CH?</summary><div><p>Shortcuts encode specific weights; changing any weight can invalidate them, and preprocessing takes hours. CCH/CRP separate topology (slow) from weights (fast).</p></div></details>
+  <details class="q"><summary>How many tiles are at zoom 12, and which tile holds (lat 37.4220, lon &minus;122.0841) at zoom 10?</summary><div><p>4<sup>12</sup> = 16,777,216. At zoom 10 it is tile 10/164/397.</p></div></details>
+  <details class="q"><summary>What is the ML model&rsquo;s role in ETA prediction?</summary><div><p>A post-processor: the routing engine proposes a path and raw ETA; the model predicts the residual from live traffic, history and spatial features.</p></div></details>
+  <details class="q"><summary>Why vector tiles instead of raster?</summary><div><p>2&ndash;5&times; smaller, client-side rotation and restyling without a server trip, compact protobuf with delta-compressed coordinates. The cost is needing a WebGL-capable client.</p></div></details>
+  <details class="q"><summary>What is map matching and why is it needed?</summary><div><p>Aligning noisy GPS traces (10&ndash;50 m error in urban canyons) to roads with an HMM: Gaussian emission over distance to the road, transitions comparing driving distance with straight-line distance. Without it, apps pick the wrong parallel road.</p></div></details>
+  <details class="q"><summary>How did Google&rsquo;s GNN improve ETAs?</summary><div><p>It groups roads into Supersegments and passes messages between neighbours, cutting the remaining error by more than 50% in places like Taichung, on top of ETAs already accurate for 97%+ of trips.</p></div></details>
+  <details class="q"><summary>Explain the CCH metric-independent vs metric-dependent split.</summary><div><p>Metric-independent: node order and shortcut structure from topology only, run weekly. Metric-dependent: fill in travel times on edges and shortcuts, run in seconds when traffic changes.</p></div></details>
+  <details class="q"><summary>How does Apple collect traffic data privately?</summary><div><p>Random slivers of trips, no origin or destination, rotating identifiers, random slice boundaries, so trips cannot be reconstructed.</p></div></details>
+  <details class="q"><summary>What is the CDN strategy for tiles?</summary><div><p>Pre-render z0&ndash;14 (~268M tiles at z14), render z15&ndash;20 on demand and cache, use versioned immutable URLs; hit rates exceed 95% for pre-rendered levels.</p></div></details>
+  <details class="q"><summary>Run Dijkstra by hand: A&ndash;B 4, A&ndash;C 2, C&ndash;B 1, B&ndash;D 5. What is the A&ndash;D time?</summary><div><p>A&ndash;C 2, C&ndash;B 3 (better than 4), B&ndash;D 8. Answer 8 via A&ndash;C&ndash;B&ndash;D.</p></div></details>
+  <details class="q"><summary>A 400 m segment usually runs at 36 km/h; 5 probes now show a median of 18 km/h. What weight does the alpha rule give?</summary><div><p>alpha = 5 &divide; 10 = 0.5; speed = 0.5 &times; 18 + 0.5 &times; 36 = 27 km/h; time = 400 &divide; (27 &divide; 3.6) = 400 &divide; 7.5 &asymp; 53 s (versus 40 s normally).</p></div></details>
+  <details class="q"><summary>In HLD-326, why does the overlay store&rsquo;s 7&times; brownout not hurt route latency?</summary><div><p>Workers keep the overlay in RAM and receive deltas from a Kafka topic; the store is only a bootstrap snapshot written behind a circuit breaker, so it is off the request path.</p></div></details>
+  <details class="q"><summary>Why salt hot tile or cell keys in the stream?</summary><div><p>A downtown tile can produce a third of all probes; one key means one partition and one consumer. Salting (tile#0..7) spreads it over 8 partitions; a second stage merges the partials.</p></div></details>
+</section>
+
+
+<section class="chapter" id="google-maps--refs" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">D</div><div class="ch-label">Appendix</div><h2>References</h2></div>
+  <ol class="refs">
+    <li><a href="https://hld.handbook.academy/curriculum/case-studies/google-maps/">8.13 Design Google Maps (Routing and Tile Rendering)</a><small>HLD Handbook · case study · CC BY-SA 4.0 · source of chapters 1&ndash;15, 18&ndash;19</small></li>
+    <li><a href="https://www.hldarena.com/problems/global-maps-route-navigation">HLD-326 Global Road-Graph Tile Server &amp; Turn-by-Turn Route Planner</a><small>HLD Arena · problem spec · chapter 16</small></li>
+    <li><a href="https://www.hldarena.com/problems/uber-eta-routing-telemetry">HLD-318 Live Road-Segment Traffic Telemetry &amp; Partitioned ETA Engine</a><small>HLD Arena · problem spec · chapter 17</small></li>
+    <li><a href="https://link.springer.com/chapter/10.1007/978-3-540-68552-4_24">Contraction Hierarchies: Faster and Simpler Hierarchical Routing in Road Networks</a><small>Geisberger, Sanders, Schultes, Delling, 2008 · cited by HLD 8.13</small></li>
+    <li><a href="https://arxiv.org/abs/1402.0402">Customizable Contraction Hierarchies</a><small>Dibbelt, Strasser, Wagner · cited by HLD 8.13</small></li>
+    <li><a href="https://arxiv.org/abs/1504.05140">Route Planning in Transportation Networks</a><small>Delling et al., 2015 · survey · cited by HLD 8.13</small></li>
+    <li><a href="https://www.microsoft.com/en-us/research/publication/customizable-route-planning/">Customizable Route Planning</a><small>Delling, Goldberg, Pajor, Werneck · Microsoft Research · cited by HLD 8.13</small></li>
+    <li><a href="https://github.com/Project-OSRM/osrm-backend">OSRM backend</a><small>Project OSRM · CH and MLD pipelines · cited by HLD 8.13</small></li>
+    <li><a href="https://github.com/mapbox/vector-tile-spec/blob/master/2.1/README.md">Mapbox Vector Tile Specification 2.1</a><small>Mapbox · cited by HLD 8.13</small></li>
+    <li><a href="https://www.mapbox.com/blog/more-efficient-offline-map-tiles-save-up-to-40-storage-space">More efficient offline map tiles</a><small>Mapbox Engineering · cited by HLD 8.13</small></li>
+    <li><a href="https://en.wikipedia.org/wiki/Tiled_web_map">Tiled web map</a><small>Wikipedia · slippy map scheme · cited by HLD 8.13</small></li>
+    <li><a href="https://switch2osm.org/serving-tiles/manually-building-a-tile-server-debian-13/">Manually building a tile server</a><small>switch2osm · cited by HLD 8.13</small></li>
+    <li><a href="https://arxiv.org/abs/1812.07441v2">Fast A* on Road Networks Using a Scalable Separator-Based Heuristic</a><small>arXiv · cited by HLD 8.13</small></li>
+    <li><a href="https://deepmind.com/blog/article/traffic-prediction-with-advanced-graph-neural-networks">Traffic prediction with advanced Graph Neural Networks</a><small>DeepMind, 2020 · cited by HLD 8.13</small></li>
+    <li><a href="https://www.uber.com/blog/deepeta-how-uber-predicts-arrival-times/">DeepETA: How Uber Predicts Arrival Times Using Deep Learning</a><small>Uber Engineering, 2022 · cited by HLD 8.13</small></li>
+    <li><a href="https://cloud.google.com/blog/products/databases/how-waze-keeps-traffic-flowing-with-memorystore">How Waze keeps traffic flowing with Memorystore</a><small>Google Cloud Blog · cited by HLD 8.13</small></li>
+    <li><a href="https://techcrunch.com/2018/06/29/apple-is-rebuilding-maps-from-the-ground-up/">Apple is rebuilding Maps from the ground up</a><small>TechCrunch, 2018 · cited by HLD 8.13</small></li>
+    <li><a href="https://github.com/pelias/pelias">Pelias geocoder</a><small>Pelias project · cited by HLD 8.13</small></li>
+    <li><a href="https://nominatim.org/release-docs/latest/develop/overview/">Nominatim architecture overview</a><small>Nominatim · cited by HLD 8.13</small></li>
+    <li><a href="https://valhalla.github.io/valhalla/meili/algorithms/">Meili: map matching in a programmer&rsquo;s perspective</a><small>Valhalla · HMM map matching · cited by HLD 8.13</small></li>
+    <li><a href="https://overturemaps.org/announcements/2024/overture-general-availability-of-transportation-dataset/">Overture: GA of the Transportation dataset</a><small>Overture Maps Foundation, 2024 · cited by HLD 8.13</small></li>
+    <li><a href="https://developers.google.com/maps/architecture/places-ui-kit-getting-started">Places UI Kit: 250 million places</a><small>Google Maps Platform · cited by HLD 8.13</small></li>
+    <li><a href="https://9to5google.com/2024/10/29/google-maps-2-billion/">Google Maps now has over 2 billion monthly users</a><small>9to5Google, 2024 · cited by HLD 8.13</small></li>
+    <li><a href="https://github.com/handbook-academy/engineering-handbook">handbook-academy/engineering-handbook</a><small>GitHub · full source text of the case study (CC BY-SA 4.0)</small></li>
+  </ol>
+  <p>Links marked &ldquo;cited by&rdquo; come from the handbook&rsquo;s own reference list; facts taken from them are as reported by the handbook.</p>
+</section>
+<p class="origin">Notes made from the HLD Handbook case study 8.13 (CC BY-SA 4.0) and the HLD Arena problem specs HLD-326 and HLD-318, written for complete beginners. The Arena solutions are our own. All credit for the original material goes to its authors.</p>
+</main>
+</html>

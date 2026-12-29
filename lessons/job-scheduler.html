@@ -1,0 +1,1548 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Design a distributed job scheduler</title>
+<!-- Loaded into ../index.html. Adapted from https://coderraj07.github.io/system-design-notes/core/job-scheduler.html by coderraj07, CC BY-SA 4.0 -->
+<main>
+
+
+<section class="chapter" id="job-scheduler--ch1" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">01</div><div class="ch-label">The problem</div><h2>Why one cron box is not enough</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What a job scheduler does, and who uses it</li><li>Why the simple version (one machine running cron) breaks at scale</li><li>Why &ldquo;just add a second machine&rdquo; creates new bugs</li><li>The one idea that unlocks the whole design</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/job-scheduler/#intuition">Read · HLD 8.29 Intuition</a></div>
+
+  <p>Almost every company has work that must happen <i>later</i>, not right now. A <b>job</b> is one such piece of work: &ldquo;build the sales report&rdquo;, &ldquo;send the password-reset reminder&rdquo;, &ldquo;retry the failed payment&rdquo;. A <b>job scheduler</b> is the system that remembers every job and starts it at the right moment.</p>
+  <p>Jobs come in a few shapes:</p>
+  <ul>
+    <li><b>Periodic</b> jobs repeat on a timetable: &ldquo;every night at 2 AM&rdquo;. The classic Unix tool for this is <b>cron</b>, and the timetable is written as a <b>cron expression</b> such as <code>0 2 * * *</code> (minute 0, hour 2, every day).</li>
+    <li><b>Delayed</b> (or one-shot) jobs run once at a future moment: &ldquo;in 3 days, email this user&rdquo;.</li>
+    <li><b>Event-triggered</b> jobs run when something happens: &ldquo;a file landed in storage, process it&rdquo;.</li>
+    <li><b>Workflows</b> (also called <b>DAGs</b>) are jobs made of many steps with an order: &ldquo;validate, then transfer money, then reconcile&rdquo;. Some steps run in parallel, some wait for others.</li>
+  </ul>
+  <p>Who uses this? Data teams run nightly pipelines (Apache Airflow). Product teams send reminders and retries. Payment teams run multi-step settlement flows (Temporal, AWS Step Functions). Infrastructure teams run backups (Kubernetes CronJob).</p>
+
+  <h3>The simple version works&hellip; until it doesn&rsquo;t</h3>
+  <p>Cron on one machine is easy to trust. It reads its timetable, wakes up every minute and starts what is due. If it breaks, only that one machine is affected. For ten jobs this is perfect. The handbook&rsquo;s target, though, is <b>100,000 registered jobs</b> causing <b>10,000 executions per second</b> at peak. Then three things go wrong:</p>
+  <ol class="steps">
+    <li><b>One box cannot keep up.</b> Checking 100,000 timetables every second and starting 10,000 tasks every second is more than one machine can do without falling behind.</li>
+    <li><b>One box is one point of failure.</b> If it dies at 01:59, the 2 AM report never runs, and nobody notices until a human looks.</li>
+    <li><b>Workers crash in the middle.</b> If the machine running a task dies halfway, you either lose the work (it never finishes) or you run it again. Running it again is dangerous when the task does something you can&rsquo;t undo, like charging a credit card.</li>
+  </ol>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 260" role="img" aria-label="One cron machine runs all jobs; when it fails every job stops">
+      <defs><marker id="jsa1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="170" y="24" text-anchor="middle" class="d-th">10 JOBS: FINE</text>
+      <rect x="40" y="45" width="130" height="60" rx="10" class="d-soft"/><text x="105" y="72" text-anchor="middle" class="d-tb">cron box</text><text x="105" y="92" text-anchor="middle" class="d-ts">checks every minute</text>
+      <line x1="170" y1="62" x2="226" y2="52" class="d-line" marker-end="url(#jsa1)"/><line x1="170" y1="75" x2="226" y2="80" class="d-line" marker-end="url(#jsa1)"/><line x1="170" y1="90" x2="226" y2="108" class="d-line" marker-end="url(#jsa1)"/>
+      <rect x="230" y="38" width="90" height="26" rx="6" class="d-box"/><text x="275" y="56" text-anchor="middle" class="d-ts">backup</text>
+      <rect x="230" y="68" width="90" height="26" rx="6" class="d-box"/><text x="275" y="86" text-anchor="middle" class="d-ts">report</text>
+      <rect x="230" y="98" width="90" height="26" rx="6" class="d-box"/><text x="275" y="116" text-anchor="middle" class="d-ts">cleanup</text>
+      <text x="170" y="160" text-anchor="middle" class="d-t">One box, one failure domain.</text>
+      <text x="170" y="182" text-anchor="middle" class="d-t">Easy to reason about.</text>
+      <line x1="345" y1="30" x2="345" y2="240" class="d-line d-dash"/>
+      <text x="510" y="24" text-anchor="middle" class="d-th">100K JOBS, 10K RUNS/SEC</text>
+      <rect x="380" y="45" width="130" height="60" rx="10" class="d-box"/><text x="445" y="72" text-anchor="middle" class="d-tb">cron box</text><text x="445" y="92" text-anchor="middle" class="d-ts">falls behind</text>
+      <line x1="390" y1="50" x2="500" y2="100" class="d-bad"/><line x1="500" y1="50" x2="390" y2="100" class="d-bad"/>
+      <text x="530" y="60" class="d-t">1. too slow</text>
+      <text x="530" y="85" class="d-t">2. single point</text>
+      <text x="530" y="104" class="d-t">   of failure</text>
+      <text x="380" y="140" class="d-t">3. worker dies mid-task:</text>
+      <rect x="380" y="152" width="120" height="30" rx="6" class="d-box"/><text x="440" y="172" text-anchor="middle" class="d-ts">charge card</text>
+      <line x1="500" y1="167" x2="536" y2="167" class="d-bad" marker-end="url(#jsa1)"/>
+      <text x="545" y="172" class="d-ts">crash before</text>
+      <text x="545" y="188" class="d-ts">&ldquo;done&rdquo; is saved</text>
+      <text x="380" y="215" class="d-t">Lose the work, or run it again</text>
+      <text x="380" y="235" class="d-t">and charge the card twice.</text>
+    </svg>
+    <figcaption>At small scale one cron box is perfect. At 100k jobs it is too slow, it is a single point of failure, and a crash mid-task forces a choice between losing work and doing it twice.</figcaption>
+  </figure>
+
+  <h3>&ldquo;Just add a second scheduler&rdquo; makes it worse</h3>
+  <p>The obvious fix is two scheduler machines. But now both may fire the same job at the same instant: the report runs twice. Or, while one hands over to the other, <i>neither</i> fires it: the report is skipped. Google&rsquo;s production cron solved this with a <b>consensus</b> protocol (Paxos): before launching a job, the leader synchronously tells a majority of replicas &ldquo;I am starting job J&rdquo;, and tells them again when it finishes. Only then is it safe for a new leader to know what already ran.</p>
+
+  <div class="story"><p>Think of a busy restaurant. The <b>head waiter</b> watches the clock and the reservation book and decides &ldquo;table 12&rsquo;s dessert is due now&rdquo;. He doesn&rsquo;t cook. He writes a ticket and pins it on the <b>ticket rail</b>. Any free <b>cook</b> takes a ticket and cooks it. Each ticket has a number, and the cooks keep a list of numbers already served, so if a ticket is accidentally pinned twice, the second cook sees &ldquo;already served&rdquo; and throws it away. The head waiter can take a break and a deputy can step in; the rail keeps the tickets; cooks can come and go. Nobody&rsquo;s break stops dinner.</p></div>
+
+  <div class="note key"><span class="k">The key idea</span><p>Separate the <b>decision</b> to fire from the <b>execution</b> of the job. A <b>scheduler</b> decides <i>when</i>. A durable <b>queue</b> carries the decision. A fleet of stateless <b>workers</b> runs the code, using an <b>idempotency key</b> as the final safety net against doing anything twice. Each layer can grow, be upgraded and fail on its own.</p></div>
+  <p>Related lessons: the queue in the middle is the subject of <a href="#message-queue">Design a message queue</a>; the retry and rate rules connect to <a href="#rate-limiter">Design a distributed rate limiter</a>; the IDs on every job come from <a href="#unique-id-generator">Design a unique ID generator</a>.</p>
+</section>
+
+
+<section class="chapter" id="job-scheduler--ch2" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">02</div><div class="ch-label">Vocabulary</div><h2>Words you need first</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>A short dictionary of every building block this design uses</li><li>Links to the foundations lessons where each one is taught properly</li></ul></div>
+  <p>Read this once now. Come back when a word feels fuzzy. Every word is also in the <a href="#job-scheduler--words">word list</a>.</p>
+  <div class="tbl"><table>
+    <tr><th>Word</th><th>Plain meaning</th><th>Learn more</th></tr>
+    <tr><td><b>Load balancer</b></td><td>A traffic cop that spreads incoming requests over many identical servers.</td><td><a href="#blocks-traffic">Building blocks 1</a></td></tr>
+    <tr><td><b>API gateway</b></td><td>The front door: checks who you are, applies rate limits, routes the request.</td><td><a href="#blocks-traffic">Building blocks 1</a></td></tr>
+    <tr><td><b>Cache</b></td><td>A fast in-memory copy of data so you don&rsquo;t ask the slow database every time. Redis is the usual tool.</td><td><a href="#blocks-traffic">Building blocks 1</a></td></tr>
+    <tr><td><b>Sorted set (ZSET)</b></td><td>A Redis structure that keeps members ordered by a number (the &ldquo;score&rdquo;). Here the score is the time a job is due, so &ldquo;what is due now?&rdquo; is one range query.</td><td><a href="#blocks-traffic">Building blocks 1</a></td></tr>
+    <tr><td><b>Message queue / stream</b></td><td>A durable line of messages between a producer and consumers. Kafka keeps messages in numbered <b>partitions</b>; SQS hides a message while one consumer works on it.</td><td><a href="#blocks-async">Building blocks 3</a></td></tr>
+    <tr><td><b>Sharding</b></td><td>Splitting data or work into pieces (<b>shards</b>) owned by different machines.</td><td><a href="#blocks-data">Building blocks 2</a></td></tr>
+    <tr><td><b>Replication</b></td><td>Keeping copies of data on several machines so one failure loses nothing.</td><td><a href="#blocks-data">Building blocks 2</a></td></tr>
+    <tr><td><b>Consistent hashing / hash ring</b></td><td>Turning a key into a number on a circle so each machine owns a slice of the circle.</td><td><a href="#blocks-data">Building blocks 2</a></td></tr>
+    <tr><td><b>Consensus</b> (Paxos, Raft)</td><td>A way for several machines to agree on one value even if some crash. <b>etcd</b> and ZooKeeper are consensus-backed stores.</td><td><a href="#blocks-data">Building blocks 2</a></td></tr>
+    <tr><td><b>Lease</b></td><td>A lock that expires by itself. &ldquo;You own shard 7 for 10 seconds; renew it or lose it.&rdquo;</td><td>Chapter <a href="#job-scheduler--ch8">8</a></td></tr>
+    <tr><td><b>Idempotent / idempotency key</b></td><td>An action is idempotent if doing it twice has the same effect as doing it once. An idempotency key is the unique label you check to make it so.</td><td><a href="#blocks-async">Building blocks 3</a></td></tr>
+    <tr><td><b>At-most-once / at-least-once / exactly-once</b></td><td>Delivery promises: maybe zero times / one or more times / exactly one time. Networks can only give the first two; &ldquo;exactly-once&rdquo; is built from at-least-once plus idempotency.</td><td>Chapter <a href="#job-scheduler--ch9">9</a></td></tr>
+    <tr><td><b>Heartbeat</b></td><td>A small &ldquo;I&rsquo;m still alive&rdquo; message a worker sends every few seconds.</td><td>Chapter <a href="#job-scheduler--ch9">9</a></td></tr>
+    <tr><td><b>Dead-letter queue (DLQ)</b></td><td>A parking lot for jobs that failed too many times, so a human can look.</td><td><a href="#blocks-async">Building blocks 3</a></td></tr>
+    <tr><td><b>Event sourcing</b></td><td>Storing every change as an append-only list of events, and rebuilding state by replaying them.</td><td>Chapter <a href="#job-scheduler--ch10">10</a></td></tr>
+    <tr><td><b>Backoff and jitter</b></td><td>Waiting longer after each failure (backoff), with a random spread (jitter) so not everyone retries at once.</td><td>Chapter <a href="#job-scheduler--ch11">11</a></td></tr>
+    <tr><td><b>p99 latency</b></td><td>The time under which 99% of requests finish. The slowest 1% can be slower.</td><td><a href="#numbers-and-estimation">Numbers and estimation</a></td></tr>
+    <tr><td><b>Availability</b></td><td>The share of time the system answers correctly, e.g. 99.99% (&ldquo;four nines&rdquo;, about 52 minutes of downtime a year).</td><td><a href="#numbers-and-estimation">Numbers and estimation</a></td></tr>
+  </table></div>
+  <div class="note tip"><span class="k">New to the interview format?</span><p>The order of the next chapters (requirements, estimates, API, data, architecture, deep dives) is the standard 45-minute framework from <a href="#how-to-approach">How to approach a design question</a>.</p></div>
+</section>
+
+
+<section class="chapter" id="job-scheduler--ch3" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">03</div><div class="ch-label">Requirements</div><h2>What exactly are we building?</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The six clarifying questions to ask first, and the answers we assume</li><li>Functional requirements (what it does) and non-functional ones (how well)</li><li>What the HLD Arena version adds: queues per tenant and instant cancellation</li><li>What is out of scope</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/job-scheduler/#requirements">Read · HLD 8.29 Requirements</a></div>
+
+  <h3>Ask before you draw</h3>
+  <p>&ldquo;Job scheduler&rdquo; can mean a tiny cron or a full workflow engine. The answers decide the whole design. The handbook asks six questions:</p>
+  <div class="tbl"><table>
+    <tr><th>Question</th><th>Assumed answer</th><th>Why it matters</th></tr>
+    <tr><td>Cron-style periodic only, or DAGs with dependencies and branching?</td><td>Full DAGs up to <b>10,000 nodes</b>, per-task retries, conditional branches</td><td>DAGs need state per task, not just &ldquo;fire&rdquo;</td></tr>
+    <tr><td>What execution guarantee?</td><td><b>Exactly-once observable effect</b>, built from at-least-once delivery plus worker-side idempotency</td><td>Forces idempotency keys everywhere</td></tr>
+    <tr><td>How on-time must a job fire?</td><td><b>p99 fire-delay &lt; 5 s</b> after the scheduled instant</td><td>Limits how long a failover may take</td></tr>
+    <tr><td>What if the scheduler was down when a run was due?</td><td>Configurable per job: <b>skip</b>, <b>catch up</b> all missed runs, or <b>single most recent</b></td><td>Avoids storms after an outage</td></tr>
+    <tr><td>Single region or multi-region?</td><td>Single region, spread over several <b>availability zones</b> (AZs: separate data centres in one region). Cross-region is a follow-up.</td><td>Keeps consensus fast</td></tr>
+    <tr><td>Longest task?</td><td>From under a second (event triggers) to <b>days</b> (a human approving a step)</td><td>Workers can&rsquo;t hold a thread for days; need durable timers</td></tr>
+  </table></div>
+
+  <h3>Functional requirements</h3>
+  <ul>
+    <li><b>Manage jobs:</b> register, update, delete and pause job definitions of four kinds: cron, interval, event-trigger or DAG.</li>
+    <li><b>Manual runs and backfill:</b> trigger a run by hand, and <b>backfill</b> (re-run a closed time window, e.g. &ldquo;rebuild last week&rsquo;s reports&rdquo;).</li>
+    <li><b>Run DAGs</b> up to 10k nodes with per-task retries, conditional branching, <b>fan-out</b> (one step starts many) and <b>fan-in</b> (one step waits for many).</li>
+    <li><b>Observe:</b> per-task logs, per-workflow <b>lineage</b> (which run produced what), and callbacks on completion or failure.</li>
+    <li><b>Signals and cancellation:</b> send a <b>signal</b> into a waiting workflow (&ldquo;the manager approved&rdquo;), and cancel a run with optional <b>compensation</b> (undo steps already done).</li>
+  </ul>
+
+  <h3>Non-functional requirements</h3>
+  <div class="tbl"><table>
+    <tr><th>Quality</th><th>Target</th><th>In plain words</th></tr>
+    <tr><td>Load</td><td>100k registered jobs; 10k executions/sec peak dispatch</td><td>Big, but the job list itself is small; the run rate is the hard part</td></tr>
+    <tr><td>Latency</td><td>p99 fire-delay &lt; 5 s; p99 task-claim latency &lt; 200 ms</td><td>Jobs start on time; a free worker gets work quickly</td></tr>
+    <tr><td>Availability</td><td>99.99% control plane; 99.9% execution path</td><td>The &ldquo;manage jobs&rdquo; API is almost never down; runs may hiccup slightly more</td></tr>
+    <tr><td>Consistency</td><td>Exactly-once observable effect under worker crashes</td><td>Crashes may cause re-delivery but never a double charge</td></tr>
+    <tr><td>Durability</td><td>No triggered execution silently dropped; permanent failures land in a DLQ</td><td>Every run either succeeds or is visibly parked</td></tr>
+  </table></div>
+  <p>Notice the split: the <b>control plane</b> (the API that stores job definitions) has a higher target than the <b>execution path</b> (actually running the code). Users forgive a task starting 3 seconds late; they don&rsquo;t forgive losing their job definition.</p>
+
+  <h3>What the HLD Arena version adds</h3>
+  <p>The Arena problem <a href="#job-scheduler--ch15">HLD-203</a> is a narrower, more product-shaped cut: a <b>multi-tenant</b> (many customers share it) <b>delayed-task scheduler</b> running millions of cron and future-timestamp jobs. Each tenant has <b>queues</b> (<code>queue_id</code>). Its four functional requirements:</p>
+  <ul>
+    <li><b>FR-1</b> <code>POST /v1/jobs</code> schedules (or cancels) a job in a queue for a target execution time.</li>
+    <li><b>FR-2</b> <code>GET /v1/queues/{queue_id}/due</code> lets worker pools poll ready-to-run tasks and status.</li>
+    <li><b>FR-3</b> <code>PATCH</code> and <code>DELETE /v1/jobs/{queue_id}</code> update, cancel or delete records and immediately update or invalidate any cached state.</li>
+    <li><b>FR-4</b> A cancelled job must <i>immediately</i> show as cancelled, so workers never fire a stale schedule.</li>
+  </ul>
+  <p>Its consistency model is strict: <b>read-after-write</b> for edits and cancels (once you get &ldquo;cancelled&rdquo; back, every later read sees it), and <b>zero lost scheduled jobs when the primary database crashes</b>. We design the general system first, then solve the Arena version in chapter 15.</p>
+
+  <h3>Out of scope</h3>
+  <ul>
+    <li>Multi-region active-active scheduling (discussed as a follow-up in <a href="#job-scheduler--ch16">chapter 16</a>).</li>
+    <li>The user code itself: we run it, we don&rsquo;t write it.</li>
+    <li>A visual DAG editor and the operator plug-in ecosystem Airflow is known for.</li>
+    <li>Billing. (Quotas per tenant are in scope, because they protect the system.)</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="job-scheduler--ch4" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">04</div><div class="ch-label">Estimates</div><h2>Back-of-the-envelope numbers</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Every number in the handbook&rsquo;s capacity table, worked step by step</li><li>Why the <i>history</i>, not the job list, is the big table</li><li>One place where the handbook&rsquo;s rounding is worth questioning</li><li>Worker fleet size and cache size, which the handbook leaves to you</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/job-scheduler/#capacity-estimation">Read · HLD 8.29 Capacity Estimation</a></div>
+  <p>Estimates tell you which part of the system is heavy, so you spend your design time there. If you need a refresher on the method, see <a href="#numbers-and-estimation">Numbers, latency and estimation</a>.</p>
+
+  <div class="tbl"><table>
+    <tr><th>Metric</th><th>Value</th><th>Worked out</th></tr>
+    <tr><td>Schedule evaluations/sec</td><td>100K</td><td>Worst case: all 100,000 jobs checked once per second (1 Hz) = 100,000 checks/s</td></tr>
+    <tr><td>Dispatch QPS (peak)</td><td>10K</td><td>Given in the requirements</td></tr>
+    <tr><td>History events/sec</td><td>500K</td><td>50 events per workflow &times; 10,000 workflows/s = 500,000 events/s</td></tr>
+    <tr><td>History write bandwidth</td><td>250 MB/s</td><td>500,000 events &times; 500 bytes = 250,000,000 B/s = 250 MB/s</td></tr>
+    <tr><td>Job definitions storage</td><td>1 GB</td><td>100,000 jobs &times; 10 KB = 1,000,000 KB = 1 GB</td></tr>
+    <tr><td>In-flight task rows (peak)</td><td>1M</td><td>10,000 starts/s &times; 100 s average duration = 1,000,000 running at once (Little&rsquo;s law: items in system = arrival rate &times; time in system)</td></tr>
+    <tr><td>Kafka partitions (dispatch)</td><td>30</td><td>10,000/s &divide; ~400/s handled per partition&rsquo;s consumer = 25; round up to 30 for headroom</td></tr>
+    <tr><td>5-year history storage</td><td>~40 TB (handbook, &ldquo;compacted&rdquo;)</td><td>See the careful note below</td></tr>
+  </table></div>
+
+  <div class="note careful"><span class="k">Check the maths yourself</span><p>Raw history at 250 MB/s is 250 MB &times; 86,400 s = <b>21.6 TB per day</b>. Over 5 years: 21.6 TB &times; 365 &times; 5 = about <b>39,400 TB, i.e. ~39 PB</b>, before replication. The handbook&rsquo;s &ldquo;~40 TB compacted&rdquo; only holds if you keep roughly 1 byte in 1,000. That is realistic only because you <i>don&rsquo;t</i> keep full histories forever: engines like Temporal delete a closed workflow&rsquo;s history after a retention period and keep a small summary. Example: keep full history for 7 days = 21.6 &times; 7 &asymp; 151 TB, &times; 3 replicas &asymp; 454 TB on disk, plus compact summaries for 5 years. Say this out loud in an interview: it shows you check numbers rather than copy them.</p></div>
+
+  <h3>Ratios and the hot path</h3>
+  <ul>
+    <li><b>Read:write on the history path is about 1:50.</b> Writes dominate: every step writes events, but a person reads a history only when debugging.</li>
+    <li><b>Read:write on the control-plane API is about 10:1.</b> People list and view jobs far more often than they create them.</li>
+    <li><b>The hot path is history writes.</b> 250 MB/s of small writes is far beyond one PostgreSQL server, so history goes to a store built for heavy writes and sharded by <code>workflow_id</code>, such as Cassandra (a wide-column NoSQL database).</li>
+    <li><b>Metadata vs history:</b> 1 GB of job definitions fits easily in one PostgreSQL instance. The history is the big table.</li>
+  </ul>
+
+  <h3>Numbers the handbook leaves to you</h3>
+  <p><b>Heartbeat load.</b> Workers send a heartbeat every 10 s. With 1,000,000 tasks in flight: 1,000,000 &divide; 10 = <b>100,000 heartbeats/s</b>. Even the handbook&rsquo;s smaller example of 100,000 concurrent tasks gives 10,000/s. That is why heartbeats go to Redis, not the history database (<a href="#job-scheduler--ch14">chapter 14</a>).</p>
+  <p><b>Worker fleet.</b> 1,000,000 concurrent tasks is a lot of slots. If one worker host runs 50 tasks at once (assumed: mostly I/O-bound tasks on async code), you need 1,000,000 &divide; 50 = 20,000 hosts. That number is driven by the 100 s average duration, not by the 10k/s start rate. Long tasks that mostly <i>wait</i> (for a human, for a timer) should not hold a slot at all: the durable timers in <a href="#job-scheduler--ch10">chapter 10</a> free the slot while waiting.</p>
+  <p><b>Schedule index size.</b> One Redis sorted-set entry per job: a 36-byte UUID plus the score plus skip-list overhead is roughly 100 bytes (assumed). 100,000 jobs &times; 100 B = <b>10 MB</b>. Even 10 million one-shot delayed jobs would be 1 GB. The cache is tiny; Redis is used for speed of &ldquo;what is due now&rdquo;, not for size.</p>
+  <p><b>Scheduler work per instance.</b> 10,000 fires/s spread over 3 scheduler instances is about 3,333 fires/s each. If each tick pops at most 100 due jobs per shard, each instance runs about 33 pops per second across its shards: easy.</p>
+  <div class="note interview"><span class="k">Interview angle</span><p>Lead with the conclusion: &ldquo;The job list is 1 GB and fits in Postgres. The run history is hundreds of thousands of writes per second, so it needs a sharded write-optimised store. The schedule index is megabytes, so Redis is about speed, not size.&rdquo;</p></div>
+</section>
+
+
+<section class="chapter" id="job-scheduler--ch5" style="--hue:var(--c5)">
+  <div class="ch-head"><div class="ch-num">05</div><div class="ch-label">API</div><h2>API design: five calls run the whole system</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The five endpoints, with example requests and responses</li><li>Why triggering a run uses an <code>Idempotency-Key</code> header and returns 202</li><li>Missed-run policy, pagination, rate limits and priorities</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/job-scheduler/#api-design">Read · HLD 8.29 API Design</a></div>
+  <p>An <b>API</b> is the list of requests clients may send. Keep it small: the five calls below cover create, run, watch, stop and talk-to-a-running-workflow.</p>
+
+  <div class="term">
+    <p class="does"><span class="tag">Create a job</span>Registers a nightly job with its timetable, its steps, its retry rule and what to do about missed runs. The reply tells you when it will first fire.</p>
+    <div class="code"><pre><code>POST /v1/jobs
+{ "name": "nightly-etl",
+  "schedule": "0 2 * * *",
+  "dag_spec": { ... },
+  "retry_policy": { ... },
+  "missed_run_policy": "skip" }
+
+201 Created
+{ "job_id": "j_abc", "next_fire_time": "2026-12-06T02:00:00Z" }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>schedule</dt><dd>a cron expression. <code>0 2 * * *</code> = minute 0, hour 2, any day of month, any month, any weekday. Empty for event-triggered jobs</dd>
+      <dt>dag_spec</dt><dd>the task graph: which steps exist and which must finish before which</dd>
+      <dt>retry_policy</dt><dd>how many attempts, the backoff base and cap (see <a href="#job-scheduler--ch11">chapter 11</a>)</dd>
+      <dt>missed_run_policy</dt><dd><code>skip</code>, <code>catchup</code> or <code>most_recent</code></dd>
+      <dt>201</dt><dd>&ldquo;created&rdquo;. The job is stored durably before this reply is sent</dd>
+    </dl>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Trigger a run</span>Starts a run by hand. If the network drops and the client sends the same request again with the same key, the server returns the same run instead of starting a second one.</p>
+    <div class="code"><pre><code>POST /v1/executions
+Idempotency-Key: 7f9c2b1e-4a1d-4c55-9a7e-2f1d0b6c9e11
+{ "job_id": "j_abc", "trigger": "manual", "params": { ... } }
+
+202 Accepted
+{ "execution_id": "e_xyz", "status": "pending" }</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>Idempotency-Key</dt><dd>a random UUID the client picks once per intended run. The server stores key &rarr; execution_id; a repeat returns the stored answer</dd>
+      <dt>202 Accepted</dt><dd>&ldquo;I have your request; it will run soon.&rdquo; The run itself is asynchronous, so we don&rsquo;t make the client wait for it</dd>
+    </dl>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Watch, cancel, signal</span>Read a run&rsquo;s progress, ask it to stop, or send it a message it is waiting for.</p>
+    <div class="code"><pre><code>GET /v1/executions/e_xyz
+200 { "execution_id": "e_xyz", "status": "running",
+      "tasks": [ { "task_id": "t1", "status": "completed" }, ... ] }
+
+POST /v1/executions/e_xyz/cancel
+200 { "status": "cancelling" }
+
+POST /v1/executions/e_xyz/signal
+{ "signal_name": "approval", "payload": { "approved_by": "maya" } }
+200</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>status: cancelling</dt><dd>cancel is a request, not an instant kill: running steps get told to stop, and compensation steps may run first</dd>
+      <dt>signal</dt><dd>wakes a workflow that is paused waiting for an event, such as a human approval</dd>
+    </dl>
+  </div>
+
+  <h3>The small print that interviewers ask about</h3>
+  <ul>
+    <li><b>Pagination:</b> list endpoints return an opaque <b>cursor token</b> (&ldquo;page after this point&rdquo;), not page numbers, so results stay stable while new jobs are added.</li>
+    <li><b>Rate limiting:</b> 1,000 requests/s per caller at the API gateway (see <a href="#rate-limiter">the rate limiter lesson</a>).</li>
+    <li><b>Priorities:</b> the Quartz scheduler gives each trigger an integer priority. When N triggers are due together but only Z worker threads are free, the Z with the highest priority run first. Sidekiq offers two queue orders: <b>strict</b> (always drain the top queue first) or <b>weighted random</b> (pick queues in proportion to their weight, so low queues never starve).</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="job-scheduler--ch6" style="--hue:var(--c6)">
+  <div class="ch-head"><div class="ch-num">06</div><div class="ch-label">Data</div><h2>Data model: three stores, three jobs</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why job definitions, the schedule index and the run history live in three different stores</li><li>The schema, line by line, including the partition keys</li><li>A small bug to watch for in the shard-key formula</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/job-scheduler/#data-model">Read · HLD 8.29 Data Model</a></div>
+
+  <p>The three kinds of data have very different shapes, so each gets the store that suits it (see <a href="#blocks-data">SQL vs NoSQL</a>):</p>
+  <div class="compare">
+    <div style="--hue:var(--c4)"><h4>Job definitions</h4><p>1 GB, read often, changed rarely, needs transactions and rich queries.</p><p><b>PostgreSQL</b>, one primary plus replicas.</p></div>
+    <div style="--hue:var(--c8)"><h4>Schedule index</h4><p>Tiny, but asked &ldquo;what is due now?&rdquo; many times a second.</p><p><b>Redis sorted set</b>, score = next fire time.</p></div>
+    <div style="--hue:var(--c9)"><h4>Run history + task state</h4><p>500k writes/s, append-mostly, always read by one workflow.</p><p><b>Cassandra</b>, partitioned by <code>workflow_id</code>.</p></div>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Job definitions</span>One row per registered job. A computed column gives each job one of 256 shard numbers, which decides which scheduler instance fires it.</p>
+    <div class="code"><pre><code>-- PostgreSQL, single instance (plus replicas)
+CREATE TABLE jobs (
+  job_id            UUID PRIMARY KEY,
+  name              TEXT NOT NULL,
+  schedule          TEXT,            -- cron expression, NULL if event-triggered
+  dag_spec          JSONB,           -- task graph definition
+  retry_policy      JSONB,
+  missed_run_policy TEXT DEFAULT 'skip',
+  state             TEXT DEFAULT 'active',   -- active | paused | deleted
+  shard_key         INT GENERATED ALWAYS AS (hashtext(job_id::text) % 256) STORED
+);</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>JSONB</dt><dd>PostgreSQL&rsquo;s binary JSON type: flexible nested data you can still index and query</dd>
+      <dt>state</dt><dd>pausing flips this flag; the scheduler skips paused jobs</dd>
+      <dt>shard_key</dt><dd>hash the ID, keep the remainder after dividing by 256: a number from 0 to 255. The same job always lands in the same shard</dd>
+    </dl>
+    <p class="result"><b>Watch out:</b> <code>hashtext</code> returns a <i>signed</i> 32-bit integer, so <code>% 256</code> can give negative numbers (&minus;255 to 255). Use <code>(hashtext(job_id::text) &amp; 255)</code> or <code>abs(...) % 256</code> to get a clean 0&ndash;255 range. (Schema adapted from HLD Handbook 8.29, CC BY-SA 4.0.)</p>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">Schedule index</span>A Redis sorted set where each member is a job ID and its score is the next fire time as a Unix timestamp. &ldquo;Everything due by now&rdquo; is one range query.</p>
+    <div class="code"><pre><code># add or move a job's next fire time (score = Unix seconds)
+ZADD schedules:{shard-17} 1765000800 j_abc
+
+# the scheduler's hot loop: up to 100 jobs due at or before now
+ZRANGEBYSCORE schedules:{shard-17} -inf 1765000805 LIMIT 0 100</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>schedules:{shard-17}</dt><dd>the handbook shows one set called <code>schedules</code>; we keep one set per shard so each scheduler only scans the shards it owns</dd>
+      <dt>-inf &hellip; now</dt><dd>every score from minus infinity up to the current time: all overdue and due jobs</dd>
+      <dt>LIMIT 0 100</dt><dd>take at most 100 per tick, so one tick never blocks for long</dd>
+    </dl>
+    <p class="result"><b>Cost:</b> adding is O(log N); the range read is O(log N + M) for M results. With N = 100,000, log&#8322; N &asymp; 17 steps: microseconds.</p>
+  </div>
+
+  <div class="term">
+    <p class="does"><span class="tag">History and task state</span>Two Cassandra tables. The first is an append-only list of everything that happened to a workflow. The second tracks each task attempt, with the idempotency key and the last heartbeat.</p>
+    <div class="code"><pre><code>-- Cassandra, partitioned by workflow_id
+CREATE TABLE execution_events (
+  workflow_id UUID,
+  event_id    TIMEUUID,
+  event_type  TEXT,   -- WorkflowStarted, ActivityScheduled, ActivityCompleted, ...
+  payload     BLOB,
+  PRIMARY KEY (workflow_id, event_id)
+) WITH CLUSTERING ORDER BY (event_id ASC);
+
+CREATE TABLE task_state (
+  workflow_id     UUID,
+  task_id         TEXT,
+  attempt         INT,
+  status          TEXT,   -- pending | running | completed | failed | dead_letter
+  idempotency_key TEXT,   -- {workflow_id}.{task_id}.{attempt}
+  worker_id       TEXT,
+  heartbeat_at    TIMESTAMP,
+  PRIMARY KEY (workflow_id, task_id, attempt)
+);</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>PRIMARY KEY (workflow_id, event_id)</dt><dd>the first part is the <b>partition key</b>: all events of one workflow live together on the same replicas. The second is the <b>clustering key</b>: rows inside the partition are sorted by it</dd>
+      <dt>TIMEUUID</dt><dd>a unique ID that also encodes time, so sorting by it sorts events in the order they happened</dd>
+      <dt>idempotency_key</dt><dd>the label a worker checks before running a step (<a href="#job-scheduler--ch9">chapter 9</a>)</dd>
+      <dt>heartbeat_at</dt><dd>when the worker last said &ldquo;alive&rdquo;; in production we keep the live value in Redis and only write here on state changes (<a href="#job-scheduler--ch14">chapter 14</a>)</dd>
+    </dl>
+  </div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 270" role="img" aria-label="Where each kind of data lives and how it is partitioned">
+      <text x="113" y="24" text-anchor="middle" class="d-th">POSTGRESQL</text>
+      <rect x="20" y="36" width="186" height="190" rx="12" class="d-box"/>
+      <text x="113" y="62" text-anchor="middle" class="d-tb">jobs (100k rows)</text>
+      <text x="36" y="90" class="d-tm">job_id  schedule</text>
+      <text x="36" y="112" class="d-tm">j_abc   0 2 * * *</text>
+      <text x="36" y="134" class="d-tm">j_def   */5 * * * *</text>
+      <text x="36" y="156" class="d-tm">...</text>
+      <text x="113" y="190" text-anchor="middle" class="d-ts">1 GB, one primary</text>
+      <text x="113" y="210" text-anchor="middle" class="d-ts">+ read replicas</text>
+      <text x="340" y="24" text-anchor="middle" class="d-th">REDIS: 256 SHARD SETS</text>
+      <rect x="236" y="36" width="208" height="190" rx="12" class="d-soft"/>
+      <text x="340" y="62" text-anchor="middle" class="d-tb">schedules:{shard}</text>
+      <text x="252" y="92" class="d-tm">score       member</text>
+      <text x="252" y="114" class="d-tm">1765000800  j_abc</text>
+      <text x="252" y="136" class="d-tm">1765000860  j_q12</text>
+      <text x="252" y="158" class="d-tm">1765004400  j_def</text>
+      <text x="340" y="190" text-anchor="middle" class="d-ts">sorted by next fire time</text>
+      <text x="340" y="210" text-anchor="middle" class="d-ts">~10 MB in total</text>
+      <text x="567" y="24" text-anchor="middle" class="d-th">CASSANDRA</text>
+      <rect x="474" y="36" width="186" height="190" rx="12" class="d-box"/>
+      <text x="567" y="62" text-anchor="middle" class="d-tb">partition: wf_42</text>
+      <rect x="490" y="76" width="154" height="24" rx="5" class="d-soft"/><text x="567" y="93" text-anchor="middle" class="d-ts">WorkflowStarted</text>
+      <rect x="490" y="104" width="154" height="24" rx="5" class="d-soft"/><text x="567" y="121" text-anchor="middle" class="d-ts">ActivityScheduled t1</text>
+      <rect x="490" y="132" width="154" height="24" rx="5" class="d-soft"/><text x="567" y="149" text-anchor="middle" class="d-ts">ActivityCompleted t1</text>
+      <text x="567" y="176" text-anchor="middle" class="d-ts">append-only, in order</text>
+      <text x="567" y="196" text-anchor="middle" class="d-ts">500k events/s overall,</text>
+      <text x="567" y="214" text-anchor="middle" class="d-ts">spread by workflow_id</text>
+      <text x="340" y="256" text-anchor="middle" class="d-t">Small and relational &middot; tiny and fast &middot; huge and append-only</text>
+    </svg>
+    <figcaption>Three stores for three data shapes. The job list is relational and small; the schedule index is a time-sorted set; the history is a huge append-only log split by workflow.</figcaption>
+  </figure>
+</section>
+
+
+<section class="chapter" id="job-scheduler--ch7" style="--hue:var(--c7)">
+  <div class="ch-head"><div class="ch-num">07</div><div class="ch-label">Architecture</div><h2>High-level architecture and the life of a job</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The six parts of the system and what each one owns</li><li>The write path (register a job), the execution path (run it) and the coordination path (who owns which shard)</li><li>A step-by-step sequence of one workflow run, including a failure and retry</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/job-scheduler/#high-level-architecture">Read · HLD 8.29 Architecture</a></div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 420" role="img" aria-label="Control-plane API, PostgreSQL, Redis schedule store, etcd, three sharded schedulers, Kafka, workers and Cassandra history">
+      <defs><marker id="jsa2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="100" y="22" text-anchor="middle" class="d-th">CONTROL PLANE</text>
+      <rect x="20" y="34" width="160" height="50" rx="10" class="d-soft"/><text x="100" y="56" text-anchor="middle" class="d-tb">Control-plane API</text><text x="100" y="74" text-anchor="middle" class="d-ts">create / pause / trigger</text>
+      <rect x="20" y="120" width="160" height="50" rx="10" class="d-box"/><text x="100" y="142" text-anchor="middle" class="d-tb">PostgreSQL</text><text x="100" y="160" text-anchor="middle" class="d-ts">100k job definitions</text>
+      <line x1="100" y1="84" x2="100" y2="116" class="d-line" marker-end="url(#jsa2)"/>
+      <rect x="20" y="220" width="160" height="50" rx="10" class="d-box"/><text x="100" y="242" text-anchor="middle" class="d-tb">Redis ZSET</text><text x="100" y="260" text-anchor="middle" class="d-ts">next_fire_time index</text>
+      <path d="M180,60 C215,60 215,240 184,243" class="d-line" marker-end="url(#jsa2)"/>
+      <text x="350" y="22" text-anchor="middle" class="d-th">COORDINATOR + SCHEDULER TIER</text>
+      <rect x="270" y="34" width="160" height="40" rx="10" class="d-box"/><text x="350" y="59" text-anchor="middle" class="d-tb">etcd: shard leases</text>
+      <rect x="250" y="110" width="200" height="34" rx="8" class="d-soft"/><text x="350" y="132" text-anchor="middle" class="d-t">Scheduler 1 &middot; shards 0&ndash;85</text>
+      <rect x="250" y="152" width="200" height="34" rx="8" class="d-soft"/><text x="350" y="174" text-anchor="middle" class="d-t">Scheduler 2 &middot; shards 86&ndash;170</text>
+      <rect x="250" y="194" width="200" height="34" rx="8" class="d-soft"/><text x="350" y="216" text-anchor="middle" class="d-t">Scheduler 3 &middot; shards 171&ndash;255</text>
+      <line x1="350" y1="74" x2="350" y2="106" class="d-line d-dash" marker-end="url(#jsa2)"/><text x="360" y="96" class="d-ts">lease, 10 s TTL</text>
+      <line x1="180" y1="245" x2="246" y2="212" class="d-line" marker-end="url(#jsa2)"/>
+      <text x="20" y="290" class="d-ts">schedulers pull due jobs</text><text x="20" y="306" class="d-ts">(ZRANGEBYSCORE)</text>
+      <rect x="250" y="270" width="200" height="56" rx="10" class="d-box"/><text x="350" y="294" text-anchor="middle" class="d-tb">Kafka dispatch</text><text x="350" y="314" text-anchor="middle" class="d-ts">30 partitions &times; 3 priority tiers</text>
+      <line x1="350" y1="228" x2="350" y2="266" class="d-line" marker-end="url(#jsa2)"/>
+      <text x="590" y="22" text-anchor="middle" class="d-th">WORKERS + HISTORY</text>
+      <rect x="520" y="110" width="140" height="34" rx="8" class="d-box"/><text x="590" y="132" text-anchor="middle" class="d-t">Worker</text>
+      <rect x="520" y="152" width="140" height="34" rx="8" class="d-box"/><text x="590" y="174" text-anchor="middle" class="d-t">Worker</text>
+      <rect x="520" y="194" width="140" height="34" rx="8" class="d-box"/><text x="590" y="216" text-anchor="middle" class="d-t">Worker (stateless)</text>
+      <path d="M450,298 C495,298 495,170 516,170" class="d-line" marker-end="url(#jsa2)"/>
+      <rect x="520" y="300" width="140" height="56" rx="10" class="d-box"/><text x="590" y="324" text-anchor="middle" class="d-tb">Cassandra</text><text x="590" y="344" text-anchor="middle" class="d-ts">event history</text>
+      <line x1="590" y1="228" x2="590" y2="296" class="d-line" marker-end="url(#jsa2)"/>
+      <path d="M20,59 H8 V385 H590 V360" class="d-line d-dash" marker-end="url(#jsa2)"/>
+      <text x="230" y="405" class="d-ts">API reads run status from history</text>
+    </svg>
+    <figcaption>Shard-owning schedulers read due jobs from Redis and publish them to Kafka. Stateless workers run them and append events to Cassandra. etcd decides which scheduler owns which shards. (Redrawn from the HLD Handbook 8.29 diagram.)</figcaption>
+  </figure>
+
+  <h3>The three paths</h3>
+  <p><b>Write path (registering a job).</b></p>
+  <ol class="steps">
+    <li>The client calls <code>POST /v1/jobs</code>. The control-plane API validates the cron expression and the DAG.</li>
+    <li>It inserts the row into PostgreSQL. The row gets its <code>shard_key</code> (0&ndash;255).</li>
+    <li>It computes the first fire time and adds <code>(next_fire_time, job_id)</code> to that shard&rsquo;s Redis sorted set. If the Redis write fails, a reconciler that scans PostgreSQL re-adds it, because PostgreSQL is the source of truth.</li>
+    <li>It replies <code>201</code> with <code>job_id</code> and <code>next_fire_time</code>.</li>
+  </ol>
+  <p><b>Execution path (running a job).</b></p>
+  <ol class="steps">
+    <li>Each scheduler instance owns a range of the 256 shards, through etcd leases. On every tick it runs <code>ZRANGEBYSCORE</code> on its shards for jobs due by now.</li>
+    <li>For each due job it computes the next fire time, moves the job&rsquo;s score forward, and produces a dispatch message to Kafka keyed by <code>workflow_id</code>. The message carries the idempotency key <code>{workflow_id}.{task_id}.{attempt}</code>.</li>
+    <li>A worker consumes the message and checks the key in Cassandra&rsquo;s <code>task_state</code>. If it is already <code>completed</code>, it acknowledges and stops.</li>
+    <li>Otherwise it runs the user code and appends <code>ActivityTaskCompleted</code> to the history.</li>
+    <li>On failure it appends <code>ActivityTaskFailed</code>; the scheduler re-enqueues the task with <code>attempt + 1</code> after an exponential backoff.</li>
+  </ol>
+  <p><b>Coordination path.</b> etcd leases expire after 10 seconds. If a scheduler dies, its shards are handed to the survivors within one lease period. Workers don&rsquo;t notice: they only talk to Kafka.</p>
+
+  <h3>One workflow run, step by step</h3>
+  <figure class="figure">
+    <svg viewBox="0 0 700 470" role="img" aria-label="Sequence diagram: client triggers, scheduler records start and enqueues T1, worker polls, checks key, runs, records result, scheduler enqueues T2 or retries T1">
+      <defs><marker id="jsa3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="10" width="100" height="34" rx="8" class="d-box"/><text x="60" y="32" text-anchor="middle" class="d-tb">Client</text>
+      <rect x="150" y="10" width="110" height="34" rx="8" class="d-soft"/><text x="205" y="32" text-anchor="middle" class="d-tb">Scheduler</text>
+      <rect x="300" y="10" width="100" height="34" rx="8" class="d-box"/><text x="350" y="32" text-anchor="middle" class="d-tb">Kafka</text>
+      <rect x="440" y="10" width="100" height="34" rx="8" class="d-box"/><text x="490" y="32" text-anchor="middle" class="d-tb">Worker</text>
+      <rect x="580" y="10" width="110" height="34" rx="8" class="d-box"/><text x="635" y="32" text-anchor="middle" class="d-tb">History</text>
+      <line x1="60" y1="44" x2="60" y2="460" class="d-line d-dash"/><line x1="205" y1="44" x2="205" y2="460" class="d-line d-dash"/><line x1="350" y1="44" x2="350" y2="460" class="d-line d-dash"/><line x1="490" y1="44" x2="490" y2="460" class="d-line d-dash"/><line x1="635" y1="44" x2="635" y2="460" class="d-line d-dash"/>
+      <line x1="60" y1="70" x2="201" y2="70" class="d-hue" marker-end="url(#jsa3)"/><text x="70" y="64" class="d-ts">1 trigger W1</text>
+      <line x1="205" y1="96" x2="631" y2="96" class="d-hue" marker-end="url(#jsa3)"/><text x="360" y="90" class="d-ts">2 WorkflowExecutionStarted</text>
+      <line x1="205" y1="122" x2="346" y2="122" class="d-hue" marker-end="url(#jsa3)"/><text x="215" y="116" class="d-ts">3 enqueue T1</text>
+      <line x1="490" y1="148" x2="354" y2="148" class="d-line" marker-end="url(#jsa3)"/><text x="400" y="142" class="d-ts">4 poll</text>
+      <line x1="350" y1="174" x2="486" y2="174" class="d-hue" marker-end="url(#jsa3)"/><text x="358" y="168" class="d-ts">5 T1, key W1.T1.1</text>
+      <line x1="490" y1="200" x2="631" y2="200" class="d-hue" marker-end="url(#jsa3)"/><text x="498" y="194" class="d-ts">6 dedupe check: new</text>
+      <line x1="490" y1="226" x2="631" y2="226" class="d-hue" marker-end="url(#jsa3)"/><text x="498" y="220" class="d-ts">7 ActivityTaskStarted</text>
+      <rect x="440" y="236" width="100" height="26" rx="6" class="d-soft"/><text x="490" y="254" text-anchor="middle" class="d-ts">8 run user code</text>
+      <rect x="140" y="272" width="560" height="74" rx="8" class="d-box"/><text x="150" y="288" class="d-th">IF SUCCESS</text>
+      <line x1="490" y1="302" x2="631" y2="302" class="d-good" marker-end="url(#jsa3)"/><text x="498" y="297" class="d-ts">9a Completed</text>
+      <line x1="205" y1="330" x2="346" y2="330" class="d-good" marker-end="url(#jsa3)"/><text x="213" y="324" class="d-ts">10a enqueue T2</text>
+      <rect x="140" y="352" width="560" height="74" rx="8" class="d-box"/><text x="150" y="368" class="d-th">IF FAILURE</text>
+      <line x1="490" y1="382" x2="631" y2="382" class="d-bad" marker-end="url(#jsa3)"/><text x="498" y="377" class="d-ts">9b Failed</text>
+      <line x1="205" y1="410" x2="346" y2="410" class="d-bad" marker-end="url(#jsa3)"/><text x="213" y="404" class="d-ts">10b T1, attempt 2</text>
+      <text x="360" y="420" class="d-ts">after backoff + jitter</text>
+      <line x1="205" y1="448" x2="631" y2="448" class="d-hue" marker-end="url(#jsa3)"/><text x="360" y="442" class="d-ts">11 WorkflowExecutionCompleted</text>
+    </svg>
+    <figcaption>A run from trigger to completion. Every step is first written to the history, so a crash at any line can be recovered by reading the history. Steps 2&ndash;10 repeat per task until the DAG is done. (Redrawn from the HLD Handbook 8.29 sequence diagram.)</figcaption>
+  </figure>
+  <div class="note key"><span class="k">Why this shape survives failures</span><p>The scheduler holds no data of its own: job definitions are in PostgreSQL, the timetable in Redis, the decisions in Kafka, the progress in Cassandra. Any scheduler or worker can die and be replaced, and the replacement picks up where the history says things stand.</p></div>
+</section>
+
+
+<section class="chapter" id="job-scheduler--ch8" style="--hue:var(--c8)">
+  <div class="ch-head"><div class="ch-num">08</div><div class="ch-label">Deep dive 1</div><h2>Who fires the job: one leader or many shards?</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The leader-based design (Google&rsquo;s cron) and why it is correct but capped</li><li>Hash-range sharding: 256 slots, etcd leases, one owner per slot</li><li>Split brain: when two schedulers both think they own a shard, and the three safety nets</li><li>Graceful upgrades with zero missed fires</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/job-scheduler/#scheduler-topology-leader-based-vs-hash-range-sharded">Read · HLD 8.29 Scheduler topology</a></div>
+
+  <h3>Option A: one leader</h3>
+  <p>Run three scheduler replicas, but let only one of them, the <b>leader</b>, actually fire jobs. The others are <b>followers</b> on standby. A consensus protocol (Paxos, or a lease in etcd) picks the leader and records its decisions. This is the simplest correct design, and it is what Google&rsquo;s distributed cron does: only the leader launches cron jobs. When the leader dies, a follower takes over within about <b>60 seconds</b>. For cron, whose smallest unit is one minute, that is acceptable.</p>
+  <p>The catch: one leader does all the work. At 10,000 executions per second that one box becomes the ceiling.</p>
+
+  <h3>Option B: hash-range sharding</h3>
+  <p>Split the job space into <b>256 slots</b>. Each job&rsquo;s ID is hashed to one slot (the <code>shard_key</code> from <a href="#job-scheduler--ch6">chapter 6</a>). Each scheduler instance owns a contiguous range of slots, and <i>only the owner of a slot may fire its jobs</i>. With three instances: 0&ndash;85, 86&ndash;170, 171&ndash;255. Add a fourth and the ranges are re-divided. Losing one instance affects only its slots: a bounded <b>blast radius</b>.</p>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 300" role="img" aria-label="Left: one leader with two Paxos followers. Right: etcd assigns three slot ranges of a 256-slot ring to three schedulers">
+      <defs><marker id="jsa4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="160" y="24" text-anchor="middle" class="d-th">LEADER-BASED (GOOGLE SRE)</text>
+      <rect x="95" y="44" width="130" height="54" rx="10" class="d-soft"/><text x="160" y="66" text-anchor="middle" class="d-tb">Leader</text><text x="160" y="86" text-anchor="middle" class="d-ts">fires ALL jobs</text>
+      <rect x="20" y="170" width="120" height="44" rx="10" class="d-box"/><text x="80" y="197" text-anchor="middle" class="d-t">Follower 1</text>
+      <rect x="180" y="170" width="120" height="44" rx="10" class="d-box"/><text x="240" y="197" text-anchor="middle" class="d-t">Follower 2</text>
+      <line x1="135" y1="100" x2="90" y2="166" class="d-line" marker-start="url(#jsa4)" marker-end="url(#jsa4)"/>
+      <line x1="185" y1="100" x2="230" y2="166" class="d-line" marker-start="url(#jsa4)" marker-end="url(#jsa4)"/>
+      <text x="160" y="140" text-anchor="middle" class="d-ts">Paxos</text>
+      <text x="160" y="248" text-anchor="middle" class="d-t">Correct and simple,</text>
+      <text x="160" y="268" text-anchor="middle" class="d-t">capped at one box</text>
+      <line x1="330" y1="30" x2="330" y2="280" class="d-line d-dash"/>
+      <text x="510" y="24" text-anchor="middle" class="d-th">HASH-RANGE SHARDED (OUR DESIGN)</text>
+      <rect x="450" y="40" width="120" height="34" rx="8" class="d-box"/><text x="510" y="62" text-anchor="middle" class="d-tb">etcd leases</text>
+      <circle cx="510" cy="175" r="72" class="d-line"/>
+      <path d="M510,103 A72,72 0 0 1 572,211" class="d-hue"/>
+      <line x1="510" y1="96" x2="510" y2="110" class="d-line"/><line x1="566" y1="207" x2="578" y2="214" class="d-line"/><line x1="454" y1="207" x2="442" y2="214" class="d-line"/>
+      <text x="510" y="170" text-anchor="middle" class="d-tb">256 slots</text>
+      <text x="510" y="190" text-anchor="middle" class="d-ts">hash(job_id)</text>
+      <text x="590" y="140" class="d-t">A: 0&ndash;85</text>
+      <text x="482" y="272" class="d-t">B: 86&ndash;170</text>
+      <text x="352" y="140" class="d-t">C: 171&ndash;255</text>
+      <line x1="510" y1="74" x2="510" y2="92" class="d-line d-dash" marker-end="url(#jsa4)"/>
+      <text x="580" y="260" class="d-ts">each range has</text>
+      <text x="580" y="276" class="d-ts">one owner</text>
+    </svg>
+    <figcaption>Left: one leader fires everything, followers wait. Right: the slot ring is split into ranges; etcd leases say which scheduler owns which range (range A highlighted). Load spreads, and a crash hurts only one range.</figcaption>
+  </figure>
+
+  <h3>How a lease works</h3>
+  <p>A <b>lease</b> in etcd is a timer attached to a key. A scheduler &ldquo;owns&rdquo; shard 17 by writing the key <code>/sched/shards/17 = scheduler-2</code> attached to a lease with a 10-second <b>TTL</b> (time to live). It must keep renewing the lease. If it crashes or loses the network, it stops renewing, the lease expires, the key disappears, and another scheduler can grab the shard.</p>
+  <div class="term">
+    <p class="does"><span class="tag">Pseudocode</span>Claim shards with a 10-second lease and keep it alive. Only fire jobs from shards you hold.</p>
+    <div class="code"><pre><code>lease = etcd.grant(ttl=10)                      # seconds
+for shard in my_target_range():
+    # atomic "create if absent": succeeds only if nobody owns it
+    ok = etcd.txn(if_absent=f"/sched/shards/{shard}",
+                  put=(f"/sched/shards/{shard}", MY_ID, lease))
+    if ok: owned.add(shard)
+
+every 3 seconds:
+    if not etcd.keepalive(lease):               # lost it: stop at once
+        owned.clear(); stop_firing()</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>ttl=10</dt><dd>the handbook&rsquo;s lease length: a dead scheduler&rsquo;s shards are free again within 10 seconds</dd>
+      <dt>txn if_absent</dt><dd>a compare-and-set: two schedulers racing for shard 17 cannot both win</dd>
+      <dt>keepalive every 3 s</dt><dd>renew well before the 10 s expiry, so one slow renewal doesn&rsquo;t lose the shard</dd>
+    </dl>
+    <p class="result"><b>So:</b> at any moment etcd says exactly one owner per shard. etcd itself runs Raft consensus over 3 or 5 nodes, so it survives a node loss.</p>
+  </div>
+
+  <h3>The tick: pop due jobs atomically</h3>
+  <div class="term">
+    <p class="does"><span class="tag">Lua in Redis</span>Find up to 100 due jobs in one shard and push each one&rsquo;s score forward in the same atomic step, so no other process can pop the same entry.</p>
+    <div class="code"><pre><code>-- KEYS[1] = schedules:{shard-17}   ARGV[1] = now   ARGV[2] = limit
+-- ARGV[3] = lease seconds (claim, re-fire if we crash before advancing)
+local due = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, ARGV[2])
+for _, job in ipairs(due) do
+  redis.call('ZADD', KEYS[1], ARGV[1] + ARGV[3], job)   -- temporary claim
+end
+return due</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>Lua script</dt><dd>Redis runs the whole script without interruption, so the read and the update happen as one</dd>
+      <dt>temporary claim</dt><dd>instead of deleting the entry, push it 30 s ahead. If the scheduler crashes before it computes the real next time, the job reappears and is fired again (the idempotency key absorbs the repeat)</dd>
+    </dl>
+  </div>
+  <div class="term">
+    <p class="does"><span class="tag">Pseudocode</span>The scheduler&rsquo;s loop: pop due jobs, publish them to Kafka, then set the true next fire time.</p>
+    <div class="code"><pre><code>while True:
+    for shard in owned:
+        for job_id in pop_due(shard, now(), limit=100, claim=30):
+            job = job_cache.get(job_id)                 # from PostgreSQL, cached
+            if job.state != "active": continue
+            fire_at = job.due_time
+            wf_id = uuid5(NAMESPACE, f"{job_id}:{fire_at}")   # deterministic
+            kafka.produce(topic=f"dispatch.{job.priority}",
+                          key=wf_id,
+                          value={"wf": wf_id, "task": "root", "attempt": 1,
+                                 "idem": f"{wf_id}.root.1"})
+            redis.zadd(f"schedules:{{shard-{shard}}}",
+                       {job_id: next_fire_time(job.schedule, fire_at)})
+    sleep_until_next_tick()                             # e.g. 200 ms</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>uuid5(job_id:fire_at)</dt><dd>our addition: build the run&rsquo;s <code>workflow_id</code> from the job and its scheduled time. If two schedulers (or one scheduler twice) fire the 02:00 run, both produce the <i>same</i> workflow_id, so every downstream dedup check catches it</dd>
+      <dt>produce, then advance</dt><dd>publish first, move the schedule second. A crash between them re-fires (safe, deduped) rather than skips (silent loss)</dd>
+      <dt>dispatch.{priority}</dt><dd>one topic per priority tier, so bulk work never starves urgent work</dd>
+    </dl>
+  </div>
+
+  <h3>Split brain and its three safety nets</h3>
+  <p><b>Split brain</b> means two instances both believe they own the same shard. It can happen briefly around lease renewal: scheduler A pauses for 12 seconds (a long garbage-collection pause), its lease expires, B takes the shard, then A wakes up and fires a job before noticing it lost the lease.</p>
+  <ol class="steps">
+    <li><b>Worker-side idempotency</b> (the handbook&rsquo;s final safety net): the dispatch carries <code>{workflow_id, task_id, attempt}</code> and the worker checks it in Cassandra before running. With deterministic workflow IDs, A&rsquo;s duplicate has the same key as B&rsquo;s fire.</li>
+    <li><b>Write before you launch</b> (Google&rsquo;s approach): the launch does not proceed until a Paxos quorum has confirmed the launch notification. A new leader reads that log to see what already started. The cost is one consensus round trip per launch.</li>
+    <li><b>Fencing tokens</b> (a common extra): each lease grant has a revision number that only goes up. The scheduler stamps it on every message; consumers reject messages with an older revision than one they have already seen for that shard.</li>
+  </ol>
+
+  <h3>Graceful upgrades</h3>
+  <p>Deploying new scheduler code should not miss a single fire:</p>
+  <ol class="steps">
+    <li>New instances start and register in etcd.</li>
+    <li>The coordinator moves shards off the old instances, a few at a time.</li>
+    <li>An old instance that loses its last shard flushes in-flight writes and exits.</li>
+    <li>Workers keep running the whole time: all durable state lives outside the scheduler process.</li>
+  </ol>
+  <div class="note interview"><span class="k">Interview angle</span><p>&ldquo;Why not a single leader?&rdquo; &mdash; &ldquo;It is correct and simple, and below about 1,000 jobs I&rsquo;d use it. At 10k fires per second one box is the ceiling and its failover gap hits every job. Sharding spreads load and limits a crash to one range; I handle the brief double-ownership window with deterministic run IDs plus worker-side dedup.&rdquo;</p></div>
+</section>
+
+
+<section class="chapter" id="job-scheduler--ch9" style="--hue:var(--c9)">
+  <div class="ch-head"><div class="ch-num">09</div><div class="ch-label">Deep dive 2</div><h2>Exactly-once effect with idempotency keys</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Why no network can deliver a message exactly once</li><li>The idempotency key and the worker&rsquo;s check-then-run routine</li><li>A subtlety: which key protects the <i>outside world</i> (the bank)</li><li>How Celery, Sidekiq and AWS Step Functions handle the same problem</li><li>Heartbeats, timeouts and poison pills</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/job-scheduler/#exactly-once-execution-via-idempotency-keys">Read · HLD 8.29 Exactly-once execution</a></div>
+
+  <p>There is no exactly-once delivery over a network. A worker can always crash in the gap between doing the work and saying &ldquo;done&rdquo;. The queue never got the &ldquo;done&rdquo;, so it must deliver again, or risk losing the work. The industry answer has two halves: <b>at-least-once delivery</b> (redeliver until someone says done) plus <b>idempotent side effects</b> (a repeat does nothing). Together they give an <b>exactly-once observable effect</b>. The foundations are in <a href="#blocks-async">Building blocks 3: idempotency</a>.</p>
+
+  <div class="story"><p>You post a cheque to your landlord. You aren&rsquo;t sure it arrived, so you post another. If the landlord&rsquo;s bank checks the cheque number and refuses a second cheque with the same number, sending twice is harmless. The cheque number is the idempotency key. The bank, not the post office, makes it exactly-once.</p></div>
+
+  <h3>The worker&rsquo;s routine</h3>
+  <p>The scheduler stamps each dispatch with <code>{workflow_id}.{task_id}.{attempt}</code>. Before running, the worker checks that key in <code>task_state</code>. If the key is already <code>completed</code>, it acknowledges the message and does nothing else.</p>
+  <div class="term">
+    <p class="does"><span class="tag">Pseudocode</span>Check the key, claim it atomically, run, record, then acknowledge. Acknowledge last, so a crash anywhere before it means &ldquo;deliver again&rdquo;.</p>
+    <div class="code"><pre><code>def handle(msg):
+    key = msg["idem"]                                  # wf_42.charge.1
+    row = task_state.get(key)
+    if row and row.status == "completed":
+        kafka.commit(msg); return                      # duplicate: skip
+
+    # Cassandra lightweight transaction: only one worker wins the claim
+    if not task_state.insert_if_not_exists(key, status="running", worker=ME):
+        return                                         # someone else is on it
+
+    result = run_user_code(msg, effect_key=f'{msg["wf"]}.{msg["task"]}')
+    history.append(msg["wf"], "ActivityTaskCompleted", result)
+    task_state.update(key, status="completed")
+    kafka.commit(msg)                                  # ack LAST</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>insert_if_not_exists</dt><dd>Cassandra&rsquo;s <code>INSERT &hellip; IF NOT EXISTS</code> (a lightweight transaction, using Paxos inside Cassandra). Two workers handed the same message cannot both claim it</dd>
+      <dt>effect_key</dt><dd>the key we pass to the outside system, e.g. as Stripe&rsquo;s <code>Idempotency-Key</code> header. Note it has <i>no attempt number</i>; see below</dd>
+      <dt>commit last</dt><dd>the Kafka offset moves only after the result is safely recorded</dd>
+    </dl>
+  </div>
+
+  <figure class="figure">
+    <svg viewBox="0 0 700 300" role="img" aria-label="Timeline: worker 1 charges the card then crashes before recording done; the message is redelivered; worker 2 sends the same effect key and the bank returns the original result">
+      <defs><marker id="jsa5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="20" y="24" class="d-th">TIME &rarr;</text>
+      <text x="20" y="74" class="d-tb">Worker 1</text>
+      <rect x="110" y="54" width="120" height="30" rx="6" class="d-box"/><text x="170" y="74" text-anchor="middle" class="d-ts">get T, key new</text>
+      <rect x="240" y="54" width="130" height="30" rx="6" class="d-soft"/><text x="305" y="74" text-anchor="middle" class="d-ts">charge card</text>
+      <line x1="390" y1="56" x2="414" y2="82" class="d-bad"/><line x1="414" y1="56" x2="390" y2="82" class="d-bad"/>
+      <text x="425" y="74" class="d-ts">crash before &ldquo;completed&rdquo; + ack</text>
+      <line x1="305" y1="84" x2="305" y2="124" class="d-line" marker-end="url(#jsa5)"/>
+      <text x="20" y="144" class="d-tb">Bank</text>
+      <rect x="240" y="128" width="200" height="30" rx="6" class="d-box"/><text x="340" y="148" text-anchor="middle" class="d-ts">key wf_42.charge: charged $50</text>
+      <text x="20" y="214" class="d-tb">Worker 2</text>
+      <rect x="110" y="194" width="170" height="30" rx="6" class="d-box"/><text x="195" y="214" text-anchor="middle" class="d-ts">redelivered after 30 s</text>
+      <rect x="290" y="194" width="150" height="30" rx="6" class="d-soft"/><text x="365" y="214" text-anchor="middle" class="d-ts">charge, same key</text>
+      <line x1="380" y1="194" x2="380" y2="162" class="d-line" marker-end="url(#jsa5)"/>
+      <rect x="450" y="194" width="230" height="30" rx="6" class="d-box"/><text x="565" y="214" text-anchor="middle" class="d-ts">bank: &ldquo;already done&rdquo;, same result</text>
+      <path d="M440,150 C470,150 470,190 470,190" class="d-good" marker-end="url(#jsa5)"/>
+      <text x="350" y="270" text-anchor="middle" class="d-t">Delivered twice, charged once: exactly-once effect</text>
+    </svg>
+    <figcaption>The gap between &ldquo;did the work&rdquo; and &ldquo;recorded done&rdquo; can never be closed by the network. A stable effect key that the downstream system honours turns the inevitable redelivery into a harmless no-op.</figcaption>
+  </figure>
+
+  <div class="note careful"><span class="k">A subtlety worth raising</span><p>The handbook&rsquo;s key includes <code>attempt</code>. That key catches the same attempt delivered twice (a Kafka redelivery). But when a task <i>times out</i> and is re-enqueued, it becomes attempt 2, with a different key. If attempt 1 had actually charged the card, attempt 2&rsquo;s check finds nothing. So use two keys: <b>delivery dedup</b> on <code>{workflow_id}.{task_id}.{attempt}</code>, and an <b>effect key</b> on <code>{workflow_id}.{task_id}</code>, stable across attempts, passed to the bank or written in the same database transaction as the side effect. That is what makes the handbook&rsquo;s settlement exercise (<a href="#job-scheduler--ch16">chapter 16</a>) truly safe.</p></div>
+
+  <h3>How real tools do it</h3>
+  <div class="term">
+    <p class="does"><span class="tag">Celery</span>By default Celery acknowledges a task when a worker <i>receives</i> it, so a crash mid-task loses the work. These two options make it acknowledge after the task finishes and requeue it if the worker process is killed.</p>
+    <div class="code"><pre><code>@app.task(acks_late=True, reject_on_worker_lost=True)
+def settle(settlement_id):
+    ...</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>acks_late=True</dt><dd>acknowledge after running, not on receipt: at-least-once instead of at-most-once</dd>
+      <dt>reject_on_worker_lost=True</dt><dd>if the worker dies (e.g. SIGKILL), put the message back on the queue</dd>
+    </dl>
+    <p class="result"><b>So:</b> the task may now run twice, which is exactly why it must be idempotent.</p>
+  </div>
+  <ul>
+    <li><b>Sidekiq Pro <code>super_fetch</code></b> uses Redis <code>LMOVE</code> to move a job into a per-worker &ldquo;in progress&rdquo; list instead of popping it. The job stays in Redis until the worker confirms. If a worker&rsquo;s heartbeat stops for 60 seconds, orphan recovery puts its jobs back.</li>
+    <li><b>AWS Step Functions Standard</b> workflows save state between every step and return the same answer if you start an execution with the same name again (idempotent). <b>Express</b> workflows don&rsquo;t persist state between steps, so they drop to at-least-once, in exchange for up to 100,000 state transitions per second.</li>
+  </ul>
+
+  <h3>Heartbeats, timeouts and poison pills</h3>
+  <p>How does the system know a worker died, rather than being slow? Workers <b>heartbeat every 10 seconds</b>. If no heartbeat arrives for <b>3 &times; the interval = 30 seconds</b>, the task is marked <b>timed out</b> and the scheduler re-enqueues it with <code>attempt + 1</code>.</p>
+  <p>Some jobs crash every worker that touches them: a <b>poison pill</b>. Sidekiq Pro kills a job automatically and moves it to its Dead set if it was recovered <b>3 times within 72 hours</b>. Our design does the same with a maximum attempt count and the DLQ.</p>
+</section>
+
+
+<section class="chapter" id="job-scheduler--ch10" style="--hue:var(--c10)">
+  <div class="ch-head"><div class="ch-num">10</div><div class="ch-label">Deep dive 3</div><h2>Durable execution and event-sourced history</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Airflow&rsquo;s model: task status rows updated in place, protected by row locks</li><li>Temporal&rsquo;s model: an append-only event history and replay</li><li>Why replay needs deterministic workflow code</li><li>The cost: many more writes</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/job-scheduler/#durable-execution-and-event-sourced-workflow-history">Read · HLD 8.29 Durable execution</a></div>
+
+  <h3>Mutable state: the Airflow way</h3>
+  <p>Airflow keeps DAG state in PostgreSQL as rows like &ldquo;task t1 of run r7: running&rdquo; that are updated in place. If a process crashes between &ldquo;the task ran&rdquo; and &ldquo;status updated&rdquo;, the row says <i>running</i> forever and the system cannot tell what really happened. Airflow&rsquo;s high-availability scheduler runs several schedulers at once and serialises the critical section with row locks: <code>SELECT &hellip; FOR UPDATE</code>, plus <code>SKIP LOCKED</code> so schedulers don&rsquo;t wait on each other.</p>
+  <div class="term">
+    <p class="does"><span class="tag">SQL pattern</span>Each scheduler grabs a batch of rows nobody else is holding. Rows locked by another scheduler are skipped instead of waited for.</p>
+    <div class="code"><pre><code>BEGIN;
+SELECT id FROM dag_run
+WHERE state = 'queued'
+ORDER BY execution_date
+LIMIT 10
+FOR UPDATE SKIP LOCKED;     -- lock these rows; skip rows others hold
+UPDATE dag_run SET state = 'running' WHERE id = ANY(:ids);
+COMMIT;</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>FOR UPDATE</dt><dd>lock the selected rows until this transaction ends</dd>
+      <dt>SKIP LOCKED</dt><dd>don&rsquo;t wait for rows another transaction holds; take the next free ones. Needs PostgreSQL 9.5+ in general; Airflow&rsquo;s HA scheduler requires PostgreSQL 12+ or MySQL 8.0+ (MariaDB before 10.6 is not supported)</dd>
+    </dl>
+    <p class="result"><b>So:</b> correct without any consensus service, but throughput is capped by what one database&rsquo;s row locks can sustain. (Illustrative query of the pattern, not Airflow&rsquo;s exact SQL.)</p>
+  </div>
+
+  <h3>Event sourcing: the Temporal way</h3>
+  <p>Temporal never updates state in place. Each workflow execution produces commands and processes events, and every event is appended to the workflow&rsquo;s <b>event history</b>: <code>ActivityTaskScheduled</code>, <code>ActivityTaskCompleted</code>, <code>TimerStarted</code>, <code>WorkflowExecutionSignaled</code> and so on.</p>
+  <p>When a worker restarts, Temporal does not restore memory from a snapshot. It runs the workflow code <i>again from the beginning</i> and feeds it the history step by step. When the code reaches an activity that already completed, the SDK returns the recorded result instead of running it again. The code walks itself back to exactly where it was.</p>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 290" role="img" aria-label="Replay: workflow code on the left, event history on the right. Completed activities return recorded results; execution resumes at the first step without a completion event">
+      <defs><marker id="jsa6" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <text x="150" y="24" text-anchor="middle" class="d-th">WORKFLOW CODE (RE-RUN)</text>
+      <rect x="20" y="40" width="260" height="200" rx="12" class="d-box"/>
+      <text x="36" y="72" class="d-tm">r1 = validate(sid)</text>
+      <text x="36" y="112" class="d-tm">r2 = transfer(sid)</text>
+      <text x="36" y="152" class="d-tm">wait for "approval"</text>
+      <text x="36" y="192" class="d-tm">r3 = reconcile(sid)</text>
+      <text x="530" y="24" text-anchor="middle" class="d-th">EVENT HISTORY (APPEND-ONLY)</text>
+      <rect x="400" y="40" width="260" height="200" rx="12" class="d-box"/>
+      <rect x="414" y="56" width="232" height="24" rx="5" class="d-soft"/><text x="530" y="73" text-anchor="middle" class="d-ts">1 validate completed: ok</text>
+      <rect x="414" y="96" width="232" height="24" rx="5" class="d-soft"/><text x="530" y="113" text-anchor="middle" class="d-ts">2 transfer completed: tx_91</text>
+      <rect x="414" y="136" width="232" height="24" rx="5" class="d-soft"/><text x="530" y="153" text-anchor="middle" class="d-ts">3 signal approval received</text>
+      <rect x="414" y="176" width="232" height="24" rx="5" class="d-box"/><text x="530" y="193" text-anchor="middle" class="d-ts">(nothing yet)</text>
+      <line x1="410" y1="68" x2="290" y2="68" class="d-good" marker-end="url(#jsa6)"/><text x="350" y="62" text-anchor="middle" class="d-ts">recorded</text>
+      <line x1="410" y1="108" x2="290" y2="108" class="d-good" marker-end="url(#jsa6)"/><text x="350" y="102" text-anchor="middle" class="d-ts">recorded</text>
+      <line x1="410" y1="148" x2="290" y2="148" class="d-good" marker-end="url(#jsa6)"/><text x="350" y="142" text-anchor="middle" class="d-ts">recorded</text>
+      <line x1="290" y1="188" x2="410" y2="188" class="d-hue" marker-end="url(#jsa6)"/><text x="350" y="182" text-anchor="middle" class="d-ts">run for real</text>
+      <text x="340" y="272" text-anchor="middle" class="d-t">Steps 1&ndash;3 replay in microseconds; only step 4 does real work.</text>
+    </svg>
+    <figcaption>After a crash, the code re-runs from the top. Each call that has a completion event gets the recorded result back without side effects. The first call with no event is where real execution resumes.</figcaption>
+  </figure>
+
+  <div class="term">
+    <p class="does"><span class="tag">Temporal (Python SDK)</span>A settlement workflow that validates, transfers, waits up to 7 days for a human approval signal, then reconciles. If any worker dies at any line, another worker replays the history and continues.</p>
+    <div class="code"><pre><code>from datetime import timedelta
+from temporalio import workflow
+
+@workflow.defn
+class Settlement:
+    def __init__(self):
+        self.approved = False
+
+    @workflow.signal
+    def approve(self):
+        self.approved = True
+
+    @workflow.run
+    async def run(self, sid: str) -&gt; str:
+        t = timedelta(seconds=30)
+        await workflow.execute_activity(validate, sid, start_to_close_timeout=t)
+        await workflow.execute_activity(transfer, sid, start_to_close_timeout=t)
+        await workflow.wait_condition(lambda: self.approved,
+                                      timeout=timedelta(days=7))
+        return await workflow.execute_activity(reconcile, sid,
+                                               start_to_close_timeout=t)</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>@workflow.defn / run</dt><dd>the workflow: pure orchestration logic, replayed after crashes</dd>
+      <dt>execute_activity</dt><dd>an <b>activity</b> is a step with side effects (call the bank). Its result is recorded; on replay the recorded result is returned</dd>
+      <dt>@workflow.signal</dt><dd>the handler for <code>POST /executions/{id}/signal</code>: it sets a flag the workflow is waiting on</dd>
+      <dt>wait_condition(&hellip;, 7 days)</dt><dd>a <b>durable timer</b>: the wait is stored as an event, no worker thread is held, and the workflow resumes on the signal or the timeout</dd>
+    </dl>
+    <p class="result"><b>So:</b> a workflow can sleep for days for free. A DAG-state-in-PostgreSQL engine would need a separate scheduler just for the wait.</p>
+  </div>
+
+  <h3>The two costs</h3>
+  <p><b>More writes.</b> Every activity writes at least two events (scheduled and completed). A 50-step workflow writes about 100 events. At 10,000 workflows/s that is far beyond PostgreSQL: the handbook&rsquo;s capacity table uses an average of 50 events per workflow, giving 500,000 event writes/s (a workload of 50-step workflows would double that to 1,000,000). This is why the history store must be Cassandra or DynamoDB.</p>
+  <p><b>Deterministic code.</b> Replay only works if the code takes the same path every time. So workflow code must not read the clock directly, call random numbers, or make network calls. The SDK gives replay-safe versions, e.g. <code>workflow.now()</code> instead of <code>datetime.now()</code>, and activities for any I/O. This new mental model is the price of durable execution.</p>
+  <div class="note interview"><span class="k">Interview angle</span><p>&ldquo;What happens if a worker dies in the middle of a 10-step workflow?&rdquo; &mdash; &ldquo;Another worker picks up the workflow task, replays the event history, gets recorded results for the finished steps, and continues at the first step without a completion event. That step&rsquo;s activity may run again, so it is idempotent with a stable effect key.&rdquo;</p></div>
+</section>
+
+
+<section class="chapter" id="job-scheduler--ch11" style="--hue:var(--c11)">
+  <div class="ch-head"><div class="ch-num">11</div><div class="ch-label">Deep dive 4</div><h2>Missed runs, retries and cron traps</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The three missed-run policies, worked on a real outage</li><li>The per-task state machine with retries and the DLQ</li><li>Daylight saving time, time zones and misfire rules</li><li>The midnight thundering herd and the jitter formula that tames it</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/job-scheduler/#latemissed-run-policies-and-cron-edge-cases">Read · HLD 8.29 Late/missed-run policies</a></div>
+
+  <h3>Three policies for missed runs</h3>
+  <p>Suppose the scheduler is down from <b>08:29 to 10:21</b>, and a job runs every minute. From 08:29 to 10:21 is 112 minutes, so <b>112 runs were missed</b>. On recovery:</p>
+  <div class="tbl"><table>
+    <tr><th>Policy</th><th>What fires at 10:21</th><th>Who uses it</th><th>Good for</th></tr>
+    <tr><td><b>Skip</b></td><td>Nothing extra; the next normal run at 10:22</td><td>Kubernetes CronJob default behaviour</td><td>&ldquo;Refresh the dashboard&rdquo;: only now matters</td></tr>
+    <tr><td><b>Catch-up</b></td><td>All 112 missed runs</td><td>Airflow 2.x <code>catchup=True</code> default (changed to <code>False</code> in Airflow 3.0)</td><td>Hourly billing rollups where every interval must exist</td></tr>
+    <tr><td><b>Single most recent</b></td><td>1 run (the 10:21 one)</td><td>A pragmatic middle ground</td><td>&ldquo;Sync the latest prices&rdquo;: one fresh run is enough</td></tr>
+  </table></div>
+  <p>Catch-up causes surprise storms after outages: 112 runs at once, for every catch-up job. Kubernetes caps the damage: if more than <b>100 schedules</b> were missed, the CronJob is no longer scheduled; the controller logs <code>too many missed start times</code> and stops. That prevents the storm but needs a human to resume it. If <code>startingDeadlineSeconds</code> is set, Kubernetes only counts misses inside that window.</p>
+
+  <h3>The task state machine</h3>
+  <figure class="figure">
+    <svg viewBox="0 0 680 300" role="img" aria-label="Task states: Pending, Running, Completed, Failed, TimedOut, RetryScheduled, DeadLetter">
+      <defs><marker id="jsa7" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="20" y="120" width="110" height="40" rx="20" class="d-box"/><text x="75" y="145" text-anchor="middle" class="d-tb">Pending</text>
+      <rect x="200" y="120" width="110" height="40" rx="20" class="d-soft"/><text x="255" y="145" text-anchor="middle" class="d-tb">Running</text>
+      <rect x="400" y="30" width="130" height="40" rx="20" class="d-box"/><text x="465" y="55" text-anchor="middle" class="d-tb">Completed</text>
+      <rect x="400" y="120" width="130" height="40" rx="20" class="d-box"/><text x="465" y="145" text-anchor="middle" class="d-tb">Failed</text>
+      <rect x="400" y="210" width="130" height="40" rx="20" class="d-box"/><text x="465" y="235" text-anchor="middle" class="d-tb">TimedOut</text>
+      <rect x="160" y="230" width="150" height="40" rx="20" class="d-box"/><text x="235" y="255" text-anchor="middle" class="d-tb">RetryScheduled</text>
+      <rect x="565" y="165" width="100" height="40" rx="20" class="d-box"/><text x="615" y="190" text-anchor="middle" class="d-tb">DeadLetter</text>
+      <line x1="130" y1="140" x2="196" y2="140" class="d-line" marker-end="url(#jsa7)"/><text x="163" y="132" text-anchor="middle" class="d-ts">claim</text>
+      <line x1="310" y1="130" x2="396" y2="55" class="d-good" marker-end="url(#jsa7)"/><text x="300" y="100" text-anchor="end" class="d-ts">success</text>
+      <line x1="310" y1="140" x2="396" y2="140" class="d-line" marker-end="url(#jsa7)"/><text x="352" y="132" text-anchor="middle" class="d-ts">error</text>
+      <line x1="310" y1="152" x2="396" y2="222" class="d-line" marker-end="url(#jsa7)"/><text x="300" y="192" text-anchor="end" class="d-ts">no heartbeat</text>
+      <path d="M430,160 C380,200 340,240 314,246" class="d-line" marker-end="url(#jsa7)"/>
+      <line x1="400" y1="236" x2="314" y2="252" class="d-line" marker-end="url(#jsa7)"/>
+      <text x="320" y="288" class="d-ts">attempts &lt; max</text>
+      <path d="M160,250 C80,250 75,200 75,164" class="d-line" marker-end="url(#jsa7)"/><text x="20" y="215" class="d-ts">backoff +</text><text x="20" y="231" class="d-ts">jitter</text>
+      <line x1="530" y1="145" x2="580" y2="166" class="d-bad" marker-end="url(#jsa7)"/>
+      <line x1="530" y1="228" x2="580" y2="204" class="d-bad" marker-end="url(#jsa7)"/>
+      <text x="545" y="116" class="d-ts">attempts</text><text x="545" y="131" class="d-ts">&ge; max</text>
+    </svg>
+    <figcaption>Every task moves through these states. Failure and timeout both lead to a retry after backoff with jitter, until the attempt limit sends the task to the dead-letter queue for a human. (Redrawn from the HLD Handbook 8.29 state diagram.)</figcaption>
+  </figure>
+
+  <h3>Cron edge cases</h3>
+  <ul>
+    <li><b>Daylight saving time (DST).</b> When clocks fall back, one hour happens twice, so a job scheduled in that hour can fire twice. When clocks spring forward, one hour never happens, so a job in it never fires. Kubernetes asks for an explicit <code>.spec.timeZone</code> (stable since v1.27, using Go&rsquo;s time-zone database) and rejects <code>CRON_TZ</code> inside the schedule string.</li>
+    <li><b>Misfire rules.</b> Quartz lets each trigger say what to do when it missed its time: <code>MISFIRE_INSTRUCTION_FIRE_NOW</code>, <code>MISFIRE_INSTRUCTION_DO_NOTHING</code>, plus type-specific policies. This is the per-trigger version of our missed-run policy.</li>
+  </ul>
+  <div class="term">
+    <p class="does"><span class="tag">Kubernetes CronJob</span>A nightly job pinned to a time zone, with a deadline for late starts and no overlapping runs.</p>
+    <div class="code"><pre><code>apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: nightly-report
+spec:
+  schedule: "0 2 * * *"
+  timeZone: "Europe/London"
+  startingDeadlineSeconds: 600
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          containers:
+          - name: report
+            image: example/report:1.4
+          restartPolicy: OnFailure</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>timeZone</dt><dd>&ldquo;2 AM&rdquo; means 2 AM London time, including DST changes</dd>
+      <dt>startingDeadlineSeconds: 600</dt><dd>if a run could not start within 10 minutes of its time, skip it; misses are also counted only in this window</dd>
+      <dt>concurrencyPolicy: Forbid</dt><dd>don&rsquo;t start a new run while the previous one is still going</dd>
+    </dl>
+    <p class="result"><b>Note:</b> CronJob gives no DAGs and no retry policy beyond the pod&rsquo;s restart policy, and the job itself must be idempotent.</p>
+  </div>
+
+  <h3>The thundering herd at midnight</h3>
+  <p>People love round numbers. If 50,000 daily jobs are written as <code>0 0 * * *</code>, all 50,000 fire at 00:00:00 UTC, hot-spotting a scheduler shard and flooding every downstream service. A <b>thundering herd</b> is many clients waking up and hitting the same thing at once.</p>
+  <p>Google&rsquo;s cron added a <code>?</code> wildcard: &ldquo;any minute in this hour is fine&rdquo;. The system hashes the job&rsquo;s config to a fixed value in the allowed range, so each job always runs at the same minute, but different jobs run at different minutes. Spread over one hour: 50,000 &divide; 3,600 s &asymp; <b>14 launches per second</b> instead of 50,000 in one second.</p>
+
+  <figure class="figure">
+    <svg viewBox="0 0 680 250" role="img" aria-label="Bar chart: 50,000 launches at 00:00 versus about 833 per minute spread across the hour">
+      <text x="160" y="24" text-anchor="middle" class="d-th">ALL AT 00:00</text>
+      <line x1="40" y1="200" x2="300" y2="200" class="d-line"/>
+      <rect x="60" y="40" width="26" height="160" class="d-fill"/>
+      <text x="73" y="218" text-anchor="middle" class="d-tm">00:00</text>
+      <text x="100" y="60" class="d-t">50,000 in one second</text>
+      <text x="100" y="80" class="d-ts">shard + downstream overload</text>
+      <text x="270" y="218" text-anchor="end" class="d-tm">00:59</text>
+      <line x1="340" y1="30" x2="340" y2="230" class="d-line d-dash"/>
+      <text x="510" y="24" text-anchor="middle" class="d-th">HASHED INTO THE HOUR (?)</text>
+      <line x1="370" y1="200" x2="660" y2="200" class="d-line"/>
+      <rect x="380" y="186" width="16" height="14" class="d-fill"/><rect x="400" y="186" width="16" height="14" class="d-fill"/><rect x="420" y="186" width="16" height="14" class="d-fill"/><rect x="440" y="186" width="16" height="14" class="d-fill"/><rect x="460" y="186" width="16" height="14" class="d-fill"/><rect x="480" y="186" width="16" height="14" class="d-fill"/><rect x="500" y="186" width="16" height="14" class="d-fill"/><rect x="520" y="186" width="16" height="14" class="d-fill"/><rect x="540" y="186" width="16" height="14" class="d-fill"/><rect x="560" y="186" width="16" height="14" class="d-fill"/><rect x="580" y="186" width="16" height="14" class="d-fill"/><rect x="600" y="186" width="16" height="14" class="d-fill"/><rect x="620" y="186" width="16" height="14" class="d-fill"/><rect x="640" y="186" width="16" height="14" class="d-fill"/>
+      <text x="388" y="218" text-anchor="middle" class="d-tm">00:00</text><text x="648" y="218" text-anchor="middle" class="d-tm">00:59</text>
+      <text x="380" y="120" class="d-t">~833 per minute</text>
+      <text x="380" y="140" class="d-t">&asymp; 14 per second</text>
+      <text x="380" y="160" class="d-ts">same minute every day per job</text>
+    </svg>
+    <figcaption>Same 50,000 jobs, same hour. Hashing each job to its own minute flattens a spike of 50,000 into a steady trickle of about 14 per second (50,000 &divide; 60 &asymp; 833 per minute; 833 &divide; 60 &asymp; 14 per second).</figcaption>
+  </figure>
+
+  <h3>Retries need jitter too</h3>
+  <p>If 1,000 jobs fail against the same flaky service at the same instant and all retry after exactly 1, 2, 4, 8 seconds, they hit it together each time: a <b>retry storm</b>. Marc Brooker&rsquo;s &ldquo;Full Jitter&rdquo; picks a random wait between zero and the exponential limit, which in his simulations cut contention by more than half.</p>
+  <div class="term">
+    <p class="does"><span class="tag">Python</span>Full-jitter backoff, and a deterministic per-job fire minute for <code>?</code>-style schedules.</p>
+    <div class="code"><pre><code>import random, hashlib
+
+def full_jitter(attempt, base=1.0, cap=60.0):
+    # sleep = random(0, min(cap, base * 2^attempt))
+    return random.uniform(0, min(cap, base * 2 ** attempt))
+
+def fire_minute(job_id: str) -&gt; int:
+    # same job -&gt; same minute every day; jobs spread evenly over 0..59
+    return int(hashlib.sha256(job_id.encode()).hexdigest(), 16) % 60</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>attempt 3, base 1 s, cap 60 s</dt><dd>min(60, 1 &times; 2&sup3; = 8) = 8, so wait a random 0&ndash;8 s</dd>
+      <dt>attempt 7</dt><dd>min(60, 128) = 60, so wait a random 0&ndash;60 s: the cap stops waits growing forever</dd>
+      <dt>sha256 % 60</dt><dd>a stable hash: unlike Python&rsquo;s built-in <code>hash()</code>, it gives the same value on every machine and every restart</dd>
+    </dl>
+  </div>
+  <div class="note key"><span class="k">Remember this</span><p>Jitter is mandatory on every retry and on every popular cron time. Without it, synchronized retries and midnight storms are guaranteed, not just possible.</p></div>
+</section>
+
+
+<section class="chapter" id="job-scheduler--ch12" style="--hue:var(--c12)">
+  <div class="ch-head"><div class="ch-num">12</div><div class="ch-label">Real world</div><h2>Real systems: Temporal, Airflow, Step Functions</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Temporal and Uber Cadence: scale, the four server roles, replay</li><li>Airflow: row locks instead of consensus, and what that costs</li><li>Step Functions: two products for two needs, with prices and limits</li><li>Netflix Conductor, Quartz and Sidekiq in one line each</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/job-scheduler/#real-world-example">Read · HLD 8.29 Real-World Example</a></div>
+
+  <h3>Temporal and Uber Cadence</h3>
+  <p>Temporal began as a fork of Uber&rsquo;s <b>Cadence</b>. At Uber, Cadence powers over a thousand services and handles more than <b>12 billion executions and 270 billion actions per month</b>. Stripe, Netflix, HashiCorp and Datadog use Temporal for durable execution. As of February 2026, Temporal Cloud alone had processed <b>9.1 trillion</b> lifetime action executions, with over 20 million installs per month.</p>
+  <p>A Temporal cluster has four server roles:</p>
+  <div class="tbl"><table>
+    <tr><th>Role</th><th>Job</th><th>Maps to our design</th></tr>
+    <tr><td><b>Frontend</b></td><td>The gRPC API everyone calls</td><td>Control-plane API</td></tr>
+    <tr><td><b>History</b></td><td>Owns shards of workflow state and event histories</td><td>Sharded schedulers + history service</td></tr>
+    <tr><td><b>Matching</b></td><td>Owns task queues and hands tasks to polling workers</td><td>Kafka dispatch</td></tr>
+    <tr><td><b>Worker</b> (internal)</td><td>Runs Temporal&rsquo;s own system workflows</td><td>Housekeeping jobs</td></tr>
+  </table></div>
+  <p>The persistence store is pluggable: Cassandra, MySQL or PostgreSQL. Your own worker processes poll task queues, run workflow code deterministically against the history, and run activities (the real side effects). The key insight is the one from <a href="#job-scheduler--ch10">chapter 10</a>: <b>replay, not snapshots</b>. A crashed worker resumes from the last consistent event without any checkpoint machinery, and activities return recorded results on replay, giving an exactly-once observable effect.</p>
+
+  <h3>Airflow: row locks, not consensus</h3>
+  <p>Airflow&rsquo;s HA scheduler uses database row-level locks (<code>SELECT &hellip; FOR UPDATE</code>). Its docs explain the choice openly: by not using direct communication or a consensus algorithm (Raft, Paxos) between schedulers, nor a tool such as ZooKeeper or Consul, they kept the &ldquo;operational surface area&rdquo; to a minimum. The price: Airflow needs PostgreSQL 12+ or MySQL 8.0+ for <code>SKIP LOCKED</code>, MariaDB before 10.6 is unsupported for HA, and DAG-parse time is a known bottleneck at scale.</p>
+  <p>History: Maxime Beauchemin started Airflow at Airbnb in October 2014; it was announced publicly in June 2015 to manage complex data pipelines. Netflix built <b>Conductor</b> as a JSON-blueprint workflow orchestrator after cron-only systems drifted into ad-hoc publish/subscribe choreography that nobody could follow.</p>
+
+  <h3>AWS Step Functions: two products on purpose</h3>
+  <div class="compare">
+    <div style="--hue:var(--c4)"><h4>Standard workflows</h4><ul><li>Exactly-once, state saved between steps</li><li>Up to 1 year per execution</li><li>$25 per million state transitions</li><li>StartExecution 300/s sustained (burst 1,300); 5,000 state transitions/s in the major regions (US East, US West, Europe Ireland)</li></ul></div>
+    <div style="--hue:var(--c8)"><h4>Express workflows</h4><ul><li>At-least-once, no state saved between steps</li><li>Up to 5 minutes per execution</li><li>Up to 100,000 state transitions/s</li><li>$1.00 per million invocations, plus duration and memory</li></ul></div>
+  </div>
+  <p>Instead of forcing one runtime to be both long-lived-durable and very fast, AWS splits them. Our design makes the same split in miniature: durable history for business workflows, lighter paths for high-rate short tasks.</p>
+
+  <h3>Smaller tools worth naming</h3>
+  <ul>
+    <li><b>Quartz</b> (Java): trigger priorities, per-trigger misfire instructions, and a clustered JDBC job store whose nodes check in every <code>clusterCheckinInterval</code> (default 15 seconds); a node that stops checking in has its triggers taken over.</li>
+    <li><b>Sidekiq</b> (Ruby, Redis): strict or weighted queues, <code>super_fetch</code>, orphan recovery after 60 s, poison-pill kill after 3 recoveries in 72 h.</li>
+    <li><b>Kubernetes CronJob</b>: the minimal periodic primitive, with the pitfalls in <a href="#job-scheduler--ch11">chapter 11</a>.</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="job-scheduler--ch13" style="--hue:var(--c1)">
+  <div class="ch-head"><div class="ch-num">13</div><div class="ch-label">Scale and failure</div><h2>Scaling and failure modes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>What changes at 10&times;, 100&times; and 1000&times; the load</li><li>Three failures step by step: a scheduler dies, a history partition runs hot, Kafka lags</li><li>Kafka outage recovery, runaway DAGs and multi-tenant abuse</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/job-scheduler/#scaling-and-failure-modes">Read · HLD 8.29 Scaling and Failure Modes</a></div>
+
+  <h3>Growing the system</h3>
+  <div class="tbl"><table>
+    <tr><th>Scale</th><th>What breaks</th><th>Fix</th></tr>
+    <tr><td><b>10&times;</b> (100k exec/s)</td><td>History writes reach 2.5 GB/s (250 MB/s &times; 10)</td><td>Add Cassandra nodes, compact aggressively. Kafka partitions grow to 300; scheduler instances to 30</td></tr>
+    <tr><td><b>100&times;</b> (1M exec/s)</td><td>One region&rsquo;s Kafka can&rsquo;t absorb 1M writes/s; per-tick schedule evaluation is the bottleneck</td><td>Several Kafka clusters with geo-routing; history moves to DynamoDB on-demand for elastic throughput; pre-compute next fire times in batches instead of evaluating each tick</td></tr>
+    <tr><td><b>1000&times;</b></td><td>Central scheduling itself</td><td>Tiered model: edge schedulers evaluate cron locally and forward only dispatch decisions to a central history service; workers autoscale on queue depth (Kubernetes HPA)</td></tr>
+  </table></div>
+  <p>The handbook also suggests raising the replication factor at 10&times;. More replicas mean more copies of every write, so that improves durability and read spread rather than write capacity; the write fix is more nodes.</p>
+
+  <h3>Failure 1: a scheduler dies mid-tick</h3>
+  <figure class="figure">
+    <svg viewBox="0 0 700 260" role="img" aria-label="Timeline: scheduler 2 crashes at t=0, its lease expires at 10 s, scheduler 1 takes its shards, re-fires unacknowledged jobs, workers dedupe">
+      <defs><marker id="jsa8" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <line x1="40" y1="200" x2="670" y2="200" class="d-line" marker-end="url(#jsa8)"/>
+      <text x="40" y="222" text-anchor="middle" class="d-tm">0 s</text><text x="200" y="222" text-anchor="middle" class="d-tm">3 s</text><text x="400" y="222" text-anchor="middle" class="d-tm">10 s</text><text x="520" y="222" text-anchor="middle" class="d-tm">~11 s</text><text x="640" y="222" text-anchor="middle" class="d-tm">~12 s</text>
+      <line x1="40" y1="195" x2="40" y2="205" class="d-line"/><line x1="200" y1="195" x2="200" y2="205" class="d-line"/><line x1="400" y1="195" x2="400" y2="205" class="d-line"/><line x1="520" y1="195" x2="520" y2="205" class="d-line"/><line x1="640" y1="195" x2="640" y2="205" class="d-line"/>
+      <rect x="20" y="40" width="140" height="56" rx="8" class="d-box"/><text x="90" y="62" text-anchor="middle" class="d-tb">Scheduler 2</text><text x="90" y="82" text-anchor="middle" class="d-ts">crashes mid-tick</text>
+      <line x1="40" y1="96" x2="40" y2="190" class="d-bad d-dash"/>
+      <rect x="170" y="110" width="150" height="56" rx="8" class="d-box"/><text x="245" y="132" text-anchor="middle" class="d-t">no keepalive</text><text x="245" y="152" text-anchor="middle" class="d-ts">lease still counting down</text>
+      <rect x="335" y="40" width="130" height="56" rx="8" class="d-soft"/><text x="400" y="62" text-anchor="middle" class="d-tb">lease expires</text><text x="400" y="82" text-anchor="middle" class="d-ts">shard keys deleted</text>
+      <line x1="400" y1="96" x2="400" y2="190" class="d-hue d-dash"/>
+      <rect x="475" y="110" width="120" height="56" rx="8" class="d-soft"/><text x="535" y="132" text-anchor="middle" class="d-t">Scheduler 1</text><text x="535" y="152" text-anchor="middle" class="d-ts">grabs shards 86&ndash;170</text>
+      <rect x="560" y="40" width="130" height="56" rx="8" class="d-box"/><text x="625" y="62" text-anchor="middle" class="d-t">re-fires unacked</text><text x="625" y="82" text-anchor="middle" class="d-ts">workers dedupe</text>
+      <text x="350" y="250" text-anchor="middle" class="d-t">Worst-case extra fire delay &asymp; one lease TTL (10 s) for that shard only</text>
+    </svg>
+    <figcaption>A scheduler crash costs one lease period on its shards only. Jobs it dispatched but workers had not acknowledged are fired again; the idempotency key makes the repeat harmless.</figcaption>
+  </figure>
+  <ol class="steps">
+    <li>Scheduler 2 crashes. Its etcd lease stops being renewed.</li>
+    <li>Within 10 seconds the lease expires and its shard keys vanish. Surviving schedulers grab the orphaned shards.</li>
+    <li>Jobs that were dispatched but not yet acknowledged by workers are re-dispatched (the temporary-claim trick from <a href="#job-scheduler--ch8">chapter 8</a> makes them reappear). The idempotency key prevents double execution.</li>
+    <li>Fire delay for that shard degrades by at most one lease TTL.</li>
+  </ol>
+  <div class="note careful"><span class="k">Be precise about the target</span><p>The handbook says this 10-second degradation is &ldquo;within the 5-second p99 target for most jobs&rdquo;. Read that carefully: a 10 s delay is longer than 5 s, so it fits the target only because it hits <i>one shard out of 256 for a few seconds</i>, a tiny fraction of all fires, which stays outside the p99. If an interviewer pushes, offer a shorter TTL (say 4 s with keepalive every 1 s) for tighter fidelity, at the price of more false failovers during network blips. Quartz&rsquo;s clustered store makes the same trade with its 15-second check-in.</p></div>
+
+  <h3>Failure 2: a hot history partition</h3>
+  <p>One trending workflow type fires 10,000 instances per second, all keyed on the same entity. If they share a partition key, one Cassandra partition (one set of replicas) takes all the writes and saturates. Fix: a composite partition key <code>{workflow_id, bucket}</code> with <code>bucket = hash(task_id) % 16</code>, spreading one hot workflow over 16 partitions. Kafka users apply the same trick to hot keys. For extreme cases, monitor per-partition write latency, split automatically, or route the hot workflow to a dedicated keyspace.</p>
+
+  <h3>Failure 3: Kafka consumer lag spike</h3>
+  <p>During a cron storm, workers fall behind and urgent work (payment settlements) waits behind bulk batch jobs. <b>Detect:</b> consumer lag &gt; 10,000 messages. <b>Fix:</b> priority topics, each with its own consumer group, so high-priority jobs are never starved by bulk work; autoscale workers on lag.</p>
+
+  <h3>More failures interviewers like</h3>
+  <ul>
+    <li><b>Full Kafka outage.</b> Schedulers detect it and append dispatch messages to a local <b>write-ahead log</b> (WAL) on disk. When Kafka returns, they replay the WAL; idempotency keys absorb any duplicates. Nothing triggered is lost.</li>
+    <li><b>Runaway DAG</b> that keeps re-scheduling itself. Cap each workflow: at most 10,000 events of history and 1,000 concurrent tasks. Temporal enforces a default history size limit and terminates workflows that exceed it. Add per-job daily execution caps in the scheduler.</li>
+    <li><b>PostgreSQL primary loss.</b> Only the control plane is affected; schedulers keep firing from Redis and their cached job definitions. Promote a replica (synchronous if you can&rsquo;t lose a job edit, as the Arena version demands in <a href="#job-scheduler--ch15">chapter 15</a>).</li>
+    <li><b>Redis loss.</b> Rebuild each shard&rsquo;s sorted set from PostgreSQL (source of truth), applying each job&rsquo;s missed-run policy to anything that came due during the gap.</li>
+  </ul>
+
+  <h3>Security and abuse in a shared scheduler</h3>
+  <ul>
+    <li><b>Noisy tenants.</b> Per-tenant quotas: jobs registered, executions per second, concurrent tasks. Enforce at the gateway (1,000 req/s per caller) and at dispatch with a token bucket per tenant (see <a href="#rate-limiter">the rate limiter lesson</a>).</li>
+    <li><b>Untrusted code.</b> Workers run tenant code in sandboxes (containers or micro-VMs) with CPU, memory and time limits, and no access to other tenants&rsquo; secrets.</li>
+    <li><b>Authorization.</b> Every API call checks that the caller owns the <code>job_id</code> or <code>queue_id</code>; signals and cancels are as sensitive as creating jobs.</li>
+    <li><b>Secrets.</b> Job definitions reference secrets by name from a vault; plaintext secrets never sit in <code>dag_spec</code> or in the history.</li>
+  </ul>
+</section>
+
+
+<section class="chapter" id="job-scheduler--ch14" style="--hue:var(--c3)">
+  <div class="ch-head"><div class="ch-num">14</div><div class="ch-label">Trade-offs</div><h2>Trade-offs and common mistakes</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>Six approaches compared: when each is the right tool</li><li>Our choices, what they cost, and the alternative</li><li>Six classic mistakes and their fixes</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/job-scheduler/#trade-offs">Read · HLD 8.29 Trade-offs</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/job-scheduler/#common-pitfalls">Read · HLD 8.29 Common Pitfalls</a></div>
+
+  <h3>Pick the model that matches your dependency shape</h3>
+  <div class="tbl"><table>
+    <tr><th>Approach</th><th>Pros</th><th>Cons</th><th>When to use</th></tr>
+    <tr><td>Cron-only (K8s CronJob)</td><td>Trivial, no extra infrastructure, built into Kubernetes batch</td><td>No DAGs, no retries, jobs must be idempotent</td><td>Isolated periodic jobs, backups</td></tr>
+    <tr><td>DAG scheduler (Airflow)</td><td>Rich DAG semantics, huge operator ecosystem and community</td><td>Scheduler state in a relational DB; DAG parse time at scale</td><td>Nightly ETL, data pipelines</td></tr>
+    <tr><td>Workflow-as-code (Temporal)</td><td>Durable execution, replay, millions of concurrent workflows</td><td>New mental model, history storage, determinism rules</td><td>Long-running business workflows, sagas</td></tr>
+    <tr><td>Leader-based scheduler</td><td>Simple, one source of truth, Paxos gives correctness</td><td>One-box throughput ceiling; failover gap</td><td>Small fleets (&lt; 1k jobs)</td></tr>
+    <tr><td>Hash-range sharded</td><td>Horizontal scale, bounded blast radius</td><td>Split-brain handling, rebalance delay</td><td>10k+ jobs, 1k+ exec/s</td></tr>
+    <tr><td>Queue dispatch (Kafka/SQS)</td><td>Decoupling, backpressure, DLQ support</td><td>An extra hop; ordering only within a partition</td><td>Production at 10k+ exec/s</td></tr>
+  </table></div>
+  <p>Cron is not a DAG engine, and a DAG engine is not a workflow engine. At 10k exec/s with DAGs up to 10k nodes, the handbook&rsquo;s answer is the combination: hash-range sharded scheduler + Kafka dispatch + Temporal-style event-sourced history.</p>
+
+  <h3>Our decisions in one table</h3>
+  <div class="tbl"><table>
+    <tr><th>Choice</th><th>Why</th><th>What we give up</th><th>Alternative</th></tr>
+    <tr><td>Shard the scheduler (256 slots, etcd leases)</td><td>10k fires/s exceeds one leader</td><td>Brief double-ownership windows; rebalancing logic</td><td>Single Paxos leader (simpler, fine below ~1k jobs)</td></tr>
+    <tr><td>Kafka between scheduler and workers</td><td>Decouples rates; buffers storms; replayable</td><td>One more hop and system to run</td><td>Workers poll the database directly (SKIP LOCKED) at low scale</td></tr>
+    <tr><td>At-least-once + idempotency keys</td><td>The only honest route to an exactly-once effect</td><td>Every task author must use the effect key</td><td>Exactly-once claims from a vendor, which hide the same mechanism</td></tr>
+    <tr><td>Event-sourced history in Cassandra</td><td>Crash-proof replay; 500k writes/s</td><td>Storage volume; deterministic-code rules</td><td>Mutable status rows in PostgreSQL (Airflow style)</td></tr>
+    <tr><td>Redis sorted set for due times</td><td>&ldquo;What is due now&rdquo; in microseconds</td><td>A second copy of the schedule to keep in sync</td><td>Indexed <code>next_fire_time</code> column in PostgreSQL</td></tr>
+    <tr><td>Heartbeats in Redis</td><td>Keeps 10k&ndash;100k liveness writes/s off the history DB</td><td>Liveness lost if Redis dies (tasks time out and retry)</td><td>Heartbeats in the history table</td></tr>
+  </table></div>
+
+  <h3>Six classic mistakes</h3>
+  <div class="note careful"><span class="k">Thundering herd at midnight</span><p>50,000 <code>0 0 * * *</code> jobs fire together, hot-spot one shard and flood downstream services. <b>Fix:</b> per-job fire-time jitter; Google&rsquo;s <code>?</code> wildcard hashes the job config to spread launches.</p></div>
+  <div class="note careful"><span class="k">Retry storm from synchronized backoff</span><p>1,000 jobs fail against a flaky dependency at once and, without jitter, retry at the same exponentially spaced instants, knocking it over again. <b>Fix:</b> full jitter on every backoff.</p></div>
+  <div class="note careful"><span class="k">Double fire during leader handoff</span><p>Leader A fires job J and crashes before writing &ldquo;J launched&rdquo;; leader B fires J again. <b>Fix:</b> write the launch through consensus <i>before</i> launching; keep worker-side idempotency as the final net.</p></div>
+  <div class="note careful"><span class="k">Catch-up storm after an outage</span><p>Airflow 2.x&rsquo;s <code>catchup=True</code> default fired every missed interval on recovery (3.0 changed the default to <code>False</code>). A 2-hour outage on a minute-level DAG means 120 simultaneous runs. <b>Fix:</b> default to <code>skip</code> or <code>most_recent</code>; make catch-up an explicit choice.</p></div>
+  <div class="note careful"><span class="k">Heartbeat amplification</span><p>100,000 concurrent tasks heartbeating every 10 s = 10,000 writes/s of pure liveness data on the history DB, starving real events. <b>Fix:</b> heartbeats go to Redis; flip to a durable state change only when a heartbeat is missed for longer than the claim timeout.</p></div>
+  <div class="note careful"><span class="k">Non-idempotent side effects</span><p>Google&rsquo;s SRE book prefers to <i>fail closed</i> for non-idempotent cron jobs (skip rather than risk a double run) to avoid systematically creating bad state. If your job charges a card, the idempotency key is not optional.</p></div>
+</section>
+
+
+<section class="chapter" id="job-scheduler--ch15" style="--hue:var(--c2)">
+  <div class="ch-head"><div class="ch-num">15</div><div class="ch-label">Practice</div><h2>Solve it on HLD Arena: HLD-203</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>The HLD-203 spec in plain words: all three sample cases, the scale specs, the SLO, the $6,300/month cap and the three test waves</li><li>Our solution with whiteboard components: Redis claims a 16 GB due window; sharded PostgreSQL is the source of truth</li><li>Sizing for every case and the 74k RPS peak, a latency budget, availability maths and a cost table under the cap</li><li>How the minute-boundary spike and the store crash are survived, plus a ready-to-paste write-up</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://www.hldarena.com/problems/job-scheduler-cron">Practice · HLD-203 on HLD Arena</a></div>
+
+  <div class="arena">
+    <span class="k">HLD Arena · HLD-203 · Medium · Messaging &amp; Queues · 1,000 points</span>
+    <p><b>Distributed Delayed Job &amp; Cron Scheduler.</b> Design a multi-tenant delayed task scheduler that runs millions of cron and future-timestamp jobs, where a cancellation is visible immediately.</p>
+    <ul>
+      <li><b>Consistency model:</b> read-after-write for job edits and cancellations; zero lost scheduled jobs when the primary database crashes.</li>
+      <li><b>SLO:</b> p99 &le; 65 ms, availability &ge; 99.5%. <b>Budget:</b> $6,300 per month.</li>
+      <li><b>Scale specs:</b> baseline 20,000 poll reads/s + 9,000 schedule writes/s; minute-boundary spike 50,000 reads/s + 24,000 writes/s; active working set 16 GB (the next 15-minute execution bucket); sharp synchronized bursts at every HH:MM:00.</li>
+      <li><b>Relevant practice for:</b> Amazon, Databricks. <b>Related:</b> HLD-221 Online Coding Judge &amp; Sandbox Execution Queue, HLD-216 Flight &amp; Retail Price-Drop Watchlist Matcher, HLD-236 Skill-Based Live Support Ticket &amp; SLA Queue Router (all Medium).</li>
+      <li><b>Tests:</b> 7 in total: 3 sample cases plus 4 hidden ones that run on Submit. The run has three waves: steady enqueues and polls (0&ndash;20 s), the top-of-minute cron spike at 74k RPS (20&ndash;40 s), and a crash of the primary schedule store (40&ndash;60 s).</li>
+      <li><b>Public hints:</b> (1) traffic surges ~2.6&times; to 74,000 RPS, so absorb read skew with caching or autoscaling rather than static peak compute; (2) write-through or invalidate the cache on updates and deletes, and hash-partition the durable store on a <i>salted</i> <code>queue_id</code> with Multi-AZ failover replicas.</li>
+    </ul>
+  </div>
+  <div class="note key"><span class="k">Read this first</span><p>Our solution &mdash; written for these notes, not HLD Arena&rsquo;s official editorial. The Arena&rsquo;s own editorial is paid; we did not read or use it. The cost table uses HLD Arena&rsquo;s published price formula; only the tier each box maps to and the average RPS for egress are our assumptions.</p></div>
+  <div class="note key"><span class="k">How HLD Arena grades this</span><p>Its <a href="https://www.hldarena.com/rules">rules page</a> splits every problem 60/40. <b>60% is the write-up</b>: A1 functional-requirement coverage (22.5%), A2 plain-English explanation (10.5%), A3 data model, keys and partitioning (10.5%), A4 consistency and failure handling (9%), A5 one-to-one diagram/write-up alignment with sizing (7.5%). <b>40% is the simulation</b>: B1 p99 latency (11%), B2 throughput and burst (11%), B3 resilience and availability (9%), B4 monthly cost (6%), B5 topology clarity (3%). For this Medium problem that is 600 + 400 of 1000 points. AC needs all seven waves to pass; otherwise the first failing verdict is reported (<code>INVALID_TOPOLOGY</code>, <code>WA_FUNCTIONAL</code>, <code>WA_CONSISTENCY</code>, <code>TLE_LATENCY_SLO</code>, <code>AVAILABILITY_BREACH</code>, <code>MLE_OVER_BUDGET</code>). Each opt-in hint you reveal costs 5% of the maximum marks.</p></div>
+
+  <h3>a) The spec in plain words</h3>
+  <p>Many customers (<b>tenants</b>) put jobs into named <b>queues</b>. Each job has a time to run: once (&ldquo;run at 15:00 tomorrow&rdquo;) or repeatedly (cron). Tenants&rsquo; <b>worker pools</b> keep asking &ldquo;what is due in my queue?&rdquo; and run what they get. Tenants can change or cancel jobs at any moment, and once they get &ldquo;cancelled&rdquo; back, no worker may ever receive that job. If the main database crashes, not one accepted job may vanish. And because people love round times, a big share of all traffic lands in the first seconds of every minute.</p>
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>Endpoint</th><th>Plain meaning</th></tr>
+    <tr><td>FR-1</td><td><code>POST /v1/jobs</code></td><td>Schedule (or cancel) a job in <code>queue_id</code> for a target time</td></tr>
+    <tr><td>FR-2</td><td><code>GET /v1/queues/{queue_id}/due</code></td><td>Worker pools poll for ready tasks and their status</td></tr>
+    <tr><td>FR-3</td><td><code>PATCH</code> / <code>DELETE /v1/jobs/{queue_id}</code></td><td>Update, cancel or delete; cached state is updated or invalidated immediately</td></tr>
+    <tr><td>FR-4</td><td>(property)</td><td>A cancel is visible at once, so no worker fires a stale schedule</td></tr>
+  </table></div>
+  <p>Two differences from the handbook design matter. Workers <b>pull</b> through an HTTP poll instead of being pushed messages. And the consistency bar is higher: read-after-write, plus a recovery point of zero (<b>RPO = 0</b>: no acknowledged write is ever lost).</p>
+
+  <h3>b) The test cases and the waves</h3>
+  <div class="tbl"><table>
+    <tr><th>Case</th><th>Read RPS</th><th>Write RPS</th><th>Key skew</th><th>Fault</th><th>Pass criteria</th></tr>
+    <tr><td>Sample 1 &middot; Smoke &amp; API contract</td><td>2,000</td><td>400</td><td>Uniform (low skew)</td><td>None (healthy)</td><td>p99 &le; 130 ms; availability &ge; 99.5%; valid end-to-end Client &rarr; Compute &rarr; Storage topology</td></tr>
+    <tr><td>Sample 2 &middot; Baseline steady state</td><td>20,000</td><td>9,000</td><td>Normal production skew</td><td>None (healthy)</td><td>p99 &le; 65 ms; availability &ge; 99.5%</td></tr>
+    <tr><td>Sample 3 &middot; Monthly budget gate</td><td>20,000</td><td>9,000</td><td>Baseline provisioned cost</td><td>None (cost audit)</td><td>p99 &le; 65 ms; availability &ge; 99.5%; estimated cluster + egress cost &le; $6,300/month</td></tr>
+  </table></div>
+  <p>Each sample runs for 20 seconds. The four hidden cases are not described individually; the spec&rsquo;s wave plan tells us what they test, so we treat them as follows (<b>our inference</b>):</p>
+  <div class="tbl"><table>
+    <tr><th>Wave</th><th>Time</th><th>Load</th><th>What it checks</th><th>Our answer</th></tr>
+    <tr><td>1 &middot; Steady delayed-task enqueues and polls</td><td>0&ndash;20 s</td><td>20,000 reads + 9,000 writes/s</td><td>Baseline p99 and availability</td><td>Service fleet at ~35%, Redis at ~29%, SQL shards at ~28%</td></tr>
+    <tr><td>2 &middot; Top-of-minute cron spike</td><td>20&ndash;40 s</td><td>50,000 reads + 24,000 writes/s = 74,000 RPS, synchronized at HH:MM:00</td><td>Burst handling, hot queues</td><td>Fleet sized so the spike runs at ~88%; salted queue keys spread hot queues; cron runs pre-staged</td></tr>
+    <tr><td>3 &middot; Primary schedule store crash</td><td>40&ndash;60 s</td><td>Baseline load (assumed)</td><td>Zero lost jobs, availability through failover</td><td>Synchronous standby per shard; in-request fallback to a durable intake log; claims gated until the cache is proven fresh</td></tr>
+  </table></div>
+  <p>Likely hidden cases: each wave on its own plus one full 60-second run of all three, with the budget audited at the same time.</p>
+
+  <h3>c) Our solution: components and how they connect</h3>
+  <p>Three ideas carry the design. <b>One:</b> the Cache owns the hot path. It holds the 16 GB working set (every job due in the next 15 minutes, with its payload and status), so polls and claims never touch SQL. <b>Two:</b> PostgreSQL, sharded on a salted <code>queue_id</code>, is the source of truth, and every commit waits for a synchronous standby in another AZ. <b>Three:</b> a Queue / Stream carries the database&rsquo;s change feed (CDC), so the Cache can always be repaired, and a claim is allowed only while the Cache is provably up to date.</p>
+  <figure class="figure">
+    <svg viewBox="0 0 700 420" role="img" aria-label="HLD-203 solution topology: clients, DNS, load balancer, job API service with gateway sidecar, Redis cache owning claims, four PostgreSQL shards with synchronous standbys, Kafka for CDC, intake and completions, loader and applier service, etcd">
+      <defs><marker id="jsa9" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-ink"/></marker></defs>
+      <rect x="10" y="60" width="110" height="50" rx="10" class="d-box"/><text x="65" y="82" text-anchor="middle" class="d-tb">Client</text><text x="65" y="100" text-anchor="middle" class="d-ts">tenant apps</text>
+      <rect x="10" y="230" width="110" height="50" rx="10" class="d-box"/><text x="65" y="252" text-anchor="middle" class="d-tb">Client</text><text x="65" y="270" text-anchor="middle" class="d-ts">worker pools</text>
+      <rect x="150" y="20" width="90" height="34" rx="8" class="d-box"/><text x="195" y="42" text-anchor="middle" class="d-t">DNS</text>
+      <rect x="140" y="140" width="110" height="50" rx="10" class="d-box"/><text x="195" y="162" text-anchor="middle" class="d-tb">Load</text><text x="195" y="180" text-anchor="middle" class="d-tb">Balancer</text>
+      <line x1="120" y1="80" x2="148" y2="50" class="d-line d-dash" marker-end="url(#jsa9)"/>
+      <line x1="120" y1="95" x2="160" y2="138" class="d-line" marker-end="url(#jsa9)"/>
+      <line x1="120" y1="250" x2="160" y2="192" class="d-line" marker-end="url(#jsa9)"/>
+      <rect x="270" y="130" width="140" height="70" rx="10" class="d-soft"/><text x="340" y="153" text-anchor="middle" class="d-tb">Service</text><text x="340" y="171" text-anchor="middle" class="d-ts">Job API &times; 21</text><text x="340" y="187" text-anchor="middle" class="d-ts">+ API Gateway sidecar</text>
+      <line x1="250" y1="165" x2="266" y2="165" class="d-line" marker-end="url(#jsa9)"/>
+      <rect x="470" y="20" width="210" height="56" rx="10" class="d-box"/><text x="575" y="43" text-anchor="middle" class="d-tb">SQL DB &times; 4 shards</text><text x="575" y="62" text-anchor="middle" class="d-ts">primary + sync standby each</text>
+      <rect x="470" y="140" width="210" height="56" rx="10" class="d-soft"/><text x="575" y="163" text-anchor="middle" class="d-tb">Cache: Redis Cluster</text><text x="575" y="182" text-anchor="middle" class="d-ts">16 GB due window, claims</text>
+      <line x1="410" y1="145" x2="466" y2="56" class="d-line" marker-end="url(#jsa9)"/><text x="420" y="92" class="d-ts">1 commit</text>
+      <line x1="410" y1="170" x2="466" y2="170" class="d-line" marker-end="url(#jsa9)"/><text x="418" y="162" class="d-ts">2 cache</text>
+      <rect x="470" y="250" width="210" height="50" rx="10" class="d-box"/><text x="575" y="272" text-anchor="middle" class="d-tb">Queue / Stream</text><text x="575" y="290" text-anchor="middle" class="d-ts">CDC, intake log, completions</text>
+      <line x1="390" y1="200" x2="490" y2="248" class="d-line d-dash" marker-end="url(#jsa9)"/>
+      <path d="M680,48 C700,48 700,275 684,275" class="d-line d-dash" marker-end="url(#jsa9)"/>
+      <rect x="270" y="330" width="160" height="56" rx="10" class="d-soft"/><text x="350" y="353" text-anchor="middle" class="d-tb">Service</text><text x="350" y="372" text-anchor="middle" class="d-ts">loader + appliers &times; 2</text>
+      <line x1="520" y1="300" x2="434" y2="346" class="d-line" marker-end="url(#jsa9)"/>
+      <line x1="430" y1="340" x2="485" y2="200" class="d-line" marker-end="url(#jsa9)"/>
+      <rect x="100" y="330" width="140" height="56" rx="10" class="d-box"/><text x="170" y="353" text-anchor="middle" class="d-tb">Lock / Consensus</text><text x="170" y="372" text-anchor="middle" class="d-ts">etcd, 3 nodes</text>
+      <line x1="240" y1="358" x2="266" y2="358" class="d-line d-dash" marker-end="url(#jsa9)"/>
+      <text x="100" y="406" class="d-ts">loader: loads due-soon jobs, replays CDC into the cache</text>
+      <text x="20" y="306" class="d-ts">solid = request path</text>
+      <text x="20" y="322" class="d-ts">dashed = async / lease / degraded</text>
+    </svg>
+    <figcaption>A write commits to its SQL shard (with a synchronous standby) and is then written through to Redis before the reply. Polls and claims run entirely inside Redis. The Queue / Stream carries the SQL change feed, the emergency intake log and job completions; the loader and appliers keep Redis exactly in step with SQL.</figcaption>
+  </figure>
+  <div class="tbl"><table>
+    <tr><th>Component</th><th>Role</th><th>Connects to</th></tr>
+    <tr><td><b>Client</b> (tenant apps, worker pools)</td><td>Create, edit and cancel jobs; poll for due work; report completion</td><td>DNS, Load Balancer</td></tr>
+    <tr><td><b>DNS</b></td><td>Resolves the API name to the regional load balancer</td><td>Client</td></tr>
+    <tr><td><b>Load Balancer</b></td><td>Spreads requests over 3 AZs, zone-aware to avoid cross-AZ charges</td><td>Service</td></tr>
+    <tr><td><b>API Gateway</b> (Envoy-style sidecar on each Service node)</td><td>Auth, per-tenant token buckets, routing. Self-hosted on purpose: a per-request managed gateway at ~76 billion requests a month (29,000/s &times; 2.63M s) would cost tens of thousands of dollars</td><td>Service</td></tr>
+    <tr><td><b>Service</b> (Job API &times; 21, stateless)</td><td>SQL commit, then Redis write-through; polls and claims through one Redis Lua call</td><td>SQL DB, Cache, Queue / Stream</td></tr>
+    <tr><td><b>SQL DB</b> (PostgreSQL, 4 shards, each primary + synchronous standby in another AZ)</td><td>Source of truth. Shard = hash(<code>queue_id</code>, salt) with salt = hash(<code>job_id</code>) mod 8</td><td>Service, Queue / Stream (CDC)</td></tr>
+    <tr><td><b>Cache</b> (Redis Cluster, 4 primaries + 4 replicas)</td><td>Due sets, leased sets and job hashes (payload, status, version) for the next 15 minutes</td><td>Service, appliers</td></tr>
+    <tr><td><b>Queue / Stream</b> (Kafka, 3 brokers, RF 3)</td><td>SQL change feed; intake log while a shard fails over; completion events</td><td>SQL DB, Service, appliers</td></tr>
+    <tr><td><b>Service</b> (loader + appliers &times; 2)</td><td>Loads jobs due within 15 minutes, pre-stages cron runs, reaps expired leases, applies CDC and completions, refreshes each Cache shard&rsquo;s freshness lease</td><td>SQL DB, Cache, Queue / Stream, Lock / Consensus</td></tr>
+    <tr><td><b>Lock / Consensus</b> (etcd, 3 small nodes)</td><td>Leases that decide which loader owns which shards</td><td>Loader</td></tr>
+  </table></div>
+  <div class="note tip"><span class="k">Why not an Edge CDN for the read burst?</span><p>Hint 1 suggests caching or a CDN for read skew. A due poll is a <i>claim</i>: each response hands out different jobs, and caching it at the edge would give the same job to two workers or show a cancelled job. So the &ldquo;cache&rdquo; that absorbs the read burst is Redis, which can claim atomically. A CDN only fits truly shared, read-only responses.</p></div>
+
+  <h4>The data</h4>
+  <div class="term">
+    <p class="does"><span class="tag">SQL DB (each shard)</span>One row per job, partitioned by day so finished jobs are dropped cheaply. A version number goes up on every change.</p>
+    <div class="code"><pre><code>CREATE TABLE jobs (
+  queue_id    TEXT        NOT NULL,
+  salt        SMALLINT    NOT NULL,       -- hash(job_id) % 8
+  job_id      UUID        NOT NULL,
+  tenant_id   TEXT        NOT NULL,
+  run_at      TIMESTAMPTZ NOT NULL,
+  cron_expr   TEXT,                       -- NULL for one-shot jobs
+  payload     JSONB,
+  status      TEXT NOT NULL DEFAULT 'scheduled',
+                         -- scheduled | leased | done | cancelled | failed
+  version     BIGINT NOT NULL DEFAULT 1,
+  idem_key    TEXT,
+  PRIMARY KEY (queue_id, salt, job_id, run_at)
+) PARTITION BY RANGE (run_at);           -- one partition per day
+CREATE INDEX jobs_due ON jobs (queue_id, salt, run_at) WHERE status = 'scheduled';</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>salt</dt><dd>the &ldquo;salted queue_id&rdquo; from hint 2: one hot queue&rsquo;s jobs spread over 8 buckets, so no single shard or Redis node carries a whole hot queue</dd>
+      <dt>PARTITION BY RANGE (run_at)</dt><dd>daily partitions; dropping a day older than 48 h removes finished jobs without a slow <code>DELETE</code></dd>
+      <dt>version</dt><dd>bumped on every change; Redis refuses to overwrite a newer version with an older one</dd>
+      <dt>idem_key</dt><dd>with a unique index per partition, a client retrying <code>POST</code> gets the same job back</dd>
+    </dl>
+  </div>
+  <div class="term">
+    <p class="does"><span class="tag">Cache keys</span>Per queue bucket: a due set, a leased set, one hash per job, and a short &ldquo;fresh&rdquo; lease. All share one hash tag, so one Lua script can touch them together.</p>
+    <div class="code"><pre><code>due:{q42:3}          sorted set  member = job_id  score = run_at (epoch s)
+leased:{q42:3}       sorted set  member = job_id  score = lease expiry
+job:{q42:3}:j_9      hash        payload, status, version, run_at
+fresh:{q42:3}        string      TTL 2 s, refreshed only while CDC is caught up</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>{q42:3}</dt><dd>hash tag = queue 42, salt 3. Redis Cluster places every key with this tag on the same node</dd>
+      <dt>fresh</dt><dd>the claim permit. The applier refreshes it every 500 ms only if this shard has applied the SQL change feed up to within one second. If the node fails over, or falls behind, the key expires and claims stop until the Cache is repaired</dd>
+    </dl>
+  </div>
+
+  <h4>Write path: schedule (FR-1), edit or cancel (FR-3, FR-4)</h4>
+  <ol class="steps">
+    <li>The gateway sidecar authenticates the tenant and takes a token from its bucket.</li>
+    <li>The Service sends the change to the job&rsquo;s SQL shard. It groups commits in 5 ms batches (<b>group commit</b>) so each disk flush covers many jobs. A new job is an <code>INSERT &hellip; ON CONFLICT (idem_key) DO NOTHING</code>; a cancel is <code>UPDATE &hellip; SET status='cancelled', version=version+1 WHERE status IN ('scheduled','leased')</code>.</li>
+    <li>PostgreSQL acknowledges only once the synchronous standby has the change on disk. That commit is the moment the change becomes true.</li>
+    <li>The Service writes through to Redis with a versioned Lua script: update the job hash, and add the job to (or remove it from) the due set. Jobs due more than 15 minutes ahead stay in SQL only; the loader brings them in later.</li>
+    <li>If the write-through fails, the Service does not reply until either the change feed has carried this commit into Redis, or that shard&rsquo;s <code>fresh</code> permit has expired (at most 2 s). Either way, no worker can claim a job that SQL says is cancelled.</li>
+    <li>The Service replies (201 or 200) with the new <code>version</code>. Every later read sees this version or newer: read-after-write.</li>
+  </ol>
+
+  <h4>Read path: poll and claim (FR-2), complete</h4>
+  <ol class="steps">
+    <li>The Service picks the queue&rsquo;s 8 salt buckets in random order and runs the claim script on each until it has <i>n</i> jobs.</li>
+    <li>The script refuses to claim if <code>fresh</code> is missing. Otherwise it takes due job IDs, re-checks each job&rsquo;s status inside the hash (a cancelled job fails here), marks it leased for 30 s and returns the payload.</li>
+    <li>The worker reports completion with <code>PATCH</code>. The Service writes <code>status=done</code> through to Redis (so reads see it at once) and appends a completion event to the Queue / Stream; an applier writes completions to SQL in large batches. Losing a completion would only cause a re-run, which tenants absorb with effect keys (<a href="#job-scheduler--ch9">chapter 9</a>), so completions don&rsquo;t need the expensive synchronous path.</li>
+    <li>The loader&rsquo;s reaper returns expired leases to the due set: at-least-once delivery.</li>
+  </ol>
+  <div class="term">
+    <p class="does"><span class="tag">Lua in the Cache</span>Claim up to <i>n</i> due jobs from one bucket in one atomic step, but only while the bucket is known to be fresh.</p>
+    <div class="code"><pre><code>-- KEYS[1]=due:{q42:3}  KEYS[2]=leased:{q42:3}  KEYS[3]=fresh:{q42:3}
+-- ARGV[1]=now  ARGV[2]=limit  ARGV[3]=lease seconds  ARGV[4]="{q42:3}"
+if redis.call('EXISTS', KEYS[3]) == 0 then return {} end   -- not provably fresh
+local ids = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, ARGV[2])
+local out = {}
+for _, id in ipairs(ids) do
+  redis.call('ZREM', KEYS[1], id)
+  local h = 'job:' .. ARGV[4] .. ':' .. id                 -- same hash tag
+  if redis.call('HGET', h, 'status') == 'scheduled' then   -- cancelled jobs fail here
+    redis.call('HSET', h, 'status', 'leased')
+    redis.call('HINCRBY', h, 'version', 1)
+    redis.call('ZADD', KEYS[2], ARGV[1] + ARGV[3], id)
+    out[#out + 1] = { id, redis.call('HGET', h, 'payload') }
+  end
+end
+return out</code></pre><button class="copy" type="button">Copy</button></div>
+    <dl class="parts">
+      <dt>fresh check</dt><dd>after a failover the promoted replica may have missed the last writes (replication is asynchronous). Without a fresh permit, nothing is handed out</dd>
+      <dt>status re-check</dt><dd>the due set is only an index; the job hash is what decides</dd>
+      <dt>one script</dt><dd>two pollers can&rsquo;t both get the same job: Redis runs each script alone</dd>
+    </dl>
+  </div>
+  <div class="note key"><span class="k">Taming the HH:MM:00 spike before it starts</span><p>Cron jobs are known in advance, so the loader writes each cron job&rsquo;s next runs into SQL and Redis up to 15 minutes ahead, spread smoothly over time. The burst at :00 then contains only the clients&rsquo; own traffic, never our own re-scheduling writes. The 8 salt buckets stop one popular queue from landing on one Redis node.</p></div>
+
+  <h3>d) Sizing for every case and the peak</h3>
+  <p>Every assumption is labelled. &ldquo;Spec&rdquo; means the HLD Arena problem page; &ldquo;handbook&rdquo; means HLD Handbook 8.26/8.29; &ldquo;assumed&rdquo; means our estimate, to be replaced by a benchmark.</p>
+  <div class="tbl"><table>
+    <tr><th>#</th><th>Assumption</th><th>Source</th></tr>
+    <tr><td>A1</td><td>One 4-vCPU Service node (sidecar included) handles ~4,000 req/s when each request makes one Redis call and writes also make one SQL call</td><td>assumed</td></tr>
+    <tr><td>A2</td><td>Baseline at &le; 40% of capacity, so the 2.55&times; minute spike lands below 90%. The spike repeats every minute and lasts seconds, so autoscaling cannot follow it</td><td>assumed</td></tr>
+    <tr><td>A3</td><td>One Redis primary ~100K simple ops/s; a claim or write-through script averages ~4 op-equivalents</td><td>handbook (8.26) / assumed</td></tr>
+    <tr><td>A4</td><td>One PostgreSQL shard (2 vCPU / 16 GB class, Multi-AZ) sustains ~8,000 row writes/s with 5 ms group commits</td><td>assumed</td></tr>
+    <tr><td>A5</td><td>80% of writes create a job (~1 KB); 20% are edits and cancels</td><td>assumed</td></tr>
+    <tr><td>A6</td><td>Working set 16 GB; Redis overhead &times;1.5</td><td>spec / assumed</td></tr>
+  </table></div>
+  <div class="tbl"><table>
+    <tr><th>Tier</th><th>Sample 1 (2,000 + 400)</th><th>Sample 2 &amp; 3, Wave 1 (20,000 + 9,000)</th><th>Peak, Wave 2 (50,000 + 24,000)</th></tr>
+    <tr><td>Service: 21 nodes &times; 4,000 = 84,000 req/s</td><td>2,400 &rarr; 3% (could scale in to 3 nodes, 1 per AZ)</td><td>29,000 &rarr; 35%</td><td>74,000 &rarr; 88%</td></tr>
+    <tr><td>Cache: 4 primaries &times; 100K op-eq/s</td><td>2,400 &times; 4 = 9.6K &rarr; 2%</td><td>29,000 &times; 4 = 116K &rarr; 29% per primary</td><td>74,000 &times; 4 = 296K &rarr; 74% per primary</td></tr>
+    <tr><td>Cache memory</td><td colspan="3">16 GB &times; 1.5 = 24 GB &divide; 4 primaries = 6 GB each, on 13 GB nodes; each has one replica in another AZ</td></tr>
+    <tr><td>SQL: 4 shards &times; 8,000 row writes/s</td><td>400 &rarr; 1%</td><td>9,000 sync &divide; 4 = 2,250 &rarr; 28% (+ batched completions, deferrable)</td><td>24,000 &divide; 4 = 6,000 &rarr; 75% (completion applier pauses during the burst)</td></tr>
+    <tr><td>SQL storage</td><td colspan="3">7,200 new jobs/s &times; 1 KB &times; 86,400 s = 622 GB/day, i.e. 156 GB/day per shard; 2 days kept &rarr; ~320 GB per shard, on 2 copies</td></tr>
+    <tr><td>Queue / Stream</td><td colspan="3">CDC 9K + completions 9K = 18K msgs/s &times; 300 B = 5.4 MB/s; 12 partitions, RF 3, 6-hour retention (~117 GB &times; 3 copies)</td></tr>
+    <tr><td>Cache hit rate needed</td><td colspan="3">100% of polls and claims (they never touch SQL) and &ge; 99% of status reads; SQL sees only writes and rare misses</td></tr>
+  </table></div>
+
+  <h3>e) p99 latency budget and availability</h3>
+  <div class="tbl"><table>
+    <tr><th>Hop</th><th>Write (POST/PATCH/DELETE)</th><th>Poll and claim</th><th>Status read</th></tr>
+    <tr><td>Client &rarr; Load Balancer (in-region)</td><td>5 ms</td><td>5 ms</td><td>5 ms</td></tr>
+    <tr><td>Load Balancer</td><td>2 ms</td><td>2 ms</td><td>2 ms</td></tr>
+    <tr><td>Gateway sidecar (local auth cache, token bucket)</td><td>2 ms</td><td>2 ms</td><td>2 ms</td></tr>
+    <tr><td>Service logic</td><td>3 ms</td><td>3 ms</td><td>3 ms</td></tr>
+    <tr><td>SQL: 5 ms group-commit window + commit to synchronous standby</td><td>20 ms</td><td>&mdash;</td><td>&mdash;</td></tr>
+    <tr><td>Cache</td><td>2 ms</td><td>3 ms (claim script)</td><td>1 ms</td></tr>
+    <tr><td>Internal hops</td><td>3 ms</td><td>2 ms</td><td>2 ms</td></tr>
+    <tr><td><b>Total at baseline (sum of p99s)</b></td><td><b>37 ms</b></td><td><b>17 ms</b></td><td><b>15 ms</b></td></tr>
+    <tr><td>Extra queueing at 88% load in the spike (assumed)</td><td>+15 ms &rarr; 52 ms</td><td>+15 ms &rarr; 32 ms</td><td>+15 ms &rarr; 30 ms</td></tr>
+    <tr><td>Target</td><td colspan="3">Sample 1: &le; 130 ms. Sample 2, 3 and the SLO: &le; 65 ms. Every path fits, even in the spike</td></tr>
+  </table></div>
+  <p>Adding up every hop&rsquo;s p99 overstates the real p99, so these are safe upper bounds. The biggest single item is the synchronous standby: the price of RPO = 0.</p>
+  <p><b>Availability.</b> 99.5% allows 0.005 &times; 86,400 s = 432 s, about 7.2 minutes of failure per day. Assumed tier availability: Load Balancer 99.99%, Service fleet 99.99%, one Redis shard pair 99.95%, SQL shard with in-request fallback to the intake log 99.99%. In series: 0.9999 &times; 0.9999 &times; 0.9995 &times; 0.9999 = <b>99.92%</b>.</p>
+
+  <h3>f) Surviving the faults, and meeting each FR</h3>
+  <h4>Wave 3 (a): a SQL shard primary crashes</h4>
+  <ol class="steps">
+    <li>Every acknowledged write is already on that shard&rsquo;s synchronous standby, so <b>no accepted job is lost</b>.</li>
+    <li>Promotion takes a managed Multi-AZ database tens of seconds or more (assumed 30&ndash;120 s). That is longer than the 20-second wave, so we can&rsquo;t simply wait.</li>
+    <li>A circuit breaker in the Service trips after a 50 ms timeout or a few errors. The same request is then retried, inside the request, as an append to the <b>intake log</b> (Queue / Stream, <code>acks=all</code>, 2 of 3 replicas in sync), followed by the Redis write-through. The client gets 200 (or 202 for new jobs); nothing is lost, because the log has two copies before the reply.</li>
+    <li>Polls are unaffected: claims run in Redis. Cancels accepted during the outage are already in Redis, so FR-4 holds.</li>
+    <li>After promotion, an applier replays the intake log into the shard, idempotently (by <code>idem_key</code> and <code>version</code>), and the breaker closes.</li>
+    <li>Only requests in flight at the instant of the crash pay the 50 ms timeout: about 2,250 writes/s on that shard for under a second, i.e. under 0.5% of the wave&rsquo;s requests. That stays outside the p99 and costs no availability.</li>
+  </ol>
+  <h4>Wave 3 (b): a Redis primary crashes</h4>
+  <ol class="steps">
+    <li>Its replica is promoted (assumed 5&ndash;15 s). It may lack the last writes; its <code>fresh</code> permit expires within 2 s, so claims on that node stop and polls return an empty list with <code>Retry-After: 1</code> (a 200, not an error).</li>
+    <li>Status reads for that node fall back to the SQL shard primary, so read-after-write still holds.</li>
+    <li>The applier replays the SQL change feed from 60 s before the failover. Replays are versioned, so overlap is harmless. Once caught up, it refreshes <code>fresh</code> and claims resume. Jobs on that node fire seconds late, never twice and never after a cancel.</li>
+  </ol>
+  <h4>Wave 2: the minute-boundary spike</h4>
+  <p>The fleet runs the spike at ~88% (Service) and ~74% (Redis). Cron runs were pre-staged, salted buckets spread hot queues, and per-tenant token buckets stop one tenant from crowding out others. The completion applier pauses during the spike and catches up in the quiet 40 seconds of each minute.</p>
+
+  <div class="tbl"><table>
+    <tr><th>FR</th><th>How it is satisfied</th><th>Components</th></tr>
+    <tr><td>FR-1 schedule or cancel</td><td>Idempotent insert committed to a salted SQL shard with a synchronous standby, then versioned write-through to Redis (if due within 15 min); a body with <code>"action": "cancel"</code> follows the FR-3 cancel path; intake-log fallback during a shard failover</td><td>Service, SQL DB, Cache, Queue / Stream</td></tr>
+    <tr><td>FR-2 poll due tasks + status</td><td>One Lua claim per salt bucket: fresh check, status re-check, 30 s lease, payload returned; reaper for expired leases; status from versioned job hashes</td><td>Service, Cache, loader</td></tr>
+    <tr><td>FR-3 update / cancel / delete + cache</td><td><code>UPDATE &hellip; version+1</code> committed first, then write-through (or wait for the change feed) before replying; completions written through, then batched to SQL</td><td>Service, SQL DB, Cache, Queue / Stream</td></tr>
+    <tr><td>FR-4 cancel visible at once</td><td>The claim script re-checks status in the job hash; Redis never accepts an older version; claims need a fresh permit that exists only while the change feed is caught up; a cancel is not acknowledged until it is in Redis or claims on that node have stopped</td><td>Cache, SQL DB, Queue / Stream, appliers</td></tr>
+  </table></div>
+
+  <h3>g) Cost: fitting under $6,300 a month</h3>
+  <p>The budget gate (Sample 3) audits the provisioned cost at baseline load. Because the 74k spike recurs every minute, &ldquo;baseline provisioning&rdquo; must already include spike headroom, so every box below is sized for the spike.</p>
+  <p>HLD Arena does not use cloud list prices. It computes the bill deterministically from the boxes on the whiteboard, with the schedule on its <a href="https://www.hldarena.com/rules">rules page</a>: <b>total = &Sigma; component cost + network egress</b>, and a total over the cap fails the run with <code>MLE_OVER_BUDGET</code>. Every box has a Small / Medium / Large unit price. <b>Queue / Stream</b> = unit &times; max(instances, &lceil;partitions &divide; 8&rceil;) &times; (1 + min(2, replicas)); <b>Cache</b> = (unit &times; nodes + $3 per GB above 8 GB per node) &times; (1 + replicas); <b>SQL</b> and <b>NoSQL</b> = unit &times; shards &times; (1 + replicas) &times; instances; every other box = unit &times; instances. Multi-AZ multiplies a box by 1.05 when it has redundancy (instances &gt; 1 or replicas &ge; 1) and by 1.30 when it stands alone; auto-scaling adds a 25% burst pool. Egress is $55 per 10K average RPS ($32 with an Edge CDN). <b>Only two inputs are our assumptions:</b> the tier each box maps to (about 2 vCPU, or a cache node up to ~16 GB, = Small; 4 vCPU = Medium; 8 vCPU = Large; a load balancer or gateway by its load per instance) and the average RPS used for egress (the budget case&rsquo;s read + write load).</p>
+  <div class="tbl"><table>
+    <tr><th>Box</th><th>Size &rarr; tier (assumed)</th><th>Arena formula</th><th>$/month</th></tr>
+    <tr><td>DNS</td><td>1 node &rarr; Small</td><td>$25 &times; 1 = $25</td><td>$25</td></tr>
+    <tr><td>Load Balancer</td><td>3 instances, one per AZ; ~25K RPS each at the 74K spike &rarr; Small</td><td>$35 &times; 3 = $105</td><td>$105</td></tr>
+    <tr><td>Service: Job API (API Gateway sidecar inside, not a separate box)</td><td>21 &times; 4 vCPU &rarr; Medium</td><td>$95 &times; 21 = $1,995</td><td>$1,995</td></tr>
+    <tr><td>Service: loader + appliers</td><td>2 &times; 2 vCPU &rarr; Small</td><td>$45 &times; 2 = $90</td><td>$90</td></tr>
+    <tr><td>Cache (Redis Cluster)</td><td>4 nodes &times; 13 GB (2 vCPU class) &rarr; Small; 1 replica each</td><td>($65 &times; 4 + 5 GB &times; 4 &times; $3) &times; (1 + 1) = $640</td><td>$640</td></tr>
+    <tr><td>SQL DB (PostgreSQL)</td><td>4 shards, 2 vCPU / 16 GB class &rarr; Small; 1 synchronous standby each</td><td>$115 &times; 4 &times; (1 + 1) &times; 1 = $920</td><td>$920</td></tr>
+    <tr><td>Queue / Stream (Kafka)</td><td>3 brokers, 2 vCPU class &rarr; Small; 12 partitions; RF 3 = 2 replicas</td><td>$60 &times; max(3, &lceil;12 &divide; 8&rceil;) &times; (1 + 2) = $60 &times; 3 &times; 3 = $540</td><td>$540</td></tr>
+    <tr><td>Lock / Consensus (etcd)</td><td>3 small nodes &rarr; Small</td><td>$55 &times; 3 = $165</td><td>$165</td></tr>
+    <tr><td>Multi-AZ multiplier</td><td>1.05&times;: every regional box is redundant; none on DNS or Edge CDN</td><td>$4,455 &times; 0.05</td><td>$222.75</td></tr>
+    <tr><td>Network egress</td><td>average 29,000 RPS (assumed = budget case read + write); no Edge CDN</td><td>2.9 &times; $55 per 10K RPS</td><td>$159.50</td></tr>
+    <tr><td><b>Total</b></td><td colspan="2">components $4,480 + multiplier $222.75 + egress $159.50</td><td><b>$4,862.25</b> vs cap $6,300 ($1,437.75 under)</td></tr>
+  </table></div>
+  <p>Total <b>$4,862</b> a month against the $6,300 cap: about $1,438 of headroom, with no design change. (An earlier version of this table used assumed cloud list prices, plus storage, cross-AZ transfer and monitoring lines that Arena&rsquo;s formula does not charge, and came to $5,799.)</p>
+  <ul>
+    <li><b>Where the money goes.</b> The 21 Medium Service nodes are $1,995, about 41% of the bill. They are sized so the HH:MM:00 spike runs at ~88%; trimming them is the wrong saving, because the spike is too short for autoscaling.</li>
+    <li><b>Partitions are priced.</b> Arena charges a queue for max(brokers, &lceil;partitions &divide; 8&rceil;) units, so 12 partitions on 3 brokers cost nothing extra. Raising them to 48 would double the queue line to $1,080.</li>
+    <li><b>Further trims if needed:</b> replace etcd with PostgreSQL advisory locks (&minus;$165 &times; 1.05 &asymp; &minus;$173); use 8 GB Redis nodes instead of 13 GB, since each primary holds only 6 GB (&minus;$120 &times; 1.05 = &minus;$126 of RAM surcharge).</li>
+    <li><b>What we refuse to cut:</b> the synchronous standbys (RPO = 0 is in the spec) and the Redis replicas (failover in seconds instead of a cold rebuild).</li>
+    <li><b>On a real cloud bill</b> you would also pay for disks, cross-AZ replication traffic and monitoring, and anything priced per request (managed API gateways, serverless) would dwarf the budget at ~76 billion requests a month. That is why the gateway is a self-hosted sidecar.</li>
+  </ul>
+
+  <h3>h) Ready-to-paste write-up</h3>
+  <pre><code>### Architecture
+Client (tenant apps, worker pools) -&gt; DNS -&gt; Load Balancer (3 AZs, zone-aware)
+-&gt; Service "Job API" x21 with API Gateway sidecar (auth, per-tenant token
+buckets). SQL DB = PostgreSQL, 4 shards on salted queue_id (salt = hash(job_id)
+% 8), each primary + synchronous standby in another AZ (RPO 0), daily
+partitions. Cache = Redis Cluster 4 primaries + 4 replicas holding the 16 GB
+15-minute due window: due/leased ZSETs + job hashes (payload, status, version)
+per {queue:salt} hash tag, plus a 2 s "fresh" claim permit per bucket.
+Queue / Stream = Kafka (RF 3): SQL CDC feed, intake log for shard failover,
+completion events. Service "loader + appliers" x2 (leases in Lock / Consensus =
+etcd): load due-soon jobs, pre-stage cron runs, reap leases, apply CDC and
+completions, refresh fresh permits only while CDC lag &lt; 1 s.
+
+### Functional requirements
+FR-1 POST /v1/jobs: idempotent INSERT (group commit 5 ms) on the salted shard,
+sync standby ack, then versioned Lua write-through to Redis; cancel action
+follows FR-3; on shard failure the circuit breaker re-routes the request to the
+Kafka intake log (acks=all) inside the same request.
+FR-2 GET /v1/queues/{queue_id}/due: Lua claim per salt bucket in random order:
+refuse without fresh permit, ZRANGEBYSCORE due, re-check status in the job hash,
+lease 30 s, return payload; reaper re-queues expired leases (at-least-once).
+FR-3 PATCH/DELETE: UPDATE ... version+1 committed first, then write-through (or
+wait until CDC has applied it / the permit expired) before 200; completions are
+written through and batched to SQL via Kafka.
+FR-4 cancel visible at once: status re-check inside the claim script, versioned
+cache writes, fresh permits tied to CDC lag, no cancel ack until it is in Redis
+or claims on that node have stopped.
+
+### Sizing
+Sample 1 (2,000 + 400 rps): trivial (3% of fleet). Sample 2/3 and Wave 1
+(20,000 + 9,000): Service 29K / 84K = 35%; Redis 116K op-eq/s = 29% per primary;
+SQL 2,250 rows/s per shard = 28%. Peak / Wave 2 (50,000 + 24,000 = 74K rps at
+HH:MM:00): Service 88%, Redis 74%, SQL 75%. Working set 16 GB x1.5 = 6 GB per
+primary.
+
+### Latency and availability
+p99 write 37 ms (52 ms in the spike), claim 17 ms (32), status 15 ms (30) vs
+65 ms SLO. Availability 0.9999 x 0.9999 x 0.9995 x 0.9999 = 99.92% vs 99.5%.
+
+### Chaos (Wave 3: primary schedule store crash)
+SQL shard primary: sync standby holds every acked write; breaker re-routes
+writes to the Kafka intake log; polls unaffected; applier replays after
+promotion. Redis primary: replica promoted, fresh permit expires, polls return
+empty with Retry-After, status reads go to SQL, CDC replay, then claims resume.
+
+### Cost (budget gate $6,300/mo, HLD Arena formula, Multi-AZ)
+DNS small $25; LB 3 x small $105; Service Job API 21 x medium $1,995;
+loaders 2 x small $90; Redis 4 x small 13 GB + 1 replica each $640; SQL 4
+shards x small x (1+1) $920; Kafka 3 x small, 12 partitions, RF 3 $540; etcd
+3 x small $165; Multi-AZ x1.05 +$222.75; egress 29K RPS x $55/10K
+$159.50 = $4,862.25. No per-request managed services on the hot path.</code></pre>
+</section>
+
+
+<section class="chapter" id="job-scheduler--ch16" style="--hue:var(--c4)">
+  <div class="ch-head"><div class="ch-num">16</div><div class="ch-label">Interview</div><h2>Interview playbook</h2></div>
+  <div class="learn"><b>In this chapter</b><ul><li>A minute-by-minute plan for 45 minutes</li><li>What to draw first</li><li>Twelve likely follow-up questions with model answers</li><li>The handbook&rsquo;s practice exercise, fully worked</li></ul></div>
+  <div class="watchrow"><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/job-scheduler/#follow-up-questions">Read · HLD 8.29 Follow-up Questions</a><a class="watch" href="https://hld.handbook.academy/curriculum/case-studies/job-scheduler/#exercise">Read · HLD 8.29 Exercise</a></div>
+
+  <h3>The 45-minute plan</h3>
+  <div class="tbl"><table>
+    <tr><th>Minutes</th><th>Do</th><th>Say</th></tr>
+    <tr><td>0&ndash;5</td><td>Clarify: cron vs DAG, guarantee, fire-delay target, missed-run policy, regions, task length</td><td>&ldquo;I&rsquo;ll assume DAGs, exactly-once effect, p99 fire-delay under 5 s, single region multi-AZ.&rdquo;</td></tr>
+    <tr><td>5&ndash;10</td><td>Estimates: 100k jobs, 10k exec/s, 500k history events/s, 1 GB definitions, 1M in flight</td><td>&ldquo;History is the heavy table; the job list is tiny.&rdquo;</td></tr>
+    <tr><td>10&ndash;15</td><td>API (5 calls) and data (PostgreSQL / Redis ZSET / Cassandra)</td><td>&ldquo;Trigger takes an Idempotency-Key and returns 202.&rdquo;</td></tr>
+    <tr><td>15&ndash;25</td><td>Draw the architecture; walk write, execution and coordination paths</td><td>&ldquo;Decide when, carry the decision, execute with a key.&rdquo;</td></tr>
+    <tr><td>25&ndash;40</td><td>Deep dives: sharded scheduler + leases; idempotency; event history; missed runs + jitter</td><td>Lead with the trade-off for each</td></tr>
+    <tr><td>40&ndash;45</td><td>Failures, scaling to 10&times;/100&times;, trade-offs table</td><td>&ldquo;A scheduler crash costs one lease TTL on one shard.&rdquo;</td></tr>
+  </table></div>
+  <div class="note tip"><span class="k">What to draw first</span><p>Three boxes in a row: <b>Scheduler &rarr; Queue &rarr; Workers</b>, with a fourth box, <b>History</b>, under the workers. Then add the control plane on the left and etcd on top. The three-box split is the core insight; everything else hangs off it.</p></div>
+
+  <h3>Likely follow-ups</h3>
+  <details class="q"><summary>How do you make sure a payment step never charges twice?</summary><div><p>Exactly-once delivery is impossible, so I combine at-least-once delivery with an idempotent side effect. The worker passes a stable effect key <code>{workflow_id}.{task_id}</code> (no attempt number) to the payment provider, or writes it in the same transaction as the side effect. Retries and redeliveries then become no-ops. I ack the queue only after recording completion.</p></div></details>
+  <details class="q"><summary>How would you run some DAG tasks only in a specific region?</summary><div><p>Tag each task with a <code>region</code> constraint. The dispatcher routes it to a region-specific Kafka topic; workers in each region consume only their local topic. The history service stays central (or replicates cross-region) so the scheduler can track the whole DAG&rsquo;s progress.</p></div></details>
+  <details class="q"><summary>How do you ship a breaking change to workflow code while old runs are in flight?</summary><div><p>Temporal-style versioning with patches: new code checks <code>workflow.patched("v2")</code> and branches. Old executions replay down the old path; new executions take the new one. No schema migration needed.</p></div></details>
+  <details class="q"><summary>Kafka is completely down. Do you lose triggered runs?</summary><div><p>No. Schedulers detect it and append dispatch messages to a local write-ahead log on disk, then replay the WAL when Kafka returns. Idempotency keys absorb any duplicates from the replay.</p></div></details>
+  <details class="q"><summary>A DAG keeps re-scheduling itself forever. How do you bound it?</summary><div><p>Per-workflow limits (max 10,000 history events, max 1,000 concurrent tasks; Temporal terminates workflows whose history exceeds its default size limit) and per-job daily execution caps in the scheduler.</p></div></details>
+  <details class="q"><summary>One workflow is trending and its history partition is overloaded. Now what?</summary><div><p>Sub-partition: key on <code>{workflow_id, hash(task_id) % N}</code>. Monitor per-partition write latency and split hot partitions automatically; in the extreme, route that workflow to a dedicated keyspace.</p></div></details>
+  <details class="q"><summary>A step needs a manager&rsquo;s approval, which may take a week. How?</summary><div><p>A durable timer plus a signal. The workflow waits (<code>workflow.sleep(Duration.ofDays(7))</code> in Java, or <code>wait_condition</code> with a timeout in Python); the wait is an event in history and no worker holds a thread. The approval arrives as a signal, and the workflow resumes from the recorded event. A DAG-state-in-PostgreSQL engine would need a separate scheduler just for the wait.</p></div></details>
+  <details class="q"><summary>Why not a single leader with Paxos, like Google&rsquo;s cron?</summary><div><p>It is simpler and fully correct, and I would use it under ~1,000 jobs. At 10k fires/s one box is the ceiling, and its ~60 s failover gap hits every job. Hash-range sharding spreads the load and limits a crash to one shard; the brief double-ownership window is covered by deterministic run IDs and worker-side dedup.</p></div></details>
+  <details class="q"><summary>Two schedulers both think they own shard 17. What happens?</summary><div><p>Both may fire the same run. Because the run&rsquo;s workflow_id is derived from (job_id, scheduled time), both dispatches carry the same idempotency key, so the second is dropped at the worker. Fencing tokens (lease revisions) let consumers reject the stale owner&rsquo;s messages outright.</p></div></details>
+  <details class="q"><summary>How do you avoid the midnight spike?</summary><div><p>Spread fire times: a Google-style <code>?</code> field hashes each job to a stable minute, turning 50,000 launches in one second into ~14 per second over the hour. Also full jitter on all retries.</p></div></details>
+  <details class="q"><summary>The scheduler was down for two hours. What runs when it comes back?</summary><div><p>It depends on each job&rsquo;s missed-run policy: skip (nothing extra), catch-up (every missed interval, capped, like Kubernetes&rsquo; 100-miss limit) or most-recent (one run). Default to skip or most-recent; make catch-up explicit to avoid storms.</p></div></details>
+  <details class="q"><summary>How would you store millions of one-shot jobs due months from now?</summary><div><p>Keep them only in the durable store (SQL or Cassandra, indexed by run time). A loader moves jobs due in the next few minutes into the fast index (Redis ZSET, or an in-memory timing wheel). Memory then scales with the near-term window, not with the total number of jobs. This is exactly the HLD-203 design in <a href="#job-scheduler--ch15">chapter 15</a>.</p></div></details>
+
+  <h3>Practice exercise: a payment settlement scheduler</h3>
+  <p>A fintech processes <b>500,000 settlements per day</b>. Each is a 3-task DAG (validate, transfer, reconcile). Each task averages 2 s. Exactly-once is required. Estimate peak dispatch QPS, history write throughput and minimum worker count.</p>
+  <ol class="steps">
+    <li><b>Average:</b> 500,000 &divide; 86,400 s &asymp; 6 settlements/s.</li>
+    <li><b>Peak:</b> the handbook&rsquo;s solution assumes the whole day&rsquo;s volume lands in a 2-hour end-of-day window: 500,000 &divide; 7,200 s &asymp; 70 settlements/s. (Its hint mentions a 5&times; peak multiplier, which would give only ~30/s; the 2-hour window is the stricter, safer assumption, about 12&times;.)</li>
+    <li><b>Dispatch:</b> 70 &times; 3 tasks = <b>210 task dispatches/s</b>.</li>
+    <li><b>History:</b> 3 tasks &times; 2 events + 2 workflow events = 8 events per settlement; 70 &times; 8 = <b>560 event writes/s</b>; at 500 B each = 280 KB/s. Trivial for Cassandra.</li>
+    <li><b>Workers:</b> 210 tasks/s &times; 2 s = 420 concurrent slots (Little&rsquo;s law). At an 80% utilisation target: 420 &divide; 0.8 = 525. Double for retries: <b>~1,050 worker slots</b> (fewer machines if each runs several tasks).</li>
+    <li><b>Idempotency:</b> key each task as <code>{settlement_id}.{task_name}.{attempt}</code> for delivery dedup, and send <code>{settlement_id}.transfer</code> (stable across attempts) to the bank. A crash after the transfer but before the ack becomes a harmless retry.</li>
+  </ol>
+  <div class="note key"><span class="k">Key takeaways</span><ul><li>Scheduler, dispatcher and worker are three separate concerns; separate them so each scales, upgrades and fails alone.</li><li>Exactly-once is a worker-side dedup property, not a network property.</li><li>Hash-range sharding beats a single leader at scale, with a bounded blast radius.</li><li>Event-sourced history trades storage for crash-proof durability.</li><li>Missed-run policy is a per-job setting; expose skip, catch-up and most-recent.</li><li>Jitter is mandatory on every retry and every popular cron time.</li></ul></div>
+  <p>Next in this topic: <a href="#message-queue">Design a message queue (Kafka)</a>, the dispatch layer this design leans on. Related elsewhere: <a href="#notification-system">Design a notification system</a> (scheduled sends, retries), <a href="#payment-system">Design a payment system</a> (idempotency keys) and <a href="#cicd-platform">Design a CI/CD platform</a> (build queues and runners).</p>
+</section>
+
+
+<section class="chapter" id="job-scheduler--timeline" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">A</div><div class="ch-label">Appendix</div><h2>Sources, part by part</h2></div>
+  <p>Every source used for this page, section by section, with where each part is covered here. This lesson has no videos.</p>
+  <div class="vtools"><span>1 reading · 1 practice problem</span></div>
+  <div class="vids">
+
+  <details class="vdet" style="--hue:var(--c2)">
+    <summary><span class="vnum">1</span><span class="vtitle"><b>8.29 Design a Distributed Job Scheduler (Airflow / Temporal / Distributed Cron)</b><small>HLD Handbook · hld.handbook.academy · case study · CC BY-SA 4.0</small></span></summary>
+    <div class="vbody">
+      <p>A scheduler for 100k registered jobs and 10k executions/s with an exactly-once observable effect, DAGs up to 10k nodes, missed-run policies and graceful upgrades. It splits the system into scheduler, dispatch queue and stateless workers; shards the scheduler over etcd leases; uses idempotency keys and Temporal-style event-sourced history.</p>
+      <p class="vk">Key takeaways</p>
+      <ul><li>Decide when, carry the decision durably, execute with an idempotency key</li><li>Hash-range sharding (256 slots, 10 s leases) beats one leader at 10k exec/s</li><li>Event history + replay removes mid-task crash ambiguity; costs ~500k writes/s and deterministic code</li><li>Missed-run policy per job; jitter on every retry and popular cron time</li></ul>
+      <div class="tbl"><table><tr><th>Section</th><th>What it covers</th><th>Where on this page</th></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/job-scheduler/#learning-objectives">Learning Objectives</a></td><td>Six goals: split, topology, idempotency, missed runs, event history, history capacity</td><td><a href="#job-scheduler--ch1">Ch 1</a>, <a href="#job-scheduler--ch16">Ch 16</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/job-scheduler/#intuition">Intuition</a></td><td>Why one cron box fails; double fire vs miss; Google&rsquo;s Paxos launches; the key split</td><td><a href="#job-scheduler--ch1">Ch 1</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/job-scheduler/#clarifying-questions">Clarifying Questions</a></td><td>DAGs, semantics, fire-delay, missed runs, regions, duration</td><td><a href="#job-scheduler--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/job-scheduler/#functional-requirements">Functional / Non-Functional Requirements</a></td><td>Job CRUD, backfill, DAG execution, logs, signals; load, latency, availability, consistency, durability</td><td><a href="#job-scheduler--ch3">Ch 3</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/job-scheduler/#capacity-estimation">Capacity Estimation</a></td><td>Eight-row table, ratios, hot path, metadata vs history</td><td><a href="#job-scheduler--ch4">Ch 4</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/job-scheduler/#api-design">API Design</a></td><td>Five endpoints, cursors, 1,000 req/s limit, Quartz priorities, Sidekiq queue order</td><td><a href="#job-scheduler--ch5">Ch 5</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/job-scheduler/#data-model">Data Model</a></td><td>PostgreSQL jobs, Redis ZSET, Cassandra events and task_state</td><td><a href="#job-scheduler--ch6">Ch 6</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/job-scheduler/#high-level-architecture">High-Level Architecture</a></td><td>Diagram; write, execution and coordination paths</td><td><a href="#job-scheduler--ch7">Ch 7</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/job-scheduler/#scheduler-topology-leader-based-vs-hash-range-sharded">Scheduler topology</a></td><td>Leader vs sharded, split brain, graceful upgrades</td><td><a href="#job-scheduler--ch8">Ch 8</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/job-scheduler/#exactly-once-execution-via-idempotency-keys">Exactly-once via idempotency keys</a></td><td>Keys, Celery acks_late, Sidekiq super_fetch, Step Functions, heartbeats, poison pills</td><td><a href="#job-scheduler--ch9">Ch 9</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/job-scheduler/#durable-execution-and-event-sourced-workflow-history">Durable execution and event history</a></td><td>Airflow row locks vs Temporal replay; sequence diagram; write cost; determinism</td><td><a href="#job-scheduler--ch10">Ch 10</a>, <a href="#job-scheduler--ch7">Ch 7</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/job-scheduler/#latemissed-run-policies-and-cron-edge-cases">Late/missed-run policies and cron edge cases</a></td><td>Skip / catch-up / most-recent; K8s 100-miss cap; state machine; DST; Quartz misfires; midnight herd; full jitter</td><td><a href="#job-scheduler--ch11">Ch 11</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/job-scheduler/#real-world-example">Real-World Example</a></td><td>Temporal/Cadence scale and roles; Airflow history and limits; Step Functions numbers; Conductor</td><td><a href="#job-scheduler--ch12">Ch 12</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/job-scheduler/#trade-offs">Trade-offs</a></td><td>Six-approach table and the recommended combination</td><td><a href="#job-scheduler--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/job-scheduler/#scaling-and-failure-modes">Scaling and Failure Modes</a></td><td>10&times;, 100&times;, 1000&times;; shard death, hot partition, Kafka lag</td><td><a href="#job-scheduler--ch13">Ch 13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/job-scheduler/#common-pitfalls">Common Pitfalls</a></td><td>Six warnings</td><td><a href="#job-scheduler--ch14">Ch 14</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/job-scheduler/#follow-up-questions">Follow-up Questions</a></td><td>Six questions with answers</td><td><a href="#job-scheduler--ch16">Ch 16</a>, <a href="#job-scheduler--ch13">Ch 13</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/job-scheduler/#exercise">Exercise</a></td><td>Payment settlement capacity, hint and solution</td><td><a href="#job-scheduler--ch16">Ch 16</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/job-scheduler/#key-takeaways">Key Takeaways</a></td><td>Six takeaways</td><td><a href="#job-scheduler--ch16">Ch 16</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/job-scheduler/#further-reading">Further Reading</a></td><td>Eight links</td><td><a href="#job-scheduler--refs">References</a></td></tr>
+        <tr><td><a href="https://hld.handbook.academy/curriculum/case-studies/job-scheduler/#flashcards">Flashcards</a></td><td>Eleven cards</td><td><a href="#job-scheduler--quiz">Check yourself</a></td></tr>
+      </table></div>
+    </div>
+  </details>
+
+  <details class="vdet" style="--hue:var(--c5)">
+    <summary><span class="vnum">2</span><span class="vtitle"><b>HLD-203 Distributed Delayed Job &amp; Cron Scheduler</b><small>HLD Arena · hldarena.com · Medium · Messaging &amp; Queues · practice problem</small></span></summary>
+    <div class="vbody">
+      <p>A multi-tenant delayed task scheduler for millions of cron and future-timestamp jobs, with immediate cancellation visibility, read-after-write consistency for edits and cancels, and zero lost jobs on a primary database crash. Graded on throughput, p99 latency, availability, cost and topology across 3 sample and 4 hidden test cases (1,000 points). The paid Architecture Editorial was not used.</p>
+      <p class="vk">Key takeaways</p>
+      <ul><li>Workers pull via an HTTP poll; cancellation must beat any stale cache</li><li>RPO = 0 needs synchronous replication</li><li>Baseline 29K RPS, a 74K RPS spike every minute, p99 &le; 65 ms, $6,300/month: the cache must own the hot path and per-request pricing is out</li></ul>
+      <div class="tbl"><table><tr><th>Spec item</th><th>Content</th><th>Where on this page</th></tr>
+        <tr><td>Summary</td><td>Multi-tenant delayed task scheduler, millions of jobs, instant cancel visibility</td><td><a href="#job-scheduler--ch15">Ch 15</a> (a), <a href="#job-scheduler--ch3">Ch 3</a></td></tr>
+        <tr><td>Consistency model</td><td>Read-after-write for edits/cancels; zero lost jobs on primary DB crash</td><td><a href="#job-scheduler--ch15">Ch 15</a> (c, f)</td></tr>
+        <tr><td>Companies</td><td>Amazon, Databricks</td><td><a href="#job-scheduler--ch15">Ch 15</a></td></tr>
+        <tr><td>Related problems</td><td>HLD-221, HLD-216, HLD-236</td><td><a href="#job-scheduler--ch15">Ch 15</a></td></tr>
+        <tr><td>FR-1</td><td><code>POST /v1/jobs</code> schedule or cancel</td><td><a href="#job-scheduler--ch15">Ch 15</a> (c, f)</td></tr>
+        <tr><td>FR-2</td><td><code>GET /v1/queues/{queue_id}/due</code> poll</td><td><a href="#job-scheduler--ch15">Ch 15</a> (c, f)</td></tr>
+        <tr><td>FR-3</td><td><code>PATCH</code>/<code>DELETE</code> with immediate cache update</td><td><a href="#job-scheduler--ch15">Ch 15</a> (c, f)</td></tr>
+        <tr><td>FR-4</td><td>Cancelled jobs immediately reflect as cancelled</td><td><a href="#job-scheduler--ch15">Ch 15</a> (c, f)</td></tr>
+        <tr><td>Sample 1</td><td>Smoke &amp; API contract: 2,000 / 400 RPS, uniform, healthy, p99 &le; 130 ms, &ge; 99.5%, valid topology</td><td><a href="#job-scheduler--ch15">Ch 15</a> (b, d, e)</td></tr>
+        <tr><td>Sample 2</td><td>Baseline steady state: 20,000 / 9,000 RPS, normal skew, healthy, p99 &le; 65 ms, &ge; 99.5%</td><td><a href="#job-scheduler--ch15">Ch 15</a> (b, d, e)</td></tr>
+        <tr><td>Sample 3</td><td>Budget gate: same load, cost &le; $6,300/month (ours: $4,862 on Arena&rsquo;s formula)</td><td><a href="#job-scheduler--ch15">Ch 15</a> (g)</td></tr>
+        <tr><td>Scale specs</td><td>Baseline 20K/9K; minute-boundary spike 50K/24K; 16 GB 15-minute working set; bursts at HH:MM:00</td><td><a href="#job-scheduler--ch15">Ch 15</a> (c, d)</td></tr>
+        <tr><td>SLO and budget</td><td>p99 &le; 65 ms, &ge; 99.5%; $6,300/month</td><td><a href="#job-scheduler--ch15">Ch 15</a> (e, g)</td></tr>
+        <tr><td>Waves</td><td>Steady enqueues/polls (0&ndash;20 s); 74K RPS top-of-minute spike (20&ndash;40 s); primary schedule store crash (40&ndash;60 s); 7 test cases in total</td><td><a href="#job-scheduler--ch15">Ch 15</a> (b, f)</td></tr>
+        <tr><td>Hints, points</td><td>Cache/autoscale rather than static peak; write-through; salted queue_id shards with Multi-AZ replicas; 1,000 points</td><td><a href="#job-scheduler--ch15">Ch 15</a> (a, c, g)</td></tr>
+      </table></div>
+    </div>
+  </details>
+  </div>
+</section>
+
+<section class="chapter" id="job-scheduler--words" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">B</div><div class="ch-label">Appendix</div><h2>Word list</h2></div>
+  <dl class="glossary">
+    <dt>Activity</dt><dd>A workflow step with side effects (call an API, charge a card). Its result is recorded in history.</dd>
+    <dt>At-least-once</dt><dd>Delivery that retries until acknowledged, so a message may arrive more than once.</dd>
+    <dt>Availability zone (AZ)</dt><dd>A separate data centre within one cloud region.</dd>
+    <dt>Backfill</dt><dd>Running a job for a past time window, e.g. rebuilding last week&rsquo;s reports.</dd>
+    <dt>Blast radius</dt><dd>How much of the system one failure affects.</dd>
+    <dt>Catch-up</dt><dd>Missed-run policy that fires every missed interval after an outage.</dd>
+    <dt>Consensus</dt><dd>Several machines agreeing on one value despite crashes (Paxos, Raft).</dd>
+    <dt>Control plane</dt><dd>The part that stores and manages job definitions, as opposed to running jobs.</dd>
+    <dt>Cron expression</dt><dd>A five-field timetable such as <code>0 2 * * *</code> (minute, hour, day, month, weekday).</dd>
+    <dt>DAG</dt><dd>Directed acyclic graph: steps with arrows for &ldquo;must run before&rdquo;, and no loops.</dd>
+    <dt>Dead-letter queue (DLQ)</dt><dd>Where jobs go after too many failures, for a human to inspect.</dd>
+    <dt>Deterministic</dt><dd>Always taking the same path for the same input; required for replay.</dd>
+    <dt>Durable timer</dt><dd>A wait stored as an event, so no worker thread is held while waiting.</dd>
+    <dt>Effect key</dt><dd>An idempotency key stable across retries, passed to the outside system.</dd>
+    <dt>etcd</dt><dd>A consensus-backed key-value store used for leases and coordination.</dd>
+    <dt>Event sourcing</dt><dd>Storing every change as an appended event and rebuilding state by replay.</dd>
+    <dt>Fan-out / fan-in</dt><dd>One step starting many / one step waiting for many.</dd>
+    <dt>Fencing token</dt><dd>An ever-increasing number that lets receivers reject a stale owner&rsquo;s messages.</dd>
+    <dt>Full jitter</dt><dd>Wait a random time between 0 and min(cap, base &times; 2<sup>attempt</sup>).</dd>
+    <dt>Hash tag</dt><dd>The <code>{&hellip;}</code> part of a Redis Cluster key; keys with the same tag share a node.</dd>
+    <dt>Heartbeat</dt><dd>A periodic &ldquo;still alive&rdquo; signal from a worker.</dd>
+    <dt>Idempotent</dt><dd>Doing it twice has the same effect as doing it once.</dd>
+    <dt>Lease</dt><dd>A lock that expires unless renewed.</dd>
+    <dt>Little&rsquo;s law</dt><dd>Items in a system = arrival rate &times; time each spends in it.</dd>
+    <dt>Missed-run policy</dt><dd>What to do about runs that were due while the scheduler was down: skip, catch-up, most-recent.</dd>
+    <dt>Partition key</dt><dd>The part of a key that decides which shard or replica set stores a row.</dd>
+    <dt>Poison pill</dt><dd>A job that crashes every worker that runs it.</dd>
+    <dt>Read-after-write</dt><dd>Once a write is acknowledged, every later read sees it.</dd>
+    <dt>Replay</dt><dd>Re-running workflow code against its history to rebuild state.</dd>
+    <dt>RPO</dt><dd>Recovery point objective: how much acknowledged data you may lose in a failure. RPO = 0 means none.</dd>
+    <dt>Signal</dt><dd>A message sent into a running workflow, e.g. an approval.</dd>
+    <dt>SKIP LOCKED</dt><dd>SQL option to skip rows other transactions have locked instead of waiting.</dd>
+    <dt>Split brain</dt><dd>Two nodes both believing they own the same thing.</dd>
+    <dt>Synchronous replication</dt><dd>A commit is acknowledged only after a replica also has it.</dd>
+    <dt>Thundering herd</dt><dd>Many clients acting at the same instant and overloading something.</dd>
+    <dt>TTL</dt><dd>Time to live: how long until a lease, key or entry expires.</dd>
+    <dt>Write-ahead log (WAL)</dt><dd>A local append-only file of actions to replay after an outage.</dd>
+    <dt>Write-through cache</dt><dd>A cache updated in the same request that updates the database.</dd>
+  </dl>
+</section>
+
+<section class="chapter" id="job-scheduler--quiz" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">C</div><div class="ch-label">Appendix</div><h2>Check yourself</h2></div>
+  <details class="q"><summary>What are the three independent concerns in a distributed job scheduler?</summary><div><p>The scheduler tier decides <i>when</i> to fire; the dispatch queue carries the decision durably; the worker fleet executes user code with idempotency-key dedup. Each scales and fails independently.</p></div></details>
+  <details class="q"><summary>Why is exactly-once delivery impossible, and how do you get an exactly-once effect?</summary><div><p>A worker can crash between doing a side effect and acknowledging it. Use at-least-once delivery plus idempotent side effects keyed on a stable token such as <code>{workflow_id, task_id, attempt}</code> (and a stable effect key for outside systems).</p></div></details>
+  <details class="q"><summary>How does Temporal achieve durable execution without snapshots?</summary><div><p>It appends every event to a per-workflow history. On restart it replays the history step by step; activities return their recorded results instead of running again. State is derived from the log.</p></div></details>
+  <details class="q"><summary>What caps a leader-based scheduler, and how do you break the cap?</summary><div><p>One Paxos leader is limited to one box&rsquo;s throughput. Hash-range sharding spreads job IDs over N active schedulers, each owning slots via etcd leases, with blast radius bounded to one shard.</p></div></details>
+  <details class="q"><summary>Why does Airflow&rsquo;s HA scheduler need PostgreSQL 12+ (or MySQL 8.0+)?</summary><div><p>It serialises its critical section with <code>SELECT &hellip; FOR UPDATE SKIP LOCKED</code> across schedulers. MariaDB before 10.6 lacks what it needs and is unsupported for HA.</p></div></details>
+  <details class="q"><summary>What happens when a Kubernetes CronJob misses more than 100 schedules?</summary><div><p>The controller logs &ldquo;too many missed start times&rdquo; and stops scheduling that CronJob. This prevents a catch-up storm but needs a human to resume it.</p></div></details>
+  <details class="q"><summary>How does Google&rsquo;s cron prevent double fire during leader failover?</summary><div><p>It writes to Paxos synchronously before and after each launch; the launch waits for quorum confirmation. A new leader checks the Paxos log to resolve partial launches.</p></div></details>
+  <details class="q"><summary>What is the cron thundering herd and how do you tame it?</summary><div><p>Thousands of <code>0 0 * * *</code> jobs fire at midnight together. Spread them: Google&rsquo;s <code>?</code> hashes each job to a stable time in the allowed range (50,000 jobs over an hour &asymp; 14/s), or add per-job jitter at registration.</p></div></details>
+  <details class="q"><summary>How does Sidekiq Pro detect poison pills?</summary><div><p>A job recovered 3 times within 72 hours is killed automatically and moved to the Dead set, so it can&rsquo;t loop forever.</p></div></details>
+  <details class="q"><summary>Standard vs Express Step Functions: what&rsquo;s the difference?</summary><div><p>Standard: up to 1 year, exactly-once with persisted state, 5,000 transitions/s in major regions, $25 per million transitions. Express: up to 5 minutes, at-least-once, up to 100,000 transitions/s, $1 per million invocations plus duration and memory.</p></div></details>
+  <details class="q"><summary>Why route heartbeats to Redis instead of the history database?</summary><div><p>100,000 tasks heartbeating every 10 s is 10,000 writes/s of throwaway liveness data that would starve real event writes. Redis absorbs it cheaply; only a missed heartbeat causes a durable state change.</p></div></details>
+  <details class="q"><summary>A scheduler is down from 08:29 to 10:21 on a per-minute job. How many runs fire under skip, catch-up and most-recent?</summary><div><p>112 runs were missed (112 minutes). Skip: 0 extra (next run at 10:22). Catch-up: 112. Most-recent: 1.</p></div></details>
+  <details class="q"><summary>Full jitter with base 1 s and cap 60 s: what is the wait range on attempt 4 and attempt 9?</summary><div><p>Attempt 4: min(60, 2&#8308; = 16) &rarr; random 0&ndash;16 s. Attempt 9: min(60, 512) = 60 &rarr; random 0&ndash;60 s.</p></div></details>
+  <details class="q"><summary>In HLD-203, why can a cancelled job never be handed to a worker, even right after a cache failover?</summary><div><p>The cancel commits in SQL first and is written through to the job hash in Redis before it is acknowledged; the claim script re-checks that status. If the write-through fails, the reply waits until the change feed has applied it or the node&rsquo;s 2-second fresh permit has expired. After a failover the permit is gone until the CDC replay catches up, so a stale replica can&rsquo;t hand out anything.</p></div></details>
+  <details class="q"><summary>HLD-203 must fit $6,300/month at 29K RPS with a 74K RPS spike every minute. Why can&rsquo;t autoscaling or a managed per-request gateway solve it?</summary><div><p>The spike recurs every minute and lasts seconds, faster than any autoscaler, so spike headroom must be provisioned (baseline at ~35%). And ~76 billion requests a month (29,000 &times; 2.63M s) priced per request would cost far more than the whole budget, so the gateway is a self-hosted sidecar.</p></div></details>
+</section>
+
+<section class="chapter" id="job-scheduler--refs" style="--hue:var(--c0)">
+  <div class="ch-head"><div class="ch-num">D</div><div class="ch-label">Appendix</div><h2>References</h2></div>
+  <ol class="refs">
+    <li><a href="https://hld.handbook.academy/curriculum/case-studies/job-scheduler/">8.29 Design a Distributed Job Scheduler (Airflow / Temporal / Distributed Cron)</a><small>HLD Handbook · case study (reading) · source of chapters 1&ndash;14 and 16 · CC BY-SA 4.0</small></li>
+    <li><a href="https://www.hldarena.com/problems/job-scheduler-cron">HLD-203 Distributed Delayed Job &amp; Cron Scheduler</a><small>HLD Arena · practice problem · source of chapter 15&rsquo;s spec, sample cases, scale specs, budget and waves (solution is our own)</small></li>
+    <li><a href="https://github.com/handbook-academy/engineering-handbook">handbook-academy/engineering-handbook</a><small>GitHub · full source text of the case study (CC BY-SA 4.0)</small></li>
+    <li><a href="https://sre.google/sre-book/distributed-periodic-scheduling/">Distributed Periodic Scheduling with Cron</a><small>Stepan Davidovic · Google SRE Book, ch. 24 · cited by 8.29</small></li>
+    <li><a href="https://kubernetes.io/docs/concepts/workloads/controllers/cron-jobs/">CronJob</a><small>Kubernetes documentation · cited by 8.29</small></li>
+    <li><a href="https://airflow.apache.org/docs/apache-airflow/stable/administration-and-deployment/scheduler.html">Scheduler</a><small>Apache Airflow documentation · cited by 8.29</small></li>
+    <li><a href="https://airflow.apache.org/docs/apache-airflow/stable/project.html">Project: History</a><small>Apache Airflow documentation · cited by 8.29</small></li>
+    <li><a href="https://docs.temporal.io/workflows">Temporal Workflow</a><small>Temporal documentation · cited by 8.29</small></li>
+    <li><a href="https://docs.temporal.io/temporal-service">Temporal Service</a><small>Temporal documentation · cited by 8.29</small></li>
+    <li><a href="https://docs.temporal.io/encyclopedia/event-history">Temporal Event History</a><small>Temporal documentation · cited by 8.29</small></li>
+    <li><a href="https://github.com/temporalio/temporal">temporalio/temporal</a><small>GitHub README · cited by 8.29</small></li>
+    <li><a href="https://www.uber.com/en-IN/blog/announcing-cadence/">Announcing Cadence 1.0</a><small>Uber Engineering Blog, 2023 · cited by 8.29</small></li>
+    <li><a href="https://temporal.io/blog/durable-execution-in-distributed-systems-increasing-observability">Mastering Durable Execution in Distributed Systems</a><small>Temporal blog, 2024 · cited by 8.29</small></li>
+    <li><a href="https://temporal.io/news/temporal-raises-300M-to-make-agentic-ai-real-for-companies">Temporal Raises $300M Series D</a><small>Temporal, Feb 2026 · cited by 8.29</small></li>
+    <li><a href="https://docs.aws.amazon.com/step-functions/latest/dg/choosing-workflow-type.html">Choosing workflow type in Step Functions</a><small>AWS Step Functions Developer Guide · cited by 8.29</small></li>
+    <li><a href="https://docs.aws.amazon.com/step-functions/latest/dg/service-quotas.html">Step Functions service quotas</a><small>AWS Step Functions Developer Guide · cited by 8.29</small></li>
+    <li><a href="https://aws.amazon.com/blogs/compute/building-cost-effective-aws-step-functions-workflows/">Building cost-effective AWS Step Functions workflows</a><small>AWS Compute Blog, 2022 · cited by 8.29</small></li>
+    <li><a href="https://docs.celeryq.dev/en/main/userguide/tasks.html">Tasks</a><small>Celery documentation · cited by 8.29</small></li>
+    <li><a href="https://github.com/sidekiq/sidekiq/wiki/Reliability">Reliability</a><small>Sidekiq wiki · cited by 8.29</small></li>
+    <li><a href="https://github.com/sidekiq/sidekiq/wiki/Best-Practices">Best Practices</a><small>Sidekiq wiki · cited by 8.29</small></li>
+    <li><a href="https://www.quartz-scheduler.org/documentation/quartz-2.3.0/tutorials/tutorial-lesson-04.html">Lesson 4: More About Triggers</a><small>Quartz Scheduler tutorial · cited by 8.29</small></li>
+    <li><a href="https://www.quartz-scheduler.org/documentation/quartz-2.3.0/tutorials/tutorial-lesson-06.html">Lesson 6: CronTrigger</a><small>Quartz Scheduler tutorial · cited by 8.29</small></li>
+    <li><a href="https://www.quartz-scheduler.org/documentation/quartz-2.4.x/configuration/ConfigJDBCJobStoreClustering.html">Configuration Reference: JDBC Clustering</a><small>Quartz Scheduler documentation · cited by 8.29</small></li>
+    <li><a href="https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/">Exponential Backoff And Jitter</a><small>Marc Brooker · AWS Architecture Blog, 2015 · cited by 8.29</small></li>
+    <li><a href="https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-visibility-timeout.html">Amazon SQS visibility timeout</a><small>AWS SQS Developer Guide · cited by 8.29</small></li>
+    <li><a href="https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-dead-letter-queues.html">Using dead-letter queues in Amazon SQS</a><small>AWS SQS Developer Guide · cited by 8.29</small></li>
+    <li><a href="https://netflixtechblog.com/netflix-conductor-a-microservices-orchestrator-2e8d4771bf40">Netflix Conductor: A microservices orchestrator</a><small>Netflix TechBlog, 2016 · cited by 8.29 (see also github.com/Netflix/conductor)</small></li>
+    <li><a href="https://medium.com/airbnb-engineering/airflow-a-workflow-management-platform-46318b977fd8">Airflow: a workflow management platform</a><small>Maxime Beauchemin · Airbnb Engineering, 2015 · cited by 8.29 (paywalled)</small></li>
+  </ol>
+</section>
+<p class="origin">Notes made from the sources listed under References (HLD Handbook case study 8.29, CC BY-SA 4.0, and the HLD Arena problem HLD-203 spec), written for complete beginners. The HLD-203 solution is our own. All credit for the original material goes to its authors.</p>
+</main>
+</html>
