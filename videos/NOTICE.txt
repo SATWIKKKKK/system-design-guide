@@ -1,0 +1,25 @@
+System design video notes
+=========================
+
+These six lessons are study notes written in our own words. The videos belong to their creators:
+
+1. System Design Fundamentals Every Software Engineer Should Know
+   Ayush Singh (taught by Tushar) - https://youtu.be/TM6BXdOc9Es
+2. Literally Everything There Is to Know About System Design (For Sleep)
+   Pillow Academy - https://youtu.be/NXeZgUuAXvI
+3. System Design Full Course (+ AI Systems)
+   Saurav GenAI (@sauravgenai) - https://youtu.be/-oqOdm7qook
+4. AI System Design Full Course: 9 Modules in 3.5 Hours (No Code)
+   CertCrush - https://youtu.be/vOoql5PqcxU
+5. Give Me 54 Minutes, I'll Give You 200+ Hours of System Design Knowledge
+   Raymond Jones - https://youtu.be/ViFC4lhO55c
+6. LLM System Design: Architecture, Workflows and Agents (4.5 Hours)
+   Koushik Kothagal - https://youtu.be/pUsRliownT0
+
+No transcripts or video frames are included. The diagrams were drawn for these notes.
+
+Page design: adapted from System Design Notes by coderraj07
+https://github.com/coderraj07/system-design-notes (CC BY-SA 4.0).
+Changes: new content, new diagrams, video timestamp links, a dark theme and an index page.
+The page design and notes in this folder are shared under the same licence, CC BY-SA 4.0:
+https://creativecommons.org/licenses/by-sa/4.0/

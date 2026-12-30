@@ -9,6 +9,12 @@ Read it at https://satwikkkkk.github.io/system-design-guide/
 - 1,306 practice questions, a word list of 1,186 terms, search across every chapter and a load estimator.
 - Progress and settings stay in your browser.
 
+## Video notes
+
+Six long system design videos rewritten as lessons, one page each: https://satwikkkkk.github.io/system-design-guide/videos/
+
+They live in [`videos/`](videos). The notes are written in our own words and link back to each creator's video. Credits are in [`videos/NOTICE.txt`](videos/NOTICE.txt).
+
 ## Run it locally
 
 It is plain HTML, CSS and JavaScript with no build step. Serve the folder, because browsers block it from loading lessons when opened as a file:
