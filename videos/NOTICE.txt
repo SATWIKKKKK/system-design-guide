@@ -1,7 +1,7 @@
 System design video notes
 =========================
 
-These six lessons are study notes written in our own words. The videos belong to their creators:
+These seven lessons are study notes written in our own words. The videos belong to their creators:
 
 1. System Design Fundamentals Every Software Engineer Should Know
    Ayush Singh (taught by Tushar) - https://youtu.be/TM6BXdOc9Es
@@ -15,6 +15,8 @@ These six lessons are study notes written in our own words. The videos belong to
    Raymond Jones - https://youtu.be/ViFC4lhO55c
 6. LLM System Design: Architecture, Workflows and Agents (4.5 Hours)
    Koushik Kothagal - https://youtu.be/pUsRliownT0
+7. The Only System Design Video You Need To Watch
+   Tech For Geeks - https://youtu.be/d3MCaltClMI
 
 No transcripts or video frames are included. The diagrams were drawn for these notes.
 
